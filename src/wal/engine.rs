@@ -267,6 +267,8 @@ pub struct WiredState {
 pub struct RecoveredState {
     pub state: WiredState,
     pub durable_lsns: Vec<u64>,
+    pub lane_chain_hashes: Vec<u64>,
+    pub lane_frame_counts: Vec<u64>,
     pub frames_replayed: usize,
     pub records_replayed: usize,
     pub frames_healed_by_parity: usize,
@@ -313,6 +315,54 @@ impl<B: StorageBackend> WalEngine<B> {
             io_states,
             durability,
             state,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            bg_thread: Mutex::new(None),
+        }
+    }
+
+    /// Constructs a live `WalEngine` seeded with previously recovered durable state
+    /// so reopened databases serve all prior records and continue appending seamlessly.
+    pub fn from_recovered(backend: Arc<B>, config: WalConfig, recovered: RecoveredState) -> Self {
+        assert!(config.num_lanes > 0 && config.num_lanes <= MAX_CAUSAL_LANES);
+        let fronts = (0..config.num_lanes)
+            .map(|i| {
+                let mut f = LaneFront::new(i as u16);
+                let d_lsn = recovered.durable_lsns.get(i).copied().unwrap_or(0);
+                f.next_lsn = d_lsn + 1;
+                f.buffered_lsn = d_lsn;
+                Mutex::new(f)
+            })
+            .collect();
+        let io_states = (0..config.num_lanes)
+            .map(|i| {
+                let mut io_st = LaneIoState::new(i as u16);
+                let fc = recovered.lane_frame_counts.get(i).copied().unwrap_or(0);
+                io_st.next_frame_idx = fc;
+                io_st.next_stripe_id = fc / (PARITY_STRIPE_K as u64);
+                if let Some(&ch) = recovered.lane_chain_hashes.get(i) {
+                    io_st.chain_hash = ch;
+                }
+                Mutex::new(io_st)
+            })
+            .collect();
+        let durability = Arc::new(
+            (0..config.num_lanes)
+                .map(|i| {
+                    let d = LaneDurability::new();
+                    let d_lsn = recovered.durable_lsns.get(i).copied().unwrap_or(0);
+                    d.durable_lsn.store(d_lsn, Ordering::Release);
+                    d
+                })
+                .collect(),
+        );
+        Self {
+            backend,
+            config,
+            epoch_start: Instant::now(),
+            fronts,
+            io_states,
+            durability,
+            state: Mutex::new(recovered.state),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
@@ -742,6 +792,10 @@ impl<B: StorageBackend> WalEngine<B> {
     ) -> io::Result<RecoveredState> {
         let mut all_records: Vec<WalRecord> = Vec::new();
         let mut durable_lsns = vec![0u64; num_lanes];
+        let mut lane_chain_hashes: Vec<u64> = (0..num_lanes)
+            .map(|i| 0x517C_C1B7_2722_0A95 ^ (i as u64))
+            .collect();
+        let mut lane_frame_counts = vec![0u64; num_lanes];
         let mut frames_replayed = 0usize;
         let mut frames_healed_by_parity = 0usize;
 
@@ -808,6 +862,7 @@ impl<B: StorageBackend> WalEngine<B> {
             }
 
             let mut expected_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
+            let mut valid_frames_in_lane = 0u64;
             for (expected_lsn, item) in (1u64..).zip(decoded) {
                 let Some((hdr, recs)) = item else {
                     break;
@@ -820,9 +875,12 @@ impl<B: StorageBackend> WalEngine<B> {
                 }
                 expected_hash = chain_hash(expected_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
                 *lane_durable_lsn = hdr.lsn;
+                valid_frames_in_lane += 1;
                 frames_replayed += 1;
                 all_records.extend(recs);
             }
+            lane_chain_hashes[lane_id] = expected_hash;
+            lane_frame_counts[lane_id] = valid_frames_in_lane;
         }
 
         all_records.sort_by_key(|r| r.stamp);
@@ -904,6 +962,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 live_count: recovered_live_count,
             },
             durable_lsns,
+            lane_chain_hashes,
+            lane_frame_counts,
             frames_replayed,
             records_replayed,
             frames_healed_by_parity,

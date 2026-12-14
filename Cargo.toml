@@ -68,3 +68,8 @@ harness = false
 [[bench]]
 name = "e2e_agent_turn"
 harness = false
+
+[workspace]
+members = ["crates/kiban-omega-ffi"]
+default-members = ["."]
+resolver = "3"

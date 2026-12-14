@@ -184,9 +184,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect();
         let transport = TransportIndex::build(&t_items, 1);
 
-        let wal = Arc::new(WalEngine::new(backend, wal_cfg));
-        // Seed live WalEngine state with recovered manifold + crystals + live_keys!
-        // (For fresh engines, recovered is empty; for reopened engines, recovered holds durable state.)
+        let records_replayed = recovered.records_replayed as u64;
+        let wal = Arc::new(WalEngine::from_recovered(backend, wal_cfg, recovered));
         let aux = AuxiliaryState {
             decay_crystals,
             decay_ns,
@@ -199,7 +198,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             syndrome,
             last_verified_lthash: lthash,
             hlc: CoreHlc::new(0),
-            seq: recovered.records_replayed as u64,
+            seq: records_replayed,
         };
 
         let db = Self {
@@ -209,13 +208,6 @@ impl<B: StorageBackend> KibanOmega<B> {
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
         };
-
-        // Replay recovered records into the live WAL state's manifold/crystals if any existed.
-        if recovered.records_replayed > 0 {
-            db.wal.with_state(|_| {});
-        }
-        // Keep recovered state accessible via `recover_snapshot()` / direct reopen verification.
-        let _ = recovered;
 
         Ok(db)
     }

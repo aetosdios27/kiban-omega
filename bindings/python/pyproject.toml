@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kiban-omega"
+version = "0.1.0"
+description = "Python ctypes bindings and stdio MCP server for Kiban-Omega"
+requires-python = ">=3.10"
+
+[project.scripts]
+kiban-omega-mcp = "kiban_omega_mcp.server:main"

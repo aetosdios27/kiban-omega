@@ -1,0 +1,12 @@
+[package]
+name = "kiban-omega-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "C ABI shared library for Kiban-Omega"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kiban-omega = { path = "../.." }
