@@ -168,8 +168,10 @@ impl GranuleRankRemap {
 pub struct ValueManifold {
     epoch: u32,
     arena_capacity: usize,
+    shard_id: u32,
+    num_shards: u32,
     arenas: Vec<ValueArena>,
-    /// Parallel table indexed by `arena_id`: `None` for active/un-relocated arenas.
+    /// Parallel table indexed by local arena index: `None` for active/un-relocated arenas.
     remaps: Vec<Option<GranuleRankRemap>>,
     active_arena: u32,
     total_live_records: usize,
@@ -184,15 +186,42 @@ impl ValueManifold {
     }
 
     pub fn with_arena_capacity(arena_capacity: usize) -> Self {
+        Self::with_shard(0, 1, arena_capacity)
+    }
+
+    /// Creates a shard-local `ValueManifold` whose minted `MemoryId`s carry
+    /// interleaved global `arena_id = local_idx * num_shards + shard_id` so
+    /// concurrent shards never contend and `shard = id.arena_id() % num_shards`
+    /// resolves in O(1) with zero lookup table.
+    pub fn with_shard(shard_id: u32, num_shards: u32, arena_capacity: usize) -> Self {
         assert!(arena_capacity >= 256, "arena_capacity must be >= 256 bytes");
+        assert!(num_shards >= 1 && shard_id < num_shards);
         let first = ValueArena::new(0, arena_capacity);
         Self {
             epoch: 0,
             arena_capacity,
+            shard_id,
+            num_shards,
             arenas: vec![first],
             remaps: vec![None],
             active_arena: 0,
             total_live_records: 0,
+        }
+    }
+
+    #[inline]
+    const fn to_global_arena(&self, local_idx: u32) -> u32 {
+        local_idx * self.num_shards + self.shard_id
+    }
+
+    #[inline]
+    const fn to_local_arena(&self, global_id: u32) -> Option<usize> {
+        if self.num_shards == 1 {
+            Some(global_id as usize)
+        } else if global_id % self.num_shards == self.shard_id {
+            Some((global_id / self.num_shards) as usize)
+        } else {
+            None
         }
     }
 
@@ -266,6 +295,7 @@ impl ValueManifold {
             self.active_arena = arena_id;
         }
 
+        let global_arena_id = self.to_global_arena(arena_id);
         let arena = &mut self.arenas[arena_id as usize];
         let offset = arena.data.len() as u64;
         debug_assert!((offset as usize).is_multiple_of(GRANULE_SIZE));
@@ -275,7 +305,7 @@ impl ValueManifold {
         } else {
             payload_crc
         };
-        let id = MemoryId::mint(arena.epoch, arena_id, offset, value.len(), id_crc);
+        let id = MemoryId::mint(arena.epoch, global_arena_id, offset, value.len(), id_crc);
         let flags = if compressed {
             FLAG_LIVE | FLAG_COMPRESSED
         } else {
@@ -296,7 +326,9 @@ impl ValueManifold {
     /// Replays a committed record at its exact original `(arena_id, offset, id)`
     /// with an explicit `compressed` flag.
     pub fn replay_put_with_id_flagged(&mut self, id: MemoryId, value: &[u8], compressed: bool) {
-        let target_arena = id.arena_id() as usize;
+        let target_arena = self
+            .to_local_arena(id.arena_id())
+            .expect("replay_put_with_id_flagged called on wrong shard");
         while self.arenas.len() <= target_arena {
             let cap = self.arena_capacity;
             self.arenas.push(ValueArena::new(id.epoch(), cap));
@@ -340,8 +372,8 @@ impl ValueManifold {
             arena.total_bytes = arena.total_bytes.max(end);
             self.total_live_records += 1;
         }
-        if id.arena_id() >= self.active_arena {
-            self.active_arena = id.arena_id();
+        if target_arena as u32 >= self.active_arena {
+            self.active_arena = target_arena as u32;
         }
     }
 
@@ -379,17 +411,17 @@ impl ValueManifold {
     }
 
     #[inline]
-    fn resolve_location(&self, mut arena_id: u32, mut offset: u64) -> Option<(u32, u64)> {
+    fn resolve_location(&self, global_arena_id: u32, mut offset: u64) -> Option<(usize, u64)> {
+        let mut local_idx = self.to_local_arena(global_arena_id)?;
         for _ in 0..16 {
-            let idx = arena_id as usize;
-            if idx >= self.remaps.len() {
+            if local_idx >= self.remaps.len() {
                 return None;
             }
-            match &self.remaps[idx] {
-                None => return Some((arena_id, offset)),
+            match &self.remaps[local_idx] {
+                None => return Some((local_idx, offset)),
                 Some(remap) => {
                     let (next_arena, next_off) = remap.resolve(offset)?;
-                    arena_id = next_arena;
+                    local_idx = next_arena as usize;
                     offset = next_off;
                 }
             }
@@ -413,7 +445,7 @@ impl ValueManifold {
         };
         let arena = self
             .arenas
-            .get(arena_id as usize)
+            .get(arena_id)
             .ok_or(ManifoldError::OutOfBounds)?;
         let off = offset as usize;
         if off + RECORD_HEADER_LEN > arena.data.len() {
@@ -454,7 +486,7 @@ impl ValueManifold {
     /// Inspects a live record directly at `(arena_id, offset)` (used by cold compaction).
     pub fn get_at_locator(&self, arena_id: u32, offset: u64) -> Option<(MemoryId, &[u8], bool)> {
         let (aid, off_u64) = self.resolve_location(arena_id, offset)?;
-        let arena = self.arenas.get(aid as usize)?;
+        let arena = self.arenas.get(aid)?;
         let off = off_u64 as usize;
         if off + RECORD_HEADER_LEN > arena.data.len() {
             return None;
@@ -483,7 +515,7 @@ impl ValueManifold {
         let Some((aid, off_u64)) = self.resolve_location(id.arena_id(), id.offset()) else {
             return false;
         };
-        let Some(arena) = self.arenas.get_mut(aid as usize) else {
+        let Some(arena) = self.arenas.get_mut(aid) else {
             return false;
         };
         let off = off_u64 as usize;
@@ -524,7 +556,7 @@ impl ValueManifold {
         };
         let arena = self
             .arenas
-            .get_mut(arena_id as usize)
+            .get_mut(arena_id)
             .ok_or(ManifoldError::OutOfBounds)?;
         let off = offset as usize;
         if off + RECORD_HEADER_LEN > arena.data.len() {

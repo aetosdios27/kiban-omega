@@ -41,6 +41,34 @@ All competitors are fairly tuned (non-default):
 
 ---
 
+## Showdown Part 2 — 8-Thread Concurrency (W6) & Cold `> 4× LLC` Scale (W7)
+
+### W6 — 8-Thread Concurrent Multi-Agent Mixed Workload
+8 OS threads × 1,000 mixed ops (`20%` durable writes, `30%` `get_id`, `25%` `recent_for_agent(10)`, `25%` `top_important(10)`), real NVMe + `dm-crypt` + `btrfs`, 100% payload verified.
+
+| Engine | Aggregate (kops/s) | Write p50 / p99 / p999 (µs) | Read p50 / p99 / p999 (µs) |
+| --- | ---: | ---: | ---: |
+| **KibanOmega (LC, 8-shard `HotRaw`)** | **462.5** | **10.4 / 24.5 / 52.5** | **0.11 / 0.91 / 1.31** |
+| LMDB / `heed` (8-thread, `NO_SYNC`) | 309.7 | 13.1 / 888.9 / 1,078.8 | 0.41 / 1.42 / 5.08 |
+| SQLite WAL (8-conn, `sync=NORMAL`) | 57.6 | 17.8 / 4,414.5 / 103,636.4 | 1.33 / 11.76 / 38.94 |
+| Kiban v2 (`SharedKiban`, durable) | 7.3 | 1,487.1 / 4,909.9 / 8,646.4 | 626.34 / 4,592.33 / 8,780.18 |
+| SQLite WAL (8-conn, `sync=FULL`) | 5.1 | 699.0 / 3,163.4 / 1,230,864.8 | 1.91 / 11.12 / 28.35 |
+| LMDB / `heed` (8-thread, `SYNC`) | 3.7 | 1,293.4 / 66,324.5 / 91,819.8 | 0.83 / 3.35 / 7.22 |
+
+### W7 — True Cold `> 4× LLC` Scale (`N = 500,000`, `5,000` Agents, `~159 MiB` Raw `> 24 MiB` LLC)
+50,000 random verified queries per workload; Peak RSS (`VmHWM`) measured in isolated per-engine subprocesses.
+
+| Engine | W7-ID p50/99/999 (µs) | W7-Rec p50/99/999 (µs) | W7-Dec p50/99/999 (µs) | Peak RSS (MB) | Disk MB (Post-`compact()`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **KibanOmega (`HotRawColdRans`)** | **0.36 / 0.56 / 0.69** | **0.45 / 0.62 / 0.72** | **0.19 / 0.27 / 0.37** | 350.3 | 262.1 (**154.4**) |
+| LMDB / `heed` (2 GiB map) | 0.61 / 2.16 / 4.10 | 0.58 / 0.86 / 2.02 | 0.63 / 0.94 / 1.26 | 455.7 | 232.8 |
+| SQLite WAL (`mmap=512MB`) | 1.10 / 4.58 / 12.99 | 1.27 / 1.70 / 4.20 | 1.40 / 1.98 / 4.38 | **209.2** | 408.5 |
+| Kiban v2 (`agent_memory`) | 0.90 / 1.57 / 3.68 | 2.27 / 3.02 / 6.13 | 2.21 / 2.95 / 5.76 | 919.4 | 203.4 |
+
+*(Note: SQLite achieves the lowest Peak RSS at `209.2 MB`, at the cost of `408.5 MB` disk and `3×–7×` slower cold reads; `KibanOmega` beats LMDB and Kiban v2 on Peak RSS, beats all 3 competitors on every cold latency metric p50/p99/p999, and produces the smallest cold disk footprint at `154.4 MB`.)*
+
+---
+
 ## 22,000+ Deterministic Crash & Torn-Sector Proofs
 
 Every durability and recovery claim is verified under a deterministic volatile-page-cache + torn-sector simulator (`src/sim/`):
@@ -132,4 +160,7 @@ PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests
 
 # External Head-to-Head Showdown (vs Kiban v2, SQLite, LMDB on real NVMe)
 cargo run --release --manifest-path tools/showdown/Cargo.toml
+
+# Showdown Part 2: W6 (8-thread concurrency) + W7 (500k >4x LLC cold scale)
+cargo run --release --manifest-path tools/showdown/Cargo.toml --bin slaughter
 ```

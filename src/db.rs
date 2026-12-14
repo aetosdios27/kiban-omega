@@ -18,13 +18,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::algebra::{CoreHlc, HlcStamp, ValueLocator};
 use crate::compress::LangCodec;
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
-use crate::exec::{AccessClass, MarkovPrefetcher, batch_transport_pipelined};
+use crate::exec::{MarkovPrefetcher, batch_transport_pipelined};
 use crate::filter::monkey::hash_key_64;
 use crate::governor::MirrorDescentGovernor;
 use crate::integrity::{CompactionProof, LtHash, SyndromeSketch};
@@ -97,33 +97,38 @@ pub struct CompactReport {
     pub crc_combine_verified: bool,
 }
 
-struct AuxiliaryState {
-    /// Per-agent A3 time-invariant decay ranking crystals.
+/// Cache-line-aligned per-lane hot shard (`RwLock`-protected) so concurrent threads
+/// across lanes never contend on a global lock during `put_new`, `top_important`,
+/// or `recent_for_agent`.
+#[repr(C, align(64))]
+struct HotAgentShard {
     decay_crystals: HashMap<u32, DecayTopK<10>>,
-    decay_ns: DecayNamespace,
-    /// Ordered key-value map + 1D Optimal Transport index rebuilt on `compact()`.
+    syndrome: SyndromeSketch<64>,
+    hlc: CoreHlc,
+    seq: u64,
+}
+
+/// Cold/background auxiliary state (only touched by ordered-key ops, `compact()`,
+/// `snapshot()`, `on_llm_wait_hint()`, or `InlineRans` dedup — NEVER on the hot
+/// `HotRawColdRans` `put_new`/`get_id`/`top_important`/`recent_for_agent` path!).
+struct ColdAuxiliaryState {
     ordered_keys: Vec<(Vec<u8>, Vec<u8>)>,
     ordered_map: BTreeMap<Vec<u8>, Vec<u8>>,
     transport: TransportIndex,
-    /// A6 optional dedup manifold tracking sub-unity WA on agent memories.
     dedup: DedupManifold,
-    /// A7 precognitive Markov prefetcher.
     prefetcher: MarkovPrefetcher,
-    /// Entropic Mirror-Descent RUM governor.
     governor: MirrorDescentGovernor,
-    /// Running syndrome sketch over 64-bit key hashes for O(diff^2) snapshot diffing.
     syndrome: SyndromeSketch<64>,
-    /// Running logical LtHash updated at flush/compaction/snapshot boundaries.
     last_verified_lthash: LtHash,
-    hlc: CoreHlc,
-    seq: u64,
 }
 
 /// Unified `KibanOmega` embedded storage engine.
 pub struct KibanOmega<B: StorageBackend> {
     wal: Arc<WalEngine<B>>,
     opts: KibanOmegaOptions,
-    aux: Mutex<AuxiliaryState>,
+    decay_ns: DecayNamespace,
+    hot_shards: Vec<RwLock<HotAgentShard>>,
+    aux: Mutex<ColdAuxiliaryState>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
 }
@@ -157,23 +162,34 @@ impl<B: StorageBackend> KibanOmega<B> {
         let frames_healed_on_open = recovered.frames_healed_by_parity;
 
         let decay_ns = DecayNamespace::from_half_life(opts.decay_half_life_secs, 0.0);
-        let mut decay_crystals: HashMap<u32, DecayTopK<10>> = HashMap::new();
+        let num_lanes = opts.num_lanes;
+        let mut shard_states: Vec<HotAgentShard> = (0..num_lanes)
+            .map(|i| HotAgentShard {
+                decay_crystals: HashMap::new(),
+                syndrome: SyndromeSketch::<64>::new(),
+                hlc: CoreHlc::new(i as u16),
+                seq: 0,
+            })
+            .collect();
         let mut ordered_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut syndrome = SyndromeSketch::<64>::new();
+        let mut cold_syndrome = SyndromeSketch::<64>::new();
         let mut lthash = LtHash::zero();
 
-        // Rebuild auxiliary crystals, ordered map, syndrome sketch, and LtHash from recovered WAL state.
+        // Rebuild sharded crystals, ordered map, syndrome sketch, and LtHash from recovered WAL state.
         for (k, entry) in &recovered.state.live_keys {
             if entry.is_delete {
                 continue;
             }
             let loc = entry.locator;
-            // Reconstruct MemoryId payload from recovered manifold if possible.
-            syndrome.toggle(hash_key_64(k).max(1));
+            let kh = hash_key_64(k).max(1);
             if let Some(rank_raw) = entry.rank_metric
                 && let Some(agent_id) = parse_agent_id(k)
             {
-                let dt = decay_crystals
+                let shard = &mut shard_states[agent_id as usize % num_lanes];
+                shard.syndrome.toggle(kh);
+                shard.seq += 1;
+                let dt = shard
+                    .decay_crystals
                     .entry(agent_id)
                     .or_insert_with(|| DecayTopK::<10>::new(decay_ns));
                 dt.insert_ranked(
@@ -183,6 +199,8 @@ impl<B: StorageBackend> KibanOmega<B> {
                     entry.stamp,
                     loc,
                 );
+            } else {
+                cold_syndrome.toggle(kh);
             }
             ordered_map.insert(k.clone(), loc.0.to_le_bytes().to_vec());
             lthash.insert_kv(k, &loc.0.to_le_bytes());
@@ -199,26 +217,24 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect();
         let transport = TransportIndex::build(&t_items, 1);
 
-        let records_replayed = recovered.records_replayed as u64;
         let wal = Arc::new(WalEngine::from_recovered(backend, wal_cfg, recovered));
-        let aux = AuxiliaryState {
-            decay_crystals,
-            decay_ns,
+        let hot_shards = shard_states.into_iter().map(RwLock::new).collect();
+        let aux = ColdAuxiliaryState {
             ordered_keys,
             ordered_map,
             transport,
             dedup: DedupManifold::new(),
             prefetcher: MarkovPrefetcher::new(4096, 0.4),
             governor: MirrorDescentGovernor::new(0.25, 0.05),
-            syndrome,
+            syndrome: cold_syndrome,
             last_verified_lthash: lthash,
-            hlc: CoreHlc::new(0),
-            seq: records_replayed,
         };
 
         let db = Self {
             wal,
             opts: opts.clone(),
+            decay_ns,
+            hot_shards,
             aux: Mutex::new(aux),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
@@ -249,7 +265,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         ts_secs: f64,
         value: &[u8],
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        let lane_id = (agent_id as usize % self.opts.num_lanes) as u16;
+        let shard_idx = agent_id as usize % self.opts.num_lanes;
+        let lane_id = shard_idx as u16;
         let prefix = format_agent_prefix(agent_id);
 
         let inline_rans = self.opts.compression_policy == CompressionPolicy::InlineRans;
@@ -264,19 +281,20 @@ impl<B: StorageBackend> KibanOmega<B> {
         };
         let payload_ref: &[u8] = encoded_buf.as_deref().unwrap_or(value);
 
-        let (key, rank_key, stamp) = {
-            let mut aux = self.aux.lock().unwrap();
-            aux.seq += 1;
-            let seq = aux.seq;
-            let rk = aux.decay_ns.rank_key(boosted_s0, ts_secs);
-            let stamp = aux.hlc.next(seq);
-            let key = format_agent_key(&prefix, seq);
-            if inline_rans && self.opts.enable_dedup {
-                let _ = aux.dedup.put(payload_ref);
-            }
-            aux.syndrome.toggle(hash_key_64(&key).max(1));
-            (key, rk, stamp)
+        let rank_key = self.decay_ns.rank_key(boosted_s0, ts_secs);
+        let (key, stamp) = {
+            let mut shard = self.hot_shards[shard_idx].write().unwrap();
+            shard.seq += 1;
+            // Globally unique key sequence with zero shared atomic counter!
+            let global_seq = shard.seq * (self.opts.num_lanes as u64) + (shard_idx as u64);
+            let stamp = shard.hlc.next(global_seq);
+            let key = format_agent_key(&prefix, global_seq);
+            shard.syndrome.toggle(hash_key_64(&key).max(1));
+            (key, stamp)
         };
+        if inline_rans && self.opts.enable_dedup {
+            let _ = self.aux.lock().unwrap().dedup.put(payload_ref);
+        }
 
         let (mem_id, tok) = self.wal.put_flagged(
             lane_id,
@@ -290,9 +308,9 @@ impl<B: StorageBackend> KibanOmega<B> {
         )?;
 
         {
-            let mut aux = self.aux.lock().unwrap();
-            let ns = aux.decay_ns;
-            let dt = aux
+            let mut shard = self.hot_shards[shard_idx].write().unwrap();
+            let ns = self.decay_ns;
+            let dt = shard
                 .decay_crystals
                 .entry(agent_id)
                 .or_insert_with(|| DecayTopK::<10>::new(ns));
@@ -302,12 +320,6 @@ impl<B: StorageBackend> KibanOmega<B> {
                 ts_secs,
                 stamp,
                 ValueLocator::new(mem_id.arena_id(), mem_id.offset()),
-            );
-            aux.prefetcher.observe(
-                agent_id,
-                AccessClass::MemoryIdGet,
-                (mem_id.arena_id() & 3) as u8,
-                mem_id.offset() as usize,
             );
         }
 
@@ -329,7 +341,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// - Cold-compacted (or `InlineRans`) records flagged `FLAG_COMPRESSED` are
     ///   transparently decoded with A5 `LangCodec` and verified against `id.check_bits`.
     pub fn get_id(&self, id: MemoryId) -> Result<Option<Vec<u8>>, ManifoldError> {
-        let fetched = self.wal.with_state(|st| {
+        let fetched = self.wal.with_id_shard(id, |st| {
             st.manifold
                 .get_with_flags(id)
                 .map(|opt| opt.map(|(s, is_comp)| (s.to_vec(), is_comp)))
@@ -380,21 +392,25 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect()
     }
 
-    /// A3: Returns the top-`k` most important decaying memories for `agent_id` in `O(1)`.
+    /// A3: Returns the top-`k` most important decaying memories for `agent_id` in `O(1)`
+    /// under a shard-local shared `RwLock::read` (zero cross-lane contention).
     pub fn top_important(&self, agent_id: u32, k: usize) -> Vec<DecayTopKEntry> {
-        let mut aux = self.aux.lock().unwrap();
-        aux.prefetcher
-            .observe(agent_id, AccessClass::CrystalRead, 0, agent_id as usize);
-        aux.decay_crystals
+        let shard = self.hot_shards[agent_id as usize % self.opts.num_lanes]
+            .read()
+            .unwrap();
+        shard
+            .decay_crystals
             .get(&agent_id)
             .map(|c| c.top_k().iter().take(k).copied().collect())
             .unwrap_or_default()
     }
 
-    /// A2: Returns the `k` most recent memories for `agent_id` in `O(1)` from `CrystalRegistry`.
+    /// A2: Returns the `k` most recent memories for `agent_id` in `O(1)` from the
+    /// shard-local `CrystalRegistry` under `RwLock::read` (zero cross-lane contention).
     pub fn recent_for_agent(&self, agent_id: u32, k: usize) -> Vec<TopKItem> {
         let prefix = format_agent_prefix(agent_id);
-        self.wal.with_state(|st| {
+        let shard_idx = agent_id as usize % self.opts.num_lanes;
+        self.wal.with_shard(shard_idx, |st| {
             st.crystals
                 .get(&prefix)
                 .and_then(|c| c.top_recent.as_deref())
@@ -433,11 +449,18 @@ impl<B: StorageBackend> KibanOmega<B> {
         for (k, v) in &aux.ordered_map {
             lt.insert_kv(k, v);
         }
-        let live_keys = self.wal.with_state(|st| st.live_count);
+        let mut combined_syn = aux.syndrome.clone();
+        let mut total_seq = 0u64;
+        for s in &self.hot_shards {
+            let guard = s.read().unwrap();
+            combined_syn = combined_syn.diff_sketch(&guard.syndrome);
+            total_seq += guard.seq;
+        }
+        let live_keys = self.wal.total_live_count();
         EngineSnapshot {
-            stamp: HlcStamp::new(aux.seq, 0),
+            stamp: HlcStamp::new(total_seq, 0),
             lthash: lt,
-            syndrome: aux.syndrome.clone(),
+            syndrome: combined_syn,
             live_keys,
         }
     }
@@ -568,6 +591,7 @@ mod tests {
     use super::{KibanOmega, KibanOmegaOptions};
     use crate::algebra::JoinSemilattice;
     use crate::integrity::LtHash;
+    use crate::manifold::MemoryId;
     use crate::sim::SimBackend;
     use crate::wal::{CausalTokenVec, WalEngine};
 
@@ -686,7 +710,9 @@ mod tests {
             // Verify batch 1 is stored uncompressed before compact()
             let was_comp = db
                 .wal()
-                .with_state(|st| st.manifold.get_with_flags(expected[0].0).unwrap().unwrap().1);
+                .with_id_shard(expected[0].0, |st| {
+                    st.manifold.get_with_flags(expected[0].0).unwrap().unwrap().1
+                });
             assert!(!was_comp, "hot write must be raw before compact()");
 
             // Compact cold records to rANS + shrink on-disk WAL
@@ -697,7 +723,9 @@ mod tests {
             // Batch 1 is now cold-compressed in place, still readable bit-exact
             let now_comp = db
                 .wal()
-                .with_state(|st| st.manifold.get_with_flags(expected[0].0).unwrap().unwrap().1);
+                .with_id_shard(expected[0].0, |st| {
+                    st.manifold.get_with_flags(expected[0].0).unwrap().unwrap().1
+                });
             assert!(now_comp, "cold record must be flagged compressed after compact()");
             for (id, msg) in &expected {
                 assert_eq!(db.get_id(*id).unwrap().as_deref(), Some(msg.as_slice()));
@@ -714,7 +742,7 @@ mod tests {
                     .unwrap();
                 let hot_comp = db
                     .wal()
-                    .with_state(|st| st.manifold.get_with_flags(id).unwrap().unwrap().1);
+                    .with_id_shard(id, |st| st.manifold.get_with_flags(id).unwrap().unwrap().1);
                 assert!(!hot_comp, "post-compact hot write must remain raw");
                 assert_eq!(db.get_id(id).unwrap().as_deref(), Some(msg.as_slice()));
                 expected.push((id, msg));
@@ -736,6 +764,77 @@ mod tests {
             assert!(!db.recent_for_agent(0, 10).is_empty());
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8-thread concurrent sharded stress test:
+    /// Spawns 8 OS threads executing concurrent `put_new`, `get_id`, `recent_for_agent`,
+    /// and `top_important` across disjoint agent sets, syncs, closes, and verifies 100%
+    /// bit-exact recovery on reopen with zero data races.
+    #[test]
+    fn concurrent_8_threads_sharded_consistency_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiban_omega_8t_stress_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let opts = KibanOmegaOptions {
+            num_lanes: 8,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(2),
+            arena_capacity: 512 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+
+        let all_written: Vec<(MemoryId, Vec<u8>)> = {
+            let db = Arc::new(KibanOmega::open(&dir, opts.clone()).unwrap());
+            let mut handles = Vec::new();
+            for tid in 0..8u32 {
+                let db_c = Arc::clone(&db);
+                handles.push(std::thread::spawn(move || {
+                    let mut mine: Vec<(MemoryId, Vec<u8>)> = Vec::with_capacity(200);
+                    let mut causal = CausalTokenVec::bottom();
+                    for step in 0..200u32 {
+                        let agent = tid + (step % 8) * 8; // maps deterministically to shard `tid`
+                        let val = format!("t{tid}_step{step}_agent{agent}_payload_data").into_bytes();
+                        let (id, tok) = db_c
+                            .put_new(agent, 1.0 + step as f64, 1000.0 + step as f64, &val)
+                            .unwrap();
+                        causal.record_token(tok);
+                        assert_eq!(db_c.get_id(id).unwrap().as_deref(), Some(val.as_slice()));
+                        assert!(!db_c.recent_for_agent(agent, 10).is_empty());
+                        assert!(!db_c.top_important(agent, 10).is_empty());
+                        mine.push((id, val));
+                    }
+                    let (ok, _) = db_c.output_gate(&causal, || true);
+                    assert!(ok);
+                    mine
+                }));
+            }
+            let mut combined = Vec::with_capacity(1600);
+            for h in handles {
+                combined.extend(h.join().unwrap());
+            }
+            db.sync_all().unwrap();
+            combined
+        };
+
+        // Reopen and verify all 1,600 concurrently written records bit-exact!
+        {
+            let db = KibanOmega::open(&dir, opts).unwrap();
+            for (id, expected) in &all_written {
+                assert_eq!(
+                    db.get_id(*id).unwrap().as_deref(),
+                    Some(expected.as_slice()),
+                    "8-thread reopen mismatch for {id:?}"
+                );
+            }
+            for agent in 0..64u32 {
+                assert_eq!(db.recent_for_agent(agent, 10).len(), 10);
+                assert_eq!(db.top_important(agent, 10).len(), 10);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

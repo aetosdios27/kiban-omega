@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -283,7 +283,9 @@ pub struct WalEngine<B: StorageBackend> {
     fronts: Vec<Mutex<LaneFront>>,
     io_states: Vec<Mutex<LaneIoState>>,
     durability: Arc<Vec<LaneDurability>>,
-    state: Mutex<WiredState>,
+    /// Per-lane sharded `ValueManifold` + `CrystalRegistry` + `live_keys` under `RwLock`
+    /// so concurrent threads across lanes never contend on a global lock.
+    shards: Vec<RwLock<WiredState>>,
     stop_flag: Arc<AtomicBool>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -302,12 +304,20 @@ impl<B: StorageBackend> WalEngine<B> {
                 .map(|_| LaneDurability::new())
                 .collect(),
         );
-        let state = Mutex::new(WiredState {
-            manifold: ValueManifold::with_arena_capacity(config.arena_capacity),
-            crystals: CrystalRegistry::new(),
-            live_keys: BTreeMap::new(),
-            live_count: 0,
-        });
+        let shards = (0..config.num_lanes)
+            .map(|i| {
+                RwLock::new(WiredState {
+                    manifold: ValueManifold::with_shard(
+                        i as u32,
+                        config.num_lanes as u32,
+                        config.arena_capacity,
+                    ),
+                    crystals: CrystalRegistry::new(),
+                    live_keys: BTreeMap::new(),
+                    live_count: 0,
+                })
+            })
+            .collect();
         Self {
             backend,
             config,
@@ -315,13 +325,13 @@ impl<B: StorageBackend> WalEngine<B> {
             fronts,
             io_states,
             durability,
-            state,
+            shards,
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
     }
 
-    /// Constructs a live `WalEngine` seeded with previously recovered durable state
+    /// Constructs a live sharded `WalEngine` seeded with previously recovered durable state
     /// so reopened databases serve all prior records and continue appending seamlessly.
     pub fn from_recovered(backend: Arc<B>, config: WalConfig, recovered: RecoveredState) -> Self {
         assert!(config.num_lanes > 0 && config.num_lanes <= MAX_CAUSAL_LANES);
@@ -356,6 +366,68 @@ impl<B: StorageBackend> WalEngine<B> {
                 })
                 .collect(),
         );
+
+        let num_lanes = config.num_lanes;
+        let mut shard_states: Vec<WiredState> = (0..num_lanes)
+            .map(|i| WiredState {
+                manifold: ValueManifold::with_shard(
+                    i as u32,
+                    num_lanes as u32,
+                    config.arena_capacity,
+                ),
+                crystals: CrystalRegistry::new(),
+                live_keys: BTreeMap::new(),
+                live_count: 0,
+            })
+            .collect();
+
+        // Partition recovered live entries into their owning shards in stamp order.
+        let mut entries: Vec<BaseEntry> = recovered
+            .state
+            .live_keys
+            .into_values()
+            .filter(|e| !e.is_delete)
+            .collect();
+        entries.sort_by_key(|e| e.stamp);
+        for entry in entries {
+            let shard = (entry.locator.arena_id() as usize) % num_lanes;
+            if let Some((mem_id, bytes, is_comp)) = recovered
+                .state
+                .manifold
+                .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+            {
+                let st = &mut shard_states[shard];
+                st.manifold.replay_put_with_id_flagged(mem_id, bytes, is_comp);
+                let prefix = infer_prefix_bytes(&entry.key).to_vec();
+                st.live_keys.insert(entry.key.clone(), entry.clone());
+                st.live_count += 1;
+                let live_after = st.live_count;
+                let cw = CrystalWrite {
+                    key: &entry.key,
+                    prefix: &prefix,
+                    value: &[],
+                    stamp: entry.stamp,
+                    locator: entry.locator,
+                    is_delete: false,
+                    rank_metric: entry.rank_metric,
+                    field: entry.field.as_deref(),
+                };
+                let WiredState {
+                    ref mut crystals,
+                    ref live_keys,
+                    ..
+                } = *st;
+                crystals.apply_write(&cw, false, live_after, || {
+                    live_keys
+                        .values()
+                        .filter(|e| e.key.starts_with(&prefix))
+                        .cloned()
+                        .collect()
+                });
+            }
+        }
+
+        let shards = shard_states.into_iter().map(RwLock::new).collect();
         Self {
             backend,
             config,
@@ -363,7 +435,7 @@ impl<B: StorageBackend> WalEngine<B> {
             fronts,
             io_states,
             durability,
-            state: Mutex::new(recovered.state),
+            shards,
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
@@ -377,9 +449,24 @@ impl<B: StorageBackend> WalEngine<B> {
         self.config.num_lanes
     }
 
-    pub fn with_state<R>(&self, f: impl FnOnce(&WiredState) -> R) -> R {
-        let guard = self.state.lock().unwrap();
+    /// Acquires a shared read lock on a single shard (`lane_id % num_lanes`).
+    #[inline]
+    pub fn with_shard<R>(&self, shard_id: usize, f: impl FnOnce(&WiredState) -> R) -> R {
+        let guard = self.shards[shard_id % self.config.num_lanes].read().unwrap();
         f(&guard)
+    }
+
+    /// Acquires a shared read lock on the exact shard owning `id` (zero global lock).
+    #[inline]
+    pub fn with_id_shard<R>(&self, id: MemoryId, f: impl FnOnce(&WiredState) -> R) -> R {
+        let shard = (id.arena_id() as usize) % self.config.num_lanes;
+        let guard = self.shards[shard].read().unwrap();
+        f(&guard)
+    }
+
+    /// Sums live key counts across all shards.
+    pub fn total_live_count(&self) -> usize {
+        self.shards.iter().map(|s| s.read().unwrap().live_count).sum()
     }
 
     pub fn start_background_flusher(self: &Arc<Self>) {
@@ -440,9 +527,9 @@ impl<B: StorageBackend> WalEngine<B> {
             front.hlc.next(now_ns.max(1))
         };
 
-        // 1. Apply to ValueManifold + CrystalRegistry.
+        // 1. Apply to shard-local ValueManifold + CrystalRegistry (zero cross-lane contention!).
         let memory_id = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.shards[lane_id as usize].write().unwrap();
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
             let existed = st.live_keys.get(key).is_some_and(|e| !e.is_delete);
@@ -531,7 +618,8 @@ impl<B: StorageBackend> WalEngine<B> {
         };
 
         {
-            let mut st = self.state.lock().unwrap();
+            let shard = (memory_id.arena_id() as usize) % self.config.num_lanes;
+            let mut st = self.shards[shard].write().unwrap();
             let _ = st.manifold.delete(memory_id);
             let existed = st.live_keys.get(key).is_some_and(|e| !e.is_delete);
             let entry = BaseEntry {
@@ -821,57 +909,58 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut compressed_count = 0usize;
 
         {
-            let mut st = self.state.lock().unwrap();
-            let live_entries: Vec<BaseEntry> = st
-                .live_keys
-                .values()
-                .filter(|e| !e.is_delete)
-                .cloned()
-                .collect();
-
             let mut dedup_opt = dedup;
-            for entry in live_entries {
-                let Some((mem_id, cur_bytes, was_compressed)) = st
-                    .manifold
-                    .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
-                else {
-                    continue;
-                };
-                let cur_owned = cur_bytes.to_vec();
-                let (final_bytes, is_compressed) = if !was_compressed
-                    && let Some(c) = codec
-                {
-                    let enc = c.encode(&cur_owned);
-                    if enc.len() < cur_owned.len()
-                        && st.manifold.overwrite_compressed_in_place(mem_id, &enc)
+            for shard_idx in 0..num_lanes {
+                let mut st = self.shards[shard_idx].write().unwrap();
+                let live_entries: Vec<BaseEntry> = st
+                    .live_keys
+                    .values()
+                    .filter(|e| !e.is_delete)
+                    .cloned()
+                    .collect();
+
+                for entry in live_entries {
+                    let Some((mem_id, cur_bytes, was_compressed)) = st
+                        .manifold
+                        .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                    else {
+                        continue;
+                    };
+                    let cur_owned = cur_bytes.to_vec();
+                    let (final_bytes, is_compressed) = if !was_compressed
+                        && let Some(c) = codec
                     {
-                        compressed_count += 1;
-                        (enc, true)
+                        let enc = c.encode(&cur_owned);
+                        if enc.len() < cur_owned.len()
+                            && st.manifold.overwrite_compressed_in_place(mem_id, &enc)
+                        {
+                            compressed_count += 1;
+                            (enc, true)
+                        } else {
+                            (cur_owned, false)
+                        }
                     } else {
-                        (cur_owned, false)
+                        (cur_owned, was_compressed)
+                    };
+
+                    if let Some(ref mut d) = dedup_opt {
+                        let _ = d.put(&final_bytes);
                     }
-                } else {
-                    (cur_owned, was_compressed)
-                };
 
-                if let Some(ref mut d) = dedup_opt {
-                    let _ = d.put(&final_bytes);
-                }
-
-                if codec.is_some() {
-                    let prefix = infer_prefix_bytes(&entry.key).to_vec();
-                    let lane = (entry.stamp.core_id() as usize) % num_lanes;
-                    per_lane[lane].push(WalRecord {
-                        op: WalOp::Put,
-                        stamp: entry.stamp,
-                        memory_id: mem_id,
-                        rank_metric: entry.rank_metric,
-                        prefix,
-                        key: entry.key,
-                        field: entry.field,
-                        value: final_bytes,
-                        compressed: is_compressed,
-                    });
+                    if codec.is_some() {
+                        let prefix = infer_prefix_bytes(&entry.key).to_vec();
+                        per_lane[shard_idx].push(WalRecord {
+                            op: WalOp::Put,
+                            stamp: entry.stamp,
+                            memory_id: mem_id,
+                            rank_metric: entry.rank_metric,
+                            prefix,
+                            key: entry.key,
+                            field: entry.field,
+                            value: final_bytes,
+                            compressed: is_compressed,
+                        });
+                    }
                 }
             }
         }

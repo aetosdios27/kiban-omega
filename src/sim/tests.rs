@@ -234,7 +234,7 @@ fn crash_simulator_10k_seeds_cross_lane_causal_taint() {
 
         // Core B reads Core A's write, propagates causal taint via CausalTokenVec::join,
         // and writes on lane_b.
-        let seen_a = engine.with_state(|st| st.manifold.get(id_a).unwrap().unwrap().to_vec());
+        let seen_a = engine.with_id_shard(id_a, |st| st.manifold.get(id_a).unwrap().unwrap().to_vec());
         assert_eq!(seen_a, val_a);
 
         let key_b = format!("ag:causal:b_{seed}").into_bytes();
