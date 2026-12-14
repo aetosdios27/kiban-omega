@@ -35,6 +35,8 @@ pub struct WalRecord {
     pub key: Vec<u8>,
     pub field: Option<Vec<u8>>,
     pub value: Vec<u8>,
+    /// True if `value` is compressed with A5 `LangCodec` (cold-compacted or `InlineRans`).
+    pub compressed: bool,
 }
 
 impl WalRecord {
@@ -55,6 +57,9 @@ impl WalRecord {
         }
         if self.field.is_some() {
             flags |= 1 << 1;
+        }
+        if self.compressed {
+            flags |= 1 << 2;
         }
         out.push(self.op as u8);
         out.push(flags);
@@ -116,6 +121,7 @@ impl WalRecord {
             None
         };
         let value = buf[c..c + vlen].to_vec();
+        let compressed = (flags & (1 << 2)) != 0;
 
         Some((
             Self {
@@ -127,6 +133,7 @@ impl WalRecord {
                 key,
                 field,
                 value,
+                compressed,
             },
             total,
         ))

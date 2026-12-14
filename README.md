@@ -18,25 +18,26 @@ All competitors are fairly tuned (non-default):
 - **LMDB (`heed`):** `1 GiB` map, dedicated `by_id` + `by_recent` + `by_rank` databases, tested in both `NO_SYNC` and durable `SYNC`.
 - *(System `librocksdb` was not preinstalled on this host and is omitted cleanly.)*
 
-| Engine | W1 Ingest (kops/s) | W1 Sync p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Final Disk (MB) | Reopen Verified |
+| Engine | W1 Ingest (kops/s) | W1 Sync p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Disk MB (Post-`compact()`) | Reopen Verified |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **KibanOmega (Light-Cone)** | 71.3 | **13.3** | 2.44 / 5.09 | **0.10 / 0.30** | **0.05 / 0.18** | **16.17** | 50,000 / 50,000 |
-| **KibanOmega (Classic Sync)** | 45.6 | 933.5 | 2.44 / 3.58 | **0.09 / 0.25** | **0.05 / 0.18** | **15.97** | 50,000 / 50,000 |
-| Kiban v2 (`agent_memory`) | 182.8 | 488.8 | 0.54 / 1.54 | 0.72 / 1.91 | 0.66 / 1.52 | 23.25 | 50,000 / 50,000 |
-| SQLite WAL (`sync=NORMAL`) | 239.3 | 13.0 | 1.08 / 3.40 | 1.20 / 1.89 | 1.34 / 1.92 | 26.17 | 50,000 / 50,000 |
-| SQLite WAL (`sync=FULL`) | 163.5 | 526.4 | 1.09 / 1.88 | 1.31 / 1.83 | 1.30 / 1.98 | 26.17 | 50,000 / 50,000 |
-| LMDB / `heed` (`NO_SYNC`) | **606.0** | 5.5 | **0.32 / 0.72** | 0.21 / 0.52 | 0.21 / 0.38 | 31.70 | 50,000 / 50,000 |
-| LMDB / `heed` (`SYNC`) | 114.5 | 1,085.3 | 0.43 / 0.69 | 0.22 / 0.57 | 0.22 / 0.48 | 31.70 | 50,000 / 50,000 |
+| **KibanOmega (LC, `HotRawColdRans`)** | 90.3 | **9.2** | **0.27 / 0.50** | **0.06 / 0.20** | **0.05 / 0.18** | 26.16 (**15.15**) | 50,000 / 50,000 |
+| **KibanOmega (LC, `InlineRans`)** | 62.0 | 12.6 | 2.48 / 3.36 | **0.06 / 0.22** | **0.05 / 0.18** | 16.22 | 50,000 / 50,000 |
+| **KibanOmega (Sync, `HotRawColdRans`)** | 50.5 | 966.8 | **0.26 / 0.53** | **0.06 / 0.20** | **0.05 / 0.19** | 26.17 (**15.15**) | 50,000 / 50,000 |
+| Kiban v2 (`agent_memory`) | 145.1 | 468.6 | 0.70 / 1.61 | 0.80 / 1.83 | 0.66 / 1.41 | 23.25 | 50,000 / 50,000 |
+| SQLite WAL (`sync=NORMAL`) | 229.3 | 12.9 | 1.16 / 2.11 | 1.33 / 2.17 | 1.31 / 1.97 | 26.17 | 50,000 / 50,000 |
+| SQLite WAL (`sync=FULL`) | 144.6 | 590.1 | 1.16 / 3.33 | 1.34 / 2.33 | 1.35 / 2.19 | 26.17 | 50,000 / 50,000 |
+| LMDB / `heed` (`NO_SYNC`) | **631.8** | 8.4 | 0.35 / 0.86 | 0.23 / 0.46 | 0.23 / 0.47 | 31.70 | 50,000 / 50,000 |
+| LMDB / `heed` (`SYNC`) | 101.9 | 1,089.0 | 0.46 / 1.33 | 0.23 / 0.59 | 0.22 / 0.50 | 31.70 | 50,000 / 50,000 |
 
 ### Brutally Honest Summary
-- **Where `KibanOmega` dominates:**
-  - **Newest-10 per agent (W3):** `0.09–0.10 µs` p50 — **2.2× faster than LMDB**, **7.2× faster than Kiban v2**, **12×–13× faster than SQLite**.
-  - **Decaying Top-10 importance (W4):** `0.05 µs` p50 (`0.18 µs` p99) — **4.2× faster than LMDB**, **13.2× faster than Kiban v2**, **26× faster than SQLite** (even against fair pre-indexed competitor B-trees).
-  - **Smallest disk footprint:** `15.97–16.17 MB` including `GF(2^8)` torn-sector parity — **1.44×–1.96× smaller** than every competitor (`0.562×–0.663×` measured Write Amplification on realistic agent memory).
-  - **Light-Cone durable writes:** `13.3 µs` p50 foreground `put_new()` (**37×–82× faster** than synchronous durable engines) while guaranteeing external synchrony via `output_gate()` before any LLM/tool/MCP output leaves the process.
-- **Where competitors win (honest trade-offs):**
-  - **Uncompressed point reads (W2):** `KibanOmega::get_id` runs Order-1 rANS decompression + hardware CRC32C verification on every read (`2.44 µs` p50), whereas LMDB (`0.32 µs`), Kiban v2 (`0.54 µs`), and SQLite (`1.08 µs`) return raw uncompressed bytes. *(Uncompressed `MemoryId` lookup in `kiban-omega` is `0.026 µs` warm / `0.312 µs` >4× LLC cold.)*
-  - **Bulk uncompressed ingest (W1):** `KibanOmega::put_new` runs per-record rANS encoding + BLAKE3/MinHash dedup + WAL + Crystal updates (`71.3 kops/s`), whereas LMDB `NO_SYNC` (`606 kops/s`), SQLite `NORMAL` (`239 kops/s`), and Kiban v2 (`183 kops/s`) do batched uncompressed inserts.
+- **Where `KibanOmega` (`HotRawColdRans`, default) sweeps the board:**
+  - **Recall by ID (W2):** `0.26–0.27 µs` p50 (`0.50 µs` p99) — **1.3×–1.7× faster than LMDB** (`0.35–0.46 µs`), **2.6× faster than Kiban v2** (`0.70 µs`), and **4.3× faster than SQLite** (`1.16 µs`), while still running hardware SSE4.2 CRC32C verification on every read.
+  - **Newest-10 per agent (W3):** `0.06 µs` p50 (`0.20 µs` p99) — **3.8× faster than LMDB**, **13.3× faster than Kiban v2**, **22× faster than SQLite**.
+  - **Decaying Top-10 importance (W4):** `0.05 µs` p50 (`0.18 µs` p99) — **4.4×–4.6× faster than LMDB**, **13.2× faster than Kiban v2**, **26×–27× faster than SQLite** (even against fair pre-indexed competitor B-trees).
+  - **Smallest cold disk footprint:** `15.15 MB` post-`compact()` (including `GF(2^8)` torn-sector parity) — **1.53× smaller than Kiban v2**, **1.73× smaller than SQLite**, **2.09× smaller than LMDB**; mixed cold-rANS + post-`compact()` hot-raw arenas recover 100% (`50,000/50,000`) on reopen.
+  - **Light-Cone durable `put_new` p50:** `9.2 µs` (**51×–118× faster** than synchronous durable engines) with external synchrony enforced via `output_gate()`.
+- **Honest trade-off:**
+  - **Bulk batched ingest (W1):** `KibanOmega::put_new` runs per-record Light-Cone WAL framing + `GF(2^8)` parity + live Crystal updates (`90.3 kops/s` `HotRawColdRans` / `62.0 kops/s` `InlineRans`), whereas LMDB `NO_SYNC` (`631.8 kops/s`), SQLite `NORMAL` (`229.3 kops/s`), and Kiban v2 (`145.1 kops/s`) perform batched uncompressed transaction commits. Use `CompressionPolicy::InlineRans` for tight-RAM edge deployments where immediate `16.22 MB` footprint outweighs hot `get_id()` latency (`2.48 µs`).
 
 ---
 

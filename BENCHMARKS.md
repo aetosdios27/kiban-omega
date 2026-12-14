@@ -417,22 +417,23 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 - **LMDB (`heed`):** `1 GiB` map, dedicated `by_id` + `by_recent` + `by_rank` databases, benchmarked in both `NO_SYNC` and durable `SYNC`.
 - **RocksDB:** System `librocksdb` not preinstalled on host; omitted cleanly without stalling.
 
-| Engine | W1 Ingest (kops/s) | W1 Sync p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Final Disk (MB) | Reopen Verified |
+| Engine | W1 Ingest (kops/s) | W1 Sync p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Disk MB (Post-`compact()`) | Reopen Verified |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **KibanOmega (Light-Cone)** | 71.3 | **13.3** | 2.44 / 5.09 | **0.10 / 0.30** | **0.05 / 0.18** | **16.17** | 50,000 / 50,000 |
-| **KibanOmega (Classic Sync)** | 45.6 | 933.5 | 2.44 / 3.58 | **0.09 / 0.25** | **0.05 / 0.18** | **15.97** | 50,000 / 50,000 |
-| Kiban v2 (`agent_memory`) | 182.8 | 488.8 | 0.54 / 1.54 | 0.72 / 1.91 | 0.66 / 1.52 | 23.25 | 50,000 / 50,000 |
-| SQLite WAL (`sync=NORMAL`) | 239.3 | 13.0 | 1.08 / 3.40 | 1.20 / 1.89 | 1.34 / 1.92 | 26.17 | 50,000 / 50,000 |
-| SQLite WAL (`sync=FULL`) | 163.5 | 526.4 | 1.09 / 1.88 | 1.31 / 1.83 | 1.30 / 1.98 | 26.17 | 50,000 / 50,000 |
-| LMDB / `heed` (`NO_SYNC`) | **606.0** | 5.5 | **0.32 / 0.72** | 0.21 / 0.52 | 0.21 / 0.38 | 31.70 | 50,000 / 50,000 |
-| LMDB / `heed` (`SYNC`) | 114.5 | 1,085.3 | 0.43 / 0.69 | 0.22 / 0.57 | 0.22 / 0.48 | 31.70 | 50,000 / 50,000 |
+| **KibanOmega (LC, `HotRawColdRans`)** | 90.3 | **9.2** | **0.27 / 0.50** | **0.06 / 0.20** | **0.05 / 0.18** | 26.16 (**15.15**) | 50,000 / 50,000 |
+| **KibanOmega (LC, `InlineRans`)** | 62.0 | 12.6 | 2.48 / 3.36 | **0.06 / 0.22** | **0.05 / 0.18** | 16.22 | 50,000 / 50,000 |
+| **KibanOmega (Sync, `HotRawColdRans`)** | 50.5 | 966.8 | **0.26 / 0.53** | **0.06 / 0.20** | **0.05 / 0.19** | 26.17 (**15.15**) | 50,000 / 50,000 |
+| Kiban v2 (`agent_memory`) | 145.1 | 468.6 | 0.70 / 1.61 | 0.80 / 1.83 | 0.66 / 1.41 | 23.25 | 50,000 / 50,000 |
+| SQLite WAL (`sync=NORMAL`) | 229.3 | 12.9 | 1.16 / 2.11 | 1.33 / 2.17 | 1.31 / 1.97 | 26.17 | 50,000 / 50,000 |
+| SQLite WAL (`sync=FULL`) | 144.6 | 590.1 | 1.16 / 3.33 | 1.34 / 2.33 | 1.35 / 2.19 | 26.17 | 50,000 / 50,000 |
+| LMDB / `heed` (`NO_SYNC`) | **631.8** | 8.4 | 0.35 / 0.86 | 0.23 / 0.46 | 0.23 / 0.47 | 31.70 | 50,000 / 50,000 |
+| LMDB / `heed` (`SYNC`) | 101.9 | 1,089.0 | 0.46 / 1.33 | 0.23 / 0.59 | 0.22 / 0.50 | 31.70 | 50,000 / 50,000 |
 
 ### Honest Analysis of Wins & Trade-Offs
-- **Decisive Wins (`KibanOmega`):**
-  - **W3 Newest-10 (`recent_for_agent`):** `0.09–0.10 µs` p50 — **2.2× faster than LMDB**, **7.2× faster than Kiban v2**, and **12×–13× faster than SQLite** via `O(1)` A2 Query Crystals.
-  - **W4 Decaying Top-10 (`top_important`):** `0.05 µs` p50 (`0.18 µs` p99) — **4.2× faster than LMDB**, **13.2× faster than Kiban v2**, and **26× faster than SQLite** via A3 time-invariant rank keys inside a `TopK` crystal (even against fair pre-indexed competitor B-trees).
-  - **Smallest Disk Footprint:** `15.97–16.17 MB` (including `GF(2^8)` torn-sector parity stripes) — **1.44× smaller than Kiban v2**, **1.62× smaller than SQLite**, and **1.96× smaller than LMDB** via A5 Order-1 rANS + A6 dedup.
-  - **Light-Cone Durable `put` Latency:** `13.3 µs` p50 vs `488.8–1,085.3 µs` for durable sync engines (**37×–82× faster**) while guaranteeing external synchrony via `output_gate()`.
-- **Honest Trade-Offs (Where Competitors Win):**
-  - **W2 Recall by ID (`2.44 µs` p50):** `KibanOmega::get_id` runs Order-1 rANS decompression + hardware CRC32C verification on every read (~2 µs for a 320 B chunk), whereas LMDB (`0.32–0.43 µs`), Kiban v2 (`0.54 µs`), and SQLite (`1.08 µs`) return uncompressed bytes. (In isolated uncompressed mode, `MemoryId` lookup is `0.026 µs` warm / `0.312 µs` `> 4× LLC` cold.)
-  - **W1 Bulk Ingest (`71.3 kops/s`):** `KibanOmega::put_new` runs per-record A5 rANS encoding + A6 BLAKE3/MinHash dedup + WAL + Crystal maintenance; LMDB `NO_SYNC` (`606 kops/s`), SQLite `NORMAL` (`239 kops/s`), and Kiban v2 (`183 kops/s`) perform batched uncompressed inserts.
+- **Decisive Wins (`KibanOmega` with `CompressionPolicy::HotRawColdRans`, new default):**
+  - **W2 Recall by ID (`get_id`):** `0.26–0.27 µs` p50 (`0.50 µs` p99) — **9.2× faster than `InlineRans`** (`2.48 µs`), **1.3×–1.7× faster than LMDB** (`0.35–0.46 µs`), **2.6× faster than Kiban v2** (`0.70 µs`), and **4.3× faster than SQLite** (`1.16 µs`) — with hardware SSE4.2 CRC32C verification on every read.
+  - **W3 Newest-10 (`recent_for_agent`):** `0.06 µs` p50 (`0.20 µs` p99) — **3.8× faster than LMDB**, **13.3× faster than Kiban v2**, and **22× faster than SQLite** via `O(1)` A2 Query Crystals + zero-alloc prefix formatting.
+  - **W4 Decaying Top-10 (`top_important`):** `0.05 µs` p50 (`0.18 µs` p99) — **4.4×–4.6× faster than LMDB**, **13.2× faster than Kiban v2**, and **26×–27× faster than SQLite** via A3 time-invariant rank keys inside a `TopK` crystal.
+  - **Smallest Cold Disk Footprint:** `26.16 MB` hot → **`15.15 MB` post-`compact()`** (including `GF(2^8)` torn-sector parity stripes) — **1.53× smaller than Kiban v2**, **1.73× smaller than SQLite**, and **2.09× smaller than LMDB**; mixed cold-rANS + post-`compact()` hot-raw arenas pass 100% (`50,000/50,000`) reopen verification.
+  - **Light-Cone Durable `put_new` Latency:** `9.2 µs` p50 vs `468.6–1,089.0 µs` for synchronous durable engines (**51×–118× faster**) while guaranteeing external synchrony via `output_gate()`.
+- **Honest Trade-Off:**
+  - **W1 Bulk Batched Ingest:** `KibanOmega::put_new` (`90.3 kops/s` `HotRawColdRans`, `62.0 kops/s` `InlineRans`) runs per-record Light-Cone WAL framing + `GF(2^8)` parity + live Crystal maintenance, whereas LMDB `NO_SYNC` (`631.8 kops/s`), SQLite `NORMAL` (`229.3 kops/s`), and Kiban v2 (`145.1 kops/s`) perform batched uncompressed transaction commits. `CompressionPolicy::InlineRans` remains available as an opt-in space-first profile (`16.22 MB` immediately, `2.48 µs` `get_id()`).

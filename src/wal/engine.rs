@@ -12,8 +12,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::algebra::{CoreHlc, HlcStamp, JoinSemilattice, ValueLocator};
+use crate::compress::LangCodec;
 use crate::crystal::{BaseEntry, CrystalRegistry, CrystalWrite};
-use crate::manifold::{MemoryId, ValueManifold};
+use crate::manifold::{DedupManifold, MemoryId, ValueManifold};
 use crate::simd::gf256::{ldc_encode_parity, ldc_reconstruct_stripe};
 use crate::wal::backend::StorageBackend;
 use crate::wal::frame::{
@@ -416,6 +417,23 @@ impl<B: StorageBackend> WalEngine<B> {
         rank_metric: Option<u64>,
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        self.put_flagged(lane_id, prefix, key, value, false, None, rank_metric, field)
+    }
+
+    /// Light-cone `put_flagged()`: same as `put()`, with explicit `compressed` flag
+    /// and optional `logical_crc` (CRC32C of uncompressed payload) for `MemoryId`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_flagged(
+        &self,
+        lane_id: u16,
+        prefix: &[u8],
+        key: &[u8],
+        value: &[u8],
+        compressed: bool,
+        logical_crc: Option<u32>,
+        rank_metric: Option<u64>,
+        field: Option<&[u8]>,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
         let stamp = {
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
@@ -425,7 +443,7 @@ impl<B: StorageBackend> WalEngine<B> {
         // 1. Apply to ValueManifold + CrystalRegistry.
         let memory_id = {
             let mut st = self.state.lock().unwrap();
-            let id = st.manifold.put_new(value);
+            let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
             let existed = st.live_keys.get(key).is_some_and(|e| !e.is_delete);
             let entry = BaseEntry {
@@ -477,6 +495,7 @@ impl<B: StorageBackend> WalEngine<B> {
             key: key.to_vec(),
             field: field.map(|f| f.to_vec()),
             value: value.to_vec(),
+            compressed,
         };
         let mut front = self.fronts[lane_id as usize].lock().unwrap();
         let token = Self::append_record_front(&mut front, &rec);
@@ -562,6 +581,7 @@ impl<B: StorageBackend> WalEngine<B> {
             key: key.to_vec(),
             field: field.map(|f| f.to_vec()),
             value: Vec::new(),
+            compressed: false,
         };
         let mut front = self.fronts[lane_id as usize].lock().unwrap();
         Ok(Self::append_record_front(&mut front, &rec))
@@ -784,6 +804,166 @@ impl<B: StorageBackend> WalEngine<B> {
         (result, stats)
     }
 
+    /// Cold-tier compaction for `CompressionPolicy::HotRawColdRans`:
+    /// compresses hot-raw live records with A5 `LangCodec` (Order-1 rANS) in-place
+    /// in `ValueManifold` (preserving all 128-bit `MemoryId`s), feeds them into A6
+    /// `DedupManifold`, and rewrites compacted on-disk WAL + `GF(2^8)` parity files
+    /// so disk footprint shrinks to ~16 MB while subsequent hot writes stay raw.
+    pub fn compact_cold_records(
+        &self,
+        codec: Option<&LangCodec>,
+        dedup: Option<&mut DedupManifold>,
+    ) -> io::Result<usize> {
+        let _ = self.sync_all()?;
+
+        let num_lanes = self.config.num_lanes;
+        let mut per_lane: Vec<Vec<WalRecord>> = (0..num_lanes).map(|_| Vec::new()).collect();
+        let mut compressed_count = 0usize;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            let live_entries: Vec<BaseEntry> = st
+                .live_keys
+                .values()
+                .filter(|e| !e.is_delete)
+                .cloned()
+                .collect();
+
+            let mut dedup_opt = dedup;
+            for entry in live_entries {
+                let Some((mem_id, cur_bytes, was_compressed)) = st
+                    .manifold
+                    .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                else {
+                    continue;
+                };
+                let cur_owned = cur_bytes.to_vec();
+                let (final_bytes, is_compressed) = if !was_compressed
+                    && let Some(c) = codec
+                {
+                    let enc = c.encode(&cur_owned);
+                    if enc.len() < cur_owned.len()
+                        && st.manifold.overwrite_compressed_in_place(mem_id, &enc)
+                    {
+                        compressed_count += 1;
+                        (enc, true)
+                    } else {
+                        (cur_owned, false)
+                    }
+                } else {
+                    (cur_owned, was_compressed)
+                };
+
+                if let Some(ref mut d) = dedup_opt {
+                    let _ = d.put(&final_bytes);
+                }
+
+                if codec.is_some() {
+                    let prefix = infer_prefix_bytes(&entry.key).to_vec();
+                    let lane = (entry.stamp.core_id() as usize) % num_lanes;
+                    per_lane[lane].push(WalRecord {
+                        op: WalOp::Put,
+                        stamp: entry.stamp,
+                        memory_id: mem_id,
+                        rank_metric: entry.rank_metric,
+                        prefix,
+                        key: entry.key,
+                        field: entry.field,
+                        value: final_bytes,
+                        compressed: is_compressed,
+                    });
+                }
+            }
+        }
+
+        if compressed_count == 0 {
+            return Ok(0);
+        }
+
+        // Rewrite each lane's WAL + GF(2^8) parity files from frame 0 and truncate to exact size.
+        for (lane_idx, records) in per_lane.into_iter().enumerate() {
+            let lane_id = lane_idx as u16;
+            let mut io_st = self.io_states[lane_idx].lock().unwrap();
+            let mut front = self.fronts[lane_idx].lock().unwrap();
+
+            io_st.next_frame_idx = 0;
+            io_st.chain_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
+            io_st.stripe_frames.clear();
+            io_st.next_stripe_id = 0;
+
+            front.pending_payload.clear();
+            front.pending_records = 0;
+            front.pending_max_stamp = HlcStamp::ZERO;
+            front.ready_batches.clear();
+            front.next_lsn = 1;
+            front.buffered_lsn = 0;
+
+            for rec in &records {
+                Self::append_record_front(&mut front, rec);
+            }
+            if front.pending_records > 0 {
+                front.seal_pending();
+            }
+
+            let batches = std::mem::take(&mut front.ready_batches);
+            let mut last_lsn = 0u64;
+            let mut wrote_parity = false;
+
+            for batch in batches {
+                let (frame, next_hash) = encode_data_frame(
+                    lane_id,
+                    batch.lsn,
+                    batch.max_stamp,
+                    io_st.chain_hash,
+                    batch.record_count,
+                    io_st.next_stripe_id as u32,
+                    &batch.payload,
+                );
+                let frame_idx = io_st.next_frame_idx;
+                self.backend.write_frame(lane_id, frame_idx, &frame)?;
+                io_st.chain_hash = next_hash;
+                io_st.next_frame_idx += 1;
+                last_lsn = batch.lsn;
+
+                if self.config.enable_parity {
+                    io_st.stripe_frames.push(frame);
+                    if io_st.stripe_frames.len() == PARITY_STRIPE_K {
+                        self.emit_parity_stripe(&io_st)?;
+                        io_st.stripe_frames.clear();
+                        io_st.next_stripe_id += 1;
+                        wrote_parity = true;
+                    }
+                }
+            }
+            if self.config.enable_parity && !io_st.stripe_frames.is_empty() {
+                self.emit_parity_stripe(&io_st)?;
+                wrote_parity = true;
+            }
+
+            let data_frames = io_st.next_frame_idx;
+            let parity_frames = if self.config.enable_parity {
+                io_st.next_stripe_id + u64::from(!io_st.stripe_frames.is_empty())
+            } else {
+                0
+            };
+
+            self.backend.fdatasync_lane(lane_id)?;
+            if wrote_parity {
+                self.backend.fdatasync_parity(lane_id)?;
+            }
+            self.backend
+                .truncate_lane(lane_id, data_frames, parity_frames)?;
+
+            front.buffered_lsn = last_lsn;
+            let dur = &self.durability[lane_idx];
+            dur.durable_lsn.store(last_lsn, Ordering::Release);
+            let _g = dur.wait_lock.lock().unwrap();
+            dur.wait_cv.notify_all();
+        }
+
+        Ok(compressed_count)
+    }
+
     pub fn recover(
         backend: &B,
         num_lanes: usize,
@@ -894,7 +1074,7 @@ impl<B: StorageBackend> WalEngine<B> {
             key_prefix.insert(rec.key.clone(), rec.prefix.clone());
             match rec.op {
                 WalOp::Put => {
-                    manifold.replay_put_with_id(rec.memory_id, &rec.value);
+                    manifold.replay_put_with_id_flagged(rec.memory_id, &rec.value, rec.compressed);
                     let loc = ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset());
                     let entry = BaseEntry {
                         key: rec.key.clone(),
@@ -975,4 +1155,20 @@ impl<B: StorageBackend> Drop for WalEngine<B> {
     fn drop(&mut self) {
         self.stop_background_flusher();
     }
+}
+
+fn infer_prefix_bytes(key: &[u8]) -> &[u8] {
+    if key.starts_with(b"ag:")
+        && key.len() >= 10
+        && key[9] == b':'
+    {
+        return &key[..10];
+    }
+    if key.starts_with(b"kv:") {
+        return b"kv:";
+    }
+    if let Some(pos) = key.iter().position(|&b| b == b':') {
+        return &key[..=pos];
+    }
+    &key[..key.len().min(8)]
 }

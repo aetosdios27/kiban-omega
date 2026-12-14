@@ -17,7 +17,7 @@ use kiban::db::{Kiban, KibanOptions};
 use kiban_omega::algebra::JoinSemilattice;
 use kiban_omega::compress::LangCodec;
 use kiban_omega::crystal::DecayNamespace;
-use kiban_omega::db::{KibanOmega, KibanOmegaOptions};
+use kiban_omega::db::{CompressionPolicy, KibanOmega, KibanOmegaOptions};
 use kiban_omega::manifold::MemoryId;
 use kiban_omega::wal::CausalTokenVec;
 use rusqlite::{Connection, params};
@@ -97,6 +97,7 @@ struct ShowdownResult {
     w4_decay_p50_us: f64,
     w4_decay_p99_us: f64,
     disk_mb: f64,
+    post_compact_disk_mb: Option<f64>,
     reopen_verified: usize,
 }
 
@@ -124,30 +125,31 @@ fn main() {
     println!("  Note: system librocksdb not preinstalled on host; racing KibanOmega vs Kiban v2 vs SQLite (NORMAL & FULL) vs LMDB (NO_SYNC & SYNC).\n");
 
     let mut results = Vec::new();
-    for (idx, r) in [
-        run_kiban_omega(&base_dir, &eval_recs, lang.clone(), false),
-        run_kiban_omega(&base_dir, &eval_recs, lang, true),
+    for r in [
+        run_kiban_omega(&base_dir, &eval_recs, lang.clone(), CompressionPolicy::HotRawColdRans, false),
+        run_kiban_omega(&base_dir, &eval_recs, lang.clone(), CompressionPolicy::InlineRans, false),
+        run_kiban_omega(&base_dir, &eval_recs, lang, CompressionPolicy::HotRawColdRans, true),
         run_kiban_v2(&base_dir, &eval_recs),
         run_sqlite(&base_dir, &eval_recs, false),
         run_sqlite(&base_dir, &eval_recs, true),
         run_lmdb(&base_dir, &eval_recs, false),
         run_lmdb(&base_dir, &eval_recs, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let _ = idx;
+    ] {
         results.push(r);
     }
 
     println!(
-        "{:<28} | {:>10} | {:>10} | {:>13} | {:>13} | {:>13} | {:>8} | {:>8}",
-        "Engine", "W1 kops/s", "W1 p50 us", "W2 ID p50/99", "W3 Rec p50/99", "W4 Dec p50/99", "Disk MB", "Reopen"
+        "{:<34} | {:>10} | {:>10} | {:>13} | {:>13} | {:>13} | {:>15} | {:>8}",
+        "Engine", "W1 kops/s", "W1 p50 us", "W2 ID p50/99", "W3 Rec p50/99", "W4 Dec p50/99", "Disk MB (Cold)", "Reopen"
     );
-    println!("{}", "-".repeat(122));
+    println!("{}", "-".repeat(135));
     for r in &results {
+        let disk_str = match r.post_compact_disk_mb {
+            Some(c) => format!("{:5.2} ({:5.2})", r.disk_mb, c),
+            None => format!("{:15.2}", r.disk_mb),
+        };
         println!(
-            "{:<28} | {:10.1} | {:10.1} | {:5.2}/{:6.2} | {:5.2}/{:6.2} | {:5.2}/{:6.2} | {:8.2} | {:>8}",
+            "{:<34} | {:10.1} | {:10.1} | {:5.2}/{:6.2} | {:5.2}/{:6.2} | {:5.2}/{:6.2} | {:>15} | {:>8}",
             r.name,
             r.w1_ingest_kops,
             r.w1_sync_p50_us,
@@ -157,7 +159,7 @@ fn main() {
             r.w3_recent_p99_us,
             r.w4_decay_p50_us,
             r.w4_decay_p99_us,
-            r.disk_mb,
+            disk_str,
             r.reopen_verified
         );
     }
@@ -169,9 +171,16 @@ fn run_kiban_omega(
     base_dir: &Path,
     eval_recs: &[Vec<u8>],
     lang: LangCodec,
+    policy: CompressionPolicy,
     classic_sync: bool,
 ) -> ShowdownResult {
-    let dir = base_dir.join(if classic_sync { "omega_sync" } else { "omega_lc" });
+    let tag = match (policy, classic_sync) {
+        (CompressionPolicy::HotRawColdRans, false) => "omega_lc_hotraw",
+        (CompressionPolicy::InlineRans, false) => "omega_lc_inline",
+        (CompressionPolicy::HotRawColdRans, true) => "omega_sync_hotraw",
+        (CompressionPolicy::InlineRans, true) => "omega_sync_inline",
+    };
+    let dir = base_dir.join(tag);
     let opts = KibanOmegaOptions {
         num_lanes: 4,
         enable_parity: true,
@@ -181,6 +190,7 @@ fn run_kiban_omega(
         pk_slice_bytes: 256 * 1024,
         enable_dedup: true,
         lang_codec: Some(lang),
+        compression_policy: policy,
     };
     let db = KibanOmega::open(&dir, opts.clone()).unwrap();
 
@@ -246,9 +256,25 @@ fn run_kiban_omega(
     let (w4_50, w4_99, _) = percentiles_us(&mut w4_samples);
 
     let disk_mb = dir_size_mb(&dir);
+    let mut post_compact_disk_mb = None;
+    let mut extra_hot: Vec<(MemoryId, Vec<u8>)> = Vec::new();
+    if policy == CompressionPolicy::HotRawColdRans {
+        let rep = db.compact();
+        assert!(rep.cold_compressed_records > 0 && rep.lthash_verified && rep.crc_combine_verified);
+        post_compact_disk_mb = Some(dir_size_mb(&dir));
+        // Append 100 post-compact hot-raw writes to verify mixed cold-rANS + hot-raw reopen!
+        for j in 0..100usize {
+            let rec = &eval_recs[j % eval_recs.len()];
+            let (id, _) = db
+                .put_new((j % NUM_AGENTS) as u32, 50.0, 999_999.0 + j as f64, rec)
+                .unwrap();
+            extra_hot.push((id, rec.clone()));
+        }
+        db.sync_all().unwrap();
+    }
     drop(db);
 
-    // Reopen full-population verification!
+    // Reopen full-population verification (including mixed cold-rANS + hot-raw after compact())!
     let db2 = KibanOmega::open(&dir, opts).unwrap();
     let mut verified = 0usize;
     for (idx, &id) in ids.iter().enumerate() {
@@ -256,12 +282,17 @@ fn run_kiban_omega(
         assert_eq!(got, eval_recs[idx % eval_recs.len()]);
         verified += 1;
     }
+    for (id, expected) in &extra_hot {
+        let got = db2.get_id(*id).unwrap().unwrap();
+        assert_eq!(&got, expected);
+    }
 
     ShowdownResult {
-        name: if classic_sync {
-            "KibanOmega (Classic Sync)"
-        } else {
-            "KibanOmega (Light-Cone)"
+        name: match (policy, classic_sync) {
+            (CompressionPolicy::HotRawColdRans, false) => "KibanOmega (LC, HotRawColdRans)",
+            (CompressionPolicy::InlineRans, false) => "KibanOmega (LC, InlineRans)",
+            (CompressionPolicy::HotRawColdRans, true) => "KibanOmega (Sync, HotRawColdRans)",
+            (CompressionPolicy::InlineRans, true) => "KibanOmega (Sync, InlineRans)",
         },
         w1_ingest_kops: (TOTAL_RECORDS as f64 / w1_s) / 1e3,
         w1_sync_p50_us: w1_p50,
@@ -272,6 +303,7 @@ fn run_kiban_omega(
         w4_decay_p50_us: w4_50,
         w4_decay_p99_us: w4_99,
         disk_mb,
+        post_compact_disk_mb,
         reopen_verified: verified,
     }
 }
@@ -404,6 +436,7 @@ fn run_kiban_v2(base_dir: &Path, eval_recs: &[Vec<u8>]) -> ShowdownResult {
         w4_decay_p50_us: w4_50,
         w4_decay_p99_us: w4_99,
         disk_mb,
+        post_compact_disk_mb: None,
         reopen_verified: verified,
     }
 }
@@ -562,6 +595,7 @@ fn run_sqlite(base_dir: &Path, eval_recs: &[Vec<u8>], sync_full: bool) -> Showdo
         w4_decay_p50_us: w4_50,
         w4_decay_p99_us: w4_99,
         disk_mb,
+        post_compact_disk_mb: None,
         reopen_verified: verified,
     }
 }
@@ -724,6 +758,7 @@ fn run_lmdb(base_dir: &Path, eval_recs: &[Vec<u8>], durable_sync: bool) -> Showd
         w4_decay_p50_us: w4_50,
         w4_decay_p99_us: w4_99,
         disk_mb,
+        post_compact_disk_mb: None,
         reopen_verified: verified,
     }
 }

@@ -36,6 +36,18 @@ use crate::wal::{
     WalConfig, WalEngine,
 };
 
+/// Controls when A5 `LangCodec` (Order-1 rANS) and A6 `DedupManifold` run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressionPolicy {
+    /// Default: store hot foreground writes raw in `ValueManifold` for sub-microsecond
+    /// `get_id()` and high-throughput `put_new()`; compress & deduplicate cold records
+    /// asynchronously/explicitly during `compact()` while preserving immutable `MemoryId`s.
+    HotRawColdRans,
+    /// Space-first opt-in profile: run Order-1 rANS + MinHash/LSH dedup inline on every
+    /// `put_new()` and decode inline on every `get_id()`.
+    InlineRans,
+}
+
 /// Configuration for `KibanOmega`.
 #[derive(Clone)]
 pub struct KibanOmegaOptions {
@@ -47,6 +59,7 @@ pub struct KibanOmegaOptions {
     pub pk_slice_bytes: usize,
     pub enable_dedup: bool,
     pub lang_codec: Option<LangCodec>,
+    pub compression_policy: CompressionPolicy,
 }
 
 impl Default for KibanOmegaOptions {
@@ -60,6 +73,7 @@ impl Default for KibanOmegaOptions {
             pk_slice_bytes: 256 * 1024, // 256 KiB Pareto knee from B10
             enable_dedup: true,
             lang_codec: None,
+            compression_policy: CompressionPolicy::HotRawColdRans,
         }
     }
 }
@@ -77,6 +91,7 @@ pub struct EngineSnapshot {
 #[derive(Clone, Copy, Debug)]
 pub struct CompactReport {
     pub transport_keys_indexed: usize,
+    pub cold_compressed_records: usize,
     pub dedup_rebased_records: usize,
     pub lthash_verified: bool,
     pub crc_combine_verified: bool,
@@ -235,14 +250,19 @@ impl<B: StorageBackend> KibanOmega<B> {
         value: &[u8],
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let lane_id = (agent_id as usize % self.opts.num_lanes) as u16;
-        let prefix = format!("ag:{agent_id:06}:");
+        let prefix = format_agent_prefix(agent_id);
 
-        let (stored_bytes, boosted_s0) = if let Some(ref codec) = self.opts.lang_codec {
+        let inline_rans = self.opts.compression_policy == CompressionPolicy::InlineRans;
+        let (encoded_buf, is_compressed, logical_crc, boosted_s0) = if inline_rans
+            && let Some(ref codec) = self.opts.lang_codec
+        {
             let s0 = codec.novelty_boosted_s0(importance_s0, value);
-            (codec.encode(value), s0)
+            let enc = codec.encode(value);
+            (Some(enc), true, Some(fast_crc32(value)), s0)
         } else {
-            (value.to_vec(), importance_s0)
+            (None, false, None, importance_s0)
         };
+        let payload_ref: &[u8] = encoded_buf.as_deref().unwrap_or(value);
 
         let (key, rank_key, stamp) = {
             let mut aux = self.aux.lock().unwrap();
@@ -250,19 +270,21 @@ impl<B: StorageBackend> KibanOmega<B> {
             let seq = aux.seq;
             let rk = aux.decay_ns.rank_key(boosted_s0, ts_secs);
             let stamp = aux.hlc.next(seq);
-            let key = format!("{prefix}m{seq:010}").into_bytes();
-            if self.opts.enable_dedup {
-                let _ = aux.dedup.put(&stored_bytes);
+            let key = format_agent_key(&prefix, seq);
+            if inline_rans && self.opts.enable_dedup {
+                let _ = aux.dedup.put(payload_ref);
             }
             aux.syndrome.toggle(hash_key_64(&key).max(1));
             (key, rk, stamp)
         };
 
-        let (mem_id, tok) = self.wal.put(
+        let (mem_id, tok) = self.wal.put_flagged(
             lane_id,
-            prefix.as_bytes(),
+            &prefix,
             &key,
-            &stored_bytes,
+            payload_ref,
+            is_compressed,
+            logical_crc,
             Some(rank_key.0),
             Some(b"mem"),
         )?;
@@ -301,20 +323,31 @@ impl<B: StorageBackend> KibanOmega<B> {
         Ok(tok)
     }
 
-    /// Direct zero-index `MemoryId` lookup (decodes coordinates, verifies ID + CRC32C,
-    /// decodes A5 `LangCodec` if configured).
+    /// Direct zero-index `MemoryId` lookup:
+    /// - Under `HotRawColdRans`, hot records return verified raw bytes directly with
+    ///   zero decompression overhead.
+    /// - Cold-compacted (or `InlineRans`) records flagged `FLAG_COMPRESSED` are
+    ///   transparently decoded with A5 `LangCodec` and verified against `id.check_bits`.
     pub fn get_id(&self, id: MemoryId) -> Result<Option<Vec<u8>>, ManifoldError> {
-        let raw = self
-            .wal
-            .with_state(|st| st.manifold.get(id).map(|opt| opt.map(|s| s.to_vec())))?;
-        match raw {
+        let fetched = self.wal.with_state(|st| {
+            st.manifold
+                .get_with_flags(id)
+                .map(|opt| opt.map(|(s, is_comp)| (s.to_vec(), is_comp)))
+        })?;
+        match fetched {
             None => Ok(None),
-            Some(bytes) => {
-                if let Some(ref codec) = self.opts.lang_codec {
-                    Ok(codec.decode(&bytes))
-                } else {
-                    Ok(Some(bytes))
+            Some((bytes, false)) => Ok(Some(bytes)),
+            Some((bytes, true)) => {
+                let Some(ref codec) = self.opts.lang_codec else {
+                    return Err(ManifoldError::InvalidMagic);
+                };
+                let Some(decoded) = codec.decode(&bytes) else {
+                    return Err(ManifoldError::ChecksumMismatch);
+                };
+                if !id.verify_check_bits(fast_crc32(&decoded)) {
+                    return Err(ManifoldError::ChecksumMismatch);
                 }
+                Ok(Some(decoded))
             }
         }
     }
@@ -360,10 +393,10 @@ impl<B: StorageBackend> KibanOmega<B> {
 
     /// A2: Returns the `k` most recent memories for `agent_id` in `O(1)` from `CrystalRegistry`.
     pub fn recent_for_agent(&self, agent_id: u32, k: usize) -> Vec<TopKItem> {
-        let prefix = format!("ag:{agent_id:06}:");
+        let prefix = format_agent_prefix(agent_id);
         self.wal.with_state(|st| {
             st.crystals
-                .get(prefix.as_bytes())
+                .get(&prefix)
                 .and_then(|c| c.top_recent.as_deref())
                 .map(|tr| tr.top_k().iter().take(k).copied().collect())
                 .unwrap_or_default()
@@ -422,6 +455,21 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn compact(&self) -> CompactReport {
         let (report, _) = self.pk_sched.run_background_slice(|| {
             let mut aux = self.aux.lock().unwrap();
+            let cold_compressed = if self.opts.compression_policy
+                == CompressionPolicy::HotRawColdRans
+                && (self.opts.lang_codec.is_some() || self.opts.enable_dedup)
+            {
+                let dedup_opt = if self.opts.enable_dedup {
+                    Some(&mut aux.dedup)
+                } else {
+                    None
+                };
+                self.wal
+                    .compact_cold_records(self.opts.lang_codec.as_ref(), dedup_opt)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             let rebased = aux.dedup.compact_and_rebase();
 
             // Rebuild 1D Optimal Transport over sorted ordered keys.
@@ -466,6 +514,7 @@ impl<B: StorageBackend> KibanOmega<B> {
 
             CompactReport {
                 transport_keys_indexed: aux.ordered_keys.len(),
+                cold_compressed_records: cold_compressed,
                 dedup_rebased_records: rebased,
                 lthash_verified: proof_ok,
                 crc_combine_verified: proof_ok,
@@ -478,6 +527,30 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn dedup_stats(&self) -> crate::manifold::DedupStats {
         self.aux.lock().unwrap().dedup.stats()
     }
+}
+
+#[inline]
+fn format_agent_prefix(agent_id: u32) -> [u8; 10] {
+    let mut buf = *b"ag:000000:";
+    let mut n = agent_id % 1_000_000;
+    for i in (3..9).rev() {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    buf
+}
+
+#[inline]
+fn format_agent_key(prefix: &[u8; 10], seq: u64) -> [u8; 21] {
+    let mut buf = [b'0'; 21];
+    buf[..10].copy_from_slice(prefix);
+    buf[10] = b'm';
+    let mut n = seq;
+    for i in (11..21).rev() {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    buf
 }
 
 fn parse_agent_id(key: &[u8]) -> Option<u32> {
@@ -559,5 +632,110 @@ mod tests {
             }
             assert_eq!(recovered_lt, expected_lt, "seed {seed}: LtHash mismatch after recovery");
         }
+    }
+
+    /// Verifies `CompressionPolicy::HotRawColdRans`:
+    /// 1. Hot writes are stored raw (`is_compressed == false`) and read back with zero rANS decode.
+    /// 2. `compact()` compresses cold records with A5 `LangCodec` in-place + compacts on-disk WAL.
+    /// 3. Subsequent hot writes append raw into the same engine (mixed cold-compressed + hot-raw).
+    /// 4. Closing and reopening recovers 100% of both cold-compressed and hot-raw records bit-exact.
+    #[test]
+    fn mixed_hot_raw_and_cold_rans_compact_and_reopen() {
+        use super::CompressionPolicy;
+        use crate::compress::LangCodec;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiban_omega_hot_cold_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let corpus: Vec<Vec<u8>> = (0..64)
+            .map(|i| {
+                format!(
+                    "Agent memory observation #{i}: the user prefers Rust storage engines with \
+                     zero-copy reads, deterministic crash proofs, and sub-microsecond crystal queries."
+                )
+                .into_bytes()
+            })
+            .collect();
+        let codec = LangCodec::train(corpus.iter().map(Vec::as_slice));
+
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(5),
+            arena_capacity: 256 * 1024,
+            enable_dedup: true,
+            lang_codec: Some(codec),
+            compression_policy: CompressionPolicy::HotRawColdRans,
+            ..KibanOmegaOptions::default()
+        };
+
+        let mut expected = Vec::new();
+        {
+            let db = KibanOmega::open(&dir, opts.clone()).unwrap();
+            // Batch 1: hot-raw writes
+            for (i, msg) in corpus.iter().enumerate() {
+                let (id, _) = db
+                    .put_new((i % 8) as u32, 1.0 + i as f64, 1_700_000_000.0 + i as f64, msg)
+                    .unwrap();
+                assert_eq!(db.get_id(id).unwrap().as_deref(), Some(msg.as_slice()));
+                expected.push((id, msg.clone()));
+            }
+            // Verify batch 1 is stored uncompressed before compact()
+            let was_comp = db
+                .wal()
+                .with_state(|st| st.manifold.get_with_flags(expected[0].0).unwrap().unwrap().1);
+            assert!(!was_comp, "hot write must be raw before compact()");
+
+            // Compact cold records to rANS + shrink on-disk WAL
+            let rep = db.compact();
+            assert!(rep.cold_compressed_records > 0, "compact() must compress cold records");
+            assert!(rep.lthash_verified && rep.crc_combine_verified);
+
+            // Batch 1 is now cold-compressed in place, still readable bit-exact
+            let now_comp = db
+                .wal()
+                .with_state(|st| st.manifold.get_with_flags(expected[0].0).unwrap().unwrap().1);
+            assert!(now_comp, "cold record must be flagged compressed after compact()");
+            for (id, msg) in &expected {
+                assert_eq!(db.get_id(*id).unwrap().as_deref(), Some(msg.as_slice()));
+            }
+
+            // Batch 2: new hot-raw writes appended AFTER compact() (mixed hot-raw + cold-compressed!)
+            for i in 0..32usize {
+                let msg = format!(
+                    "Post-compact hot memory #{i}: freshly written raw value appended after cold rANS compaction."
+                )
+                .into_bytes();
+                let (id, _) = db
+                    .put_new((i % 8) as u32, 100.0 + i as f64, 1_700_001_000.0 + i as f64, &msg)
+                    .unwrap();
+                let hot_comp = db
+                    .wal()
+                    .with_state(|st| st.manifold.get_with_flags(id).unwrap().unwrap().1);
+                assert!(!hot_comp, "post-compact hot write must remain raw");
+                assert_eq!(db.get_id(id).unwrap().as_deref(), Some(msg.as_slice()));
+                expected.push((id, msg));
+            }
+            db.sync_all().unwrap();
+        }
+
+        // Reopen from disk and verify 100% of mixed cold-compressed + hot-raw records!
+        {
+            let db = KibanOmega::open(&dir, opts).unwrap();
+            for (id, msg) in &expected {
+                assert_eq!(
+                    db.get_id(*id).unwrap().as_deref(),
+                    Some(msg.as_slice()),
+                    "reopen mismatch for {id:?}"
+                );
+            }
+            assert!(!db.top_important(0, 10).is_empty());
+            assert!(!db.recent_for_agent(0, 10).is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -49,6 +49,16 @@ pub trait StorageBackend: Send + Sync + 'static {
         stripe_id: u64,
         out: &mut [u8; FRAME_SIZE],
     ) -> io::Result<bool>;
+
+    /// Truncates a lane's WAL and parity files to exact frame counts (used after cold compaction).
+    fn truncate_lane(
+        &self,
+        _lane_id: u16,
+        _data_frames: u64,
+        _parity_frames: u64,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Real Linux filesystem backend: one WAL file + one parity file per lane,
@@ -157,5 +167,24 @@ impl StorageBackend for FileBackend {
         }
         f.read_exact_at(out, off)?;
         Ok(true)
+    }
+
+    fn truncate_lane(
+        &self,
+        lane_id: u16,
+        data_frames: u64,
+        parity_frames: u64,
+    ) -> io::Result<()> {
+        {
+            let f = self.lanes[lane_id as usize].lock().unwrap();
+            f.set_len(data_frames * FRAME_SIZE as u64)?;
+            f.sync_data()?;
+        }
+        {
+            let pf = self.parities[lane_id as usize].lock().unwrap();
+            pf.set_len(parity_frames * FRAME_SIZE as u64)?;
+            pf.sync_data()?;
+        }
+        Ok(())
     }
 }

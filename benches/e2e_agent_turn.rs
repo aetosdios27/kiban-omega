@@ -125,6 +125,7 @@ fn main() {
         pk_slice_bytes: 256 * 1024,
         enable_dedup: true,
         lang_codec: Some(lang),
+        ..KibanOmegaOptions::default()
     };
     let db = KibanOmega::open(&omega_dir, opts).unwrap();
     let mut agent_ids: Vec<Vec<MemoryId>> = (0..num_agents)

@@ -8,6 +8,7 @@ use crate::manifold::memory_id::{MemoryId, fast_crc32};
 const RECORD_MAGIC: u16 = 0x4B57;
 const FLAG_LIVE: u16 = 0x0001;
 const FLAG_TOMBSTONE: u16 = 0x0002;
+const FLAG_COMPRESSED: u16 = 0x0004;
 
 /// Granule alignment (16 bytes) so every record starts on a granule boundary
 /// and order-preserving GC can map `old_granule -> rank1(live, old_granule)` in `O(1)`.
@@ -242,6 +243,20 @@ impl ValueManifold {
     /// 128-bit self-locating `MemoryId`. Performs **zero** index insertions.
     #[inline]
     pub fn put_new(&mut self, value: &[u8]) -> MemoryId {
+        self.put_new_flagged(value, false, None)
+    }
+
+    /// Appends `value` with an explicit compression flag (`FLAG_COMPRESSED`).
+    /// When `compressed == true`, `logical_crc` (the CRC32C of the uncompressed
+    /// logical payload) is embedded into `MemoryId::check_bits` so `MemoryId`
+    /// remains invariant across hot-raw → cold-compressed transitions.
+    #[inline]
+    pub fn put_new_flagged(
+        &mut self,
+        value: &[u8],
+        compressed: bool,
+        logical_crc: Option<u32>,
+    ) -> MemoryId {
         let aligned_len = align_up_granule(RECORD_HEADER_LEN + value.len());
         let mut arena_id = self.active_arena;
         if self.arenas[arena_id as usize].data.len() + aligned_len > self.arena_capacity
@@ -255,9 +270,19 @@ impl ValueManifold {
         let offset = arena.data.len() as u64;
         debug_assert!((offset as usize).is_multiple_of(GRANULE_SIZE));
         let payload_crc = fast_crc32(value);
-        let id = MemoryId::mint(arena.epoch, arena_id, offset, value.len(), payload_crc);
+        let id_crc = if compressed {
+            logical_crc.unwrap_or(payload_crc)
+        } else {
+            payload_crc
+        };
+        let id = MemoryId::mint(arena.epoch, arena_id, offset, value.len(), id_crc);
+        let flags = if compressed {
+            FLAG_LIVE | FLAG_COMPRESSED
+        } else {
+            FLAG_LIVE
+        };
 
-        Self::append_raw_record(arena, id, payload_crc, value);
+        Self::append_raw_record_flagged(arena, id, flags, payload_crc, value);
         self.total_live_records += 1;
         id
     }
@@ -265,6 +290,12 @@ impl ValueManifold {
     /// Replays a committed record at its exact original `(arena_id, offset, id)`
     /// during WAL crash recovery so all minted `MemoryId`s remain valid!
     pub fn replay_put_with_id(&mut self, id: MemoryId, value: &[u8]) {
+        self.replay_put_with_id_flagged(id, value, false);
+    }
+
+    /// Replays a committed record at its exact original `(arena_id, offset, id)`
+    /// with an explicit `compressed` flag.
+    pub fn replay_put_with_id_flagged(&mut self, id: MemoryId, value: &[u8], compressed: bool) {
         let target_arena = id.arena_id() as usize;
         while self.arenas.len() <= target_arena {
             let cap = self.arena_capacity;
@@ -288,9 +319,14 @@ impl ValueManifold {
                     .unwrap(),
             ) == id;
 
+        let flags = if compressed {
+            FLAG_LIVE | FLAG_COMPRESSED
+        } else {
+            FLAG_LIVE
+        };
         let payload_crc = fast_crc32(value);
         arena.data[target_off..target_off + 2].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
-        arena.data[target_off + 2..target_off + 4].copy_from_slice(&FLAG_LIVE.to_le_bytes());
+        arena.data[target_off + 2..target_off + 4].copy_from_slice(&flags.to_le_bytes());
         arena.data[target_off + 4..target_off + 8]
             .copy_from_slice(&(value.len() as u32).to_le_bytes());
         arena.data[target_off + 8..target_off + 24].copy_from_slice(&id.to_le_bytes());
@@ -311,13 +347,24 @@ impl ValueManifold {
 
     #[inline]
     fn append_raw_record(arena: &mut ValueArena, id: MemoryId, payload_crc: u32, value: &[u8]) {
+        Self::append_raw_record_flagged(arena, id, FLAG_LIVE, payload_crc, value);
+    }
+
+    #[inline]
+    fn append_raw_record_flagged(
+        arena: &mut ValueArena,
+        id: MemoryId,
+        flags: u16,
+        payload_crc: u32,
+        value: &[u8],
+    ) {
         let raw_len = RECORD_HEADER_LEN + value.len();
         let aligned_len = align_up_granule(raw_len);
         let pad = aligned_len - raw_len;
 
         arena.data.reserve(aligned_len);
         arena.data.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-        arena.data.extend_from_slice(&FLAG_LIVE.to_le_bytes());
+        arena.data.extend_from_slice(&flags.to_le_bytes());
         arena.data.extend_from_slice(&(value.len() as u32).to_le_bytes());
         arena.data.extend_from_slice(&id.to_le_bytes());
         arena.data.extend_from_slice(&payload_crc.to_le_bytes());
@@ -353,6 +400,14 @@ impl ValueManifold {
     /// Direct zero-index point read by `MemoryId`.
     #[inline]
     pub fn get(&self, id: MemoryId) -> Result<Option<&[u8]>, ManifoldError> {
+        Ok(self.get_with_flags(id)?.map(|(payload, _)| payload))
+    }
+
+    /// Direct zero-index point read returning `(payload_slice, is_compressed)`.
+    /// Always verifies record magic, `MemoryId` match, and hardware CRC32C of stored bytes;
+    /// for uncompressed records also verifies `id.verify_check_bits`.
+    #[inline]
+    pub fn get_with_flags(&self, id: MemoryId) -> Result<Option<(&[u8], bool)>, ManifoldError> {
         let Some((arena_id, offset)) = self.resolve_location(id.arena_id(), id.offset()) else {
             return Ok(None);
         };
@@ -377,19 +432,89 @@ impl ValueManifold {
         if stored_id != id {
             return Err(ManifoldError::IdMismatch);
         }
-        if flags == FLAG_TOMBSTONE {
+        if (flags & FLAG_TOMBSTONE) != 0 {
             return Ok(None);
         }
+        let is_compressed = (flags & FLAG_COMPRESSED) != 0;
         let end = off + RECORD_HEADER_LEN + payload_len;
         if end > arena.data.len() {
             return Err(ManifoldError::OutOfBounds);
         }
         let payload = &arena.data[off + RECORD_HEADER_LEN..end];
         let computed_crc = fast_crc32(payload);
-        if computed_crc != stored_crc || !id.verify_check_bits(computed_crc) {
+        if computed_crc != stored_crc {
             return Err(ManifoldError::ChecksumMismatch);
         }
-        Ok(Some(payload))
+        if !is_compressed && !id.verify_check_bits(computed_crc) {
+            return Err(ManifoldError::ChecksumMismatch);
+        }
+        Ok(Some((payload, is_compressed)))
+    }
+
+    /// Inspects a live record directly at `(arena_id, offset)` (used by cold compaction).
+    pub fn get_at_locator(&self, arena_id: u32, offset: u64) -> Option<(MemoryId, &[u8], bool)> {
+        let (aid, off_u64) = self.resolve_location(arena_id, offset)?;
+        let arena = self.arenas.get(aid as usize)?;
+        let off = off_u64 as usize;
+        if off + RECORD_HEADER_LEN > arena.data.len() {
+            return None;
+        }
+        let hdr = &arena.data[off..off + RECORD_HEADER_LEN];
+        if u16::from_le_bytes([hdr[0], hdr[1]]) != RECORD_MAGIC {
+            return None;
+        }
+        let flags = u16::from_le_bytes([hdr[2], hdr[3]]);
+        if (flags & FLAG_TOMBSTONE) != 0 {
+            return None;
+        }
+        let payload_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let stored_id = MemoryId::from_le_bytes(hdr[8..24].try_into().unwrap());
+        let end = off + RECORD_HEADER_LEN + payload_len;
+        if end > arena.data.len() {
+            return None;
+        }
+        let is_compressed = (flags & FLAG_COMPRESSED) != 0;
+        Some((stored_id, &arena.data[off + RECORD_HEADER_LEN..end], is_compressed))
+    }
+
+    /// Overwrites a live hot-raw record in-place with a smaller cold-compressed payload,
+    /// preserving its exact `(arena_id, offset)` so its `MemoryId` never changes.
+    pub fn overwrite_compressed_in_place(&mut self, id: MemoryId, compressed: &[u8]) -> bool {
+        let Some((aid, off_u64)) = self.resolve_location(id.arena_id(), id.offset()) else {
+            return false;
+        };
+        let Some(arena) = self.arenas.get_mut(aid as usize) else {
+            return false;
+        };
+        let off = off_u64 as usize;
+        if off + RECORD_HEADER_LEN > arena.data.len() {
+            return false;
+        }
+        if u16::from_le_bytes([arena.data[off], arena.data[off + 1]]) != RECORD_MAGIC {
+            return false;
+        }
+        let existing_len = u32::from_le_bytes([
+            arena.data[off + 4],
+            arena.data[off + 5],
+            arena.data[off + 6],
+            arena.data[off + 7],
+        ]) as usize;
+        if compressed.len() > existing_len {
+            return false;
+        }
+        let stored_id =
+            MemoryId::from_le_bytes(arena.data[off + 8..off + 24].try_into().unwrap());
+        if stored_id != id {
+            return false;
+        }
+        let comp_crc = fast_crc32(compressed);
+        let flags = FLAG_LIVE | FLAG_COMPRESSED;
+        arena.data[off + 2..off + 4].copy_from_slice(&flags.to_le_bytes());
+        arena.data[off + 4..off + 8].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        arena.data[off + 24..off + 28].copy_from_slice(&comp_crc.to_le_bytes());
+        arena.data[off + RECORD_HEADER_LEN..off + RECORD_HEADER_LEN + compressed.len()]
+            .copy_from_slice(compressed);
+        true
     }
 
     /// Marks the record identified by `id` as deleted (tombstoned).
