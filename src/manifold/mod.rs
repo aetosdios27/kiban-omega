@@ -6,6 +6,7 @@
 //! beyond a tiny cache-resident per-epoch arena remap table for GC relocation).
 
 pub mod arena;
+pub mod dedup;
 pub mod disk_arena;
 pub mod memory_id;
 
@@ -13,5 +14,6 @@ pub mod memory_id;
 mod tests;
 
 pub use arena::{GRANULE_SIZE, GcStats, ManifoldError, ValueManifold};
+pub use dedup::{DedupHandle, DedupManifold, DedupStats, MAX_DELTA_DEPTH, WriteKind};
 pub use disk_arena::{PUNCH_BLOCK_SIZE, PunchHoleArena};
 pub use memory_id::{MemoryId, fast_crc32};

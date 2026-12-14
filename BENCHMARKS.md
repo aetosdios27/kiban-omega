@@ -318,3 +318,40 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 | 256 | 24.99 ns | 16.85 ns | **5.71 ns** | **175.2 M probes/s** | 44.8 | **2.95× / 4.38×** |
 | 512 | 47.83 ns | 34.75 ns | **10.57 ns** | **94.6 M probes/s** | 48.4 | **3.29× / 4.52×** |
 | 4,096 | 362.44 ns | 264.40 ns | **73.88 ns** | **13.5 M probes/s** | 55.4 | **3.58× / 4.91×** |
+
+---
+
+## Part A — Item 7: Storage Efficiency — A6 (Sub-Unity WA) + A5 (Language-Aware Coding + Surprise Signal)
+
+**Commands:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench storage_eff_a6_a5`
+
+### Documented Real Corpus (Zero Synthetic Random Bytes)
+- **Source:** All `.md` docs, changelogs, release notes, and `.rs` source files across `kiban-omega` and sibling `../kiban` (595 files total), chunked into 128–512 B memory records (avg `505.5 B`).
+- **Strict Disjoint File Split (even files = Train, odd files = Held-Out Eval):**
+  - **Train:** `298` files, `4,644` records, `2,331.13 KB`
+  - **Held-Out Eval:** `297` files, `8,017` records, `4,052.94 KB`
+
+### 1. A5 — Language-Aware Order-1 rANS Coding (Evaluated on Held-Out Split, 100% Bit-Exact Verified)
+
+| Codec | Bits / Char | Compression Ratio | Encode Throughput | Decode Throughput | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Raw Baseline | 8.00 | 1.00× | — | — | Uncompressed |
+| LZ77 Baseline | 6.92 | 1.16× | 338.9 MB/s | 1,030.5 MB/s | 512 B chunks too short for LZ window |
+| **A5 `LangCodec` (Order-1 rANS)** | **3.82** | **2.09×** | **204.6 MB/s** | **148.0 MB/s** | Pre-trained context model compresses from byte 0 |
+| **A5 `AdaptiveBlockCodec`** | **3.84** | **2.08×** | — | — | Picks: `LangRans = 7,998`, `LZ = 19`, `Raw = 0` |
+
+- **Novelty Signal wired into A3 `DecayTopK`:** Verified via unit test (`a5_lang_rans_and_lz_exact_roundtrip_plus_novelty_outranks_boilerplate`) that high-surprise anomalies outrank low-surprise boilerplate repeats at identical base `s0` and `t0`.
+
+### 2. A6 — Sub-Unity Write Amplification (`DedupManifold`: BLAKE3 + MinHash/LSH + Depth `<= 2` Delta + Compaction)
+
+| Workload | Measured WA (incl. headers & compaction) | Exact Hit % | Near-Dup Hit % | Write p50 / p99 | Read p50 / p99 (Raw / Exact / Delta-d1 / Delta-d2) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Agent Sessions** (`30%` exact / `40%` near-dup / `30%` unique, `334 KB` compaction) | **`0.663×`** (`1.03 MB` dev / `1.55 MB` log) | 27.2% | 34.1% | 2.6 / 5.9 µs | `0.04/0.18` / `0.03/0.15` / `0.11/0.39` / `0.04/0.17` µs |
+| **Unique-Only Control** (`8,017` distinct held-out chunks) | **`0.764×`** (`3.18 MB` dev / `4.17 MB` log) | 0.0% | 33.0% | 2.9 / 6.9 µs | 100% verified (real code/docs share natural near-dups) |
+
+- Note: On truly non-overlapping incompressible unique records with 0% near-dup hits, per-record header overhead is `24 B / 505.5 B = +4.7%` (`WA = 1.047×`).
+
+### 3. Effective Capacity in a Fixed 64 MiB RAM Budget (Avg Held-Out Record = 505.5 B)
+- **Raw (uncompressed):** `132,746` memories (`1.00×`)
+- **A5 (`AdaptiveBlockCodec`):** **`276,641`** memories (**`2.08×`**)
+- **A5 + A6 (Combined):** **`435,564`** memories (**`3.28×`**)

@@ -4,8 +4,10 @@
 //! arbitrary byte slices (empty keys, shared prefixes, 0x00/0xFF, non-ASCII).
 
 pub mod hope;
+pub mod lang_codec;
 
 #[cfg(test)]
 mod tests;
 
 pub use hope::HopeEncoder;
+pub use lang_codec::{AdaptiveBlockCodec, BlockCodecKind, LangCodec, lz_decode, lz_encode};

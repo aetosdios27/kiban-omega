@@ -8,6 +8,7 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
+blake3 = "1"
 libc = "0.2"
 
 [dev-dependencies]
@@ -54,4 +55,8 @@ harness = false
 
 [[bench]]
 name = "space_seek_b5_b6_b7"
+harness = false
+
+[[bench]]
+name = "storage_eff_a6_a5"
 harness = false
