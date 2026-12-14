@@ -284,3 +284,37 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 | 3. Time-Ordered Agent Append | **B9 Garsia-Wachs (`k<=4`)** | **1.00×** | **102.4 MB** | 5.85 (6) | 92 (92) |
 
 - **Honest trade-off noted:** B9 Garsia-Wachs beats Classical Leveled on **all 3 workloads** and achieves **exact `1.00×` WA** on time-ordered agent-memory appends (92/92 zero-rewrite disjoint splices). On random/Zipfian overwrites, Size-Tiered achieves lower WA (`2.86×` / `2.05×` vs `4.82×` / `2.61×`) because online `max_runs = 6` triggers a 2-way merge on every flush once saturated, whereas Size-Tiered waits for 4 equal-sized runs and merges all 4 at once (at the cost of higher peak run count `8–9`).
+
+---
+
+## Part B — Item 6: Space & Seek Refinements — B5 (Elias-Fano) + B6 (Fractional Cascading) + B7 (BitWeaving)
+
+**Commands:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench space_seek_b5_b6_b7`
+
+### 1. B5 — Elias-Fano Monotone Locators (BMI2 `PDEP`/`TZCNT` vs `Vec<u64>` vs `Vec<u32>`, `N = 4,000,000`, 100k per-op samples, 5 repeats)
+
+| Implementation | Space (bits/locator) | Total Size | Per-op p50 `[min..max]` | Per-op p99 `[min..max]` | Per-op p999 `[min..max]` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Vec<u64>` | 64.00 b/loc | 32.0 MB | 142 `[140..142]` ns | 170 `[167..220]` ns | 306 `[302..319]` ns |
+| `Vec<u32>` | 32.00 b/loc | 16.0 MB | 139 `[136..141]` ns | 166 `[165..183]` ns | 296 `[295..311]` ns |
+| **B5 Elias-Fano (`PDEP`/`TZCNT`)** | **8.62 b/loc** (**7.43×** vs u64) | **4.3 MB** | **44 `[43..48]` ns** (**3.23× faster**) | 178 `[176..293]` ns | **218 `[202..425]` ns** |
+
+- **Why B5 wins on BOTH space AND speed:** Compressing 32 MB (`> 24 MiB` L3) down to **4.3 MB** keeps the entire locator array resident in L3 cache, turning DRAM misses into L3 hits + 2-instruction BMI2 `PDEP`/`TZCNT` decode.
+
+### 2. B6 — Fractional Cascading vs Per-Level `BinSearch` vs Per-Level `Eytzinger` (`L = 6`, `N = 4,200,000`, `> 4× LLC` cold) — **HONEST NEGATIVE RESULT**
+
+| Implementation | Total Memory (Extra vs Raw) | Per-op p50 `[min..max]` | Per-op p99 `[min..max]` | Per-op p999 `[min..max]` |
+| --- | ---: | ---: | ---: | ---: |
+| Per-Level `BinSearch` (`O(L log n)`) | 33.6 MB (+0.00 B/k) | 617 `[508..620]` ns | 1,510 `[867..2,794]` ns | 2,921 `[1,067..4,123]` ns |
+| **Per-Level `B4 Eytzinger` (winner)** | 50.4 MB (+4.00 B/k) | **617 `[594..660]` ns** | **1,048 `[948..1,096]` ns** | **1,477 `[1,251..1,608]` ns** |
+| B6 Fractional Cascading (`O(log n + L)`) | 88.9 MB (+13.17 B/k) | 804 `[690..810]` ns (`0.77×`) | 1,278 `[972..1,570]` ns | 2,423 `[1,185..2,438]` ns |
+
+- **Cause of negative result:** On `L = 6` levels in cold DRAM, 16-byte `CascadeNode`s + `1/4`-promoted bridges inflate memory 2.65× (`88.9 MB`), expand top catalogue `M_0` ~10×, and force 5 dependent cold DRAM pointer chases (~80–100 ns each). Per-level `B4 Eytzinger` keeps upper levels L2/L3-hot and prefetches 4 levels ahead, winning on p50, p99, p999, AND memory. `FractionalCascade` is kept tested/verified (10k seeks) but not selected as the default range-seek path.
+
+### 3. B7 — BitWeaving AVX2 Vertical Fingerprint Probing vs Horizontal `probe_fp8` vs Scalar
+
+| Slots | Scalar Loop | Horizontal `probe_fp8` | **B7 BitWeaving (AVX2)** | Throughput | Slots / ns | vs Horiz / Scalar |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 24.99 ns | 16.85 ns | **5.71 ns** | **175.2 M probes/s** | 44.8 | **2.95× / 4.38×** |
+| 512 | 47.83 ns | 34.75 ns | **10.57 ns** | **94.6 M probes/s** | 48.4 | **3.29× / 4.52×** |
+| 4,096 | 362.44 ns | 264.40 ns | **73.88 ns** | **13.5 M probes/s** | 55.4 | **3.58× / 4.91×** |

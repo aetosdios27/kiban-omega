@@ -260,3 +260,37 @@ fn ldc_parity_encode_and_reconstruct_any_lost_stripe() {
     ldc_reconstruct_stripe(3, &surviving, &parity, &mut recovered);
     assert_ne!(recovered, stripes[3]);
 }
+
+#[test]
+fn differential_b7_bitweaving_avx2_vs_scalar() {
+    use crate::simd::bitweaving::{
+        BitWeavingBlock256, BitWeavingTable, probe_block256, probe_block256_scalar,
+    };
+
+    let mut rng = Rng::new(0xB7_B17E_0001);
+    let mut fps = vec![0u8; 4_096 + 73];
+    rng.fill_bytes(&mut fps);
+
+    // Block-level differential check across all 256 target fingerprints.
+    let blk = BitWeavingBlock256::from_bytes(&fps[..256]);
+    for target in 0u8..=255 {
+        let ref_m = probe_block256_scalar(&blk, target);
+        let disp_m = probe_block256(&blk, target);
+        assert_eq!(disp_m, ref_m, "BitWeaving mismatch for target={target}");
+    }
+
+    // Table-level exact slot verification against horizontal scan.
+    let tbl = BitWeavingTable::from_fingerprints(&fps);
+    for target in [0u8, 1, 42, 128, 255, fps[0], fps[fps.len() - 1]] {
+        let expected: Vec<usize> = fps
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b == target)
+            .map(|(i, _)| i)
+            .collect();
+        let mut got = Vec::new();
+        tbl.for_each_match(target, |idx| got.push(idx));
+        assert_eq!(got, expected);
+        assert_eq!(tbl.count_matches(target) as usize, expected.len());
+    }
+}

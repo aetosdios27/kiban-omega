@@ -51,3 +51,7 @@ harness = false
 [[bench]]
 name = "b9_compaction"
 harness = false
+
+[[bench]]
+name = "space_seek_b5_b6_b7"
+harness = false

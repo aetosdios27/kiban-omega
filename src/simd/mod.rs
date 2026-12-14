@@ -6,6 +6,7 @@
 //! - Clean runtime dispatch via `is_x86_feature_detected!`.
 //! - Differential property tests proving exact bit-for-bit equivalence across all tiers.
 
+pub mod bitweaving;
 pub mod gf256;
 pub mod lthash;
 pub mod pocket;
