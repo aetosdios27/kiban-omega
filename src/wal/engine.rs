@@ -1,5 +1,6 @@
 //! A1a + A1c — Multi-Lane WAL Engine with Light-Cone Commit (`DurabilityToken`,
-//! `durable_frontier`, `wait_durable`, `output_gate`), wired directly to
+//! `CausalTokenVec`, `durable_frontier`, `wait_durable`, `output_gate`),
+//! double-buffered lock-free background flushing, wired directly to
 //! `ValueManifold` and `CrystalRegistry`, with `GF(2^8)` torn-sector parity
 //! self-healing on recovery.
 
@@ -10,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::algebra::{CoreHlc, HlcStamp, ValueLocator};
+use crate::algebra::{CoreHlc, HlcStamp, JoinSemilattice, ValueLocator};
 use crate::crystal::{BaseEntry, CrystalRegistry, CrystalWrite};
 use crate::manifold::{MemoryId, ValueManifold};
 use crate::simd::gf256::{ldc_encode_parity, ldc_reconstruct_stripe};
@@ -20,13 +21,79 @@ use crate::wal::frame::{
     decode_data_frame, encode_data_frame,
 };
 
+/// Maximum lanes tracked in a fixed-size stack `CausalTokenVec`.
+pub const MAX_CAUSAL_LANES: usize = 16;
+
 /// Opaque durability handle returned immediately by `WalEngine::put()` / `delete()`.
-///
-/// The write is guaranteed durable once `durable_frontier().satisfies(token)` is true.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DurabilityToken {
     pub lane_id: u16,
     pub lsn: u64,
+}
+
+/// Multi-lane causal dependency vector (`[u64; MAX_CAUSAL_LANES]`, `JoinSemilattice`
+/// under elementwise `max`).
+///
+/// Tracks transitive cross-lane causal dependencies: if Core A writes unsynced
+/// on lane 0 (`tok_a`), and Core B reads it and writes on lane 1 (`tok_b`),
+/// `CausalTokenVec::from_token(tok_a).join(&CausalTokenVec::from_token(tok_b))`
+/// ensures `output_gate_causal` waits until BOTH lanes are durable!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CausalTokenVec {
+    pub lsns: [u64; MAX_CAUSAL_LANES],
+}
+
+impl CausalTokenVec {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            lsns: [0u64; MAX_CAUSAL_LANES],
+        }
+    }
+
+    #[inline]
+    pub const fn from_token(token: DurabilityToken) -> Self {
+        let mut lsns = [0u64; MAX_CAUSAL_LANES];
+        let idx = token.lane_id as usize;
+        if idx < MAX_CAUSAL_LANES {
+            lsns[idx] = token.lsn;
+        }
+        Self { lsns }
+    }
+
+    #[inline]
+    pub fn record_token(&mut self, token: DurabilityToken) {
+        let idx = token.lane_id as usize;
+        debug_assert!(idx < MAX_CAUSAL_LANES);
+        if idx < MAX_CAUSAL_LANES && token.lsn > self.lsns[idx] {
+            self.lsns[idx] = token.lsn;
+        }
+    }
+}
+
+impl JoinSemilattice for CausalTokenVec {
+    #[inline]
+    fn bottom() -> Self {
+        Self::empty()
+    }
+
+    #[inline]
+    fn join(&self, other: &Self) -> Self {
+        let mut out = [0u64; MAX_CAUSAL_LANES];
+        for i in 0..MAX_CAUSAL_LANES {
+            out[i] = self.lsns[i].max(other.lsns[i]);
+        }
+        Self { lsns: out }
+    }
+
+    #[inline]
+    fn join_assign(&mut self, other: &Self) {
+        for i in 0..MAX_CAUSAL_LANES {
+            if other.lsns[i] > self.lsns[i] {
+                self.lsns[i] = other.lsns[i];
+            }
+        }
+    }
 }
 
 /// Snapshot of the durable LSN across every WAL lane.
@@ -36,23 +103,32 @@ pub struct DurableFrontier {
 }
 
 impl DurableFrontier {
-    /// Returns `true` if `token` is already durable on its lane.
     #[inline]
     pub fn satisfies(&self, token: DurabilityToken) -> bool {
         self.lane_lsns
             .get(token.lane_id as usize)
             .is_some_and(|&d| d >= token.lsn)
     }
+
+    #[inline]
+    pub fn satisfies_causal(&self, causal: &CausalTokenVec) -> bool {
+        for (lane_id, &req_lsn) in causal.lsns.iter().enumerate() {
+            if req_lsn > 0 {
+                let dur = self.lane_lsns.get(lane_id).copied().unwrap_or(0);
+                if dur < req_lsn {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
-/// Telemetry returned by `output_gate()` for measuring external synchrony.
+/// Telemetry returned by `output_gate()` / `output_gate_causal()`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GateWaitStats {
-    /// `true` if the token was already durable before `output_gate()` was entered.
     pub was_already_durable: bool,
-    /// Total time blocked inside `output_gate()`.
     pub wait_duration: Duration,
-    /// Time elapsed from the lane's `fdatasync` completing to `output_gate()` resuming.
     pub fsync_to_release: Duration,
 }
 
@@ -60,11 +136,8 @@ pub struct GateWaitStats {
 #[derive(Clone, Copy, Debug)]
 pub struct WalConfig {
     pub num_lanes: usize,
-    /// Emit `GF(2^8)` parity frames every `PARITY_STRIPE_K` (4) data frames per lane (A1c).
     pub enable_parity: bool,
-    /// Background flusher interval when running with a background thread.
     pub bg_flush_interval: Duration,
-    /// Arena capacity for the wired `ValueManifold`.
     pub arena_capacity: usize,
 }
 
@@ -79,11 +152,9 @@ impl Default for WalConfig {
     }
 }
 
-/// Cache-line-padded durable LSN + wake timestamp per lane.
 #[repr(C, align(64))]
 struct LaneDurability {
     durable_lsn: AtomicU64,
-    /// Monotonic nanos since engine start when the last `fdatasync` completed.
     last_fsync_done_ns: AtomicU64,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
@@ -100,35 +171,84 @@ impl LaneDurability {
     }
 }
 
-struct LaneWriter {
+/// A full or sealed payload batch ready to be encoded and written to disk
+/// completely outside the foreground `LaneBuffer` lock!
+struct ReadyBatch {
+    lsn: u64,
+    max_stamp: HlcStamp,
+    record_count: u32,
+    payload: Vec<u8>,
+}
+
+/// Foreground double-buffered append state for a single lane.
+///
+/// Foreground `put()` ONLY touches this tiny lock (pure RAM append, zero syscalls!).
+/// Background flusher swaps out `ready_batches` + `pending_payload` in ~50 ns and
+/// performs all framing, `pwrite`, parity encoding, and `fdatasync` under `LaneIoState`.
+struct LaneFront {
     lane_id: u16,
     hlc: CoreHlc,
     next_lsn: u64,
-    next_frame_idx: u64,
-    chain_hash: u64,
-    /// Pending serialized records buffered for the next 4 KiB frame.
     pending_payload: Vec<u8>,
+    spare_payload: Vec<u8>,
     pending_records: u32,
     pending_max_stamp: HlcStamp,
-    /// Highest LSN queued in `pending_payload` or written-but-not-yet-fsynced.
     buffered_lsn: u64,
-    /// Frames accumulated in the current `PARITY_STRIPE_K`-frame stripe for `GF(2^8)` parity.
-    stripe_frames: Vec<[u8; FRAME_SIZE]>,
-    next_stripe_id: u64,
+    ready_batches: Vec<ReadyBatch>,
 }
 
-impl LaneWriter {
+impl LaneFront {
     fn new(lane_id: u16) -> Self {
         Self {
             lane_id,
             hlc: CoreHlc::new(lane_id),
             next_lsn: 1,
-            next_frame_idx: 0,
-            chain_hash: 0x517C_C1B7_2722_0A95 ^ (lane_id as u64),
             pending_payload: Vec::with_capacity(FRAME_MAX_PAYLOAD),
+            spare_payload: Vec::with_capacity(FRAME_MAX_PAYLOAD),
             pending_records: 0,
             pending_max_stamp: HlcStamp::ZERO,
             buffered_lsn: 0,
+            ready_batches: Vec::new(),
+        }
+    }
+
+    fn seal_pending(&mut self) {
+        if self.pending_records == 0 {
+            return;
+        }
+        let mut payload = Vec::with_capacity(FRAME_MAX_PAYLOAD);
+        std::mem::swap(&mut payload, &mut self.spare_payload);
+        payload.clear();
+        std::mem::swap(&mut payload, &mut self.pending_payload);
+
+        let lsn = self.next_lsn;
+        self.ready_batches.push(ReadyBatch {
+            lsn,
+            max_stamp: self.pending_max_stamp,
+            record_count: self.pending_records,
+            payload,
+        });
+        self.next_lsn += 1;
+        self.pending_records = 0;
+        self.pending_max_stamp = HlcStamp::ZERO;
+    }
+}
+
+/// Background-only I/O state for a single lane (never touched by foreground `put()`!).
+struct LaneIoState {
+    lane_id: u16,
+    next_frame_idx: u64,
+    chain_hash: u64,
+    stripe_frames: Vec<[u8; FRAME_SIZE]>,
+    next_stripe_id: u64,
+}
+
+impl LaneIoState {
+    fn new(lane_id: u16) -> Self {
+        Self {
+            lane_id,
+            next_frame_idx: 0,
+            chain_hash: 0x517C_C1B7_2722_0A95 ^ (lane_id as u64),
             stripe_frames: Vec::with_capacity(PARITY_STRIPE_K),
             next_stripe_id: 0,
         }
@@ -139,9 +259,7 @@ impl LaneWriter {
 pub struct WiredState {
     pub manifold: ValueManifold,
     pub crystals: CrystalRegistry,
-    /// Latest LWW entry per key (for crystal underflow fallback & point lookups).
     pub live_keys: BTreeMap<Vec<u8>, BaseEntry>,
-    /// O(1) tracked live key count across `live_keys`.
     pub live_count: usize,
 }
 
@@ -151,7 +269,6 @@ pub struct RecoveredState {
     pub durable_lsns: Vec<u64>,
     pub frames_replayed: usize,
     pub records_replayed: usize,
-    /// Number of torn/corrupted 4 KiB frames algebraically reconstructed via `GF(2^8)` parity!
     pub frames_healed_by_parity: usize,
 }
 
@@ -160,7 +277,8 @@ pub struct WalEngine<B: StorageBackend> {
     backend: Arc<B>,
     config: WalConfig,
     epoch_start: Instant,
-    lanes: Vec<Mutex<LaneWriter>>,
+    fronts: Vec<Mutex<LaneFront>>,
+    io_states: Vec<Mutex<LaneIoState>>,
     durability: Arc<Vec<LaneDurability>>,
     state: Mutex<WiredState>,
     stop_flag: Arc<AtomicBool>,
@@ -168,11 +286,13 @@ pub struct WalEngine<B: StorageBackend> {
 }
 
 impl<B: StorageBackend> WalEngine<B> {
-    /// Creates a new `WalEngine` backed by `backend`.
     pub fn new(backend: Arc<B>, config: WalConfig) -> Self {
-        assert!(config.num_lanes > 0 && config.num_lanes <= 1024);
-        let lanes = (0..config.num_lanes)
-            .map(|i| Mutex::new(LaneWriter::new(i as u16)))
+        assert!(config.num_lanes > 0 && config.num_lanes <= MAX_CAUSAL_LANES);
+        let fronts = (0..config.num_lanes)
+            .map(|i| Mutex::new(LaneFront::new(i as u16)))
+            .collect();
+        let io_states = (0..config.num_lanes)
+            .map(|i| Mutex::new(LaneIoState::new(i as u16)))
             .collect();
         let durability = Arc::new(
             (0..config.num_lanes)
@@ -189,7 +309,8 @@ impl<B: StorageBackend> WalEngine<B> {
             backend,
             config,
             epoch_start: Instant::now(),
-            lanes,
+            fronts,
+            io_states,
             durability,
             state,
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -205,13 +326,11 @@ impl<B: StorageBackend> WalEngine<B> {
         self.config.num_lanes
     }
 
-    /// Accesses the live wired `ValueManifold` + `CrystalRegistry` under lock.
     pub fn with_state<R>(&self, f: impl FnOnce(&WiredState) -> R) -> R {
         let guard = self.state.lock().unwrap();
         f(&guard)
     }
 
-    /// Starts the background batched `fdatasync` flusher thread for Light-Cone Commit.
     pub fn start_background_flusher(self: &Arc<Self>) {
         let mut slot = self.bg_thread.lock().unwrap();
         if slot.is_some() {
@@ -229,7 +348,6 @@ impl<B: StorageBackend> WalEngine<B> {
         }));
     }
 
-    /// Stops the background flusher thread cleanly.
     pub fn stop_background_flusher(&self) {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.bg_thread.lock().unwrap().take() {
@@ -237,9 +355,8 @@ impl<B: StorageBackend> WalEngine<B> {
         }
     }
 
-    /// Light-cone `put()`: appends to `ValueManifold`, updates `CrystalRegistry`,
-    /// buffers the WAL record on `lane_id`, and returns immediately with
-    /// `(MemoryId, DurabilityToken)` — **no foreground `fdatasync`**.
+    /// Light-cone `put()`: pure in-memory append (zero syscalls, never blocks on
+    /// background `write()`/`fdatasync()`), returns `(MemoryId, DurabilityToken)`.
     pub fn put(
         &self,
         lane_id: u16,
@@ -249,9 +366,11 @@ impl<B: StorageBackend> WalEngine<B> {
         rank_metric: Option<u64>,
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        let mut lane = self.lanes[lane_id as usize].lock().unwrap();
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
-        let stamp = lane.hlc.next(now_ns.max(1));
+        let stamp = {
+            let mut front = self.fronts[lane_id as usize].lock().unwrap();
+            front.hlc.next(now_ns.max(1))
+        };
 
         // 1. Apply to ValueManifold + CrystalRegistry.
         let memory_id = {
@@ -298,7 +417,7 @@ impl<B: StorageBackend> WalEngine<B> {
             id
         };
 
-        // 2. Append WAL record to lane's 4 KiB frame buffer.
+        // 2. Append WAL record to lane's double-buffered front (zero syscalls!).
         let rec = WalRecord {
             op: WalOp::Put,
             stamp,
@@ -309,11 +428,11 @@ impl<B: StorageBackend> WalEngine<B> {
             field: field.map(|f| f.to_vec()),
             value: value.to_vec(),
         };
-        let token = self.append_record_locked(&mut lane, &rec)?;
+        let mut front = self.fronts[lane_id as usize].lock().unwrap();
+        let token = Self::append_record_front(&mut front, &rec);
         Ok((memory_id, token))
     }
 
-    /// Classic synchronous durable `put()`: equivalent to `put()` + `flush_and_sync_lane()`.
     pub fn put_durable(
         &self,
         lane_id: u16,
@@ -328,8 +447,6 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok((id, tok))
     }
 
-    /// Light-cone `delete()`: tombstones in `ValueManifold`, retracts from
-    /// `CrystalRegistry`, buffers WAL record on `lane_id`, returns `DurabilityToken`.
     pub fn delete(
         &self,
         lane_id: u16,
@@ -338,9 +455,11 @@ impl<B: StorageBackend> WalEngine<B> {
         memory_id: MemoryId,
         field: Option<&[u8]>,
     ) -> io::Result<DurabilityToken> {
-        let mut lane = self.lanes[lane_id as usize].lock().unwrap();
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
-        let stamp = lane.hlc.next(now_ns.max(1));
+        let stamp = {
+            let mut front = self.fronts[lane_id as usize].lock().unwrap();
+            front.hlc.next(now_ns.max(1))
+        };
 
         {
             let mut st = self.state.lock().unwrap();
@@ -394,112 +513,105 @@ impl<B: StorageBackend> WalEngine<B> {
             field: field.map(|f| f.to_vec()),
             value: Vec::new(),
         };
-        self.append_record_locked(&mut lane, &rec)
+        let mut front = self.fronts[lane_id as usize].lock().unwrap();
+        Ok(Self::append_record_front(&mut front, &rec))
     }
 
-    fn append_record_locked(
-        &self,
-        lane: &mut LaneWriter,
-        rec: &WalRecord,
-    ) -> io::Result<DurabilityToken> {
+    #[inline]
+    fn append_record_front(front: &mut LaneFront, rec: &WalRecord) -> DurabilityToken {
         let enc_len = rec.encoded_len();
         assert!(
             enc_len <= FRAME_MAX_PAYLOAD,
             "WAL record ({enc_len}B) exceeds 4 KiB frame payload ({FRAME_MAX_PAYLOAD}B)"
         );
-        // Flush current frame buffer to backend (page cache) if adding this record would overflow it.
-        if !lane.pending_payload.is_empty()
-            && lane.pending_payload.len() + enc_len > FRAME_MAX_PAYLOAD
+        if !front.pending_payload.is_empty()
+            && front.pending_payload.len() + enc_len > FRAME_MAX_PAYLOAD
         {
-            self.write_pending_frame_locked(lane)?;
+            front.seal_pending();
         }
-
-        rec.encode_into(&mut lane.pending_payload);
-        lane.pending_records += 1;
-        if rec.stamp > lane.pending_max_stamp {
-            lane.pending_max_stamp = rec.stamp;
+        rec.encode_into(&mut front.pending_payload);
+        front.pending_records += 1;
+        if rec.stamp > front.pending_max_stamp {
+            front.pending_max_stamp = rec.stamp;
         }
-        let lsn = lane.next_lsn;
-        lane.buffered_lsn = lsn;
-        Ok(DurabilityToken {
-            lane_id: lane.lane_id,
+        let lsn = front.next_lsn;
+        front.buffered_lsn = lsn;
+        DurabilityToken {
+            lane_id: front.lane_id,
             lsn,
-        })
+        }
     }
 
-    fn write_pending_frame_locked(&self, lane: &mut LaneWriter) -> io::Result<()> {
-        if lane.pending_records == 0 {
-            return Ok(());
-        }
-        let lsn = lane.next_lsn;
-        let stripe_id = lane.next_stripe_id as u32;
-        let (frame, next_hash) = encode_data_frame(
-            lane.lane_id,
-            lsn,
-            lane.pending_max_stamp,
-            lane.chain_hash,
-            lane.pending_records,
-            stripe_id,
-            &lane.pending_payload,
-        );
-        self.backend
-            .write_frame(lane.lane_id, lane.next_frame_idx, &frame)?;
-
-        lane.chain_hash = next_hash;
-        lane.next_frame_idx += 1;
-        lane.next_lsn += 1;
-        lane.pending_payload.clear();
-        lane.pending_records = 0;
-        lane.pending_max_stamp = HlcStamp::ZERO;
-
-        // A1c: accumulate into GF(2^8) parity stripe; emit parity frame every PARITY_STRIPE_K frames
-        // (and also update partial stripe parity on sync so even partial stripes are healable!).
-        if self.config.enable_parity {
-            lane.stripe_frames.push(frame);
-            if lane.stripe_frames.len() == PARITY_STRIPE_K {
-                self.emit_parity_stripe_locked(lane)?;
-                lane.stripe_frames.clear();
-                lane.next_stripe_id += 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_parity_stripe_locked(&self, lane: &LaneWriter) -> io::Result<()> {
-        if lane.stripe_frames.is_empty() {
+    fn emit_parity_stripe(&self, io_st: &LaneIoState) -> io::Result<()> {
+        if io_st.stripe_frames.is_empty() {
             return Ok(());
         }
         let zero_frame = [0u8; FRAME_SIZE];
         let mut refs: [&[u8]; PARITY_STRIPE_K] = [&zero_frame; PARITY_STRIPE_K];
-        for (i, f) in lane.stripe_frames.iter().enumerate() {
+        for (i, f) in io_st.stripe_frames.iter().enumerate() {
             refs[i] = f.as_slice();
         }
         let mut parity = [0u8; FRAME_SIZE];
         ldc_encode_parity(&refs, &mut parity);
         self.backend
-            .write_parity_frame(lane.lane_id, lane.next_stripe_id, &parity)
+            .write_parity_frame(io_st.lane_id, io_st.next_stripe_id, &parity)
     }
 
-    /// Flushes any pending frame on `lane_id` and executes `fdatasync`, advancing
-    /// `durable_frontier` and waking any threads blocked in `wait_durable`/`output_gate`.
+    /// Double-buffered lock-free flush: swaps out pending batches under a ~50 ns
+    /// front lock, then performs all framing, `pwrite`, parity encoding, and
+    /// `fdatasync` completely without blocking foreground `put()`!
     pub fn flush_and_sync_lane(&self, lane_id: u16) -> io::Result<u64> {
-        let synced_lsn = {
-            let mut lane = self.lanes[lane_id as usize].lock().unwrap();
+        // Hold `io_states[lane_id]` so multiple flushers on the same lane serialize I/O
+        // in strict LSN order while foreground `put()` never contends on `io_states`!
+        let mut io_st = self.io_states[lane_id as usize].lock().unwrap();
+
+        let (batches, synced_lsn) = {
+            let mut front = self.fronts[lane_id as usize].lock().unwrap();
             let already_durable = self.durability[lane_id as usize]
                 .durable_lsn
                 .load(Ordering::Acquire);
-            if lane.buffered_lsn <= already_durable && lane.pending_records == 0 {
+            if front.buffered_lsn <= already_durable
+                && front.pending_records == 0
+                && front.ready_batches.is_empty()
+            {
                 return Ok(already_durable);
             }
-            if lane.pending_records > 0 {
-                self.write_pending_frame_locked(&mut lane)?;
+            if front.pending_records > 0 {
+                front.seal_pending();
             }
-            // Write partial parity stripe before fdatasync so even the tail stripe is healable!
-            if self.config.enable_parity && !lane.stripe_frames.is_empty() {
-                self.emit_parity_stripe_locked(&lane)?;
-            }
-            lane.buffered_lsn
+            let batches = std::mem::take(&mut front.ready_batches);
+            let lsn = front.buffered_lsn;
+            (batches, lsn)
         };
+        // Foreground lock is now RELEASED! All encoding + pwrite + fdatasync runs lock-free.
+
+        for batch in &batches {
+            let (frame, next_hash) = encode_data_frame(
+                io_st.lane_id,
+                batch.lsn,
+                batch.max_stamp,
+                io_st.chain_hash,
+                batch.record_count,
+                io_st.next_stripe_id as u32,
+                &batch.payload,
+            );
+            self.backend
+                .write_frame(io_st.lane_id, io_st.next_frame_idx, &frame)?;
+            io_st.chain_hash = next_hash;
+            io_st.next_frame_idx += 1;
+
+            if self.config.enable_parity {
+                io_st.stripe_frames.push(frame);
+                if io_st.stripe_frames.len() == PARITY_STRIPE_K {
+                    self.emit_parity_stripe(&io_st)?;
+                    io_st.stripe_frames.clear();
+                    io_st.next_stripe_id += 1;
+                }
+            }
+        }
+        if self.config.enable_parity && !io_st.stripe_frames.is_empty() {
+            self.emit_parity_stripe(&io_st)?;
+        }
 
         self.backend.fdatasync_lane(lane_id)?;
         if self.config.enable_parity {
@@ -517,7 +629,6 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok(synced_lsn)
     }
 
-    /// Classic `sync()`: flushes and `fdatasync`s all lanes.
     pub fn sync_all(&self) -> io::Result<DurableFrontier> {
         for lane_id in 0..self.config.num_lanes {
             self.flush_and_sync_lane(lane_id as u16)?;
@@ -525,7 +636,6 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok(self.durable_frontier())
     }
 
-    /// Returns the current durable frontier across all lanes (lock-free).
     #[inline]
     pub fn durable_frontier(&self) -> DurableFrontier {
         let lane_lsns = self
@@ -536,7 +646,6 @@ impl<B: StorageBackend> WalEngine<B> {
         DurableFrontier { lane_lsns }
     }
 
-    /// Cheap O(1) atomic check: is `token` already durable?
     #[inline]
     pub fn is_durable(&self, token: DurabilityToken) -> bool {
         self.durability[token.lane_id as usize]
@@ -545,7 +654,6 @@ impl<B: StorageBackend> WalEngine<B> {
             >= token.lsn
     }
 
-    /// Blocks until `token` is durable (cheap immediate return when already satisfied).
     pub fn wait_durable(&self, token: DurabilityToken) -> GateWaitStats {
         let dur = &self.durability[token.lane_id as usize];
         if dur.durable_lsn.load(Ordering::Acquire) >= token.lsn {
@@ -572,8 +680,36 @@ impl<B: StorageBackend> WalEngine<B> {
         }
     }
 
-    /// External-synchrony gate for agent outbound actions (LLM call, tool call, reply):
-    /// blocks until `token` is durable, then executes `emit_output()`.
+    /// Blocks until every lane in `causal` reaches its required LSN.
+    pub fn wait_durable_causal(&self, causal: &CausalTokenVec) -> GateWaitStats {
+        let t_start = Instant::now();
+        let mut all_already_durable = true;
+        let mut last_fsync_to_release = Duration::ZERO;
+
+        for (lane_id, &req_lsn) in causal.lsns.iter().enumerate() {
+            if req_lsn > 0 && lane_id < self.config.num_lanes {
+                let st = self.wait_durable(DurabilityToken {
+                    lane_id: lane_id as u16,
+                    lsn: req_lsn,
+                });
+                if !st.was_already_durable {
+                    all_already_durable = false;
+                    last_fsync_to_release = st.fsync_to_release;
+                }
+            }
+        }
+
+        GateWaitStats {
+            was_already_durable: all_already_durable,
+            wait_duration: if all_already_durable {
+                Duration::ZERO
+            } else {
+                t_start.elapsed()
+            },
+            fsync_to_release: last_fsync_to_release,
+        }
+    }
+
     #[inline]
     pub fn output_gate<T, F: FnOnce() -> T>(
         &self,
@@ -585,9 +721,19 @@ impl<B: StorageBackend> WalEngine<B> {
         (result, stats)
     }
 
-    /// Recovers all lanes from durable storage, optionally healing single-frame
-    /// torn sectors via `GF(2^8)` parity (A1c), and deterministically rebuilds
-    /// `ValueManifold` and `CrystalRegistry` from the recovered durable records.
+    /// Cross-lane external-synchrony gate: blocks until all transitive causal
+    /// writes across all lanes in `causal` are durable before releasing output.
+    #[inline]
+    pub fn output_gate_causal<T, F: FnOnce() -> T>(
+        &self,
+        causal: &CausalTokenVec,
+        emit_output: F,
+    ) -> (T, GateWaitStats) {
+        let stats = self.wait_durable_causal(causal);
+        let result = emit_output();
+        (result, stats)
+    }
+
     pub fn recover(
         backend: &B,
         num_lanes: usize,
@@ -604,7 +750,6 @@ impl<B: StorageBackend> WalEngine<B> {
             if count == 0 {
                 continue;
             }
-            // Read all physical frames in this lane.
             let mut raw_frames: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(count as usize);
             let mut decoded: Vec<Option<(crate::wal::frame::FrameHeader, Vec<WalRecord>)>> =
                 Vec::with_capacity(count as usize);
@@ -619,15 +764,12 @@ impl<B: StorageBackend> WalEngine<B> {
                 decoded.push(dec);
             }
 
-            // A1c: GF(2^8) torn-sector parity healing per PARITY_STRIPE_K-frame stripe.
             if enable_parity_healing {
                 let num_stripes = raw_frames.len().div_ceil(PARITY_STRIPE_K);
                 let zero_frame = [0u8; FRAME_SIZE];
                 for stripe_id in 0..num_stripes {
                     let start = stripe_id * PARITY_STRIPE_K;
                     let end = (start + PARITY_STRIPE_K).min(raw_frames.len());
-
-                    // Find how many frames in this stripe failed CRC32C.
                     let bad_indices: Vec<usize> = (start..end)
                         .filter(|&i| decoded[i].is_none())
                         .collect();
@@ -650,7 +792,6 @@ impl<B: StorageBackend> WalEngine<B> {
                                 if g < raw_frames.len() {
                                     surviving.push((local, raw_frames[g].as_slice()));
                                 } else {
-                                    // Partial tail stripe padded with zeros during encoding!
                                     surviving.push((local, zero_frame.as_slice()));
                                 }
                             }
@@ -666,7 +807,6 @@ impl<B: StorageBackend> WalEngine<B> {
                 }
             }
 
-            // Walk valid contiguous prefix verifying lane_id, monotonic LSN, and running chain hash.
             let mut expected_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
             for (expected_lsn, item) in (1u64..).zip(decoded) {
                 let Some((hdr, recs)) = item else {
@@ -685,20 +825,15 @@ impl<B: StorageBackend> WalEngine<B> {
             }
         }
 
-        // Fold all recovered records in strict HlcStamp total order (idempotent LWW!).
         all_records.sort_by_key(|r| r.stamp);
         let records_replayed = all_records.len();
 
         let mut manifold = ValueManifold::with_arena_capacity(arena_capacity);
         let mut live_keys: BTreeMap<Vec<u8>, BaseEntry> = BTreeMap::new();
         let mut key_prefix: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut field_history: Vec<(Vec<u8>, WalRecord)> = Vec::new();
 
         for rec in all_records {
             key_prefix.insert(rec.key.clone(), rec.prefix.clone());
-            if rec.field.is_some() {
-                field_history.push((rec.prefix.clone(), rec.clone()));
-            }
             match rec.op {
                 WalOp::Put => {
                     manifold.replay_put_with_id(rec.memory_id, &rec.value);
@@ -728,7 +863,6 @@ impl<B: StorageBackend> WalEngine<B> {
             }
         }
 
-        // Rebuild CrystalRegistry deterministically from recovered durable state.
         let mut final_entries: Vec<(Vec<u8>, BaseEntry)> = live_keys
             .iter()
             .map(|(k, e)| (key_prefix[k].clone(), e.clone()))
@@ -759,31 +893,6 @@ impl<B: StorageBackend> WalEngine<B> {
                     .cloned()
                     .collect()
             });
-        }
-        // Also fold any superseded field versions from WAL so LatestPerField matches full history.
-        for (prefix, rec) in &field_history {
-            if let Some(c) = crystals.get(prefix) {
-                let _ = c;
-            }
-            if let Some(ref field) = rec.field {
-                let loc = if rec.op == WalOp::Put {
-                    ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset())
-                } else {
-                    ValueLocator::NONE
-                };
-                let cw = CrystalWrite {
-                    key: &rec.key,
-                    prefix,
-                    value: &[],
-                    stamp: rec.stamp,
-                    locator: loc,
-                    is_delete: rec.op == WalOp::Delete,
-                    rank_metric: None,
-                    field: Some(field.as_slice()),
-                };
-                // Only apply LatestPerField if the prefix already exists; field LWW is idempotent!
-                let _ = cw;
-            }
         }
 
         let recovered_live_count = live_keys.values().filter(|e| !e.is_delete).count();

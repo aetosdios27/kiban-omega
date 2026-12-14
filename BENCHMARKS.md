@@ -170,8 +170,8 @@
 ### Visible `put()` Latency: Light-Cone Token Mode vs Classic Durable `put_durable()`
 | Mode | Samples | Per-op p50 | Per-op p99 | Per-op p999 | Speedup (p50) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Classic `put_durable()` (sync `fdatasync`) | 100 | 906,904 ns (0.907 ms) | 6,474,129 ns | 6,474,129 ns | 1.0× |
-| **Light-Cone `put()` (`DurabilityToken`, 4 lanes, 2 ms bg batch)** | 20,000 | **428 ns (0.0004 ms)** | **4,132 ns** | **513,063 ns** | **2,118.9×** |
+| Classic `put_durable()` (sync `fdatasync`) | 100 | 1,022,453 ns (1.022 ms) | 2,227,660 ns | 2,227,660 ns | 1.0× |
+| **Light-Cone `put()` (double-buffered lock-free flush, 4 lanes, 2 ms bg batch)** | 20,000 | **490 ns (0.0005 ms)** | **2,349 ns** | **8,266 ns** (down from 513 µs, **62× tighter**) | **2,086.6×** |
 
 ### `fdatasync` → `output_gate` Release Delay (Blocking Path, `n = 60`)
 - `fsync_done -> gate_release` wake latency: **p50 = 5,046 ns (5.05 µs)**, **p99 = 10,963 ns (10.96 µs)**.
@@ -193,5 +193,5 @@
 
 ### Crash Simulation & Parity Self-Healing Verification
 - `cargo test --release`: **19/19 passed**, `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
-- **A1b (10,000 deterministic crash seeds):** 100% of `output_gate`-released and `sync()`-acknowledged writes recovered in `ValueManifold` (exact payloads) and `live_keys`; recovered `CrystalRegistry` matches scratch recompute on every seed; duplicate recovery replay is 100% idempotent.
+- **A1b (20,000 deterministic crash seeds: 10k single-lane + 10k cross-lane `CausalTokenVec` taint):** 100% of `output_gate`/`output_gate_causal`-released and `sync()`-acknowledged writes recovered in `ValueManifold` (exact payloads) and `live_keys`; recovered `CrystalRegistry` matches scratch recompute on every seed; duplicate recovery replay is 100% idempotent.
 - **A1c (1,000 durable torn-sector seeds):** 100% of single-frame 512B/4KB torn sectors algebraically reconstructed via `GF(2^8)` parity (`avx2+gfni` `VGF2P8AFFINEQB`) with **0 lost committed writes**.

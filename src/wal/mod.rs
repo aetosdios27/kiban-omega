@@ -8,6 +8,7 @@ pub mod frame;
 
 pub use backend::{FileBackend, StorageBackend};
 pub use engine::{
-    DurabilityToken, DurableFrontier, GateWaitStats, RecoveredState, WalConfig, WalEngine,
+    CausalTokenVec, DurabilityToken, DurableFrontier, GateWaitStats, MAX_CAUSAL_LANES,
+    RecoveredState, WalConfig, WalEngine,
 };
 pub use frame::{FRAME_SIZE, PARITY_STRIPE_K, WalOp, WalRecord};

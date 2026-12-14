@@ -196,3 +196,80 @@ fn gf256_parity_heals_durable_torn_sectors_1k_seeds() {
         }
     }
 }
+
+/// Cross-lane causal-taint test (10,000 seeds):
+/// Core A writes unsynced on lane 0 (`tok_a`) -> Core B reads it, merges
+/// `CausalTokenVec::from_token(tok_a).join(from_token(tok_b))`, writes on lane 1 ->
+/// `output_gate_causal` enforces BOTH lanes are durable before release -> power loss!
+/// Both Core A's and Core B's writes MUST be 100% recovered on every seed.
+#[test]
+fn crash_simulator_10k_seeds_cross_lane_causal_taint() {
+    use crate::algebra::JoinSemilattice;
+    use crate::wal::CausalTokenVec;
+
+    let num_lanes = 4usize;
+    let prefix = b"ag:causal:";
+
+    for seed in 0..10_000u64 {
+        let mut rng = Rng::new(seed ^ 0xCA05_A100);
+        let backend = Arc::new(SimBackend::new(num_lanes));
+        let cfg = WalConfig {
+            num_lanes,
+            enable_parity: false,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 64 * 1024,
+        };
+        let engine = WalEngine::new(Arc::clone(&backend), cfg);
+
+        let lane_a = (rng.next_u64() as usize % num_lanes) as u16;
+        let lane_b = ((lane_a as usize + 1 + (rng.next_u64() as usize % (num_lanes - 1)))
+            % num_lanes) as u16;
+
+        // Core A writes unsynced on lane_a
+        let key_a = format!("ag:causal:a_{seed}").into_bytes();
+        let val_a = format!("val_a_{seed}").into_bytes();
+        let (id_a, tok_a) = engine
+            .put(lane_a, prefix, &key_a, &val_a, Some(10), None)
+            .unwrap();
+
+        // Core B reads Core A's write, propagates causal taint via CausalTokenVec::join,
+        // and writes on lane_b.
+        let seen_a = engine.with_state(|st| st.manifold.get(id_a).unwrap().unwrap().to_vec());
+        assert_eq!(seen_a, val_a);
+
+        let key_b = format!("ag:causal:b_{seed}").into_bytes();
+        let val_b = format!("derived_from_{}", String::from_utf8_lossy(&seen_a)).into_bytes();
+        let (id_b, tok_b) = engine
+            .put(lane_b, prefix, &key_b, &val_b, Some(20), None)
+            .unwrap();
+
+        let causal_vec = CausalTokenVec::from_token(tok_a).join(&CausalTokenVec::from_token(tok_b));
+        // Semilattice commutativity check
+        assert_eq!(
+            causal_vec,
+            CausalTokenVec::from_token(tok_b).join(&CausalTokenVec::from_token(tok_a))
+        );
+
+        // Unsynced lane_c noise that is NOT in causal_vec (may be lost on crash!)
+        let lane_c = ((lane_b as usize + 1) % num_lanes) as u16;
+        let _ = engine.put(lane_c, prefix, b"ag:causal:unsynced", b"ephemeral", Some(1), None);
+
+        // Sync both causally tainted lanes, then release through output_gate_causal!
+        engine.flush_and_sync_lane(lane_a).unwrap();
+        engine.flush_and_sync_lane(lane_b).unwrap();
+        assert!(engine.durable_frontier().satisfies_causal(&causal_vec));
+        let (released, stats) = engine.output_gate_causal(&causal_vec, || true);
+        assert!(released);
+        assert!(stats.was_already_durable);
+
+        // Power loss!
+        let disk = backend.crash_and_reboot(seed ^ 0xDEAD_C0DE);
+        let rec = WalEngine::recover(&disk, num_lanes, 64 * 1024, false).unwrap();
+
+        // BOTH Core A's write and Core B's causally dependent write MUST survive 100%!
+        assert_eq!(rec.state.manifold.get(id_a).unwrap().unwrap(), val_a.as_slice());
+        assert_eq!(rec.state.manifold.get(id_b).unwrap().unwrap(), val_b.as_slice());
+        assert!(rec.state.live_keys.contains_key(&key_a));
+        assert!(rec.state.live_keys.contains_key(&key_b));
+    }
+}
