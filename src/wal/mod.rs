@@ -1,0 +1,13 @@
+//! Part A (A1) + Layer D — Multi-Lane WAL, Light-Cone Commit (`DurabilityToken`,
+//! `durable_frontier`, `wait_durable`, `output_gate`), and `GF(2^8)` Torn-Sector
+//! Parity Self-Healing.
+
+pub mod backend;
+pub mod engine;
+pub mod frame;
+
+pub use backend::{FileBackend, StorageBackend};
+pub use engine::{
+    DurabilityToken, DurableFrontier, GateWaitStats, RecoveredState, WalConfig, WalEngine,
+};
+pub use frame::{FRAME_SIZE, PARITY_STRIPE_K, WalOp, WalRecord};

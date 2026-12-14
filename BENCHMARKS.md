@@ -3,6 +3,11 @@
 ## Host Hardware & Toolchain Profile
 
 - **CPU:** Intel(R) Core(TM) Ultra 9 185H (Meteor Lake, 16 physical cores / 22 logical threads, 1 socket)
+- **CPU Cache Hierarchy (`lscpu -C`):**
+  - L1d: 48 KiB/core (544 KiB total, 12-way)
+  - L1i: 64 KiB/core (896 KiB total, 16-way)
+  - L2: 2 MiB/cluster (18 MiB total, 16-way)
+  - **L3 (LLC): 24 MiB shared (12-way)** → `4× LLC = 96 MiB` minimum for cold-cache benchmarks
 - **Relevant ISA Flags:**
   - `avx2`: **yes**
   - `gfni`: **yes** (`VGF2P8AFFINEQB` / `VGF2P8MULB` on 256-bit `ymm`)
@@ -123,3 +128,70 @@
 - `cargo test --release`: **16/16 passed** (SSE4.2 vs scalar CRC32C differential test, 128-bit single-bit-flip forgery rejection, payload corruption detection, and multi-generation GC relocation with 100% immutable `MemoryId` resolution).
 - `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
 - **Trade-off noted:** Un-relocated arenas achieve **0.003 B/key** index overhead and **3.80×** cold speedup over `BTreeMap` (1 DRAM miss instead of tree traversal + value miss). Relocated arenas currently store `Vec<(u64, u32, u64)>` (24 B/moved entry + Vec growth slack → 31.47 B/key in the 50%-relocated test); `shrink_to_fit()` + 32-bit arena-relative offsets can cut relocated remap memory to 8 B/moved key when needed.
+
+---
+
+## Part A — A4 Upgrade (`GranuleRankRemap` + `PunchHoleArena`, 4×-LLC, 100k per-op samples, 5 randomized repeats)
+
+**Command:** `cargo bench --bench a4_minted_ids`
+**Protocol:** 100,000 individual per-op samples (no batch averaging for p99/p999), 5 randomized run-order repeats reporting `median [min..max]`, 100% `stored_id` + hardware CRC32C + payload checksum verified.
+
+### A4 Cold (`N = 1,200,000`, 64 B payloads → `115.2 MiB > 96 MiB = 4× LLC`)
+
+| Implementation | Per-op p50 `[min..max]` | Per-op p99 `[min..max]` | Per-op p999 `[min..max]` | Index Bytes / Key |
+| --- | ---: | ---: | ---: | ---: |
+| `BTreeMap` + Manifold | 732 `[712..742]` ns | 1,082 `[988..1,142]` ns | 1,651 `[1,499..1,701]` ns | ~48.00 B/key |
+| `HashMap` + Manifold | 581 `[506..586]` ns | 782 `[772..787]` ns | 1,084 `[1,062..1,105]` ns | ~40.00 B/key |
+| **`Minted MemoryId`** | **312 `[311..314]` ns** | **455 `[454..543]` ns** | **617 `[588..678]` ns** | **0.0015 B/key (1.8 KB)** |
+
+### A4 Post-GC `GranuleRankRemap` (`N = 100,000`, 50% deleted, order-preserving 16B-granule rank1 bitmap)
+
+| Implementation | Per-op p50 `[min..max]` | Per-op p99 `[min..max]` | Per-op p999 `[min..max]` | Index / Remap Bytes / Key |
+| --- | ---: | ---: | ---: | ---: |
+| `BTreeMap` + Manifold | 166 `[157..174]` ns | 439 `[383..509]` ns | 626 `[493..755]` ns | ~48.00 B/key |
+| `HashMap` + Manifold | 106 `[102..202]` ns | 357 `[342..470]` ns | 488 `[455..598]` ns | ~40.00 B/key |
+| **`Minted MemoryId` (`GranuleRankRemap`)** | **60 `[60..61]` ns** | **293 `[286..303]` ns** | **338 `[323..354]` ns** | **1.4858 B/key** (down from 31.47 B/key, **21.2× smaller**) |
+
+### A4 `PunchHoleArena` Prototype (Real Linux `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`, 0 relocation)
+- `4,096 × 256 B` records, 50% deleted: physical disk blocks shrank **1,200,128 B → 602,112 B** (`146` 4-KiB holes punched).
+- **Remap bytes/key:** **`0.0000 B/key`**; per-block live-count metadata: **`0.4292 B/live_key`**.
+
+### A2 Hot/Cold Lazy Bundle Layout Note
+- Moving cold views behind `Option<Box<T>>` cuts unregistered prefix memory to 64–128 B (1–2 cache lines) when only a subset of views is enabled.
+- **Honest negative trade-off when ALL 6 views are registered on every agent (cold 100k agents, batch=64):** `Option<Box<T>>` indirection adds extra pointer-chase cache misses, moving cold all-6-views read `534 → 703 ns` (still 1.32× faster than Fair Indexed `925 ns`) and cold write `704 → 809 ns` (0.89× vs Fair Indexed `721 ns`).
+
+---
+
+## Part A — Item 3: A1 (Light-Cone Commit + Multi-Lane WAL + 10k Crash Sim + `GF(2^8)` Torn-Sector Healing)
+
+**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench a1_light_cone`
+**Storage target:** Real WD PC SN740 NVMe + `dm-crypt` + `btrfs` (`target/a1_bench_nvme_*`, NOT `tmpfs`).
+
+### Visible `put()` Latency: Light-Cone Token Mode vs Classic Durable `put_durable()`
+| Mode | Samples | Per-op p50 | Per-op p99 | Per-op p999 | Speedup (p50) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Classic `put_durable()` (sync `fdatasync`) | 100 | 906,904 ns (0.907 ms) | 6,474,129 ns | 6,474,129 ns | 1.0× |
+| **Light-Cone `put()` (`DurabilityToken`, 4 lanes, 2 ms bg batch)** | 20,000 | **428 ns (0.0004 ms)** | **4,132 ns** | **513,063 ns** | **2,118.9×** |
+
+### `fdatasync` → `output_gate` Release Delay (Blocking Path, `n = 60`)
+- `fsync_done -> gate_release` wake latency: **p50 = 5,046 ns (5.05 µs)**, **p99 = 10,963 ns (10.96 µs)**.
+- Total blocked wait (5 ms background flush interval + NVMe `fdatasync`): p50 = **6.07 ms**, p99 = **7.79 ms**.
+
+### `output_gate()` Pre-Satisfaction Rate Under Synthetic Outbound LLM Delays
+| Synthetic LLM Delay | Trials | Gates Already Satisfied | Max Gate Wait |
+| ---: | ---: | ---: | ---: |
+| 50 ms | 10 | **100.0%** | **0 ns** |
+| 300 ms | 5 | **100.0%** | **0 ns** |
+| 1,000 ms | 3 | **100.0%** | **0 ns** |
+
+### Real-Disk WAL Recovery Time (`ValueManifold` + `CrystalRegistry` rebuilt from WAL, 100% verified)
+| Durable Records | WAL Size (Frames) | Recovery Time | Throughput |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.15 MB (36) | **0.83 ms** | 177.8 MB/s (1.21M rec/s) |
+| 10,000 | 1.33 MB (324) | **10.34 ms** | 128.3 MB/s (967k rec/s) |
+| 50,000 | 6.62 MB (1,616) | **59.22 ms** | 111.8 MB/s (844k rec/s) |
+
+### Crash Simulation & Parity Self-Healing Verification
+- `cargo test --release`: **19/19 passed**, `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
+- **A1b (10,000 deterministic crash seeds):** 100% of `output_gate`-released and `sync()`-acknowledged writes recovered in `ValueManifold` (exact payloads) and `live_keys`; recovered `CrystalRegistry` matches scratch recompute on every seed; duplicate recovery replay is 100% idempotent.
+- **A1c (1,000 durable torn-sector seeds):** 100% of single-frame 512B/4KB torn sectors algebraically reconstructed via `GF(2^8)` parity (`avx2+gfni` `VGF2P8AFFINEQB`) with **0 lost committed writes**.

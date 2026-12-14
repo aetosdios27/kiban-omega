@@ -35,3 +35,7 @@ harness = false
 [[bench]]
 name = "a4_minted_ids"
 harness = false
+
+[[bench]]
+name = "a1_light_cone"
+harness = false

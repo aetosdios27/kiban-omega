@@ -1,0 +1,241 @@
+//! Fixed 4 KiB WAL frame encoding, CRC32C verification, running hash chain,
+//! and record serialization.
+
+use crate::algebra::HlcStamp;
+use crate::manifold::{MemoryId, fast_crc32};
+
+/// Fixed 4 KiB WAL frame size (matches 4 KiB NVMe/filesystem sector).
+pub const FRAME_SIZE: usize = 4096;
+/// Fixed 48-byte frame header.
+pub const FRAME_HEADER_LEN: usize = 48;
+/// Maximum payload bytes inside a single 4 KiB frame.
+pub const FRAME_MAX_PAYLOAD: usize = FRAME_SIZE - FRAME_HEADER_LEN;
+/// Number of data frames per `GF(2^8)` parity stripe (A1c).
+pub const PARITY_STRIPE_K: usize = 4;
+
+const FRAME_MAGIC: u32 = 0x4B57_414C; // "KWAL"
+const FLAG_DATA: u16 = 0;
+
+/// Operation kind stored inside a WAL record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WalOp {
+    Put = 1,
+    Delete = 2,
+}
+
+/// Self-describing WAL record wired directly to `ValueManifold` and `CrystalRegistry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalRecord {
+    pub op: WalOp,
+    pub stamp: HlcStamp,
+    pub memory_id: MemoryId,
+    pub rank_metric: Option<u64>,
+    pub prefix: Vec<u8>,
+    pub key: Vec<u8>,
+    pub field: Option<Vec<u8>>,
+    pub value: Vec<u8>,
+}
+
+impl WalRecord {
+    /// Serialized byte length of this record inside a WAL frame.
+    pub fn encoded_len(&self) -> usize {
+        // 1(op) + 1(flags) + 8(stamp) + 16(memory_id) + 8(rank) + 2(plen) + 2(klen) + 2(flen) + 4(vlen) = 44
+        44 + self.prefix.len()
+            + self.key.len()
+            + self.field.as_ref().map_or(0, Vec::len)
+            + self.value.len()
+    }
+
+    /// Appends the encoded record to `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let mut flags = 0u8;
+        if self.rank_metric.is_some() {
+            flags |= 1 << 0;
+        }
+        if self.field.is_some() {
+            flags |= 1 << 1;
+        }
+        out.push(self.op as u8);
+        out.push(flags);
+        out.extend_from_slice(&self.stamp.as_u64().to_le_bytes());
+        out.extend_from_slice(&self.memory_id.to_le_bytes());
+        out.extend_from_slice(&self.rank_metric.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&(self.prefix.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(self.key.len() as u16).to_le_bytes());
+        let flen = self.field.as_ref().map_or(0, Vec::len);
+        out.extend_from_slice(&(flen as u16).to_le_bytes());
+        out.extend_from_slice(&(self.value.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.prefix);
+        out.extend_from_slice(&self.key);
+        if let Some(ref f) = self.field {
+            out.extend_from_slice(f);
+        }
+        out.extend_from_slice(&self.value);
+    }
+
+    /// Decodes a single record from `buf`, returning `(record, bytes_consumed)`.
+    pub fn decode_from(buf: &[u8]) -> Option<(Self, usize)> {
+        if buf.len() < 44 {
+            return None;
+        }
+        let op = match buf[0] {
+            1 => WalOp::Put,
+            2 => WalOp::Delete,
+            _ => return None,
+        };
+        let flags = buf[1];
+        let stamp = HlcStamp::from_u64(u64::from_le_bytes(buf[2..10].try_into().ok()?));
+        let memory_id = MemoryId::from_le_bytes(buf[10..26].try_into().ok()?);
+        let rank_raw = u64::from_le_bytes(buf[26..34].try_into().ok()?);
+        let rank_metric = if (flags & 1) != 0 {
+            Some(rank_raw)
+        } else {
+            None
+        };
+        let plen = u16::from_le_bytes([buf[34], buf[35]]) as usize;
+        let klen = u16::from_le_bytes([buf[36], buf[37]]) as usize;
+        let flen = u16::from_le_bytes([buf[38], buf[39]]) as usize;
+        let vlen = u32::from_le_bytes(buf[40..44].try_into().ok()?) as usize;
+
+        let total = 44 + plen + klen + flen + vlen;
+        if buf.len() < total {
+            return None;
+        }
+        let mut c = 44;
+        let prefix = buf[c..c + plen].to_vec();
+        c += plen;
+        let key = buf[c..c + klen].to_vec();
+        c += klen;
+        let field = if (flags & 2) != 0 {
+            let f = buf[c..c + flen].to_vec();
+            c += flen;
+            Some(f)
+        } else {
+            c += flen;
+            None
+        };
+        let value = buf[c..c + vlen].to_vec();
+
+        Some((
+            Self {
+                op,
+                stamp,
+                memory_id,
+                rank_metric,
+                prefix,
+                key,
+                field,
+                value,
+            },
+            total,
+        ))
+    }
+}
+
+/// Decoded header of a verified 4 KiB WAL frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub lane_id: u16,
+    pub flags: u16,
+    pub lsn: u64,
+    pub max_stamp: HlcStamp,
+    pub prev_chain_hash: u64,
+    pub record_count: u32,
+    pub used_bytes: u32,
+    pub stripe_id: u32,
+    pub frame_crc: u32,
+}
+
+/// Computes the CRC32C over a 4 KiB frame excluding bytes `[44..48]` (the CRC field itself).
+#[inline]
+pub fn compute_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
+    let mut tmp = *frame;
+    tmp[44..48].copy_from_slice(&0u32.to_le_bytes());
+    fast_crc32(&tmp)
+}
+
+/// Computes a 64-bit running chain hash linking frame `lsn` to `prev_chain_hash`.
+#[inline]
+pub fn chain_hash(prev_hash: u64, lane_id: u16, lsn: u64, frame_crc: u32) -> u64 {
+    let mut h = prev_hash ^ ((lane_id as u64) << 48) ^ lsn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (frame_crc as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+/// Encodes a batch of records (already serialized in `payload_bytes`) into a
+/// self-verifying 4 KiB WAL frame, returning `(frame_bytes, new_chain_hash)`.
+pub fn encode_data_frame(
+    lane_id: u16,
+    lsn: u64,
+    max_stamp: HlcStamp,
+    prev_chain_hash: u64,
+    record_count: u32,
+    stripe_id: u32,
+    payload_bytes: &[u8],
+) -> ([u8; FRAME_SIZE], u64) {
+    assert!(
+        payload_bytes.len() <= FRAME_MAX_PAYLOAD,
+        "WAL frame payload overflow"
+    );
+    let mut frame = [0u8; FRAME_SIZE];
+    frame[0..4].copy_from_slice(&FRAME_MAGIC.to_le_bytes());
+    frame[4..6].copy_from_slice(&lane_id.to_le_bytes());
+    frame[6..8].copy_from_slice(&FLAG_DATA.to_le_bytes());
+    frame[8..16].copy_from_slice(&lsn.to_le_bytes());
+    frame[16..24].copy_from_slice(&max_stamp.as_u64().to_le_bytes());
+    frame[24..32].copy_from_slice(&prev_chain_hash.to_le_bytes());
+    frame[32..36].copy_from_slice(&record_count.to_le_bytes());
+    frame[36..40].copy_from_slice(&(payload_bytes.len() as u32).to_le_bytes());
+    frame[40..44].copy_from_slice(&stripe_id.to_le_bytes());
+    frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload_bytes.len()].copy_from_slice(payload_bytes);
+
+    let crc = compute_frame_crc(&frame);
+    frame[44..48].copy_from_slice(&crc.to_le_bytes());
+    let next_hash = chain_hash(prev_chain_hash, lane_id, lsn, crc);
+    (frame, next_hash)
+}
+
+/// Validates and decodes a 4 KiB WAL data frame.
+/// Returns `None` if magic, CRC32C, bounds, or record decoding fail (e.g. torn sector).
+pub fn decode_data_frame(frame: &[u8; FRAME_SIZE]) -> Option<(FrameHeader, Vec<WalRecord>)> {
+    let magic = u32::from_le_bytes(frame[0..4].try_into().ok()?);
+    if magic != FRAME_MAGIC {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes(frame[44..48].try_into().ok()?);
+    if compute_frame_crc(frame) != stored_crc {
+        return None;
+    }
+
+    let hdr = FrameHeader {
+        lane_id: u16::from_le_bytes([frame[4], frame[5]]),
+        flags: u16::from_le_bytes([frame[6], frame[7]]),
+        lsn: u64::from_le_bytes(frame[8..16].try_into().ok()?),
+        max_stamp: HlcStamp::from_u64(u64::from_le_bytes(frame[16..24].try_into().ok()?)),
+        prev_chain_hash: u64::from_le_bytes(frame[24..32].try_into().ok()?),
+        record_count: u32::from_le_bytes(frame[32..36].try_into().ok()?),
+        used_bytes: u32::from_le_bytes(frame[36..40].try_into().ok()?),
+        stripe_id: u32::from_le_bytes(frame[40..44].try_into().ok()?),
+        frame_crc: stored_crc,
+    };
+
+    if hdr.flags != FLAG_DATA || (hdr.used_bytes as usize) > FRAME_MAX_PAYLOAD {
+        return None;
+    }
+
+    let payload = &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
+    let mut records = Vec::with_capacity(hdr.record_count as usize);
+    let mut cursor = 0usize;
+    for _ in 0..hdr.record_count {
+        let (rec, used) = WalRecord::decode_from(&payload[cursor..])?;
+        records.push(rec);
+        cursor += used;
+    }
+    if cursor != payload.len() {
+        return None;
+    }
+
+    Some((hdr, records))
+}
