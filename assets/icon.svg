@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#2563eb"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">KO</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#09090B"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" stroke="#27272A" stroke-width="1.5"/>
+  <path d="M16 47H25.5L22.5 41.2C19.2 37.9 17.5 33.4 17.5 28.5C17.5 20.5 24 14 32 14C40 14 46.5 20.5 46.5 28.5C46.5 33.4 44.8 37.9 41.5 41.2L38.5 47H48" stroke="#FAFAFA" stroke-width="3.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <circle cx="32" cy="28.5" r="3" fill="#FAFAFA"/>
 </svg>
