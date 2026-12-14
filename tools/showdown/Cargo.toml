@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "kiban-omega-showdown"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+kiban-omega = { path = "../.." }
+kiban = { path = "../../../kiban" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+heed = "0.20"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

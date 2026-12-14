@@ -402,3 +402,37 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 ### End-to-End Verification Summary
 - `cargo test --release`: **43/43 passed** (`0.26s`) — including **22,000+ deterministic crash & torn-sector seeds** (10k single-lane A1b + 10k cross-lane `CausalTokenVec` taint + 1k `GF(2^8)` durable torn-sector healing + 1k unified `KibanOmega` E2E crash/healing/`LtHash` seeds), **20,000 `proptest` cases** (10k A2 crystals + 10k B3 HOPE), **10,000 `CRC32C-combine` cases**, **2,000 Garsia-Wachs == DP exact optimality cases**, and 100% bit-exact differential SIMD tests across `LtHash`, `GF(2^8)`, `CRC32C`, `probe_fp8`, `PDEP`/`TZCNT`, and `BitWeaving`.
 - `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
+
+
+---
+
+## Item 9B — External Head-to-Head Showdown (`tools/showdown/`)
+
+**Command:** `cargo run --release --manifest-path tools/showdown/Cargo.toml`
+**Environment:** Intel Core Ultra 9 185H (Meteor Lake, AVX2 + GFNI, 24 MiB LLC), real WD PC SN740 NVMe + `dm-crypt` + `btrfs`.
+**Corpus & Protocol:** `N = 50,000` records across `500` agents from `12,961` held-out real workspace chunks (avg `318.6 B`, disjoint from A5 training files), `50,000` queries per workload, **100% payload verification**, and **100% full-population (`50,000/50,000`) reopen verification** after closing every engine.
+**Competitor Tuning (Fair, Non-Default):**
+- **Kiban v2:** `KibanOptions::agent_memory(prefix_len)` with fair pre-indexed `RankKey` for W4.
+- **SQLite (bundled):** `journal_mode=WAL`, `mmap_size=268435456`, composite indexes on `(agent, ts DESC)` and `(agent, rank DESC)`, benchmarked in both `synchronous=NORMAL` and `synchronous=FULL`.
+- **LMDB (`heed`):** `1 GiB` map, dedicated `by_id` + `by_recent` + `by_rank` databases, benchmarked in both `NO_SYNC` and durable `SYNC`.
+- **RocksDB:** System `librocksdb` not preinstalled on host; omitted cleanly without stalling.
+
+| Engine | W1 Ingest (kops/s) | W1 Sync p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Final Disk (MB) | Reopen Verified |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **KibanOmega (Light-Cone)** | 71.3 | **13.3** | 2.44 / 5.09 | **0.10 / 0.30** | **0.05 / 0.18** | **16.17** | 50,000 / 50,000 |
+| **KibanOmega (Classic Sync)** | 45.6 | 933.5 | 2.44 / 3.58 | **0.09 / 0.25** | **0.05 / 0.18** | **15.97** | 50,000 / 50,000 |
+| Kiban v2 (`agent_memory`) | 182.8 | 488.8 | 0.54 / 1.54 | 0.72 / 1.91 | 0.66 / 1.52 | 23.25 | 50,000 / 50,000 |
+| SQLite WAL (`sync=NORMAL`) | 239.3 | 13.0 | 1.08 / 3.40 | 1.20 / 1.89 | 1.34 / 1.92 | 26.17 | 50,000 / 50,000 |
+| SQLite WAL (`sync=FULL`) | 163.5 | 526.4 | 1.09 / 1.88 | 1.31 / 1.83 | 1.30 / 1.98 | 26.17 | 50,000 / 50,000 |
+| LMDB / `heed` (`NO_SYNC`) | **606.0** | 5.5 | **0.32 / 0.72** | 0.21 / 0.52 | 0.21 / 0.38 | 31.70 | 50,000 / 50,000 |
+| LMDB / `heed` (`SYNC`) | 114.5 | 1,085.3 | 0.43 / 0.69 | 0.22 / 0.57 | 0.22 / 0.48 | 31.70 | 50,000 / 50,000 |
+
+### Honest Analysis of Wins & Trade-Offs
+- **Decisive Wins (`KibanOmega`):**
+  - **W3 Newest-10 (`recent_for_agent`):** `0.09–0.10 µs` p50 — **2.2× faster than LMDB**, **7.2× faster than Kiban v2**, and **12×–13× faster than SQLite** via `O(1)` A2 Query Crystals.
+  - **W4 Decaying Top-10 (`top_important`):** `0.05 µs` p50 (`0.18 µs` p99) — **4.2× faster than LMDB**, **13.2× faster than Kiban v2**, and **26× faster than SQLite** via A3 time-invariant rank keys inside a `TopK` crystal (even against fair pre-indexed competitor B-trees).
+  - **Smallest Disk Footprint:** `15.97–16.17 MB` (including `GF(2^8)` torn-sector parity stripes) — **1.44× smaller than Kiban v2**, **1.62× smaller than SQLite**, and **1.96× smaller than LMDB** via A5 Order-1 rANS + A6 dedup.
+  - **Light-Cone Durable `put` Latency:** `13.3 µs` p50 vs `488.8–1,085.3 µs` for durable sync engines (**37×–82× faster**) while guaranteeing external synchrony via `output_gate()`.
+- **Honest Trade-Offs (Where Competitors Win):**
+  - **W2 Recall by ID (`2.44 µs` p50):** `KibanOmega::get_id` runs Order-1 rANS decompression + hardware CRC32C verification on every read (~2 µs for a 320 B chunk), whereas LMDB (`0.32–0.43 µs`), Kiban v2 (`0.54 µs`), and SQLite (`1.08 µs`) return uncompressed bytes. (In isolated uncompressed mode, `MemoryId` lookup is `0.026 µs` warm / `0.312 µs` `> 4× LLC` cold.)
+  - **W1 Bulk Ingest (`71.3 kops/s`):** `KibanOmega::put_new` runs per-record A5 rANS encoding + A6 BLAKE3/MinHash dedup + WAL + Crystal maintenance; LMDB `NO_SYNC` (`606 kops/s`), SQLite `NORMAL` (`239 kops/s`), and Kiban v2 (`183 kops/s`) perform batched uncompressed inserts.
