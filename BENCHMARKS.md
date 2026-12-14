@@ -417,16 +417,18 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 - **LMDB (`heed`):** `1 GiB` map, dedicated `by_id` + `by_recent` + `by_rank` databases, benchmarked in both `NO_SYNC` and durable `SYNC`.
 - **RocksDB:** System `librocksdb` not preinstalled on host; omitted cleanly without stalling.
 
-| Engine | W1 Ingest (kops/s) | W1 Sync p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Disk MB (Post-`compact()`) | Reopen Verified |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **KibanOmega (LC, `HotRawColdRans`)** | 90.3 | **9.2** | **0.27 / 0.50** | **0.06 / 0.20** | **0.05 / 0.18** | 26.16 (**15.15**) | 50,000 / 50,000 |
-| **KibanOmega (LC, `InlineRans`)** | 62.0 | 12.6 | 2.48 / 3.36 | **0.06 / 0.22** | **0.05 / 0.18** | 16.22 | 50,000 / 50,000 |
-| **KibanOmega (Sync, `HotRawColdRans`)** | 50.5 | 966.8 | **0.26 / 0.53** | **0.06 / 0.20** | **0.05 / 0.19** | 26.17 (**15.15**) | 50,000 / 50,000 |
-| Kiban v2 (`agent_memory`) | 145.1 | 468.6 | 0.70 / 1.61 | 0.80 / 1.83 | 0.66 / 1.41 | 23.25 | 50,000 / 50,000 |
-| SQLite WAL (`sync=NORMAL`) | 229.3 | 12.9 | 1.16 / 2.11 | 1.33 / 2.17 | 1.31 / 1.97 | 26.17 | 50,000 / 50,000 |
-| SQLite WAL (`sync=FULL`) | 144.6 | 590.1 | 1.16 / 3.33 | 1.34 / 2.33 | 1.35 / 2.19 | 26.17 | 50,000 / 50,000 |
-| LMDB / `heed` (`NO_SYNC`) | **631.8** | 8.4 | 0.35 / 0.86 | 0.23 / 0.46 | 0.23 / 0.47 | 31.70 | 50,000 / 50,000 |
-| LMDB / `heed` (`SYNC`) | 101.9 | 1,089.0 | 0.46 / 1.33 | 0.23 / 0.59 | 0.22 / 0.50 | 31.70 | 50,000 / 50,000 |
+**Durability Contract (W1):** Light-Cone Commit (`LC`) provides **external synchrony** (writes return after lock-free WAL append and are batched via background `fdatasync`; `output_gate()` guarantees every causal write is on media before any external output leaves the agent), **not** per-op synchronous `fdatasync`. `KibanOmega (Sync, HotRawColdRans)` is included alongside for direct per-op `fdatasync` comparison. Raw payload is `15.93 MB` (`50,000 × 318.6 B`); post-`compact()` cold disk size is **`15.15 MB`** (`0.951×` raw payload including WAL framing, indexes, and `GF(2^8)` parity).
+
+| Engine | Durability Mode | W1 Ingest (kops/s) | W1 p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Disk MB (Post-`compact()`) | Reopen Verified |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **KibanOmega (LC, `HotRawColdRans`)** | External synchrony | 90.3 | **9.2** | **0.27 / 0.50** | **0.06 / 0.20** | **0.05 / 0.18** | 26.16 (**15.15**) | 50,000 / 50,000 |
+| **KibanOmega (LC, `InlineRans`)** | External synchrony | 62.0 | 12.6 | 2.48 / 3.36 | **0.06 / 0.22** | **0.05 / 0.18** | 16.22 | 50,000 / 50,000 |
+| LMDB / `heed` (`NO_SYNC`) | Async (`NO_SYNC`) | **631.8** | 8.4 | 0.35 / 0.86 | 0.23 / 0.46 | 0.23 / 0.47 | 31.70 | 50,000 / 50,000 |
+| SQLite WAL (`sync=NORMAL`) | Async WAL | 229.3 | 12.9 | 1.16 / 2.11 | 1.33 / 2.17 | 1.31 / 1.97 | 26.17 | 50,000 / 50,000 |
+| **KibanOmega (Sync, `HotRawColdRans`)** | Per-op `fdatasync` | 50.5 | 966.8 | **0.26 / 0.53** | **0.06 / 0.20** | **0.05 / 0.19** | 26.17 (**15.15**) | 50,000 / 50,000 |
+| Kiban v2 (`agent_memory`) | Per-op `fdatasync` | 145.1 | 468.6 | 0.70 / 1.61 | 0.80 / 1.83 | 0.66 / 1.41 | 23.25 | 50,000 / 50,000 |
+| SQLite WAL (`sync=FULL`) | Per-op `fdatasync` | 144.6 | 590.1 | 1.16 / 3.33 | 1.34 / 2.33 | 1.35 / 2.19 | 26.17 | 50,000 / 50,000 |
+| LMDB / `heed` (`SYNC`) | Per-op `fdatasync` | 101.9 | 1,089.0 | 0.46 / 1.33 | 0.23 / 0.59 | 0.22 / 0.50 | 31.70 | 50,000 / 50,000 |
 
 ### Honest Analysis of Wins & Trade-Offs
 - **Decisive Wins (`KibanOmega` with `CompressionPolicy::HotRawColdRans`, new default):**
@@ -447,23 +449,33 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 **Architecture Upgrade:** Sharded `WalEngine` (`Vec<RwLock<WiredState>>` with interleaved `arena_id = local_idx * num_lanes + shard_id`) + sharded `KibanOmega` (`Vec<RwLock<HotAgentShard>>`, cache-line padded), eliminating all global locks on `put_new`, `get_id`, `recent_for_agent`, and `top_important`. Verified under 8-thread concurrent stress + reopen (`db::tests::concurrent_8_threads_sharded_consistency_and_reopen`).
 
 ### W6 — 8-Thread Concurrent Multi-Agent Mixed Workload (Real NVMe + `dm-crypt` + `btrfs`)
-8 OS threads × 1,000 mixed ops (`20%` durable writes / `30%` `get_id` / `25%` `recent_for_agent(10)` / `25%` `top_important(10)`), 100% payload verified.
+8 OS threads × 1,000 mixed ops (`20%` writes / `30%` `get_id` / `25%` `recent_for_agent(10)` / `25%` `top_important(10)`), 100% payload verified.
+**Durability Contract (W6):** Light-Cone Commit provides **external synchrony** (writes return after lock-free WAL append and are batched via background `fdatasync`; `output_gate()` guarantees every causal write is on media before any external output leaves the agent), **not** per-op synchronous `fdatasync`.
 
-| Engine | Aggregate (kops/s) | Write p50 / p99 / p999 (µs) | Read p50 / p99 / p999 (µs) |
-| --- | ---: | ---: | ---: |
-| **KibanOmega (LC, 8-shard `HotRaw`)** | **462.5** | **10.4 / 24.5 / 52.5** | **0.11 / 0.91 / 1.31** |
-| LMDB / `heed` (8-thread, `NO_SYNC`) | 309.7 | 13.1 / 888.9 / 1,078.8 | 0.41 / 1.42 / 5.08 |
-| SQLite WAL (8-conn, `sync=NORMAL`) | 57.6 | 17.8 / 4,414.5 / 103,636.4 | 1.33 / 11.76 / 38.94 |
-| Kiban v2 (`SharedKiban`, durable) | 7.3 | 1,487.1 / 4,909.9 / 8,646.4 | 626.34 / 4,592.33 / 8,780.18 |
-| SQLite WAL (8-conn, `sync=FULL`) | 5.1 | 699.0 / 3,163.4 / 1,230,864.8 | 1.91 / 11.12 / 28.35 |
-| LMDB / `heed` (8-thread, `SYNC`) | 3.7 | 1,293.4 / 66,324.5 / 91,819.8 | 0.83 / 3.35 / 7.22 |
+| Engine | Durability Mode | Aggregate (kops/s) | Write p50 / p99 / p999 (µs) | Read p50 / p99 / p999 (µs) |
+| --- | --- | ---: | ---: | ---: |
+| **KibanOmega (8-shard `HotRaw`)** | External synchrony (`output_gate`) | **462.5** | **10.4 / 24.5 / 52.5** | **0.11 / 0.91 / 1.31** |
+| LMDB / `heed` (8-thread) | `NO_SYNC` (async) | 309.7 | 13.1 / 888.9 / 1,078.8 | 0.41 / 1.42 / 5.08 |
+| SQLite WAL (8-conn) | `sync=NORMAL` (async WAL) | 57.6 | 17.8 / 4,414.5 / 103,636.4 | 1.33 / 11.76 / 38.94 |
+| Kiban v2 (`SharedKiban`) | Per-op `fdatasync` (group commit) | 7.3 | 1,487.1 / 4,909.9 / 8,646.4 | 626.34 / 4,592.33 / 8,780.18 |
+| SQLite WAL (8-conn) | `sync=FULL` (per-op `fdatasync`) | 5.1 | 699.0 / 3,163.4 / 1,230,864.8 | 1.91 / 11.12 / 28.35 |
+| LMDB / `heed` (8-thread) | `SYNC` (per-op `fdatasync`) | 3.7 | 1,293.4 / 66,324.5 / 91,819.8 | 0.83 / 3.35 / 7.22 |
 
-### W7 — True Cold `> 4× LLC` Scale (`N = 500,000`, `5,000` Agents, `~159 MiB` Raw `> 24 MiB` LLC)
-50,000 random verified queries per workload; Peak RSS (`VmHWM`) measured in isolated per-engine subprocesses.
+### W7 — True Cold `> 4× LLC` Scale (`N = 500,000`, `5,000` Agents, `159.3 MB` Raw `> 25.2 MB` / `24 MiB` LLC)
+50,000 random verified queries per workload; post-`compact()` cold disk for `KibanOmega` is **`154.4 MB`** (`0.969×` raw payload including WAL framing, indexes, and `GF(2^8)` parity). Peak RSS (`VmHWM`, in `MiB`) is measured in isolated per-engine subprocesses.
 
-| Engine | W7-ID p50/99/999 (µs) | W7-Rec p50/99/999 (µs) | W7-Dec p50/99/999 (µs) | Peak RSS (MB) | Disk MB (Post-`compact()`) |
+| Engine | W7-ID p50/99/999 (µs) | W7-Rec p50/99/999 (µs) | W7-Dec p50/99/999 (µs) | Peak RSS (MiB) | Disk MB (Post-`compact()`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **KibanOmega (`HotRawColdRans`)** | **0.36 / 0.56 / 0.69** | **0.45 / 0.62 / 0.72** | **0.19 / 0.27 / 0.37** | 350.3 | 262.1 (**154.4**) |
 | LMDB / `heed` (2 GiB map) | 0.61 / 2.16 / 4.10 | 0.58 / 0.86 / 2.02 | 0.63 / 0.94 / 1.26 | 455.7 | 232.8 |
-| SQLite WAL (`mmap=512MB`) | 1.10 / 4.58 / 12.99 | 1.27 / 1.70 / 4.20 | 1.40 / 1.98 / 4.38 | **209.2** | 408.5 |
+| SQLite WAL (`mmap=512 MiB`) | 1.10 / 4.58 / 12.99 | 1.27 / 1.70 / 4.20 | 1.40 / 1.98 / 4.38 | **209.2** | 408.5 |
 | Kiban v2 (`agent_memory`) | 0.90 / 1.57 / 3.68 | 2.27 / 3.02 / 6.13 | 2.21 / 2.95 / 5.76 | 919.4 | 203.4 |
+
+### Deterministic Crash-Simulation Scope & Reproduction
+All 22,000 crash & torn-sector seeds run under our **deterministic volatile-device simulator** (`src/sim/`; physical power-cut / `dm-flakey` validation is planned future work):
+```bash
+cargo test --release crash_simulator_10k_seeds_external_synchrony_and_crystals
+cargo test --release crash_simulator_10k_seeds_cross_lane_causal_taint
+cargo test --release gf256_parity_heals_durable_torn_sectors_1k_seeds
+cargo test --release e2e_1k_seeds_unified_kiban_omega_crash_healing_and_lthash
+```
