@@ -30,3 +30,7 @@ harness = false
 [[bench]]
 name = "a2_a3_crystals"
 harness = false
+
+[[bench]]
+name = "a4_minted_ids"
+harness = false

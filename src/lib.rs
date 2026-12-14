@@ -4,4 +4,5 @@
 pub mod algebra;
 pub mod crystal;
 pub mod integrity;
+pub mod manifold;
 pub mod simd;

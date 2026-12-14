@@ -87,3 +87,39 @@
 - `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
 - **Zero-alloc win:** Replacing `Vec<TopKItem>`/`Vec<u8>` with inline `Copy` `TopKSummary<K, CAP>` + `InlineKey` cut warm A2 write maintenance from **561 ns → 99.7 ns** p50 (5.6× faster).
 - **Honest cold-write negative result (0.93×):** At 100k agents with only 12 keys/agent, `CrystalBundle` is 3,000 B inline (~47 cache lines) so a cold write touching all 6 views pulls more cold cache lines than two 12-entry single-node `BTreeMap`s (653 ns vs 704 ns). Reads are still 1.64× faster cold, and as N/agent grows, `BTreeMap` deepens while `CrystalBundle` stays fixed at 3,000 B.
+
+---
+
+## Part A — Item 2: A4 (Self-Locating Minted IDs & Value Manifold)
+
+**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench a4_minted_ids`
+**Protocol:** 64-byte payloads, 64,000 random reads per regime, batched timing (`batch = 64`), 100% payload checksum + `stored_id` + hardware CRC32C verification on every read.
+
+### A4 Warm (`N = 10,000`, 64 B payloads, `batch = 64`)
+
+| Implementation | Read p50 / p99 / p999 | Write p50 / p99 | Index Bytes / Key | vs Baseline |
+| --- | ---: | ---: | ---: | --- |
+| `BTreeMap<[u8; 16], _>` + Manifold | 73.6 / 275.0 / 478.2 ns | 101.7 / 141.4 ns | ~48.00 B/key | 1.00× |
+| `HashMap<[u8; 16], _>` + Manifold | 30.4 / 81.3 / 402.6 ns | 41.9 / 451.7 ns | ~40.00 B/key | 2.42× vs BTree |
+| **`Minted MemoryId` (zero index)** | **26.2 / 63.6 / 250.0 ns** | **36.9 / 76.0 ns** | **0.0024 B/key (24 B remap)** | **2.82× vs BTree, 1.16× vs Hash** |
+
+### A4 Cold (`N = 500,000`, 64 B payloads, >L3 working set, `batch = 64`)
+
+| Implementation | Read p50 / p99 / p999 | Write p50 / p99 | Index Bytes / Key | vs Baseline |
+| --- | ---: | ---: | ---: | --- |
+| `BTreeMap<[u8; 16], _>` + Manifold | 474.3 / 571.9 / 728.7 ns | 106.8 / 288.2 ns | ~48.00 B/key | 1.00× |
+| `HashMap<[u8; 16], _>` + Manifold | 280.4 / 340.9 / 399.4 ns | 449.3 / 906.0 ns | ~40.00 B/key | 1.69× vs BTree |
+| **`Minted MemoryId` (zero index)** | **124.8 / 169.3 / 235.3 ns** | **37.6 / 87.4 ns** | **0.0031 B/key (1,536 B remap)** | **3.80× vs BTree, 2.25× vs Hash** |
+
+### A4 Post-GC Relocated (`N = 50,000`, 50% deleted + 4 arenas GC-compacted, `batch = 64`)
+
+| Implementation | Read p50 / p99 / p999 | Write p50 / p99 | Index Bytes / Key | vs Baseline |
+| --- | ---: | ---: | ---: | --- |
+| `BTreeMap<[u8; 16], _>` + Manifold | 156.7 / 235.5 / 343.5 ns | 91.7 / 110.0 ns | ~48.00 B/key | 1.00× |
+| `HashMap<[u8; 16], _>` + Manifold | 110.3 / 181.0 / 229.7 ns | 60.4 / 82.3 ns | ~40.00 B/key | 1.42× vs BTree |
+| **`Minted MemoryId` (1-hop remap)** | **66.5 / 134.9 / 177.1 ns** | **20.6 / 25.4 ns** | **31.47 B/key (786 KB remap)** | **2.36× vs BTree, 1.66× vs Hash** |
+
+### Verification & Notes
+- `cargo test --release`: **16/16 passed** (SSE4.2 vs scalar CRC32C differential test, 128-bit single-bit-flip forgery rejection, payload corruption detection, and multi-generation GC relocation with 100% immutable `MemoryId` resolution).
+- `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
+- **Trade-off noted:** Un-relocated arenas achieve **0.003 B/key** index overhead and **3.80×** cold speedup over `BTreeMap` (1 DRAM miss instead of tree traversal + value miss). Relocated arenas currently store `Vec<(u64, u32, u64)>` (24 B/moved entry + Vec growth slack → 31.47 B/key in the 50%-relocated test); `shrink_to_fit()` + 32-bit arena-relative offsets can cut relocated remap memory to 8 B/moved key when needed.
