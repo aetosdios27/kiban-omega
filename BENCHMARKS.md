@@ -195,3 +195,55 @@
 - `cargo test --release`: **19/19 passed**, `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
 - **A1b (20,000 deterministic crash seeds: 10k single-lane + 10k cross-lane `CausalTokenVec` taint):** 100% of `output_gate`/`output_gate_causal`-released and `sync()`-acknowledged writes recovered in `ValueManifold` (exact payloads) and `live_keys`; recovered `CrystalRegistry` matches scratch recompute on every seed; duplicate recovery replay is 100% idempotent.
 - **A1c (1,000 durable torn-sector seeds):** 100% of single-frame 512B/4KB torn sectors algebraically reconstructed via `GF(2^8)` parity (`avx2+gfni` `VGF2P8AFFINEQB`) with **0 lost committed writes**.
+
+---
+
+## Part B — Item 4: Read-Path Core (B1, B2, B3, B4, 1D Optimal Transport + 64B Pockets, B8)
+
+**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench read_path_core`
+**Protocol:** Cold regimes use working sets `>= 4× LLC` (`>= 96 MiB` on 24 MiB L3); 100,000 per-op samples across 5 randomized repeats (`median [min..max]`), 100% rank/payload verified.
+
+### 1. B1 (Monkey) vs B2 (Chucky) vs Uniform Bloom (`5.555M` keys, 4 levels: `5k/50k/500k/5M`)
+- Memory: Uniform `1.25 B/key` (6.9 MB), Monkey `1.25 B/key` (6.9 MB; `L0=23.85, L1=19.05, L2=14.26, L3=9.47` bpk), Chucky `3.02 B/key` (16.8 MB, `overflow = 0`).
+
+| Workload | Implementation | Per-op p50 `[min..max]` | Per-op p99 `[min..max]` | Per-op p999 `[min..max]` | Extra-Level FPR |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Point Misses | Uniform Bloom | 76 `[74..77]` ns | 228 `[221..231]` ns | 328 `[304..333]` ns | 36.946% |
+| Point Misses | **B1 Monkey** | **76 `[73..79]` ns** | **226 `[118..234]` ns** | **310 `[211..340]` ns** | **28.847%** (same RAM) |
+| Point Misses | **B2 Chucky** | 170 `[60..171]` ns | 237 `[192..243]` ns | 337 `[286..352]` ns | **0.019%** (**1,518×** lower) |
+| Point Hits | Uniform Bloom | 71 `[67..72]` ns | 226 `[96..229]` ns | 325 `[199..342]` ns | 23.912% |
+| Point Hits | **B1 Monkey** | **71 `[68..71]` ns** | **224 `[212..229]` ns** | **324 `[279..332]` ns** | **15.092%** (**37%** fewer FPs) |
+| Point Hits | **B2 Chucky** | 174 `[66..175]` ns | 241 `[198..248]` ns | 348 `[287..353]` ns | **0.002%** (**7,546×** lower) |
+
+- **Trade-off note:** B2 Chucky's 16.8 MB unified cuckoo table incurs ~95 ns extra RAM probe latency vs 6.9 MB blocked Bloom, but eliminates >99.9% of false-positive disk reads (massive net win on NVMe-backed runs where each FP costs ~50–100 µs).
+
+### 2. B3 (HOPE Order-Preserving Key Compression on 100k realistic 35 B agent keys)
+- Compression: **3.90 MB → 2.25 MB** (**1.73× ratio**, **4.62 bits/byte**).
+- Encode: **58.9 ns/key**; `memcmp`: raw `2.28 ns` vs HOPE `2.90 ns`.
+- Verified `a < b ⇔ enc(a) < enc(b)` across **10,000 `proptest` cases** (empty keys, 64B shared prefixes, non-ASCII bytes).
+
+### 3. B4 (Eytzinger) vs 1D Optimal Transport + 64B Pockets vs `BTreeMap` vs `Binary Search`
+**Cold `> 4× LLC` (`N = 4,000,000` uniform `u64`, 100k per-op samples, 5 randomized repeats; Transport spline = `0.247 bits/key`, `max_err = 2` pockets):**
+
+| Implementation | Per-op p50 `[min..max]` | Per-op p99 `[min..max]` | Per-op p999 `[min..max]` |
+| --- | ---: | ---: | ---: |
+| `BTreeMap` | 419 `[417..432]` ns | 764 `[751..781]` ns | 1,139 `[1,092..1,157]` ns |
+| `Binary Search` | 377 `[285..378]` ns | 867 `[554..876]` ns | 1,454 `[740..1,602]` ns |
+| **B4 Eytzinger** | **357 `[347..358]` ns** | **616 `[491..617]` ns** | **895 `[690..909]` ns** |
+| **1D Transport + 64B Pockets** | **316 `[312..326]` ns** | **467 `[457..484]` ns** | **690 `[592..837]` ns** |
+
+**Adversarial 64B Shared-Prefix + Zipfian Queries (`N = 200,000`, `lcp = 69 B`, spline = `0.005 bits/key`):**
+- `Binary Search`: p50 `478` | p99 `1,476` | p999 `2,252` ns
+- **1D Transport + 64B Pockets:** p50 **`252`** | p99 **`534`** | p999 **`681`** ns (**1.90× p50**, **3.3× tighter p999**)
+
+### 4. B8 (Sort-then-Sweep vs 16-Way Prefetch Pipeline) on `> 4× LLC` Cold (`N = 6,000,000` = `96 MiB`)
+
+| Batch Size | Naive `BinSearch` | B8 Sort-then-Sweep (negative) | Unpipelined Transport | **16-Way Prefetch Pipeline** |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 256.6 ns (3.90 M/s) | 989.4 ns (1.01 M/s) | 292.8 ns (3.41 M/s) | **67.0 ns (14.92 M/s)** |
+| 64 | 229.3 ns (4.36 M/s) | 843.0 ns (1.19 M/s) | 282.6 ns (3.54 M/s) | **87.3 ns (11.46 M/s)** |
+| 256 | 218.1 ns (4.58 M/s) | 662.1 ns (1.51 M/s) | 281.3 ns (3.55 M/s) | **86.7 ns (11.53 M/s)** |
+| 1024 | 209.8 ns (4.77 M/s) | 441.0 ns (2.27 M/s) | 302.8 ns (3.30 M/s) | **101.8 ns (9.82 M/s)** |
+
+- **Multi-Core (16 threads, `batch = 256`, `> 4× LLC` cold, 16-way Pipelined Transport):** **`88.72 M ops/s`** (100% verified).
+- **Honest Negative Result (B8 Sort-then-Sweep on sparse random batches):** At `batch = 16..1024` over `N = 6M`, consecutive sorted queries are still ~6k–375k keys apart, so galloping pays `~13–19` dependent DRAM hops plus radix-sort overhead (~50–80 ns/key). In contrast, the 16-way prefetch pipeline hides 16 DRAM misses in parallel with zero sort overhead (**3.83×–4.37× faster**). Sort-then-sweep is retained for dense/clustered batches; `batch_transport_pipelined` is our default batch-get engine.

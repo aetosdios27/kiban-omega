@@ -39,3 +39,7 @@ harness = false
 [[bench]]
 name = "a1_light_cone"
 harness = false
+
+[[bench]]
+name = "read_path_core"
+harness = false

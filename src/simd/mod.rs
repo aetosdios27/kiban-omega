@@ -8,6 +8,7 @@
 
 pub mod gf256;
 pub mod lthash;
+pub mod pocket;
 
 #[cfg(test)]
 mod tests;

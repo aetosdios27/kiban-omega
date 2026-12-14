@@ -1,0 +1,11 @@
+//! Part B (B3) — Order-Preserving Key Compression (HOPE / Alphabetic Hu-Tucker style).
+//!
+//! Guarantees `a < b  <=>  enc(a) < enc(b)` under plain `memcmp` for all
+//! arbitrary byte slices (empty keys, shared prefixes, 0x00/0xFF, non-ASCII).
+
+pub mod hope;
+
+#[cfg(test)]
+mod tests;
+
+pub use hope::HopeEncoder;
