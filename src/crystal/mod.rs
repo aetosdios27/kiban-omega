@@ -9,10 +9,11 @@ pub mod views;
 mod tests;
 
 pub use decay::{
-    DecayNamespace, DecayTopK, RankKey, decode_f64_ordered, encode_f64_ordered, naive_decay_topk,
+    DecayNamespace, DecayTopK, DecayTopKEntry, RankKey, decode_f64_ordered, encode_f64_ordered,
+    naive_decay_topk,
 };
-pub use registry::{BaseEntry, CrystalRegistry};
+pub use registry::{BaseEntry, CrystalRegistry, PrefixCrystals};
 pub use views::{
-    CountCrystal, CountSummary, Crystal, CrystalWrite, LatestPerFieldCrystal,
+    CountCrystal, CountSummary, Crystal, CrystalWrite, InlineKey, LatestPerFieldCrystal,
     LatestPerFieldSummary, MaxByCrystal, SeenSetCrystal, TopKCrystal, TopKItem, TopKSummary,
 };

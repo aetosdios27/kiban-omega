@@ -1,14 +1,13 @@
-//! Per-prefix / per-agent `CrystalRegistry` coordinating O(1) incremental
-//! crystal maintenance, delete/overwrite retraction with bounded overflow
-//! buffers, fallback recompute from base data on underflow, snapshot queries,
-//! and crash-recovery rebuild.
+//! Per-prefix / per-agent `CrystalRegistry` coordinating zero-allocation O(1)
+//! incremental crystal maintenance, delete/overwrite retraction with inline
+//! overflow buffers, fallback recompute from base data on underflow, snapshot
+//! queries, and rebuild-from-base equivalence.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::algebra::{BloomSummary, HlcStamp, JoinSemilattice, ValueLocator};
 use crate::crystal::views::{
-    CountSummary, Crystal, CrystalWrite, LatestPerFieldCrystal, LatestPerFieldSummary,
-    SeenSetCrystal, TopKCrystal, TopKItem, TopKSummary,
+    CountSummary, CrystalWrite, InlineKey, LatestPerFieldSummary, TopKItem, TopKSummary,
 };
 
 /// Base key-value record used for fallback recompute and scratch-verification.
@@ -24,13 +23,13 @@ pub struct BaseEntry {
 
 /// Complete crystal bundle maintained for a single agent / key prefix.
 ///
-/// Uses `K = 10` with overflow buffer `OVF = 8` for `TopK` (recency & metric),
-/// and `OVF = 8` for `MaxBy`.
+/// Uses `K = 10` with inline capacity `CAP = 18` (`OVF = 8`) for `TopK`
+/// (recency & metric), and `CAP = 9` (`OVF = 8`) for `MaxBy`.
 #[derive(Clone, Debug)]
 pub struct PrefixCrystals {
-    pub top_recent: TopKSummary<10, 8>,
-    pub top_ranked: TopKSummary<10, 8>,
-    pub max_by: TopKSummary<1, 8>,
+    pub top_recent: TopKSummary<10, 18>,
+    pub top_ranked: TopKSummary<10, 18>,
+    pub max_by: TopKSummary<1, 9>,
     pub count: CountSummary,
     pub latest_per_field: LatestPerFieldSummary,
     pub seen_set: BloomSummary<8>,
@@ -57,62 +56,45 @@ impl PrefixCrystals {
         }
     }
 
-    /// Approximate heap + inline memory footprint in bytes for this prefix's crystals.
+    /// Approximate total memory footprint (inline + BTreeMap nodes) in bytes.
     pub fn memory_bytes(&self) -> usize {
         let base = std::mem::size_of::<Self>();
-        let top_recent_heap: usize = self
-            .top_recent
-            .buffered()
-            .iter()
-            .map(|it| std::mem::size_of::<TopKItem>() + it.key.capacity())
-            .sum();
-        let top_ranked_heap: usize = self
-            .top_ranked
-            .buffered()
-            .iter()
-            .map(|it| std::mem::size_of::<TopKItem>() + it.key.capacity())
-            .sum();
-        let max_by_heap: usize = self
-            .max_by
-            .buffered()
-            .iter()
-            .map(|it| std::mem::size_of::<TopKItem>() + it.key.capacity())
-            .sum();
-        let fields_heap: usize = self
-            .latest_per_field
-            .fields
-            .keys()
-            .map(|k| k.capacity() + 64)
-            .sum();
-        base + top_recent_heap + top_ranked_heap + max_by_heap + fields_heap
+        // Each BTreeMap entry holds InlineKey (32B) + FieldVersion (24B) + node overhead (~24B).
+        let fields_heap = self.latest_per_field.fields.len() * 80;
+        base + fields_heap
     }
 }
 
 /// Registry maintaining incremental `PrefixCrystals` keyed by prefix/agent ID.
 #[derive(Clone, Debug, Default)]
 pub struct CrystalRegistry {
-    prefixes: BTreeMap<Vec<u8>, PrefixCrystals>,
+    prefixes: HashMap<InlineKey, PrefixCrystals>,
 }
 
 impl CrystalRegistry {
     pub fn new() -> Self {
         Self {
-            prefixes: BTreeMap::new(),
+            prefixes: HashMap::new(),
         }
     }
 
-    /// Returns the crystals for `prefix` in `O(1)` (single map lookup).
-    #[inline]
-    pub fn get(&self, prefix: &[u8]) -> Option<&PrefixCrystals> {
-        self.prefixes.get(prefix)
+    pub fn with_capacity(num_prefixes: usize) -> Self {
+        Self {
+            prefixes: HashMap::with_capacity(num_prefixes),
+        }
     }
 
-    /// Applies a single write to `prefix`'s crystals in `O(1)` (amortized),
-    /// invoking `base_scan` ONLY if a delete/overwrite causes a TopK/MaxBy
-    /// overflow buffer to underflow below `K`.
-    ///
-    /// - `existed_live_before`: whether `write.key` was live immediately before this write.
-    /// - `live_count_after`: exact live key count in `prefix` after this write.
+    /// Returns the crystals for `prefix` in `O(1)` (zero allocations).
+    #[inline]
+    pub fn get(&self, prefix: &[u8]) -> Option<&PrefixCrystals> {
+        let pk = InlineKey::from_slice(prefix);
+        self.prefixes.get(&pk)
+    }
+
+    /// Applies a single write to `prefix`'s crystals in `O(1)` with **zero heap
+    /// allocations** on the steady-state write path, invoking `base_scan` ONLY if
+    /// a delete/overwrite causes a TopK/MaxBy overflow buffer to underflow.
+    #[inline]
     pub fn apply_write<F>(
         &mut self,
         write: &CrystalWrite<'_>,
@@ -122,50 +104,59 @@ impl CrystalRegistry {
     ) where
         F: FnOnce() -> Vec<BaseEntry>,
     {
-        let entry = self
-            .prefixes
-            .entry(write.prefix.to_vec())
-            .or_default();
+        let pk = InlineKey::from_slice(write.prefix);
+        let entry = self.prefixes.entry(pk).or_default();
 
-        // 1. Count crystal (exact live count via monotonic inserts/deletes counters).
+        // 1. Count crystal.
         match (existed_live_before, write.is_delete) {
             (false, false) => entry.count.inserts += 1,
             (true, true) => entry.count.deletes += 1,
             (true, false) | (false, true) => {}
         }
 
-        // 2. LatestPerField crystal (pure LWW semilattice — never underflows).
-        if write.field.is_some() {
-            let delta = LatestPerFieldCrystal.lift(write);
-            entry.latest_per_field.join_assign(&delta);
+        // 2. LatestPerField crystal (zero-alloc in-place update for existing fields).
+        if let Some(field) = write.field {
+            entry
+                .latest_per_field
+                .apply_in_place(field, write.stamp, write.locator, write.is_delete);
         }
 
-        // 3. SeenSet crystal (monotonic Bloom membership — never underflows).
+        // 3. SeenSet crystal (in-place Bloom bit set, zero allocations).
         if !write.is_delete {
-            let delta = SeenSetCrystal::<8>.lift(write);
-            entry.seen_set.join_assign(&delta);
+            entry.seen_set.insert_key(write.key);
         }
 
-        // 4. Retract old version of `write.key` from TopK / MaxBy buffers on overwrite or delete.
+        let ikey = InlineKey::from_slice(write.key);
+
+        // 4. Retract old version of `write.key` on overwrite or delete.
         if existed_live_before {
-            entry.top_recent.retract_key(write.key, live_count_after);
-            entry.top_ranked.retract_key(write.key, live_count_after);
-            entry.max_by.retract_key(write.key, live_count_after);
+            entry.top_recent.retract_key(ikey, live_count_after);
+            entry.top_ranked.retract_key(ikey, live_count_after);
+            entry.max_by.retract_key(ikey, live_count_after);
         }
 
-        // 5. Insert new live version via homomorphic lift + join.
+        // 5. Insert new live version directly in-place (zero allocations,
+        //    mathematically identical to `lift()` + `join_assign()`).
         if !write.is_delete {
-            let d_recent = TopKCrystal::<10, 8>::by_recency().lift(write);
-            entry.top_recent.join_assign(&d_recent);
+            entry.top_recent.insert_item(TopKItem {
+                score: write.stamp.as_u64(),
+                stamp: write.stamp,
+                locator: write.locator,
+                key: ikey,
+            });
             entry.top_recent.check_underflow(live_count_after);
 
-            if write.rank_metric.is_some() {
-                let d_ranked = TopKCrystal::<10, 8>::by_metric().lift(write);
-                entry.top_ranked.join_assign(&d_ranked);
+            if let Some(m) = write.rank_metric {
+                let item = TopKItem {
+                    score: m,
+                    stamp: write.stamp,
+                    locator: write.locator,
+                    key: ikey,
+                };
+                entry.top_ranked.insert_item(item);
                 entry.top_ranked.check_underflow(live_count_after);
 
-                let d_max = TopKCrystal::<1, 8>::by_metric().lift(write);
-                entry.max_by.join_assign(&d_max);
+                entry.max_by.insert_item(item);
                 entry.max_by.check_underflow(live_count_after);
             }
         }
@@ -181,31 +172,31 @@ impl CrystalRegistry {
         }
     }
 
-    /// Recomputes `top_recent`, `top_ranked`, and `max_by` from a slice of live
-    /// base entries (used both for underflow fallback and crash recovery).
+    /// Recomputes `top_recent`, `top_ranked`, and `max_by` from live base entries.
     fn recompute_retractable(crystals: &mut PrefixCrystals, base: &[BaseEntry]) {
-        let mut recent = TopKSummary::<10, 8>::bottom();
-        let mut ranked = TopKSummary::<10, 8>::bottom();
-        let mut max_by = TopKSummary::<1, 8>::bottom();
+        let mut recent = TopKSummary::<10, 18>::bottom();
+        let mut ranked = TopKSummary::<10, 18>::bottom();
+        let mut max_by = TopKSummary::<1, 9>::bottom();
 
         for e in base {
             if e.is_delete {
                 continue;
             }
+            let ikey = InlineKey::from_slice(&e.key);
             recent.insert_item(TopKItem {
                 score: e.stamp.as_u64(),
                 stamp: e.stamp,
                 locator: e.locator,
-                key: e.key.clone(),
+                key: ikey,
             });
             if let Some(m) = e.rank_metric {
                 let item = TopKItem {
                     score: m,
                     stamp: e.stamp,
                     locator: e.locator,
-                    key: e.key.clone(),
+                    key: ikey,
                 };
-                ranked.insert_item(item.clone());
+                ranked.insert_item(item);
                 max_by.insert_item(item);
             }
         }
@@ -218,9 +209,13 @@ impl CrystalRegistry {
         crystals.max_by = max_by;
     }
 
-    /// Rebuilds all crystals for `prefix` from scratch from a snapshot of base
-    /// entries (e.g. after crash recovery or for snapshot-at-`HlcStamp` queries).
-    pub fn rebuild_from_base(prefix: &[u8], base: &[BaseEntry], snapshot: Option<HlcStamp>) -> PrefixCrystals {
+    /// Rebuilds all crystals for `prefix` from scratch from base entries
+    /// (used for snapshot-at-`HlcStamp` queries and rebuild-from-base verification).
+    pub fn rebuild_from_base(
+        _prefix: &[u8],
+        base: &[BaseEntry],
+        snapshot: Option<HlcStamp>,
+    ) -> PrefixCrystals {
         let mut c = PrefixCrystals::new();
         let mut live_entries = Vec::new();
         for e in base {
@@ -235,18 +230,8 @@ impl CrystalRegistry {
                 live_entries.push(e.clone());
             }
             if let Some(ref field) = e.field {
-                let w = CrystalWrite {
-                    key: &e.key,
-                    prefix,
-                    value: &[],
-                    stamp: e.stamp,
-                    locator: e.locator,
-                    is_delete: e.is_delete,
-                    rank_metric: e.rank_metric,
-                    field: Some(field.as_slice()),
-                };
                 c.latest_per_field
-                    .join_assign(&LatestPerFieldCrystal.lift(&w));
+                    .apply_in_place(field, e.stamp, e.locator, e.is_delete);
             }
         }
         Self::recompute_retractable(&mut c, &live_entries);

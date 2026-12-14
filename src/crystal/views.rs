@@ -1,11 +1,13 @@
-//! A2 — Query Crystals: homomorphic incremental views maintained in `O(1)` per write.
+//! A2 — Query Crystals: homomorphic incremental views maintained in `O(1)` per write
+//! with a zero-allocation write path.
 //!
 //! A crystal lifts each write into a `JoinSemilattice` summary `h(D ⊔ δ) = h(D) ⊔ h(δ)`.
 //! Built-ins:
-//! - `TopKCrystal<K, OVF>`: top-K by recency or arbitrary `u64` rank metric (e.g. A3 `RankKey`),
-//!   with a bounded overflow buffer `OVF` for deletes/overwrites and explicit underflow detection.
-//! - `MaxByCrystal<OVF>`: specialization of `TopKCrystal<1, OVF>`.
-//! - `CountCrystal`: exact live-key count via PN-counter semilattice + retraction support.
+//! - `TopKCrystal<K, CAP>`: inline-array top-K (`CAP = K + OVF`) by recency or `u64`
+//!   rank metric (e.g. A3 `RankKey`), with `evicted_watermark` + overflow buffer
+//!   for deletes/overwrites and explicit underflow detection. Zero heap allocations!
+//! - `MaxByCrystal<CAP>`: specialization of `TopKCrystal<1, CAP>`.
+//! - `CountCrystal`: exact live-key count via PN-counter semilattice.
 //! - `LatestPerFieldCrystal`: per-field LWW map `(field -> (HlcStamp, ValueLocator, is_delete))`.
 //! - `SeenSetCrystal<WORDS>`: Bloom membership crystal ("has agent X mentioned Y").
 
@@ -37,71 +39,149 @@ pub trait Crystal {
 }
 
 // ---------------------------------------------------------------------------
-// 1. TopKCrystal<K, OVF> (with bounded overflow buffer & underflow fallback)
+// Zero-allocation inline key (32 bytes, Copy)
 // ---------------------------------------------------------------------------
 
-/// Single ranked item in a `TopKSummary`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Fixed 32-byte inline key (`Copy`, zero heap allocations).
+///
+/// Keys `<= 31` bytes are stored verbatim; longer keys store their first 23
+/// bytes + an 8-byte FNV-1a digest of the full key (marked with `len = 255`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InlineKey {
+    len: u8,
+    bytes: [u8; 31],
+}
+
+impl Default for InlineKey {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl InlineKey {
+    pub const EMPTY: Self = Self {
+        len: 0,
+        bytes: [0u8; 31],
+    };
+
+    #[inline]
+    pub fn from_slice(src: &[u8]) -> Self {
+        let mut bytes = [0u8; 31];
+        if src.len() <= 31 {
+            bytes[..src.len()].copy_from_slice(src);
+            Self {
+                len: src.len() as u8,
+                bytes,
+            }
+        } else {
+            bytes[..23].copy_from_slice(&src[..23]);
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in src {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            bytes[23..31].copy_from_slice(&h.to_le_bytes());
+            Self { len: 255, bytes }
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        let n = if self.len == 255 { 31 } else { self.len as usize };
+        &self.bytes[..n]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. TopKCrystal<K, CAP> (zero-alloc inline array, CAP = K + OVF)
+// ---------------------------------------------------------------------------
+
+/// Single ranked item in a `TopKSummary` (`Copy`, zero heap allocations).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TopKItem {
     /// Primary descending sort key (HLC stamp for recency, or `RankKey.0` for decay/MaxBy).
     pub score: u64,
     pub stamp: HlcStamp,
     pub locator: ValueLocator,
-    pub key: Vec<u8>,
+    pub key: InlineKey,
 }
 
 impl TopKItem {
+    pub const EMPTY: Self = Self {
+        score: 0,
+        stamp: HlcStamp::ZERO,
+        locator: ValueLocator::NONE,
+        key: InlineKey::EMPTY,
+    };
+
     #[inline]
-    fn order_key(&self) -> (u64, u64, u64, &[u8]) {
-        (
-            self.score,
-            self.stamp.as_u64(),
-            self.locator.0,
-            self.key.as_slice(),
-        )
+    fn order_key(&self) -> (u64, u64, u64, InlineKey) {
+        (self.score, self.stamp.as_u64(), self.locator.0, self.key)
     }
 }
 
-/// Summary for `TopKCrystal<K, OVF>`: holds up to `K + OVF` live entries in
-/// strictly descending order, plus:
+/// Zero-allocation summary for `TopKCrystal<K, CAP>` (`CAP = K + OVF`):
+/// holds up to `CAP` live entries inline in strictly descending order, plus:
 /// - `evicted_watermark`: upper bound on the score of any live item ever dropped
-///   or truncated from the `K + OVF` buffer (joins via `max`).
-/// - `underflow`: set when retractions cause fewer than `K` items to remain
-///   strictly above `evicted_watermark`, triggering a clean base recompute.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TopKSummary<const K: usize, const OVF: usize> {
-    items: Vec<TopKItem>,
+///   or truncated from the buffer (joins via `max`).
+/// - `underflow`: set when retractions leave fewer than `K` items strictly
+///   above `evicted_watermark`, triggering a clean base recompute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopKSummary<const K: usize, const CAP: usize> {
+    items: [TopKItem; CAP],
+    len: u8,
     evicted_watermark: u64,
     underflow: bool,
 }
 
-impl<const K: usize, const OVF: usize> Default for TopKSummary<K, OVF> {
+impl<const K: usize, const CAP: usize> Default for TopKSummary<K, CAP> {
+    #[inline]
     fn default() -> Self {
         Self::bottom()
     }
 }
 
-impl<const K: usize, const OVF: usize> TopKSummary<K, OVF> {
+impl<const K: usize, const CAP: usize> TopKSummary<K, CAP> {
     #[inline]
     pub const fn capacity_limit() -> usize {
-        K + OVF
+        CAP
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Returns up to `K` highest-ranked items.
     #[inline]
     pub fn top_k(&self) -> &[TopKItem] {
-        let n = self.items.len().min(K);
+        let n = (self.len as usize).min(K);
         &self.items[..n]
     }
 
-    /// Returns all buffered items (up to `K + OVF`).
+    /// Copies up to `K` highest-ranked items into `out` and returns the count copied.
     #[inline]
-    pub fn buffered(&self) -> &[TopKItem] {
-        &self.items
+    pub fn copy_top_k(&self, out: &mut [TopKItem; K]) -> usize {
+        let src = self.top_k();
+        let n = src.len();
+        out[..n].copy_from_slice(src);
+        n
     }
 
-    /// Returns `true` if deletes/overwrites depleted the buffer below `K` and
-    /// a recompute from base data is needed.
+    /// Returns all buffered items (up to `CAP`).
+    #[inline]
+    pub fn buffered(&self) -> &[TopKItem] {
+        &self.items[..self.len as usize]
+    }
+
+    /// Returns `true` if deletes/overwrites depleted the buffer below `K` (or
+    /// exposed items `<= evicted_watermark`) and a base recompute is needed.
     #[inline]
     pub const fn needs_recompute(&self) -> bool {
         self.underflow
@@ -125,57 +205,91 @@ impl<const K: usize, const OVF: usize> TopKSummary<K, OVF> {
         if K == 0 {
             return;
         }
-        if self.items.len() < K && total_live >= K {
+        let len = self.len as usize;
+        if len < K && total_live >= K {
             self.underflow = true;
             return;
         }
         if self.evicted_watermark > 0 {
-            if let Some(kth) = self.items.get(K - 1) {
-                if kth.score <= self.evicted_watermark {
+            if len >= K {
+                if self.items[K - 1].score <= self.evicted_watermark {
                     self.underflow = true;
                 }
-            } else if total_live > self.items.len() {
+            } else if total_live > len {
                 self.underflow = true;
             }
         }
     }
 
-    /// Retracts any existing entry for `key` (called on delete or overwrite).
-    ///
-    /// If removing `key` leaves fewer than `K` items or exposes an item at or
-    /// below `evicted_watermark`, sets `underflow = true` so the registry
-    /// triggers a clean fallback recompute from base data.
-    pub fn retract_key(&mut self, key: &[u8], total_live_after_retract: usize) {
-        let before = self.items.len();
-        self.items.retain(|it| it.key.as_slice() != key);
-        if self.items.len() < before {
+    /// Retracts any existing entry matching `key` in-place (zero allocations).
+    #[inline]
+    pub fn retract_key(&mut self, key: InlineKey, total_live_after_retract: usize) {
+        let len = self.len as usize;
+        let mut w = 0usize;
+        for r in 0..len {
+            if self.items[r].key != key {
+                if w != r {
+                    self.items[w] = self.items[r];
+                }
+                w += 1;
+            }
+        }
+        if w < len {
+            for slot in &mut self.items[w..len] {
+                *slot = TopKItem::EMPTY;
+            }
+            self.len = w as u8;
             self.check_underflow(total_live_after_retract);
         }
     }
 
-    /// Inserts or updates a single item in descending order, keeping at most `K + OVF`
-    /// and advancing `evicted_watermark` whenever an item is truncated or rejected.
+    /// Inserts a single item in-place in descending order (zero allocations),
+    /// advancing `evicted_watermark` whenever an item is truncated or rejected.
+    #[inline]
     pub fn insert_item(&mut self, item: TopKItem) {
-        let limit = Self::capacity_limit();
-        if limit == 0 {
+        if CAP == 0 {
             self.evicted_watermark = self.evicted_watermark.max(item.score);
             return;
         }
-        // Idempotent dedup for exact same item.
-        if self.items.contains(&item) {
+        let len = self.len as usize;
+        let item_k = item.order_key();
+
+        // Fast reject if buffer is full and item is strictly smaller than tail.
+        if len == CAP && item_k < self.items[CAP - 1].order_key() {
+            self.evicted_watermark = self.evicted_watermark.max(item.score);
             return;
         }
-        let insert_pos = self
-            .items
-            .iter()
-            .position(|cur| item.order_key() > cur.order_key())
-            .unwrap_or(self.items.len());
-        if insert_pos < limit {
-            self.items.insert(insert_pos, item);
-            if self.items.len() > limit
-                && let Some(evicted) = self.items.pop()
-            {
-                self.evicted_watermark = self.evicted_watermark.max(evicted.score);
+
+        let mut pos = len;
+        for (i, cur) in self.items.iter().enumerate().take(len) {
+            let cur_k = cur.order_key();
+            if item_k == cur_k {
+                // Idempotent duplicate.
+                return;
+            }
+            if item_k > cur_k {
+                pos = i;
+                break;
+            }
+        }
+
+        if pos < CAP {
+            if len == CAP {
+                self.evicted_watermark = self.evicted_watermark.max(self.items[CAP - 1].score);
+                let mut j = CAP - 1;
+                while j > pos {
+                    self.items[j] = self.items[j - 1];
+                    j -= 1;
+                }
+                self.items[pos] = item;
+            } else {
+                let mut j = len;
+                while j > pos {
+                    self.items[j] = self.items[j - 1];
+                    j -= 1;
+                }
+                self.items[pos] = item;
+                self.len = (len + 1) as u8;
             }
         } else {
             self.evicted_watermark = self.evicted_watermark.max(item.score);
@@ -183,52 +297,60 @@ impl<const K: usize, const OVF: usize> TopKSummary<K, OVF> {
     }
 }
 
-impl<const K: usize, const OVF: usize> JoinSemilattice for TopKSummary<K, OVF> {
+impl<const K: usize, const CAP: usize> JoinSemilattice for TopKSummary<K, CAP> {
+    #[inline]
     fn bottom() -> Self {
         Self {
-            items: Vec::new(),
+            items: [TopKItem::EMPTY; CAP],
+            len: 0,
             evicted_watermark: 0,
             underflow: false,
         }
     }
 
+    #[inline]
     fn join(&self, other: &Self) -> Self {
-        let limit = Self::capacity_limit();
-        let mut out = Vec::with_capacity(limit.min(self.items.len() + other.items.len()));
+        let mut out = [TopKItem::EMPTY; CAP];
+        let mut w = 0usize;
         let mut evicted_wm = self.evicted_watermark.max(other.evicted_watermark);
-        let mut i = 0;
-        let mut j = 0;
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let slen = self.len as usize;
+        let olen = other.len as usize;
 
-        while i < self.items.len() || j < other.items.len() {
-            let next = match (self.items.get(i), other.items.get(j)) {
-                (Some(a), Some(b)) => match a.order_key().cmp(&b.order_key()) {
+        while i < slen || j < olen {
+            let next = if i < slen && j < olen {
+                match self.items[i].order_key().cmp(&other.items[j].order_key()) {
                     std::cmp::Ordering::Greater => {
+                        let v = self.items[i];
                         i += 1;
-                        a
+                        v
                     }
                     std::cmp::Ordering::Less => {
+                        let v = other.items[j];
                         j += 1;
-                        b
+                        v
                     }
                     std::cmp::Ordering::Equal => {
-                        // Idempotent dedup.
+                        let v = self.items[i];
                         i += 1;
                         j += 1;
-                        a
+                        v
                     }
-                },
-                (Some(a), None) => {
-                    i += 1;
-                    a
                 }
-                (None, Some(b)) => {
-                    j += 1;
-                    b
-                }
-                (None, None) => break,
+            } else if i < slen {
+                let v = self.items[i];
+                i += 1;
+                v
+            } else {
+                let v = other.items[j];
+                j += 1;
+                v
             };
-            if out.len() < limit {
-                out.push(next.clone());
+
+            if w < CAP {
+                out[w] = next;
+                w += 1;
             } else {
                 evicted_wm = evicted_wm.max(next.score);
             }
@@ -236,6 +358,7 @@ impl<const K: usize, const OVF: usize> JoinSemilattice for TopKSummary<K, OVF> {
 
         Self {
             items: out,
+            len: w as u8,
             evicted_watermark: evicted_wm,
             underflow: self.underflow || other.underflow,
         }
@@ -250,13 +373,13 @@ pub enum TopKMode {
     ByMetric,
 }
 
-/// `TopKCrystal<K, OVF>` with configurable ranking mode and bounded overflow buffer.
+/// `TopKCrystal<K, CAP>` (`CAP = K + OVF`) with configurable ranking mode.
 #[derive(Clone, Copy, Debug)]
-pub struct TopKCrystal<const K: usize, const OVF: usize> {
+pub struct TopKCrystal<const K: usize, const CAP: usize> {
     pub mode: TopKMode,
 }
 
-impl<const K: usize, const OVF: usize> TopKCrystal<K, OVF> {
+impl<const K: usize, const CAP: usize> TopKCrystal<K, CAP> {
     pub const fn by_recency() -> Self {
         Self {
             mode: TopKMode::ByRecency,
@@ -270,9 +393,10 @@ impl<const K: usize, const OVF: usize> TopKCrystal<K, OVF> {
     }
 }
 
-impl<const K: usize, const OVF: usize> Crystal for TopKCrystal<K, OVF> {
-    type Summary = TopKSummary<K, OVF>;
+impl<const K: usize, const CAP: usize> Crystal for TopKCrystal<K, CAP> {
+    type Summary = TopKSummary<K, CAP>;
 
+    #[inline]
     fn lift(&self, write: &CrystalWrite<'_>) -> Self::Summary {
         if write.is_delete {
             return TopKSummary::bottom();
@@ -289,19 +413,19 @@ impl<const K: usize, const OVF: usize> Crystal for TopKCrystal<K, OVF> {
             score,
             stamp: write.stamp,
             locator: write.locator,
-            key: write.key.to_vec(),
+            key: InlineKey::from_slice(write.key),
         });
         s
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. MaxByCrystal<OVF> (TopKCrystal<1, OVF>)
+// 2. MaxByCrystal<CAP> (TopKCrystal<1, CAP>)
 // ---------------------------------------------------------------------------
 
-/// `MaxByCrystal<OVF>`: maintains the maximum item by `rank_metric` with an
-/// overflow buffer of size `OVF` for delete/overwrite retraction.
-pub type MaxByCrystal<const OVF: usize> = TopKCrystal<1, OVF>;
+/// `MaxByCrystal<CAP>`: maintains the maximum item by `rank_metric` with
+/// inline overflow buffer (`CAP = 1 + OVF`).
+pub type MaxByCrystal<const CAP: usize> = TopKCrystal<1, CAP>;
 
 // ---------------------------------------------------------------------------
 // 3. CountCrystal (PN-counter semilattice + exact live count)
@@ -347,6 +471,7 @@ pub struct CountCrystal;
 impl Crystal for CountCrystal {
     type Summary = CountSummary;
 
+    #[inline]
     fn lift(&self, write: &CrystalWrite<'_>) -> Self::Summary {
         if write.is_delete {
             CountSummary {
@@ -379,14 +504,40 @@ pub struct FieldVersion {
 /// Pure join-semilattice: handles overwrites and deletes with zero underflow.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LatestPerFieldSummary {
-    pub fields: BTreeMap<Vec<u8>, FieldVersion>,
+    pub fields: BTreeMap<InlineKey, FieldVersion>,
 }
 
 impl LatestPerFieldSummary {
+    /// Zero-allocation in-place LWW update for a field.
+    #[inline]
+    pub fn apply_in_place(
+        &mut self,
+        field: &[u8],
+        stamp: HlcStamp,
+        locator: ValueLocator,
+        is_delete: bool,
+    ) {
+        let fk = InlineKey::from_slice(field);
+        let v = FieldVersion {
+            stamp,
+            locator,
+            is_delete,
+        };
+        self.fields
+            .entry(fk)
+            .and_modify(|cur| {
+                if (v.stamp, v.locator, v.is_delete) > (cur.stamp, cur.locator, cur.is_delete) {
+                    *cur = v;
+                }
+            })
+            .or_insert(v);
+    }
+
     /// Returns the live `(HlcStamp, ValueLocator)` for `field`, or `None` if absent/deleted.
     #[inline]
     pub fn get_live(&self, field: &[u8]) -> Option<(HlcStamp, ValueLocator)> {
-        self.fields.get(field).and_then(|v| {
+        let fk = InlineKey::from_slice(field);
+        self.fields.get(&fk).and_then(|v| {
             if v.is_delete {
                 None
             } else {
@@ -410,9 +561,9 @@ impl JoinSemilattice for LatestPerFieldSummary {
 
     fn join(&self, other: &Self) -> Self {
         let mut merged = self.fields.clone();
-        for (k, &v) in &other.fields {
+        for (&k, &v) in &other.fields {
             merged
-                .entry(k.clone())
+                .entry(k)
                 .and_modify(|cur| {
                     if (v.stamp, v.locator, v.is_delete) > (cur.stamp, cur.locator, cur.is_delete) {
                         *cur = v;
@@ -434,14 +585,7 @@ impl Crystal for LatestPerFieldCrystal {
     fn lift(&self, write: &CrystalWrite<'_>) -> Self::Summary {
         let mut s = LatestPerFieldSummary::bottom();
         if let Some(field) = write.field {
-            s.fields.insert(
-                field.to_vec(),
-                FieldVersion {
-                    stamp: write.stamp,
-                    locator: write.locator,
-                    is_delete: write.is_delete,
-                },
-            );
+            s.apply_in_place(field, write.stamp, write.locator, write.is_delete);
         }
         s
     }
@@ -458,6 +602,7 @@ pub struct SeenSetCrystal<const WORDS: usize>;
 impl<const WORDS: usize> Crystal for SeenSetCrystal<WORDS> {
     type Summary = BloomSummary<WORDS>;
 
+    #[inline]
     fn lift(&self, write: &CrystalWrite<'_>) -> Self::Summary {
         let mut b = BloomSummary::<WORDS>::bottom();
         if !write.is_delete {

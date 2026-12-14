@@ -175,9 +175,11 @@ impl DecayNamespace {
 }
 
 /// Entry stored inside a `DecayTopK<K>` crystal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DecayTopKEntry {
     pub rank: RankKey,
+    pub s0: f64,
+    pub t0: f64,
     pub stamp: HlcStamp,
     pub locator: ValueLocator,
 }
@@ -185,6 +187,8 @@ pub struct DecayTopKEntry {
 impl DecayTopKEntry {
     pub const EMPTY: Self = Self {
         rank: RankKey::MIN,
+        s0: 0.0,
+        t0: 0.0,
         stamp: HlcStamp::ZERO,
         locator: ValueLocator::NONE,
     };
@@ -224,18 +228,27 @@ impl<const K: usize> DecayTopK<K> {
     #[inline]
     pub fn insert(&mut self, s0: f64, t0: f64, stamp: HlcStamp, locator: ValueLocator) -> RankKey {
         let rank = self.ns.rank_key(s0, t0);
-        self.insert_ranked(rank, stamp, locator);
+        self.insert_ranked(rank, s0, t0, stamp, locator);
         rank
     }
 
     /// Inserts an already-computed `RankKey` in `O(K)`.
     #[inline]
-    pub fn insert_ranked(&mut self, rank: RankKey, stamp: HlcStamp, locator: ValueLocator) {
+    pub fn insert_ranked(
+        &mut self,
+        rank: RankKey,
+        s0: f64,
+        t0: f64,
+        stamp: HlcStamp,
+        locator: ValueLocator,
+    ) {
         if K == 0 || stamp.is_zero() {
             return;
         }
         let cand = DecayTopKEntry {
             rank,
+            s0,
+            t0,
             stamp,
             locator,
         };
@@ -285,6 +298,15 @@ impl<const K: usize> DecayTopK<K> {
             n += 1;
         }
         &self.entries[..n]
+    }
+
+    /// Copies all populated top-K entries into `out` and returns the count copied.
+    #[inline]
+    pub fn copy_top_k(&self, out: &mut [DecayTopKEntry; K]) -> usize {
+        let src = self.top_k();
+        let n = src.len();
+        out[..n].copy_from_slice(src);
+        n
     }
 }
 

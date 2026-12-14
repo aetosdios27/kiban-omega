@@ -43,27 +43,47 @@
 ## Part A — Item 1: A3 (Time-Invariant Decay Ranking) + A2 (Query Crystals)
 
 **Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench a2_a3_crystals`
+**Protocol:** Pre-generated interleaved op stream (10 reads : 1 write); batched timing (`batch = 64` ops, reported as per-op ns); every read copies ALL `K = 10` entries (all fields: `s0`, `t0`, `rank`, `stamp`, `locator` / `key`) into a caller buffer and folds every field into a checksum verified 100% identical between crystal and fair baseline.
+**Durability scope note:** Crystals are not yet wired to durable WAL writes; current tests verify **rebuild-from-base** and **snapshot-at-HLC** equivalence. True crash-recovery testing arrives with A1 + the crash simulator.
 
-### A3: `DecayTopK<10>` vs Naive Rescore + Min-Heap (`score(t) = s0 · exp(-λ(t - t0))`)
-All runs verified 100% exact top-10 locator match against naive rescore at future `now = 45 days`.
+### A3 Warm (1 agent, 10R:1W interleaved, batch = 64, full 10-entry copy-out)
 
-| N (memories/agent) | Baseline p50 / p99 / p999 | Crystal p50 / p99 / p999 | Speedup (p50) | Write insert p50 / p99 / p999 | Memory / crystal |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 4,759 / 6,683 / 21,733 ns | **1 / 2 / 4 ns** | **4,759×** | 31 / 63 / 3,821 ns | 256 B |
-| 10,000 | 43,184 / 95,984 / 102,705 ns | **1 / 2 / 5 ns** | **43,184×** | 34 / 42 / 93 ns | 256 B |
-| 100,000 | 432,831 / 498,488 / 498,488 ns | **1 / 2 / 4 ns** | **432,831×** | 28 / 34 / 57 ns | 256 B |
+| N | Implementation | Read p50 / p99 / p999 | Write p50 / p99 / p999 | Memory | vs Fair `BTreeMap` |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1,000 | Fair `BTreeMap` (primary baseline) | 62.0 / 67.7 / 141.0 ns | 161.7 / 226.3 / 226.3 ns | ~302 KB | 1.00× |
+| 1,000 | **`DecayTopK<10>` Crystal** | **36.2 / 36.4 / 41.1 ns** | **45.2 / 61.5 / 61.5 ns** | **416 B** | **1.71× read, 3.58× write, 726× smaller** |
+| 1,000 | Naive Rescore + Heap (secondary) | 9,650 / 13,398 / 26,599 ns | — | — | — |
+| 10,000 | Fair `BTreeMap` (primary baseline) | 32.4 / 39.8 / 78.5 ns | 107.2 / 157.3 / 157.3 ns | ~878 KB | 1.00× |
+| 10,000 | **`DecayTopK<10>` Crystal** | **21.6 / 22.2 / 112.3 ns** | **25.8 / 29.5 / 29.5 ns** | **416 B** | **1.50× read, 4.16× write, 2,111× smaller** |
+| 10,000 | Naive Rescore + Heap (secondary) | 41,503 / 49,498 / 49,498 ns | — | — | — |
+| 100,000 | Fair `BTreeMap` (primary baseline) | 34.6 / 36.9 / 80.2 ns | 133.4 / 186.5 / 186.5 ns | ~6.64 MB | 1.00× |
+| 100,000 | **`DecayTopK<10>` Crystal** | **21.5 / 21.9 / 22.5 ns** | **25.7 / 30.8 / 30.8 ns** | **416 B** | **1.60× read, 5.19× write, 15,957× smaller** |
+| 100,000 | Naive Rescore + Heap (secondary) | 409,099 / 426,436 / 426,436 ns | — | — | — |
 
-### A2: `CrystalRegistry` (6 views: `TopK` recency, `TopK` decay, `MaxBy`, `Count`, `LatestPerField`, `SeenSet`) vs Scratch Recompute (`N = 10,000`)
-All 6 views verified 100% identical to scratch rebuild from base data.
+### A3 Cold (100,000 agents × 16 memories, random agent/op, 10R:1W, batch = 64)
 
-| Metric | Baseline (Scratch Recompute) | New (`CrystalRegistry`) | Speedup |
-| --- | ---: | ---: | ---: |
-| Read all 6 views (p50 / p99 / p999) | 2,044,614 / 2,237,575 / 2,237,575 ns | **16 / 17 / 18 ns** | **127,788×** |
-| Write maintenance (all 6 views, p50 / p99 / p999) | — | **561 / 1,030 / 3,006 ns** | — |
-| Memory per prefix bundle (all 6 crystals + `OVF=8`) | — | **3,523 B** | — |
+| Implementation | Read p50 / p99 / p999 | Write p50 / p99 / p999 | Total Memory | vs Fair `BTreeMap` |
+| --- | ---: | ---: | ---: | --- |
+| Fair `BTreeMap` (primary baseline) | 530.9 / 632.6 / 2,469.9 ns | 457.8 / 552.4 / 552.4 ns | ~102.4 MB | 1.00× |
+| **`DecayTopK<10>` Crystal** | **193.4 / 240.5 / 277.9 ns** | **189.0 / 243.2 / 243.2 ns** | **41.6 MB** | **2.74× read (8.9× p999), 2.42× write** |
+
+### A2 Warm (1 agent, `N = 10,000`, all 6 views, 10R:1W interleaved, batch = 64)
+
+| Implementation | Read p50 / p99 / p999 | Write p50 / p99 / p999 | Memory / agent | vs Fair Indexed |
+| --- | ---: | ---: | ---: | --- |
+| Fair Indexed (`2× BTreeMap + u64 + HashMap + Bloom`) | 96.6 / 126.8 / 139.4 ns | 255.9 / 450.7 / 450.7 ns | ~1.76 MB | 1.00× |
+| **`CrystalBundle` (zero-alloc write path)** | **84.9 / 122.3 / 165.2 ns** | **99.7 / 107.8 / 107.8 ns** | **3,000 B** | **1.14× read, 2.57× write, 585× smaller** |
+| Scratch Recompute (secondary) | 924,040 / 1,028,456 / 1,028,456 ns | — | — | — |
+
+### A2 Cold (100,000 agents × 12 memories, random agent/op, all 6 views, 10R:1W, batch = 64)
+
+| Implementation | Read p50 / p99 / p999 | Write p50 / p99 / p999 | vs Fair Indexed |
+| --- | ---: | ---: | --- |
+| Fair Indexed | 875.0 / 964.9 / 1,172.6 ns | 653.2 / 731.5 / 731.5 ns | 1.00× |
+| **`CrystalBundle`** | **534.2 / 606.2 / 665.2 ns** | **704.3 / 793.9 / 793.9 ns** | **1.64× read, 0.93× write (negative on tiny N/agent)** |
 
 ### Verification & Notes
-- `cargo test --release`: **12/12 passed** (including 10-year `t0` monthly-rebase `f64` precision test, explicit `λ` re-rank test, semilattice axioms, and 350-step random write/overwrite/delete stress test proving the `evicted_watermark` + `OVF=8` underflow recompute fallback, crash recovery rebuild, and snapshot consistency).
+- `cargo test --release`: **13/13 passed** including **10,000-case `proptest`** (`proptest_a2_crystal_vs_recompute_10k_cases`) over arbitrary write/overwrite/delete/snapshot interleavings, 350-step underflow regression test, and 10-year monthly-rebase `f64` precision test.
 - `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
-- **Trade-off / finding:** `TopKSummary<K, OVF>` requires tracking an `evicted_watermark` (the maximum score ever truncated or rejected from the `K + OVF` buffer, joined via `max`) so retractions that expose scores `<= evicted_watermark` trigger a clean base recompute; without it, deleting buffered keys and inserting a lower-ranked key can miss previously evicted higher-ranked keys.
-- **Optimization opportunity:** Maintaining all 6 crystals per write currently takes 561 ns p50 because `lift()` + `join_assign()` allocates temporary `Vec<TopKItem>` / `Vec<u8>` keys; fast-pathing in-place `insert_item` when updating a single crystal avoids heap allocations.
+- **Zero-alloc win:** Replacing `Vec<TopKItem>`/`Vec<u8>` with inline `Copy` `TopKSummary<K, CAP>` + `InlineKey` cut warm A2 write maintenance from **561 ns → 99.7 ns** p50 (5.6× faster).
+- **Honest cold-write negative result (0.93×):** At 100k agents with only 12 keys/agent, `CrystalBundle` is 3,000 B inline (~47 cache lines) so a cold write touching all 6 views pulls more cold cache lines than two 12-entry single-node `BTreeMap`s (653 ns vs 704 ns). Reads are still 1.64× faster cold, and as N/agent grows, `BTreeMap` deepens while `CrystalBundle` stays fixed at 3,000 B.
