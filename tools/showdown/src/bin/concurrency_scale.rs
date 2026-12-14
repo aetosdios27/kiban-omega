@@ -1,4 +1,4 @@
-//! Showdown Part 2 — The Slaughter Benchmark:
+//! External Benchmark Suite — Concurrency & Cold Scale:
 //! - W6: 8-Thread Concurrent Multi-Agent Mixed Workload (20% W / 30% ID / 25% Recent / 25% Decay)
 //! - W7: True Cold > 4× LLC Scale (N = 500,000 records × 5,000 agents, ~160 MiB raw payload)
 //!   with isolated per-engine subprocess Peak RSS (`VmHWM`) and 100% payload verification.
@@ -193,7 +193,7 @@ fn main() {
     }
 
     let (eval_recs, lang) = load_corpus();
-    let base_dir = PathBuf::from(format!("target/slaughter_nvme_{}", std::process::id()));
+    let base_dir = PathBuf::from(format!("target/concurrency_scale_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base_dir);
     fs::create_dir_all(&base_dir).unwrap();
 

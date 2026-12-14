@@ -443,7 +443,7 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 
 ## Showdown Part 2 — W6 (8-Thread Concurrency) & W7 (500,000-Record `> 4× LLC` Cold Scale)
 
-**Command:** `cargo run --release --manifest-path tools/showdown/Cargo.toml --bin slaughter`
+**Command:** `cargo run --release --manifest-path tools/showdown/Cargo.toml --bin concurrency_scale`
 **Architecture Upgrade:** Sharded `WalEngine` (`Vec<RwLock<WiredState>>` with interleaved `arena_id = local_idx * num_lanes + shard_id`) + sharded `KibanOmega` (`Vec<RwLock<HotAgentShard>>`, cache-line padded), eliminating all global locks on `put_new`, `get_id`, `recent_for_agent`, and `top_important`. Verified under 8-thread concurrent stress + reopen (`db::tests::concurrent_8_threads_sharded_consistency_and_reopen`).
 
 ### W6 — 8-Thread Concurrent Multi-Agent Mixed Workload (Real NVMe + `dm-crypt` + `btrfs`)

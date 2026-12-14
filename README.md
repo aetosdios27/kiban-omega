@@ -187,7 +187,7 @@ PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests
 cargo run --release --manifest-path tools/showdown/Cargo.toml
 
 # Head-to-head showdown: W6 (8-thread concurrency) + W7 (500k >4x LLC cold scale)
-cargo run --release --manifest-path tools/showdown/Cargo.toml --bin slaughter
+cargo run --release --manifest-path tools/showdown/Cargo.toml --bin concurrency_scale
 ```
 
 ## License
