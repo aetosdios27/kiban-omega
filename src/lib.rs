@@ -7,6 +7,7 @@ pub mod compress;
 pub mod crystal;
 pub mod exec;
 pub mod filter;
+pub mod governor;
 pub mod index;
 pub mod integrity;
 pub mod manifold;

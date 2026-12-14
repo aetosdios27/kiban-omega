@@ -355,3 +355,33 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 - **Raw (uncompressed):** `132,746` memories (`1.00×`)
 - **A5 (`AdaptiveBlockCodec`):** **`276,641`** memories (**`2.08×`**)
 - **A5 + A6 (Combined):** **`435,564`** memories (**`3.28×`**)
+
+---
+
+## Item 8A — Remaining Primitives (`A7 + B11 + GF(2^64) Syndrome Diff + Mirror-Descent Governor`)
+
+**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench item8a_primitives`
+
+### 1. A7 — Precognitive Markov Prefetch (Disjoint Train vs Held-Out Eval Trace, 128 MiB `> 4× LLC`)
+- **Held-out prediction hit rate `h`:** **`88.7%`** (100 agents, `672 B/agent` total Markov table).
+- **Effective foreground read latency:** `14.2 ns` (no prefetch) → **`11.3 ns`** (`on_llm_wait_hint`, **1.26×** speedup).
+
+### 2. B11 — `CRC32C` Combine over `GF(2)` (Precomputed Shift Matrices) vs Full Hardware CRC32C Re-Hash
+- Verified 100% bit-exact across **10,000 random cases**; paired with `LtHash` (`CompactionProof`) catches **100% of single-bit faults** in both verbatim-copied and rewritten blocks.
+
+| Block Size | Full `CRC32C` Re-Hash | **B11 `CRC32C-combine`** | Speedup |
+| ---: | ---: | ---: | ---: |
+| 64 KiB | 10,645.3 ns | **24.1 ns** | **442.0×** |
+| 1 MiB | 171,289.1 ns | **31.4 ns** | **5,458.5×** |
+| 16 MiB | 2,943,420.2 ns | **33.4 ns** | **88,017.5×** |
+
+### 3. `GF(2^64)` Power-Sum Syndrome Diffing (100,000-key Snapshots) — **Honest In-RAM Negative / Network-Sync Win**
+- Verified 100% exact key recovery at `diff = 1, 5, 20, 50` (constant **`1,024 B`** sketch vs `800 KB` full snapshot = **780× less bandwidth** for remote replica sync).
+- **In-RAM CPU latency (scalar `GF(2^64)` Cantor-Zassenhaus):**
+  - `diff = 5`: `652.8 µs` vs `397.4 µs` local `BTreeSet` scan (`0.6×`)
+  - `diff = 20`: `7,047.9 µs` vs `351.4 µs` local scan (`0.05×`)
+  - `diff = 50`: `35,491.1 µs` vs `346.7 µs` local scan (`0.01×`)
+- **Cause:** Local RAM scan touches contiguous cache lines while scalar `GF(2^64)` polynomial squaring in Cantor-Zassenhaus is CPU-bound; best used for **remote/replica snapshot diffing** (where 1 KB vs 800 KB network transfer dominates) or accelerated with `VPCLMULQDQ`.
+
+### 4. Entropic Mirror-Descent Governor vs Static `(1/3, 1/3, 1/3)` (3-Phase Workload Shift)
+- Cumulative 3-phase RUM loss: static `450.0` → **Mirror-Descent `378.9`** (**15.8% reduction**), converging smoothly to `(R=0.23, W=0.51, C=0.26)` in Write Burst, `(R=0.51, W=0.26, C=0.23)` in Point-Read Storm, and `(R=0.26, W=0.23, C=0.51)` in Compaction/Range Storm.

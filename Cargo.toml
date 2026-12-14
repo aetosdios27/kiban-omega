@@ -60,3 +60,7 @@ harness = false
 [[bench]]
 name = "storage_eff_a6_a5"
 harness = false
+
+[[bench]]
+name = "item8a_primitives"
+harness = false
