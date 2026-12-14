@@ -64,3 +64,7 @@ harness = false
 [[bench]]
 name = "item8a_primitives"
 harness = false
+
+[[bench]]
+name = "e2e_agent_turn"
+harness = false

@@ -5,6 +5,7 @@ pub mod algebra;
 pub mod compaction;
 pub mod compress;
 pub mod crystal;
+pub mod db;
 pub mod exec;
 pub mod filter;
 pub mod governor;

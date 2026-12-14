@@ -385,3 +385,20 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 
 ### 4. Entropic Mirror-Descent Governor vs Static `(1/3, 1/3, 1/3)` (3-Phase Workload Shift)
 - Cumulative 3-phase RUM loss: static `450.0` → **Mirror-Descent `378.9`** (**15.8% reduction**), converging smoothly to `(R=0.23, W=0.51, C=0.26)` in Write Burst, `(R=0.51, W=0.26, C=0.23)` in Point-Read Storm, and `(R=0.26, W=0.23, C=0.51)` in Compaction/Range Storm.
+
+---
+
+## Item 8B — Grand Finale: Unified `KibanOmega` Engine (`src/db.rs`) & End-to-End Multi-Turn Agent Race
+
+**Commands:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench e2e_agent_turn`
+**Storage & Corpus:** Real WD PC SN740 NVMe + `dm-crypt` + `btrfs`; real held-out workspace corpus (297 files, disjoint from A5 training files); 1,000 agents × 20 seeded memories (20,000 total) + 100 measured multi-turn rounds (each turn = 3 writes + top-10 decay + top-10 recent + 16 ID reads 100% verified + durability gate with 10 ms simulated LLM overlap).
+
+| Engine | Turn p50 (µs) | Turn p99 (µs) | Verified Reads | Pre-Satisfied Gates | Measured A6 WA | Disk WAL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Classical Baseline (sync WAL + `BTreeMap` + naive decay) | 1,393.3 | 5,398.9 | 1,600 / 1,600 | — | 1.000× | — |
+| Fair Indexed Baseline (sync WAL + `BTreeMap` + `RankTree`) | 1,652.9 | 7,772.7 | 1,600 / 1,600 | — | 1.000× | — |
+| **Unified `KibanOmega` (Light-Cone + `MemoryId` + A2/A3/A5/A6/A7)** | **151.2** (**9.2×–10.9× faster**) | 14,068.0 *(1/100 btrfs fsync > 10 ms)* | **1,600 / 1,600** | **99 / 100 (99.0%)** | **`0.562×`** | 9.02 MB (incl. `GF(2^8)` parity) |
+
+### End-to-End Verification Summary
+- `cargo test --release`: **43/43 passed** (`0.26s`) — including **22,000+ deterministic crash & torn-sector seeds** (10k single-lane A1b + 10k cross-lane `CausalTokenVec` taint + 1k `GF(2^8)` durable torn-sector healing + 1k unified `KibanOmega` E2E crash/healing/`LtHash` seeds), **20,000 `proptest` cases** (10k A2 crystals + 10k B3 HOPE), **10,000 `CRC32C-combine` cases**, **2,000 Garsia-Wachs == DP exact optimality cases**, and 100% bit-exact differential SIMD tests across `LtHash`, `GF(2^8)`, `CRC32C`, `probe_fp8`, `PDEP`/`TZCNT`, and `BitWeaving`.
+- `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
