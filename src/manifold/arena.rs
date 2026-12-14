@@ -229,6 +229,21 @@ impl ValueManifold {
         self.epoch = self.epoch.wrapping_add(1) & MemoryId::MAX_EPOCH;
     }
 
+    /// Seals recovered arenas after crash/reopen: advances `epoch` strictly past
+    /// any recovered epoch and opens a fresh active arena if the current arena
+    /// already contains data, guaranteeing strictly monotonic `MemoryId`s and
+    /// zero offset/arena reuse across multi-crash cycles.
+    pub fn seal_after_recovery(&mut self) {
+        let max_ep = self.arenas.iter().map(|a| a.epoch).max().unwrap_or(0);
+        self.epoch = max_ep.wrapping_add(1) & MemoryId::MAX_EPOCH;
+        if !self.arenas[self.active_arena as usize].data.is_empty() {
+            let next = self.alloc_arena(self.arena_capacity);
+            self.active_arena = next;
+        } else {
+            self.arenas[self.active_arena as usize].epoch = self.epoch;
+        }
+    }
+
     #[inline]
     pub const fn live_records(&self) -> usize {
         self.total_live_records

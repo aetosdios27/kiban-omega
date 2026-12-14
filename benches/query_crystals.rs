@@ -593,6 +593,7 @@ fn bench_a2_warm(n: usize) {
             is_delete: false,
             rank_metric: Some(rank),
             field: Some(field.as_bytes().to_vec()),
+            decay_meta: None,
         });
     }
 

@@ -119,6 +119,9 @@ struct ColdAuxiliaryState {
     prefetcher: MarkovPrefetcher,
     governor: MirrorDescentGovernor,
     syndrome: SyndromeSketch<64>,
+    /// Running pre-compaction `LtHash` maintained on `open_with_backend` + `put_key`
+    /// so `CompactionProof::verify` compares true pre-compaction input vs post-compaction output.
+    live_ordered_lthash: LtHash,
     last_verified_lthash: LtHash,
 }
 
@@ -173,7 +176,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect();
         let mut ordered_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut cold_syndrome = SyndromeSketch::<64>::new();
-        let mut lthash = LtHash::zero();
+        let mut live_ordered_lthash = LtHash::zero();
 
         // Rebuild sharded crystals, ordered map, syndrome sketch, and LtHash from recovered WAL state.
         for (k, entry) in &recovered.state.live_keys {
@@ -187,23 +190,48 @@ impl<B: StorageBackend> KibanOmega<B> {
             {
                 let shard = &mut shard_states[agent_id as usize % num_lanes];
                 shard.syndrome.toggle(kh);
-                shard.seq += 1;
+                // Strictly monotonic sequence floor parsed from key so crash/delete never reuses a seq.
+                if let Some(parsed_seq) = parse_agent_seq(k) {
+                    let local_seq = parsed_seq / (num_lanes as u64);
+                    shard.seq = shard.seq.max(local_seq);
+                } else {
+                    shard.seq += 1;
+                }
+                let (s0, t0) = entry
+                    .decay_meta
+                    .map(|(sb, tb)| (f64::from_bits(sb), f64::from_bits(tb)))
+                    .unwrap_or((1.0, 0.0));
                 let dt = shard
                     .decay_crystals
                     .entry(agent_id)
                     .or_insert_with(|| DecayTopK::<10>::new(decay_ns));
                 dt.insert_ranked(
                     crate::crystal::RankKey(rank_raw),
-                    1.0,
-                    0.0,
+                    s0,
+                    t0,
                     entry.stamp,
                     loc,
                 );
             } else {
                 cold_syndrome.toggle(kh);
+                // Restore the exact value bytes from the recovered ValueManifold for `put_key` entries.
+                if let Some((_, raw_bytes, is_comp)) = recovered
+                    .state
+                    .manifold
+                    .get_at_locator(loc.arena_id(), loc.offset())
+                {
+                    let val_bytes = if is_comp {
+                        opts.lang_codec
+                            .as_ref()
+                            .and_then(|c| c.decode(raw_bytes))
+                            .unwrap_or_else(|| raw_bytes.to_vec())
+                    } else {
+                        raw_bytes.to_vec()
+                    };
+                    live_ordered_lthash.insert_kv(k, &val_bytes);
+                    ordered_map.insert(k.clone(), val_bytes);
+                }
             }
-            ordered_map.insert(k.clone(), loc.0.to_le_bytes().to_vec());
-            lthash.insert_kv(k, &loc.0.to_le_bytes());
         }
 
         let ordered_keys: Vec<(Vec<u8>, Vec<u8>)> = ordered_map
@@ -227,7 +255,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             prefetcher: MarkovPrefetcher::new(4096, 0.4),
             governor: MirrorDescentGovernor::new(0.25, 0.05),
             syndrome: cold_syndrome,
-            last_verified_lthash: lthash,
+            live_ordered_lthash: live_ordered_lthash.clone(),
+            last_verified_lthash: live_ordered_lthash,
         };
 
         let db = Self {
@@ -304,6 +333,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             is_compressed,
             logical_crc,
             Some(rank_key.0),
+            Some((boosted_s0.to_bits(), ts_secs.to_bits())),
             Some(b"mem"),
         )?;
 
@@ -330,7 +360,10 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn put_key(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
         let (_, tok) = self.wal.put(lane_id, b"kv:", key, value, None, None)?;
         let mut aux = self.aux.lock().unwrap();
-        aux.ordered_map.insert(key.to_vec(), value.to_vec());
+        if let Some(old_val) = aux.ordered_map.insert(key.to_vec(), value.to_vec()) {
+            aux.live_ordered_lthash.remove_kv(key, &old_val);
+        }
+        aux.live_ordered_lthash.insert_kv(key, value);
         aux.syndrome.toggle(hash_key_64(key).max(1));
         Ok(tok)
     }
@@ -478,6 +511,22 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn compact(&self) -> CompactReport {
         let (report, _) = self.pk_sched.run_background_slice(|| {
             let mut aux = self.aux.lock().unwrap();
+
+            // 1. Snapshot TRUE pre-compaction input state BEFORE compaction mutates anything:
+            //    - `in_ordered_lt`: incrementally maintained running LtHash of ordered keys
+            //    - `in_cold_lt`: logical LtHash of live ValueManifold records before cold rANS
+            //    - `pre_block_crcs`: per-record CRC32C of pre-compaction ordered_map records
+            let in_ordered_lt = aux.live_ordered_lthash.clone();
+            let in_cold_lt = self.wal.compute_logical_lthash(self.opts.lang_codec.as_ref());
+            let mut pre_block_crcs = Vec::with_capacity(aux.ordered_map.len());
+            for (k, v) in &aux.ordered_map {
+                let mut rec = Vec::with_capacity(k.len() + v.len());
+                rec.extend_from_slice(k);
+                rec.extend_from_slice(v);
+                pre_block_crcs.push((fast_crc32(&rec), rec.len()));
+            }
+
+            // 2. Run cold-tier rANS + dedup compaction and rebuild 1D Optimal Transport.
             let cold_compressed = if self.opts.compression_policy
                 == CompressionPolicy::HotRawColdRans
                 && (self.opts.lang_codec.is_some() || self.opts.enable_dedup)
@@ -495,7 +544,6 @@ impl<B: StorageBackend> KibanOmega<B> {
             };
             let rebased = aux.dedup.compact_and_rebase();
 
-            // Rebuild 1D Optimal Transport over sorted ordered keys.
             aux.ordered_keys = aux
                 .ordered_map
                 .iter()
@@ -509,38 +557,45 @@ impl<B: StorageBackend> KibanOmega<B> {
                 .collect();
             aux.transport = TransportIndex::build(&t_items, 1);
 
-            // Compute & verify LtHash + CRC32C-combine compaction proof at compaction boundary!
-            let mut out_lt = LtHash::zero();
-            let mut block_crcs = Vec::new();
+            // 3. Independently compute post-compaction output LtHash & combined CRC32C,
+            //    and verify `in_ordered_lt + in_cold_lt == out_ordered_lt + out_cold_lt`
+            //    plus `CRC32C-combine(pre_block_crcs) == CRC32C(post_compaction_output)`.
+            let mut out_ordered_lt = LtHash::zero();
             let mut concat_bytes = Vec::new();
             for (k, v) in &aux.ordered_keys {
-                out_lt.insert_kv(k, v);
-                let mut rec = Vec::with_capacity(k.len() + v.len());
-                rec.extend_from_slice(k);
-                rec.extend_from_slice(v);
-                block_crcs.push((fast_crc32(&rec), rec.len()));
-                concat_bytes.extend_from_slice(&rec);
+                out_ordered_lt.insert_kv(k, v);
+                concat_bytes.extend_from_slice(k);
+                concat_bytes.extend_from_slice(v);
             }
-            let actual_crc = fast_crc32(&concat_bytes);
+            let out_cold_lt = self.wal.compute_logical_lthash(self.opts.lang_codec.as_ref());
+            let total_out_lt = out_ordered_lt.add(&out_cold_lt);
+            let actual_out_crc = fast_crc32(&concat_bytes);
             let zero = LtHash::zero();
-            let proof_ok = CompactionProof::verify(
-                &out_lt,
+
+            let proof_res = CompactionProof::verify(
+                &in_ordered_lt,
+                &in_cold_lt,
                 &zero,
-                &zero,
-                &out_lt,
-                &block_crcs,
-                actual_crc,
-            )
-            .is_ok();
-            aux.last_verified_lthash = out_lt;
+                &total_out_lt,
+                &pre_block_crcs,
+                actual_out_crc,
+            );
+            let (lthash_verified, crc_combine_verified) = match proof_res {
+                Ok(()) => (true, true),
+                Err(crate::integrity::CompactionFault::LogicalSetLtHashMismatch) => (false, true),
+                Err(crate::integrity::CompactionFault::ByteStreamCrcMismatch { .. }) => {
+                    (true, false)
+                }
+            };
+            aux.last_verified_lthash = total_out_lt;
             aux.governor.step([-0.2, -0.3, -0.5]);
 
             CompactReport {
                 transport_keys_indexed: aux.ordered_keys.len(),
                 cold_compressed_records: cold_compressed,
                 dedup_rebased_records: rebased,
-                lthash_verified: proof_ok,
-                crc_combine_verified: proof_ok,
+                lthash_verified,
+                crc_combine_verified,
             }
         });
         report
@@ -581,6 +636,14 @@ fn parse_agent_id(key: &[u8]) -> Option<u32> {
     let rest = s.strip_prefix("ag:")?;
     let colon = rest.find(':')?;
     rest[..colon].parse::<u32>().ok()
+}
+
+fn parse_agent_seq(key: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(key).ok()?;
+    let rest = s.strip_prefix("ag:")?;
+    let colon = rest.find(':')?;
+    let tail = rest[colon + 1..].strip_prefix('m')?;
+    tail.parse::<u64>().ok()
 }
 
 #[cfg(test)]
@@ -836,5 +899,266 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Full public-API reopen equivalence test (regression for Bugs #1 & #2):
+    /// Writes mixed `put_key` + `put_new` (with distinct `s0`, `t0`, `agent_id`, values),
+    /// snapshots every public read field (`get_key`, `get_id`, `top_important` checking
+    /// exact `s0.to_bits()`, `t0.to_bits()`, `rank`, `locator`, and `recent_for_agent`),
+    /// syncs, drops, reopens, and asserts 100% field-for-field equality — then runs
+    /// `compact()`, drops, reopens again, and asserts 100% equality a second time.
+    #[test]
+    fn reopen_preserves_every_public_read_field() {
+        use super::CompressionPolicy;
+        use crate::compress::LangCodec;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiban_omega_reopen_equiv_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let corpus: Vec<Vec<u8>> = (0..32)
+            .map(|i| {
+                format!(
+                    "Observation #{i}: agent memory payload verifying exact reopen fidelity across put_key, put_new, and compact()."
+                )
+                .into_bytes()
+            })
+            .collect();
+        let codec = LangCodec::train(corpus.iter().map(Vec::as_slice));
+        let opts = KibanOmegaOptions {
+            num_lanes: 4,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(5),
+            arena_capacity: 256 * 1024,
+            enable_dedup: true,
+            lang_codec: Some(codec),
+            compression_policy: CompressionPolicy::HotRawColdRans,
+            ..KibanOmegaOptions::default()
+        };
+
+        let kv_pairs: Vec<(&[u8], &[u8])> = vec![
+            (b"hello", b"world"),
+            (b"agent:config:model", b"claude-opus"),
+            (b"agent:config:temp", b"0.0"),
+            (b"hello", b"world_overwritten"),
+        ];
+
+        let mut minted: Vec<(MemoryId, Vec<u8>)> = Vec::new();
+        let (snap_top_0, snap_top_3, snap_rec_0, snap_rec_3);
+        {
+            let db = KibanOmega::open(&dir, opts.clone()).unwrap();
+            for (i, &(k, v)) in kv_pairs.iter().enumerate() {
+                db.put_key((i % 4) as u16, k, v).unwrap();
+            }
+            for i in 0..24u32 {
+                let agent = if i % 2 == 0 { 0 } else { 3 };
+                let s0 = 1.25 + (i as f64) * 3.75;
+                let t0 = 1_700_000_000.5 + (i as f64) * 123.25;
+                let val = corpus[i as usize].clone();
+                let (id, _) = db.put_new(agent, s0, t0, &val).unwrap();
+                minted.push((id, val));
+            }
+            db.sync_all().unwrap();
+
+            assert_eq!(db.get_key(b"hello").as_deref(), Some(b"world_overwritten".as_slice()));
+            assert_eq!(
+                db.get_key(b"agent:config:model").as_deref(),
+                Some(b"claude-opus".as_slice())
+            );
+            snap_top_0 = db.top_important(0, 10);
+            snap_top_3 = db.top_important(3, 10);
+            snap_rec_0 = db.recent_for_agent(0, 10);
+            snap_rec_3 = db.recent_for_agent(3, 10);
+            assert_eq!(snap_top_0.len(), 10);
+            assert_eq!(snap_top_3.len(), 10);
+        }
+
+        // Reopen #1 (pre-compact) + assert 100% field-for-field equality, then compact()!
+        {
+            let db = KibanOmega::open(&dir, opts.clone()).unwrap();
+            assert_eq!(db.get_key(b"hello").as_deref(), Some(b"world_overwritten".as_slice()));
+            assert_eq!(
+                db.get_key(b"agent:config:model").as_deref(),
+                Some(b"claude-opus".as_slice())
+            );
+            assert_eq!(db.get_key(b"agent:config:temp").as_deref(), Some(b"0.0".as_slice()));
+
+            for (id, val) in &minted {
+                assert_eq!(db.get_id(*id).unwrap().as_deref(), Some(val.as_slice()));
+            }
+
+            let got_top_0 = db.top_important(0, 10);
+            let got_top_3 = db.top_important(3, 10);
+            assert_eq!(got_top_0.len(), snap_top_0.len());
+            for (a, b) in got_top_0.iter().zip(snap_top_0.iter()) {
+                assert_eq!(a.rank, b.rank);
+                assert_eq!(a.s0.to_bits(), b.s0.to_bits(), "s0 corrupted on reopen");
+                assert_eq!(a.t0.to_bits(), b.t0.to_bits(), "t0 corrupted on reopen");
+                assert_eq!(a.locator, b.locator);
+            }
+            for (a, b) in got_top_3.iter().zip(snap_top_3.iter()) {
+                assert_eq!(a.rank, b.rank);
+                assert_eq!(a.s0.to_bits(), b.s0.to_bits(), "s0 corrupted on reopen");
+                assert_eq!(a.t0.to_bits(), b.t0.to_bits(), "t0 corrupted on reopen");
+                assert_eq!(a.locator, b.locator);
+            }
+            assert_eq!(db.recent_for_agent(0, 10), snap_rec_0);
+            assert_eq!(db.recent_for_agent(3, 10), snap_rec_3);
+
+            // Compact cold tier + verify real CompactionProof
+            let rep = db.compact();
+            assert!(rep.lthash_verified && rep.crc_combine_verified);
+            assert!(rep.cold_compressed_records > 0);
+        }
+
+        // Reopen #2 (post-compact!) + assert 100% field-for-field equality again!
+        {
+            let db = KibanOmega::open(&dir, opts).unwrap();
+            assert_eq!(db.get_key(b"hello").as_deref(), Some(b"world_overwritten".as_slice()));
+            assert_eq!(
+                db.get_key(b"agent:config:model").as_deref(),
+                Some(b"claude-opus".as_slice())
+            );
+            assert_eq!(db.get_key(b"agent:config:temp").as_deref(), Some(b"0.0".as_slice()));
+
+            for (id, val) in &minted {
+                assert_eq!(db.get_id(*id).unwrap().as_deref(), Some(val.as_slice()));
+            }
+            let got_top_0 = db.top_important(0, 10);
+            for (a, b) in got_top_0.iter().zip(snap_top_0.iter()) {
+                assert_eq!(a.rank, b.rank);
+                assert_eq!(a.s0.to_bits(), b.s0.to_bits(), "s0 corrupted post-compact reopen");
+                assert_eq!(a.t0.to_bits(), b.t0.to_bits(), "t0 corrupted post-compact reopen");
+                assert_eq!(a.locator, b.locator);
+            }
+            assert_eq!(db.recent_for_agent(0, 10), snap_rec_0);
+            assert_eq!(db.recent_for_agent(3, 10), snap_rec_3);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Non-tautological `CompactionProof::verify` fault-injection test (regression for Bug #3):
+    /// Flips 1 bit in an ordered record before `compact()` and proves `lthash_verified == false`.
+    #[test]
+    fn compaction_proof_detects_single_bit_corruption() {
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+        db.put_key(0, b"k1", b"alpha_payload").unwrap();
+        db.put_key(1, b"k2", b"beta_payload").unwrap();
+        db.sync_all().unwrap();
+
+        // Clean compaction must pass both LtHash and CRC32C-combine proofs.
+        let clean = db.compact();
+        assert!(clean.lthash_verified && clean.crc_combine_verified);
+
+        // Inject a 1-bit silent corruption into `ordered_map` without updating `live_ordered_lthash`.
+        {
+            let mut aux = db.aux.lock().unwrap();
+            let v = aux.ordered_map.get_mut(b"k1".as_slice()).unwrap();
+            v[0] ^= 0x01;
+        }
+        let corrupted = db.compact();
+        assert!(
+            !corrupted.lthash_verified,
+            "CompactionProof MUST reject single-bit corruption in ordered_map"
+        );
+    }
+
+    /// Multi-crash (`write → crash → reopen → write → crash → reopen → write`) regression test
+    /// (regression for Bug #4): verifies strictly monotonic LSNs, epochs, arena IDs, and
+    /// zero `MemoryId` collisions across 3 consecutive crash/reopen generations.
+    #[test]
+    fn multi_crash_monotonic_lsn_arena_and_memory_id() {
+        use std::collections::HashSet;
+
+        let num_lanes = 2usize;
+        let opts = KibanOmegaOptions {
+            num_lanes,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 64 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+
+        let mut backend = Arc::new(SimBackend::new(num_lanes));
+        let mut seen_ids: HashSet<MemoryId> = HashSet::new();
+        let mut committed_all: Vec<(MemoryId, Vec<u8>)> = Vec::new();
+        let mut prev_max_lsn = [0u64; 2];
+        let mut prev_max_epoch = 0u32;
+
+        for epoch_gen in 0..3u64 {
+            let db = KibanOmega::open_with_backend(Arc::clone(&backend), opts.clone()).unwrap();
+            let mut gen_max_lsn = prev_max_lsn;
+            let mut gen_max_epoch = prev_max_epoch;
+
+            for step in 0..6u32 {
+                let agent = step % 2;
+                let val = format!("gen{epoch_gen}_step{step}_committed").into_bytes();
+                let (id, tok) = db
+                    .put_new(
+                        agent,
+                        5.0 + step as f64,
+                        100.0 * (epoch_gen as f64 + 1.0) + step as f64,
+                        &val,
+                    )
+                    .unwrap();
+                db.wal().flush_and_sync_lane(tok.lane_id).unwrap();
+
+                assert!(
+                    seen_ids.insert(id),
+                    "gen {epoch_gen}: MemoryId collision with earlier crash generation: {id:?}"
+                );
+                if epoch_gen > 0 {
+                    assert!(
+                        tok.lsn > prev_max_lsn[tok.lane_id as usize],
+                        "gen {epoch_gen}: LSN {} did not strictly advance past {}",
+                        tok.lsn,
+                        prev_max_lsn[tok.lane_id as usize]
+                    );
+                    assert!(
+                        id.epoch() > prev_max_epoch,
+                        "gen {epoch_gen}: MemoryId epoch {} did not strictly advance past {}",
+                        id.epoch(),
+                        prev_max_epoch
+                    );
+                }
+                gen_max_lsn[tok.lane_id as usize] = gen_max_lsn[tok.lane_id as usize].max(tok.lsn);
+                gen_max_epoch = gen_max_epoch.max(id.epoch());
+                committed_all.push((id, val));
+            }
+
+            // Also append an UNSYNCED write that will be lost in the simulated crash!
+            let _ = db
+                .put_new(
+                    0,
+                    1.0,
+                    9999.0,
+                    format!("gen{epoch_gen}_unsynced_dropped").as_bytes(),
+                )
+                .unwrap();
+
+            prev_max_lsn = gen_max_lsn;
+            prev_max_epoch = gen_max_epoch;
+
+            // Simulate power loss dropping unsynced page-cache frames!
+            backend = Arc::new(backend.crash_and_reboot(0xC4A5_0000 + epoch_gen));
+        }
+
+        // Final reopen: verify 100% of committed records across all 3 crash generations!
+        let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+        for (id, expected) in &committed_all {
+            assert_eq!(
+                db.get_id(*id).unwrap().as_deref(),
+                Some(expected.as_slice()),
+                "committed record lost across multi-crash reopen: {id:?}"
+            );
+        }
     }
 }

@@ -31,6 +31,8 @@ pub struct WalRecord {
     pub stamp: HlcStamp,
     pub memory_id: MemoryId,
     pub rank_metric: Option<u64>,
+    /// Exact `(s0.to_bits(), t0.to_bits())` decay metadata for ranked entries.
+    pub decay_meta: Option<(u64, u64)>,
     pub prefix: Vec<u8>,
     pub key: Vec<u8>,
     pub field: Option<Vec<u8>>,
@@ -42,8 +44,9 @@ pub struct WalRecord {
 impl WalRecord {
     /// Serialized byte length of this record inside a WAL frame.
     pub fn encoded_len(&self) -> usize {
-        // 1(op) + 1(flags) + 8(stamp) + 16(memory_id) + 8(rank) + 2(plen) + 2(klen) + 2(flen) + 4(vlen) = 44
-        44 + self.prefix.len()
+        // 44 fixed + optional 16-byte (s0, t0) decay_meta + variable slices
+        44 + if self.decay_meta.is_some() { 16 } else { 0 }
+            + self.prefix.len()
             + self.key.len()
             + self.field.as_ref().map_or(0, Vec::len)
             + self.value.len()
@@ -61,6 +64,9 @@ impl WalRecord {
         if self.compressed {
             flags |= 1 << 2;
         }
+        if self.decay_meta.is_some() {
+            flags |= 1 << 3;
+        }
         out.push(self.op as u8);
         out.push(flags);
         out.extend_from_slice(&self.stamp.as_u64().to_le_bytes());
@@ -71,6 +77,10 @@ impl WalRecord {
         let flen = self.field.as_ref().map_or(0, Vec::len);
         out.extend_from_slice(&(flen as u16).to_le_bytes());
         out.extend_from_slice(&(self.value.len() as u32).to_le_bytes());
+        if let Some((s0_bits, t0_bits)) = self.decay_meta {
+            out.extend_from_slice(&s0_bits.to_le_bytes());
+            out.extend_from_slice(&t0_bits.to_le_bytes());
+        }
         out.extend_from_slice(&self.prefix);
         out.extend_from_slice(&self.key);
         if let Some(ref f) = self.field {
@@ -102,12 +112,22 @@ impl WalRecord {
         let klen = u16::from_le_bytes([buf[36], buf[37]]) as usize;
         let flen = u16::from_le_bytes([buf[38], buf[39]]) as usize;
         let vlen = u32::from_le_bytes(buf[40..44].try_into().ok()?) as usize;
+        let has_decay = (flags & (1 << 3)) != 0;
+        let meta_len = if has_decay { 16 } else { 0 };
 
-        let total = 44 + plen + klen + flen + vlen;
+        let total = 44 + meta_len + plen + klen + flen + vlen;
         if buf.len() < total {
             return None;
         }
         let mut c = 44;
+        let decay_meta = if has_decay {
+            let s0_bits = u64::from_le_bytes(buf[c..c + 8].try_into().ok()?);
+            let t0_bits = u64::from_le_bytes(buf[c + 8..c + 16].try_into().ok()?);
+            c += 16;
+            Some((s0_bits, t0_bits))
+        } else {
+            None
+        };
         let prefix = buf[c..c + plen].to_vec();
         c += plen;
         let key = buf[c..c + klen].to_vec();
@@ -129,6 +149,7 @@ impl WalRecord {
                 stamp,
                 memory_id,
                 rank_metric,
+                decay_meta,
                 prefix,
                 key,
                 field,

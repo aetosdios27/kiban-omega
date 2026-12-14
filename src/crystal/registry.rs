@@ -45,6 +45,8 @@ pub struct BaseEntry {
     pub is_delete: bool,
     pub rank_metric: Option<u64>,
     pub field: Option<Vec<u8>>,
+    /// Exact `(s0.to_bits(), t0.to_bits())` decay metadata for A3 `DecayTopK` reopen fidelity.
+    pub decay_meta: Option<(u64, u64)>,
 }
 
 /// Hot/cold crystal bundle for a single agent / key prefix.

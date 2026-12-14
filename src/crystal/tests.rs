@@ -247,6 +247,7 @@ fn regression_a2_350_step_underflow_and_rebuild() {
             is_delete,
             rank_metric,
             field: field.map(|f| f.to_vec()),
+            decay_meta: None,
         };
         base_state.insert(key.clone(), entry.clone());
         wal_log.push(entry);
@@ -444,6 +445,7 @@ proptest! {
                         is_delete: false,
                         rank_metric: Some(score as u64),
                         field: Some(field.to_vec()),
+                        decay_meta: None,
                     };
                     base.insert(key.clone(), entry);
                     let live_after = base.values().filter(|e| !e.is_delete).count();
@@ -472,6 +474,7 @@ proptest! {
                         is_delete: true,
                         rank_metric: None,
                         field: Some(field.to_vec()),
+                        decay_meta: None,
                     };
                     base.insert(key.clone(), entry);
                     let live_after = base.values().filter(|e| !e.is_delete).count();

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use crate::algebra::{CoreHlc, HlcStamp, JoinSemilattice, ValueLocator};
 use crate::compress::LangCodec;
 use crate::crystal::{BaseEntry, CrystalRegistry, CrystalWrite};
+use crate::integrity::LtHash;
 use crate::manifold::{DedupManifold, MemoryId, ValueManifold};
 use crate::simd::gf256::{ldc_encode_parity, ldc_reconstruct_stripe};
 use crate::wal::backend::StorageBackend;
@@ -270,6 +271,7 @@ pub struct RecoveredState {
     pub durable_lsns: Vec<u64>,
     pub lane_chain_hashes: Vec<u64>,
     pub lane_frame_counts: Vec<u64>,
+    pub lane_partial_stripes: Vec<Vec<[u8; FRAME_SIZE]>>,
     pub frames_replayed: usize,
     pub records_replayed: usize,
     pub frames_healed_by_parity: usize,
@@ -353,6 +355,17 @@ impl<B: StorageBackend> WalEngine<B> {
                 if let Some(&ch) = recovered.lane_chain_hashes.get(i) {
                     io_st.chain_hash = ch;
                 }
+                if let Some(partial) = recovered.lane_partial_stripes.get(i) {
+                    io_st.stripe_frames = partial.clone();
+                }
+                // Truncate any corrupt/torn tail frames beyond the last valid frame so
+                // future appends maintain strict LSN monotonicity across multi-crash cycles.
+                let parity_frames = if config.enable_parity {
+                    fc.div_ceil(PARITY_STRIPE_K as u64)
+                } else {
+                    0
+                };
+                let _ = backend.truncate_lane(i as u16, fc, parity_frames);
                 Mutex::new(io_st)
             })
             .collect();
@@ -427,6 +440,14 @@ impl<B: StorageBackend> WalEngine<B> {
             }
         }
 
+        // Seal recovered manifolds so new writes after crash/reopen strictly advance
+        // epoch and arena_id and never collide with previously minted MemoryIds.
+        if recovered.records_replayed > 0 {
+            for st in &mut shard_states {
+                st.manifold.seal_after_recovery();
+            }
+        }
+
         let shards = shard_states.into_iter().map(RwLock::new).collect();
         Self {
             backend,
@@ -469,6 +490,35 @@ impl<B: StorageBackend> WalEngine<B> {
         self.shards.iter().map(|s| s.read().unwrap().live_count).sum()
     }
 
+    /// Computes the exact logical `LtHash` over all live `(MemoryId, logical_value)`
+    /// records across all shards (decoding compressed cold records when `codec` is present).
+    pub fn compute_logical_lthash(&self, codec: Option<&LangCodec>) -> LtHash {
+        let mut lt = LtHash::zero();
+        for shard in &self.shards {
+            let st = shard.read().unwrap();
+            for entry in st.live_keys.values() {
+                if entry.is_delete {
+                    continue;
+                }
+                if let Some((mem_id, bytes, is_comp)) = st
+                    .manifold
+                    .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                {
+                    if is_comp {
+                        if let Some(c) = codec
+                            && let Some(dec) = c.decode(bytes)
+                        {
+                            lt.insert_kv(&mem_id.to_le_bytes(), &dec);
+                        }
+                    } else {
+                        lt.insert_kv(&mem_id.to_le_bytes(), bytes);
+                    }
+                }
+            }
+        }
+        lt
+    }
+
     pub fn start_background_flusher(self: &Arc<Self>) {
         let mut slot = self.bg_thread.lock().unwrap();
         if slot.is_some() {
@@ -504,11 +554,22 @@ impl<B: StorageBackend> WalEngine<B> {
         rank_metric: Option<u64>,
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        self.put_flagged(lane_id, prefix, key, value, false, None, rank_metric, field)
+        self.put_flagged(
+            lane_id,
+            prefix,
+            key,
+            value,
+            false,
+            None,
+            rank_metric,
+            None,
+            field,
+        )
     }
 
-    /// Light-cone `put_flagged()`: same as `put()`, with explicit `compressed` flag
-    /// and optional `logical_crc` (CRC32C of uncompressed payload) for `MemoryId`.
+    /// Light-cone `put_flagged()`: same as `put()`, with explicit `compressed` flag,
+    /// optional `logical_crc` (CRC32C of uncompressed payload), and optional
+    /// `decay_meta` (`(s0.to_bits(), t0.to_bits())`) for exact `DecayTopK` reopen fidelity.
     #[allow(clippy::too_many_arguments)]
     pub fn put_flagged(
         &self,
@@ -519,6 +580,7 @@ impl<B: StorageBackend> WalEngine<B> {
         compressed: bool,
         logical_crc: Option<u32>,
         rank_metric: Option<u64>,
+        decay_meta: Option<(u64, u64)>,
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
@@ -540,6 +602,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 is_delete: false,
                 rank_metric,
                 field: field.map(|f| f.to_vec()),
+                decay_meta,
             };
             st.live_keys.insert(key.to_vec(), entry);
             if !existed {
@@ -578,6 +641,7 @@ impl<B: StorageBackend> WalEngine<B> {
             stamp,
             memory_id,
             rank_metric,
+            decay_meta,
             prefix: prefix.to_vec(),
             key: key.to_vec(),
             field: field.map(|f| f.to_vec()),
@@ -629,6 +693,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 is_delete: true,
                 rank_metric: None,
                 field: field.map(|f| f.to_vec()),
+                decay_meta: None,
             };
             st.live_keys.insert(key.to_vec(), entry);
             if existed {
@@ -665,6 +730,7 @@ impl<B: StorageBackend> WalEngine<B> {
             stamp,
             memory_id,
             rank_metric: None,
+            decay_meta: None,
             prefix: prefix.to_vec(),
             key: key.to_vec(),
             field: field.map(|f| f.to_vec()),
@@ -954,6 +1020,7 @@ impl<B: StorageBackend> WalEngine<B> {
                             stamp: entry.stamp,
                             memory_id: mem_id,
                             rank_metric: entry.rank_metric,
+                            decay_meta: entry.decay_meta,
                             prefix,
                             key: entry.key,
                             field: entry.field,
@@ -1065,6 +1132,8 @@ impl<B: StorageBackend> WalEngine<B> {
             .map(|i| 0x517C_C1B7_2722_0A95 ^ (i as u64))
             .collect();
         let mut lane_frame_counts = vec![0u64; num_lanes];
+        let mut lane_partial_stripes: Vec<Vec<[u8; FRAME_SIZE]>> =
+            (0..num_lanes).map(|_| Vec::new()).collect();
         let mut frames_replayed = 0usize;
         let mut frames_healed_by_parity = 0usize;
 
@@ -1150,6 +1219,11 @@ impl<B: StorageBackend> WalEngine<B> {
             }
             lane_chain_hashes[lane_id] = expected_hash;
             lane_frame_counts[lane_id] = valid_frames_in_lane;
+            let partial_rem = (valid_frames_in_lane as usize) % PARITY_STRIPE_K;
+            if partial_rem > 0 {
+                let start_idx = (valid_frames_in_lane as usize) - partial_rem;
+                lane_partial_stripes[lane_id] = raw_frames[start_idx..valid_frames_in_lane as usize].to_vec();
+            }
         }
 
         all_records.sort_by_key(|r| r.stamp);
@@ -1172,6 +1246,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         is_delete: false,
                         rank_metric: rec.rank_metric,
                         field: rec.field.clone(),
+                        decay_meta: rec.decay_meta,
                     };
                     live_keys.insert(rec.key.clone(), entry);
                 }
@@ -1184,6 +1259,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         is_delete: true,
                         rank_metric: None,
                         field: rec.field.clone(),
+                        decay_meta: None,
                     };
                     live_keys.insert(rec.key.clone(), entry);
                 }
@@ -1233,6 +1309,7 @@ impl<B: StorageBackend> WalEngine<B> {
             durable_lsns,
             lane_chain_hashes,
             lane_frame_counts,
+            lane_partial_stripes,
             frames_replayed,
             records_replayed,
             frames_healed_by_parity,
