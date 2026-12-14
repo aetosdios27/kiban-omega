@@ -130,3 +130,48 @@ fn property_manifold_put_delete_and_multi_generation_gc_relocation() {
         assert_eq!(manifold.get(*id).unwrap(), None);
     }
 }
+
+#[test]
+fn punch_hole_arena_reclaims_disk_blocks_with_zero_remap() {
+    let dir = std::env::temp_dir().join(format!(
+        "kiban_omega_punch_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("arena0.dat");
+
+    let mut arena = crate::manifold::PunchHoleArena::create(&path, 0, 0).unwrap();
+    let payload = [0x5Au8; 256];
+    let mut ids = Vec::new();
+    // Write 1024 records (~290 KB across ~73 4 KiB blocks).
+    for _ in 0..1024 {
+        ids.push(arena.put_new(&payload).unwrap());
+    }
+    arena.sync().unwrap();
+    let before_bytes = arena.allocated_disk_bytes().unwrap();
+    assert!(before_bytes > 0);
+
+    // Delete the first 768 records (emptying ~54 full 4 KiB blocks -> punched!).
+    for &id in &ids[..768] {
+        assert!(arena.delete(id).unwrap());
+    }
+    arena.sync().unwrap();
+    let after_bytes = arena.allocated_disk_bytes().unwrap();
+
+    assert!(arena.holes_punched() > 40, "expected >40 punched 4KB holes, got {}", arena.holes_punched());
+    assert!(
+        after_bytes < before_bytes,
+        "expected physical disk blocks to shrink: before={before_bytes}, after={after_bytes}"
+    );
+    assert_eq!(arena.remap_bytes_per_key(), 0.0);
+
+    // Deleted IDs return None; surviving IDs return 100% verified payload.
+    for &id in &ids[..768] {
+        assert_eq!(arena.get(id).unwrap(), None);
+    }
+    for &id in &ids[768..] {
+        assert_eq!(arena.get(id).unwrap().as_deref(), Some(payload.as_slice()));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,5 +1,6 @@
-//! Append-only epoch-binned Value Manifold with zero-index `MemoryId` lookup
-//! and per-epoch arena remap table for live-set GC relocation.
+//! Append-only epoch-binned Value Manifold with zero-index `MemoryId` lookup,
+//! order-preserving GC relocation, and `O(1)` granule-level live-bitmap + rank1
+//! directory (`new_offset = rank1(live, old_granule) * GRANULE_SIZE`).
 
 use crate::manifold::memory_id::{MemoryId, fast_crc32};
 
@@ -8,6 +9,10 @@ const RECORD_MAGIC: u16 = 0x4B57;
 const FLAG_LIVE: u16 = 0x0001;
 const FLAG_TOMBSTONE: u16 = 0x0002;
 
+/// Granule alignment (16 bytes) so every record starts on a granule boundary
+/// and order-preserving GC can map `old_granule -> rank1(live, old_granule)` in `O(1)`.
+pub const GRANULE_SIZE: usize = 16;
+
 /// Fixed 28-byte record header stored inline before every payload in an arena:
 /// - `[0..2]`   magic (`u16`)
 /// - `[2..4]`   flags (`u16`: `FLAG_LIVE` or `FLAG_TOMBSTONE`)
@@ -15,6 +20,11 @@ const FLAG_TOMBSTONE: u16 = 0x0002;
 /// - `[8..24]`  stored_id (`u128`)
 /// - `[24..28]` payload_crc (`u32`)
 pub const RECORD_HEADER_LEN: usize = 28;
+
+#[inline]
+const fn align_up_granule(len: usize) -> usize {
+    (len + GRANULE_SIZE - 1) & !(GRANULE_SIZE - 1)
+}
 
 /// Errors returned on corrupted records or invalid `MemoryId` verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +45,7 @@ pub struct GcStats {
     pub dead_bytes_reclaimed: usize,
 }
 
-/// Single append-only arena storing contiguous value records.
+/// Single append-only arena storing 16-byte-granule-aligned value records.
 #[derive(Clone, Debug)]
 struct ValueArena {
     epoch: u32,
@@ -68,43 +78,98 @@ impl ValueArena {
     }
 }
 
-/// Per-arena remap entry used when an arena has been GC-relocated.
+/// Compact `O(1)` granule-level live bitmap with a 4-word (256-granule) rank1
+/// directory for order-preserving GC relocation:
+///   `new_offset = base_offset + rank1(live_bits, old_offset / GRANULE_SIZE) * GRANULE_SIZE`.
 ///
-/// For un-relocated arenas, the remap slot is `None` (0 bytes of offset map!).
-/// When an arena IS relocated, `offsets` stores sorted `(old_offset, new_arena_id, new_offset)`
-/// pairs (binary searched in `O(log live_moved)`), allowing multi-generation GC
-/// without ever mutating any caller's `MemoryId`!
+/// Memory overhead: 1 bit per 16 bytes + 1 `u32` per 256 granules (0.88% of arena size,
+/// ~1–2 bytes per relocated key regardless of payload size).
 #[derive(Clone, Debug)]
-struct ArenaRemap {
-    /// Sorted by `old_offset` (strictly increasing because arenas are append-only).
-    entries: Vec<(u64, u32, u64)>,
+struct GranuleRankRemap {
+    new_arena_id: u32,
+    base_offset: u64,
+    num_granules: usize,
+    /// Bit `g` is `1` iff granule `g` belonged to a live record copied during GC.
+    bits: Box<[u64]>,
+    /// Cumulative `popcnt` before every 4-word (`256`-granule) block.
+    block_ranks: Box<[u32]>,
 }
 
-impl ArenaRemap {
+impl GranuleRankRemap {
+    fn from_live_bitmap(
+        new_arena_id: u32,
+        base_offset: u64,
+        num_granules: usize,
+        bits: Vec<u64>,
+    ) -> Self {
+        let num_blocks = bits.len().div_ceil(4);
+        let mut block_ranks = Vec::with_capacity(num_blocks);
+        let mut running = 0u32;
+        for blk in 0..num_blocks {
+            block_ranks.push(running);
+            let start = blk * 4;
+            let end = (start + 4).min(bits.len());
+            for &w in &bits[start..end] {
+                running += w.count_ones();
+            }
+        }
+        Self {
+            new_arena_id,
+            base_offset,
+            num_granules,
+            bits: bits.into_boxed_slice(),
+            block_ranks: block_ranks.into_boxed_slice(),
+        }
+    }
+
+    /// Resolves `old_offset` to `(new_arena_id, new_offset)` in `O(1)` via hardware `POPCNT`.
+    /// Returns `None` if the granule was dead/tombstoned before GC.
     #[inline]
     fn resolve(&self, old_offset: u64) -> Option<(u32, u64)> {
-        self.entries
-            .binary_search_by_key(&old_offset, |&(off, _, _)| off)
-            .ok()
-            .map(|idx| {
-                let (_, new_arena, new_off) = self.entries[idx];
-                (new_arena, new_off)
-            })
+        if !(old_offset as usize).is_multiple_of(GRANULE_SIZE) {
+            return None;
+        }
+        let g = (old_offset as usize) / GRANULE_SIZE;
+        if g >= self.num_granules {
+            return None;
+        }
+        let word_idx = g >> 6;
+        let bit_idx = g & 63;
+        let word = self.bits[word_idx];
+        if ((word >> bit_idx) & 1) == 0 {
+            return None;
+        }
+
+        // O(1) rank1: block prefix sum + up to 3 whole words + masked partial word.
+        let blk = word_idx >> 2;
+        let mut rank = self.block_ranks[blk] as u64;
+        let blk_start = blk << 2;
+        for w in blk_start..word_idx {
+            rank += self.bits[w].count_ones() as u64;
+        }
+        let mask = (1u64 << bit_idx) - 1;
+        rank += (word & mask).count_ones() as u64;
+
+        let new_offset = self.base_offset + rank * (GRANULE_SIZE as u64);
+        Some((self.new_arena_id, new_offset))
     }
 
     fn memory_bytes(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<(u64, u32, u64)>()
+        std::mem::size_of::<Self>()
+            + self.bits.len() * std::mem::size_of::<u64>()
+            + self.block_ranks.len() * std::mem::size_of::<u32>()
     }
 }
 
-/// Append-only Value Manifold supporting zero-index `MemoryId` lookups and GC relocation.
+/// Append-only Value Manifold supporting zero-index `MemoryId` lookups and
+/// `O(1)` rank-bitmap GC relocation.
 #[derive(Clone, Debug)]
 pub struct ValueManifold {
     epoch: u32,
     arena_capacity: usize,
     arenas: Vec<ValueArena>,
     /// Parallel table indexed by `arena_id`: `None` for active/un-relocated arenas.
-    remaps: Vec<Option<ArenaRemap>>,
+    remaps: Vec<Option<GranuleRankRemap>>,
     active_arena: u32,
     total_live_records: usize,
 }
@@ -113,12 +178,10 @@ impl ValueManifold {
     /// Default arena size: 4 MiB.
     pub const DEFAULT_ARENA_CAPACITY: usize = 4 * 1024 * 1024;
 
-    /// Creates a new `ValueManifold` with the default 4 MiB arena size.
     pub fn new() -> Self {
         Self::with_arena_capacity(Self::DEFAULT_ARENA_CAPACITY)
     }
 
-    /// Creates a new `ValueManifold` with an explicit arena capacity in bytes.
     pub fn with_arena_capacity(arena_capacity: usize) -> Self {
         assert!(arena_capacity >= 256, "arena_capacity must be >= 256 bytes");
         let first = ValueArena::new(0, arena_capacity);
@@ -132,36 +195,33 @@ impl ValueManifold {
         }
     }
 
-    /// Advances the manifold epoch (e.g. on checkpoint/compaction boundary).
     pub fn advance_epoch(&mut self) {
         self.epoch = self.epoch.wrapping_add(1) & MemoryId::MAX_EPOCH;
     }
 
-    /// Total number of live records currently stored.
     #[inline]
     pub const fn live_records(&self) -> usize {
         self.total_live_records
     }
 
-    /// Total number of arenas allocated (including relocated stubs).
     #[inline]
     pub fn num_arenas(&self) -> usize {
         self.arenas.len()
     }
 
-    /// Total memory occupied by the remap table (the ONLY index overhead for `MemoryId`s!).
+    /// Total memory occupied by the remap table (the ONLY index overhead for `MemoryId`s).
     pub fn remap_table_bytes(&self) -> usize {
-        let base = self.remaps.capacity() * std::mem::size_of::<Option<ArenaRemap>>();
+        let base = self.remaps.capacity() * std::mem::size_of::<Option<GranuleRankRemap>>();
         let entries: usize = self
             .remaps
             .iter()
             .filter_map(|r| r.as_ref())
-            .map(ArenaRemap::memory_bytes)
+            .map(GranuleRankRemap::memory_bytes)
             .sum();
         base + entries
     }
 
-    /// Index bytes per live key (target: ~0.00 B/key when un-relocated).
+    /// Index bytes per live key (0.00 B/key for un-relocated arenas; ~1–2 B/key post-GC).
     pub fn index_bytes_per_key(&self) -> f64 {
         if self.total_live_records == 0 {
             0.0
@@ -182,17 +242,18 @@ impl ValueManifold {
     /// 128-bit self-locating `MemoryId`. Performs **zero** index insertions.
     #[inline]
     pub fn put_new(&mut self, value: &[u8]) -> MemoryId {
-        let rec_len = RECORD_HEADER_LEN + value.len();
+        let aligned_len = align_up_granule(RECORD_HEADER_LEN + value.len());
         let mut arena_id = self.active_arena;
-        if self.arenas[arena_id as usize].data.len() + rec_len > self.arena_capacity
+        if self.arenas[arena_id as usize].data.len() + aligned_len > self.arena_capacity
             && !self.arenas[arena_id as usize].data.is_empty()
         {
-            arena_id = self.alloc_arena(rec_len);
+            arena_id = self.alloc_arena(aligned_len);
             self.active_arena = arena_id;
         }
 
         let arena = &mut self.arenas[arena_id as usize];
         let offset = arena.data.len() as u64;
+        debug_assert!((offset as usize).is_multiple_of(GRANULE_SIZE));
         let payload_crc = fast_crc32(value);
         let id = MemoryId::mint(arena.epoch, arena_id, offset, value.len(), payload_crc);
 
@@ -201,26 +262,77 @@ impl ValueManifold {
         id
     }
 
+    /// Replays a committed record at its exact original `(arena_id, offset, id)`
+    /// during WAL crash recovery so all minted `MemoryId`s remain valid!
+    pub fn replay_put_with_id(&mut self, id: MemoryId, value: &[u8]) {
+        let target_arena = id.arena_id() as usize;
+        while self.arenas.len() <= target_arena {
+            let cap = self.arena_capacity;
+            self.arenas.push(ValueArena::new(id.epoch(), cap));
+            self.remaps.push(None);
+        }
+        let arena = &mut self.arenas[target_arena];
+        let target_off = id.offset() as usize;
+        let aligned_len = align_up_granule(RECORD_HEADER_LEN + value.len());
+        let end = target_off + aligned_len;
+        if arena.data.len() < end {
+            arena.data.resize(end, 0);
+        }
+
+        // Idempotent replay: if this exact record was already replayed, don't double-count.
+        let existing_magic = u16::from_le_bytes([arena.data[target_off], arena.data[target_off + 1]]);
+        let already_present = existing_magic == RECORD_MAGIC
+            && MemoryId::from_le_bytes(
+                arena.data[target_off + 8..target_off + 24]
+                    .try_into()
+                    .unwrap(),
+            ) == id;
+
+        let payload_crc = fast_crc32(value);
+        arena.data[target_off..target_off + 2].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+        arena.data[target_off + 2..target_off + 4].copy_from_slice(&FLAG_LIVE.to_le_bytes());
+        arena.data[target_off + 4..target_off + 8]
+            .copy_from_slice(&(value.len() as u32).to_le_bytes());
+        arena.data[target_off + 8..target_off + 24].copy_from_slice(&id.to_le_bytes());
+        arena.data[target_off + 24..target_off + 28].copy_from_slice(&payload_crc.to_le_bytes());
+        arena.data[target_off + RECORD_HEADER_LEN..target_off + RECORD_HEADER_LEN + value.len()]
+            .copy_from_slice(value);
+
+        if !already_present {
+            arena.live_records += 1;
+            arena.live_bytes += aligned_len;
+            arena.total_bytes = arena.total_bytes.max(end);
+            self.total_live_records += 1;
+        }
+        if id.arena_id() >= self.active_arena {
+            self.active_arena = id.arena_id();
+        }
+    }
+
     #[inline]
     fn append_raw_record(arena: &mut ValueArena, id: MemoryId, payload_crc: u32, value: &[u8]) {
-        let rec_len = RECORD_HEADER_LEN + value.len();
-        arena.data.reserve(rec_len);
+        let raw_len = RECORD_HEADER_LEN + value.len();
+        let aligned_len = align_up_granule(raw_len);
+        let pad = aligned_len - raw_len;
+
+        arena.data.reserve(aligned_len);
         arena.data.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
         arena.data.extend_from_slice(&FLAG_LIVE.to_le_bytes());
         arena.data.extend_from_slice(&(value.len() as u32).to_le_bytes());
         arena.data.extend_from_slice(&id.to_le_bytes());
         arena.data.extend_from_slice(&payload_crc.to_le_bytes());
         arena.data.extend_from_slice(value);
+        if pad > 0 {
+            arena.data.resize(arena.data.len() + pad, 0);
+        }
 
         arena.live_records += 1;
-        arena.live_bytes += rec_len;
-        arena.total_bytes += rec_len;
+        arena.live_bytes += aligned_len;
+        arena.total_bytes += aligned_len;
     }
 
-    /// Resolves `(arena_id, offset)` through the remap table (0 hops for active arenas).
     #[inline]
     fn resolve_location(&self, mut arena_id: u32, mut offset: u64) -> Option<(u32, u64)> {
-        // Follow remap chain (bounded by generation count; typically 0 hops).
         for _ in 0..16 {
             let idx = arena_id as usize;
             if idx >= self.remaps.len() {
@@ -239,10 +351,6 @@ impl ValueManifold {
     }
 
     /// Direct zero-index point read by `MemoryId`.
-    ///
-    /// Decodes `(arena_id, offset)`, follows any GC remap if the arena was
-    /// compacted, reads the record, and verifies BOTH `stored_id == id` and
-    /// `payload_crc == fast_crc32(payload)` and `id.verify_check_bits(payload_crc)`.
     #[inline]
     pub fn get(&self, id: MemoryId) -> Result<Option<&[u8]>, ManifoldError> {
         let Some((arena_id, offset)) = self.resolve_location(id.arena_id(), id.offset()) else {
@@ -285,7 +393,6 @@ impl ValueManifold {
     }
 
     /// Marks the record identified by `id` as deleted (tombstoned).
-    /// Returns `true` if the record was live and is now deleted.
     pub fn delete(&mut self, id: MemoryId) -> Result<bool, ManifoldError> {
         let Some((arena_id, offset)) = self.resolve_location(id.arena_id(), id.offset()) else {
             return Ok(false);
@@ -321,35 +428,39 @@ impl ValueManifold {
         arena.data[off + 2] = tomb[0];
         arena.data[off + 3] = tomb[1];
 
-        let rec_len = RECORD_HEADER_LEN + payload_len;
+        let aligned_len = align_up_granule(RECORD_HEADER_LEN + payload_len);
         arena.live_records = arena.live_records.saturating_sub(1);
-        arena.live_bytes = arena.live_bytes.saturating_sub(rec_len);
+        arena.live_bytes = arena.live_bytes.saturating_sub(aligned_len);
         self.total_live_records = self.total_live_records.saturating_sub(1);
         Ok(true)
     }
 
-    /// Relocates all live records from `old_arena_id` into a fresh arena,
-    /// populates the remap table so existing `MemoryId`s stay valid forever,
-    /// and frees the old arena's byte buffer.
+    /// Order-preserving GC relocation using a granule-level live bitmap + rank1 directory.
+    ///
+    /// Copies all live records in order into a fresh arena starting at `base_offset`,
+    /// builds the compact `GranuleRankRemap`, and drops the old arena bytes.
     pub fn gc_relocate_arena(&mut self, old_arena_id: u32) -> Option<GcStats> {
         let old_idx = old_arena_id as usize;
         if old_idx >= self.arenas.len() || self.arenas[old_idx].relocated {
             return None;
         }
 
-        // Take the old arena bytes out so we can scan & copy live records.
         let old_data = std::mem::take(&mut self.arenas[old_idx].data);
         let old_total = self.arenas[old_idx].total_bytes;
         self.arenas[old_idx].relocated = true;
         self.arenas[old_idx].live_records = 0;
         self.arenas[old_idx].live_bytes = 0;
 
+        let num_granules = old_data.len() / GRANULE_SIZE;
+        let num_words = num_granules.div_ceil(64);
+        let mut live_bits = vec![0u64; num_words];
+
         let new_arena_id = self.alloc_arena(old_total.min(self.arena_capacity));
         if self.active_arena == old_arena_id {
             self.active_arena = new_arena_id;
         }
+        let base_offset = self.arenas[new_arena_id as usize].data.len() as u64;
 
-        let mut remap_entries = Vec::new();
         let mut live_records_moved = 0usize;
         let mut live_bytes_moved = 0usize;
 
@@ -362,23 +473,30 @@ impl ValueManifold {
             let payload_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
             let stored_id = MemoryId::from_le_bytes(hdr[8..24].try_into().unwrap());
             let stored_crc = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-            let rec_len = RECORD_HEADER_LEN + payload_len;
+            let aligned_len = align_up_granule(RECORD_HEADER_LEN + payload_len);
 
             if flags == FLAG_LIVE {
-                let payload = &old_data[cursor + RECORD_HEADER_LEN..cursor + rec_len];
+                let start_g = cursor / GRANULE_SIZE;
+                let span_g = aligned_len / GRANULE_SIZE;
+                for g in start_g..(start_g + span_g) {
+                    live_bits[g >> 6] |= 1u64 << (g & 63);
+                }
+
+                let payload = &old_data[cursor + RECORD_HEADER_LEN..cursor + RECORD_HEADER_LEN + payload_len];
                 let new_arena = &mut self.arenas[new_arena_id as usize];
-                let new_off = new_arena.data.len() as u64;
                 Self::append_raw_record(new_arena, stored_id, stored_crc, payload);
-                remap_entries.push((cursor as u64, new_arena_id, new_off));
                 live_records_moved += 1;
-                live_bytes_moved += rec_len;
+                live_bytes_moved += aligned_len;
             }
-            cursor += rec_len;
+            cursor += aligned_len;
         }
 
-        self.remaps[old_idx] = Some(ArenaRemap {
-            entries: remap_entries,
-        });
+        self.remaps[old_idx] = Some(GranuleRankRemap::from_live_bitmap(
+            new_arena_id,
+            base_offset,
+            num_granules,
+            live_bits,
+        ));
 
         Some(GcStats {
             old_arena_id,
@@ -389,8 +507,6 @@ impl ValueManifold {
         })
     }
 
-    /// Runs GC on any sealed (non-active) arena whose live density dropped below
-    /// `density_threshold` (e.g., `0.40`).
     pub fn gc_sweep(&mut self, density_threshold: f64) -> Vec<GcStats> {
         let candidates: Vec<u32> = self
             .arenas
@@ -411,7 +527,6 @@ impl ValueManifold {
             .collect()
     }
 
-    /// Test-only helper to corrupt a single byte inside an arena for fault-injection testing.
     #[cfg(test)]
     pub(crate) fn corrupt_byte_for_test(&mut self, arena_id: u32, byte_offset: usize) {
         self.arenas[arena_id as usize].data[byte_offset] ^= 0x01;

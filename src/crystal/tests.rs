@@ -207,7 +207,7 @@ fn regression_a2_350_step_underflow_and_rebuild() {
     for step in 1..=350usize {
         let (key, is_delete) = if (200..240).contains(&step) {
             if let Some(c) = registry.get(prefix) {
-                if let Some(top) = c.top_ranked.top_k().first() {
+                if let Some(top) = c.top_ranked.as_deref().and_then(|t| t.top_k().first()) {
                     (top.key.as_bytes().to_vec(), true)
                 } else {
                     (
@@ -288,7 +288,14 @@ fn regression_a2_350_step_underflow_and_rebuild() {
             .take(10)
             .map(|e| InlineKey::from_slice(&e.key))
             .collect();
-        let got_recent: Vec<InlineKey> = c.top_recent.top_k().iter().map(|it| it.key).collect();
+        let got_recent: Vec<InlineKey> = c
+            .top_recent
+            .as_deref()
+            .unwrap()
+            .top_k()
+            .iter()
+            .map(|it| it.key)
+            .collect();
         assert_eq!(got_recent, exp_recent, "top_recent mismatch at step {step}");
 
         live_vec.sort_by(|a, b| {
@@ -310,11 +317,24 @@ fn regression_a2_350_step_underflow_and_rebuild() {
             .take(10)
             .map(|e| InlineKey::from_slice(&e.key))
             .collect();
-        let got_ranked: Vec<InlineKey> = c.top_ranked.top_k().iter().map(|it| it.key).collect();
+        let got_ranked: Vec<InlineKey> = c
+            .top_ranked
+            .as_deref()
+            .unwrap()
+            .top_k()
+            .iter()
+            .map(|it| it.key)
+            .collect();
         assert_eq!(got_ranked, exp_ranked, "top_ranked mismatch at step {step}");
 
         let exp_max = exp_ranked.first().copied();
-        let got_max = c.max_by.top_k().first().map(|it| it.key);
+        let got_max = c
+            .max_by
+            .as_deref()
+            .unwrap()
+            .top_k()
+            .first()
+            .map(|it| it.key);
         assert_eq!(got_max, exp_max, "max_by mismatch at step {step}");
 
         let mut exp_fields = LatestPerFieldSummary::bottom();
@@ -323,11 +343,11 @@ fn regression_a2_350_step_underflow_and_rebuild() {
                 exp_fields.apply_in_place(f, w.stamp, w.locator, w.is_delete);
             }
         }
-        assert_eq!(c.latest_per_field, exp_fields);
+        assert_eq!(c.latest_per_field.as_deref().unwrap(), &exp_fields);
 
         for e in &wal_log {
             if !e.is_delete {
-                assert!(c.seen_set.may_contain(&e.key));
+                assert!(c.seen_set.as_deref().unwrap().may_contain(&e.key));
             }
         }
 
@@ -346,9 +366,18 @@ fn regression_a2_350_step_underflow_and_rebuild() {
     // Rebuild-from-base equivalence check.
     let base_vec: Vec<BaseEntry> = base_state.values().cloned().collect();
     let recovered = CrystalRegistry::rebuild_from_base(prefix, &base_vec, None);
-    assert_eq!(recovered.top_recent.top_k(), final_c.top_recent.top_k());
-    assert_eq!(recovered.top_ranked.top_k(), final_c.top_ranked.top_k());
-    assert_eq!(recovered.max_by.top_k(), final_c.max_by.top_k());
+    assert_eq!(
+        recovered.top_recent.as_deref().unwrap().top_k(),
+        final_c.top_recent.as_deref().unwrap().top_k()
+    );
+    assert_eq!(
+        recovered.top_ranked.as_deref().unwrap().top_k(),
+        final_c.top_ranked.as_deref().unwrap().top_k()
+    );
+    assert_eq!(
+        recovered.max_by.as_deref().unwrap().top_k(),
+        final_c.max_by.as_deref().unwrap().top_k()
+    );
     assert_eq!(recovered.count.live(), final_c.count.live());
 
     // Snapshot-at-HlcStamp equivalence check.
@@ -357,7 +386,7 @@ fn regression_a2_350_step_underflow_and_rebuild() {
     let expected_snap_live = captured_snap_base.values().filter(|e| !e.is_delete).count() as u64;
     assert_eq!(snap_c.count.live(), expected_snap_live);
     assert_eq!(
-        RankKey(snap_c.top_ranked.top_k()[0].score).0,
+        RankKey(snap_c.top_ranked.as_deref().unwrap().top_k()[0].score).0,
         captured_snap_base
             .values()
             .filter(|e| !e.is_delete)
@@ -470,13 +499,22 @@ proptest! {
             let base_vec: Vec<BaseEntry> = base.values().cloned().collect();
             let scratch = CrystalRegistry::rebuild_from_base(prefix, &base_vec, None);
             prop_assert_eq!(live.count.live(), scratch.count.live());
-            prop_assert_eq!(live.top_recent.top_k(), scratch.top_recent.top_k());
-            prop_assert_eq!(live.top_ranked.top_k(), scratch.top_ranked.top_k());
-            prop_assert_eq!(live.max_by.top_k(), scratch.max_by.top_k());
+            prop_assert_eq!(
+                live.top_recent.as_deref().unwrap().top_k(),
+                scratch.top_recent.as_deref().unwrap().top_k()
+            );
+            prop_assert_eq!(
+                live.top_ranked.as_deref().unwrap().top_k(),
+                scratch.top_ranked.as_deref().unwrap().top_k()
+            );
+            prop_assert_eq!(
+                live.max_by.as_deref().unwrap().top_k(),
+                scratch.max_by.as_deref().unwrap().top_k()
+            );
             // SeenSet: every currently live key must be present (0 false negatives).
             for e in &base_vec {
                 if !e.is_delete {
-                    prop_assert!(live.seen_set.may_contain(&e.key));
+                    prop_assert!(live.seen_set.as_deref().unwrap().may_contain(&e.key));
                 }
             }
         }

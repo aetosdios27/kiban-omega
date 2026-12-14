@@ -645,16 +645,22 @@ fn bench_a2_warm(n: usize) {
                 } => {
                     let t = Instant::now();
                     let c = reg.get(prefix.as_bytes()).unwrap();
-                    let rn = c.top_recent.copy_top_k(&mut out_r);
-                    let rkn = c.top_ranked.copy_top_k(&mut out_rk);
-                    let max_sc = c.max_by.top_k()[0].score;
+                    let rn = c.top_recent.as_deref().unwrap().copy_top_k(&mut out_r);
+                    let rkn = c.top_ranked.as_deref().unwrap().copy_top_k(&mut out_rk);
+                    let max_sc = c.max_by.as_deref().unwrap().top_k()[0].score;
                     let cnt = c.count.live();
                     let floc = c
                         .latest_per_field
+                        .as_deref()
+                        .unwrap()
                         .get_live(probe_field.as_bytes())
                         .map(|x| x.1.0)
                         .unwrap_or(0);
-                    let seen = c.seen_set.may_contain(probe_key.as_bytes()) as u64;
+                    let seen = c
+                        .seen_set
+                        .as_deref()
+                        .unwrap()
+                        .may_contain(probe_key.as_bytes()) as u64;
                     c_chk ^= fold_topk_buf(&out_r, rn)
                         ^ fold_topk_buf(&out_rk, rkn)
                         ^ max_sc
@@ -879,16 +885,22 @@ fn bench_a2_cold_many_prefixes(num_agents: usize) {
                 } => {
                     let t = Instant::now();
                     let c = reg.get(prefix.as_bytes()).unwrap();
-                    let rn = c.top_recent.copy_top_k(&mut out_r);
-                    let rkn = c.top_ranked.copy_top_k(&mut out_rk);
-                    let max_sc = c.max_by.top_k()[0].score;
+                    let rn = c.top_recent.as_deref().unwrap().copy_top_k(&mut out_r);
+                    let rkn = c.top_ranked.as_deref().unwrap().copy_top_k(&mut out_rk);
+                    let max_sc = c.max_by.as_deref().unwrap().top_k()[0].score;
                     let cnt = c.count.live();
                     let floc = c
                         .latest_per_field
+                        .as_deref()
+                        .unwrap()
                         .get_live(probe_field.as_bytes())
                         .map(|x| x.1.0)
                         .unwrap_or(0);
-                    let seen = c.seen_set.may_contain(probe_key.as_bytes()) as u64;
+                    let seen = c
+                        .seen_set
+                        .as_deref()
+                        .unwrap()
+                        .may_contain(probe_key.as_bytes()) as u64;
                     c_chk ^= fold_topk_buf(&out_r, rn)
                         ^ fold_topk_buf(&out_rk, rkn)
                         ^ max_sc
