@@ -1,0 +1,29 @@
+[package]
+name = "kiban-omega"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Kiban-Omega: an algebraic, hardware-co-designed embedded ordered byte-key/byte-value storage engine"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[[bench]]
+name = "phase0_simd"
+harness = false
+
+[[bench]]
+name = "a2_a3_crystals"
+harness = false
