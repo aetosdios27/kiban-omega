@@ -247,3 +247,40 @@
 
 - **Multi-Core (16 threads, `batch = 256`, `> 4× LLC` cold, 16-way Pipelined Transport):** **`88.72 M ops/s`** (100% verified).
 - **Honest Negative Result (B8 Sort-then-Sweep on sparse random batches):** At `batch = 16..1024` over `N = 6M`, consecutive sorted queries are still ~6k–375k keys apart, so galloping pays `~13–19` dependent DRAM hops plus radix-sort overhead (~50–80 ns/key). In contrast, the 16-way prefetch pipeline hides 16 DRAM misses in parallel with zero sort overhead (**3.83×–4.37× faster**). Sort-then-sweep is retained for dense/clustered batches; `batch_transport_pipelined` is our default batch-get engine.
+
+---
+
+## Part B — Item 5: Write Path — B10 (Pollaczek-Khinchine I/O Slicing) + B9 (Garsia-Wachs Compaction)
+
+**Commands:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench b10_pk_io && cargo bench --bench b9_compaction`
+
+### 1. B10 — Pollaczek-Khinchine Background I/O Slice Sweep (Real NVMe + `dm-crypt` + `btrfs`, 16 MiB BG SSTs)
+Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background compaction copies:
+
+| Slice Size | FG p50 (µs) | FG p99 (µs) | FG p999 (µs) | BG Throughput (MB/s) | BG Yields |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | **3.7** | 64.6 | **359.3** | 5,832.9 | 1,322 |
+| **64 KiB** | **7.1** | **15.9** | 1,608.9 | 7,965.4 | 1,484 |
+| **256 KiB (Pareto knee)** | **20.9** | **45.2** | **633.4** | **8,589.7** | 1,469 |
+| 1 MiB | 29.5 | 201.2 | 378.0 | 7,496.2 | 1,371 |
+| 4 MiB | 366.0 | 587.6 | 759.9 | 6,715.2 | 1,125 |
+| Unsliced 16 MiB (baseline) | 3,212.1 | 3,742.2 | 4,414.3 | 4,390.0 | 1 |
+
+- **Pareto knee (`64 KiB – 256 KiB`):** `256 KiB` cuts foreground p50 by **154×** (`3,212 → 20.9 µs`), p99 by **83×** (`3,742 → 45.2 µs`), and p999 by **7.0×** (`4,414 → 633.4 µs`), while simultaneously achieving the highest background throughput (`8.59 GB/s` cached-page / NVMe copy) because 256 KiB buffers stay resident in L2 cache. Below 64 KiB, per-slice syscall/mutex overhead begins reducing background throughput.
+
+### 2. B9 — Garsia-Wachs Optimal Compaction Planner vs Leveled & Size-Tiered (100k writes × 1 KB = 100 MB logical)
+- **Correctness:** `garsia_wachs_plan(w).weighted_path_length == optimal_alphabetic_dp(w)` verified across **2,000+ randomized & adversarial weight vectors** (`N = 1..=12`).
+
+| Workload | Policy | Measured WA | Device Bytes Written | Avg Runs (Max) | Compactions (Disjoint) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1. Uniform Random (4× overwrites) | Classical Leveled (`T=4`) | 5.31× | 543.3 MB | 2.21 (3) | 57 (0) |
+| 1. Uniform Random (4× overwrites) | Size-Tiered (`min=4`) | **2.86×** | **293.0 MB** | 4.38 (8) | 30 (0) |
+| 1. Uniform Random (4× overwrites) | **B9 Garsia-Wachs (`k<=4`)** | 4.82× | 493.5 MB | 5.53 (6) | 65 (0) |
+| 2. Zipfian Hot-Key (80/10 skew) | Classical Leveled (`T=4`) | 3.40× | 348.2 MB | 2.11 (3) | 44 (0) |
+| 2. Zipfian Hot-Key (80/10 skew) | Size-Tiered (`min=4`) | **2.05×** | **209.9 MB** | 3.47 (6) | 27 (0) |
+| 2. Zipfian Hot-Key (80/10 skew) | **B9 Garsia-Wachs (`k<=4`)** | 2.61× | 267.3 MB | 5.48 (6) | 55 (0) |
+| 3. Time-Ordered Agent Append | Classical Leveled (`T=4`) | 7.35× | 752.2 MB | 2.61 (4) | 60 (0) |
+| 3. Time-Ordered Agent Append | Size-Tiered (`min=4`) | 3.62× | 370.8 MB | 4.53 (9) | 31 (0) |
+| 3. Time-Ordered Agent Append | **B9 Garsia-Wachs (`k<=4`)** | **1.00×** | **102.4 MB** | 5.85 (6) | 92 (92) |
+
+- **Honest trade-off noted:** B9 Garsia-Wachs beats Classical Leveled on **all 3 workloads** and achieves **exact `1.00×` WA** on time-ordered agent-memory appends (92/92 zero-rewrite disjoint splices). On random/Zipfian overwrites, Size-Tiered achieves lower WA (`2.86×` / `2.05×` vs `4.82×` / `2.61×`) because online `max_runs = 6` triggers a 2-way merge on every flush once saturated, whereas Size-Tiered waits for 4 equal-sized runs and merges all 4 at once (at the cost of higher peak run count `8–9`).

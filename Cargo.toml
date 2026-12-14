@@ -43,3 +43,11 @@ harness = false
 [[bench]]
 name = "read_path_core"
 harness = false
+
+[[bench]]
+name = "b10_pk_io"
+harness = false
+
+[[bench]]
+name = "b9_compaction"
+harness = false
