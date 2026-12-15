@@ -538,3 +538,49 @@ cargo test --release crash_simulator_10k_seeds_cross_lane_causal_taint
 cargo test --release gf256_parity_heals_durable_torn_sectors_1k_seeds
 cargo test --release e2e_1k_seeds_unified_kiban_omega_crash_healing_and_lthash
 ```
+
+---
+
+## Cognitive Retrieval Suite (Phases V1–V4)
+
+### V1 — TurboQuant + QJL (ICLR '26) + Extended RaBitQ (SIGMOD '25) (`N = 100,000`, `> 4× LLC` Cold)
+**Command:** `cargo bench --bench v1_turboquant`
+Zero-training, 100% online FWHT + analytical Lloyd-Max scalar quantization + 1-bit QJL/RaBitQ unbiased residual sketch + AVX2 `VPSHUFB` 32-vector FastScan.
+
+#### `d = 384` (`146.5 MiB` raw `f32` `> 24 MiB` LLC)
+| Method | Bytes/Vec | Compression | `|Bias|` | RMSE | Raw Recall@10 | Top-64 Rerank@10 | p50 / p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Exact `f32` Brute-Force (AVX2) | 1,536.0 | 1.0× | 0.00000 | 0.0000 | 100.00% | 100.00% | 6,770 / 7,016 |
+| Naive Binary (1b, no QJL) | 68.0 | 22.6× | 0.00044 | 0.0281 | 20.80% | 54.10% | **472** / **766** |
+| **TurboQuant 1b+QJL (`2 b/dim`)** | 136.0 | **11.3×** | 0.00026 | 0.0201 | 44.90% | 67.30% | 568 / 905 |
+| **TurboQuant 2b+QJL (`3 b/dim`, default)** | 200.0 | **7.7×** | 0.00012 | 0.0114 | 66.60% | **98.30%** | **1,310** / 2,348 |
+| TurboQuant 3b+QJL (`4 b/dim`, scalar unpack) | 264.0 | 5.8× | **0.00002** | **0.0062** | **79.70%** | **100.00%** | 23,065 / 23,810 |
+
+#### `d = 768` (`293.0 MiB` raw `f32` `> 24 MiB` LLC)
+| Method | Bytes/Vec | Compression | `|Bias|` | RMSE | Raw Recall@10 | Top-64 Rerank@10 | p50 / p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Exact `f32` Brute-Force (AVX2) | 3,072.0 | 1.0× | 0.00000 | 0.0000 | 100.00% | 100.00% | 13,646 / 22,162 |
+| Naive Binary (1b, no QJL) | 132.0 | 23.3× | 0.00026 | 0.0201 | 23.00% | 56.10% | **901** / **1,208** |
+| **TurboQuant 1b+QJL (`2 b/dim`)** | 264.0 | **11.6×** | 0.00013 | 0.0144 | 45.90% | 68.30% | 1,001 / 1,337 |
+| **TurboQuant 2b+QJL (`3 b/dim`, default)** | 392.0 | **7.8×** | 0.00006 | 0.0082 | 67.70% | **98.30%** | **2,347** / 2,590 |
+| TurboQuant 3b+QJL (`4 b/dim`, scalar unpack) | 520.0 | 5.9× | **0.00005** | **0.0043** | **80.80%** | **100.00%** | 46,161 / 51,542 |
+
+*Honest V1 trade-off:* `2b+QJL` (`3 b/dim`) is the Pareto sweet spot (`7.7×–7.8×` smaller, `5.2×–5.8×` faster than AVX2 `f32` brute-force, `98.3%` top-64 Rerank@10, `~0.0001` bias). `3b+QJL` hits `100.0%` Rerank@10 but currently uses scalar 3-bit unpacking (`23–46 ms`); `2b+QJL` is therefore the default in `AgentCognitiveIndex`.
+
+### V2 — Seismic (SIGIR '24) + HippoRAG-2 PPR (ICML '25) + MUVERA (NeurIPS '24)
+**Command:** `cargo bench --bench v2_retrieval`
+- **V2.1 Seismic (`N = 100,000` docs over B5 Elias-Fano, sealed in `29.3 ms`):** `979.6 µs` p50 / `1,173.6 µs` p99 vs `1,455.6 µs` / `1,704.0 µs` full BM25 scan (**`64.9%` block skip-rate**, **`1.49×` faster**).
+- **V2.2 HippoRAG-2 Sparse PPR (`50,000` nodes / `199,961` edges, 10 iterations):** `2,878.3 µs` p50 / `3,368.6 µs` p99 using flat zero-hash active-frontier buffers (`8.0×` faster than `HashMap`-based PPR).
+- **V2.3 MUVERA FDE (`d_out = 1,024`):** Pearson correlation with exact `MaxSim` = **`0.9167`** vs `0.7908` for single mean-pooled vectors.
+
+### V4 — `LongMemEval`-Format 5-Category Cognitive Battleground (`tools/longmemeval`)
+**Command:** `cargo run --release --manifest-path tools/longmemeval/Cargo.toml`
+2,640 multi-session agent memories (100 structured queries across 5 categories + 2,500 background session distractors, `d = 384`, identical deterministic embeddings across all 3 engines, real NVMe). Note: `ollama` / `llama-server` was not preinstalled on this host, so this table measures the offline deterministic retrieval harness; `--ollama-url` + `--model qwen3:4b` is wired for live LLM QA + `output_gate()` verification.
+
+| Engine | Extraction (@5) | Multi-Hop (@5) | Temporal (@1) | Know-Update (@1) | Abstention | **Macro@5** | **Macro@10** | p50 / p99 (µs) | Index RAM | Disk (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`KibanOmega` Cognitive** | **100.0%** | **85.0%** | **100.0%** | **100.0%** | **100.0%** | **97.0%** | **100.0%** | 96.8 / **261.3** | **0.91 MiB** | 6.50 |
+| Exact `f32` + SQLite WAL | 95.0% | 25.0% | 0.0% | 0.0% | 100.0% | 44.0% | 68.0% | 86.6 / 365.0 | 3.87 MiB | **5.18** |
+| HNSW (`M=16`) + SQLite WAL | 25.0% | 25.0% | 0.0% | 5.0% | 100.0% | 31.0% | 50.0% | **78.5** / **154.3** | 4.19 MiB | **5.18** |
+
+*Honest V4 notes:* `KibanOmega` Cognitive achieves `97.0%` Macro@5 / `100.0%` Macro@10 using **`4.25×–4.60×` less index RAM** (`0.91 MiB` vs `3.87–4.19 MiB`) and 100% reopen verification, while using slightly more disk (`6.50 MB` vs `5.18 MB`) due to Light-Cone WAL framing and `GF(2^8)` parity stripes.

@@ -15,7 +15,7 @@ General-purpose embedded engines (SQLite, LMDB, RocksDB) optimize for human-era 
 - **External synchrony over per-write `fdatasync`.** A write only needs to be durable before its effects become externally observable (an outbound LLM call, tool call, or MCP response). `put_new()` returns a `DurabilityToken` immediately while double-buffered per-lane WALs flush in the background; `output_gate()` enforces transitive cross-lane durability (`CausalTokenVec`) before any output leaves the process.
 - **`O(1)` algebraic Query Crystals & Tropical Multi-`λ` Decay.** Ranked queries like *"newest 10 memories for agent X"* and *"top 10 most important under exponential time decay"* (`s₀ · e^(−λ(t − t₀))`) are join-homomorphisms. Single-`λ` agents use time-invariant `RankKey` + lock-free `AtomicSeqlock` (`0.04 µs` p50 / `16.7 ns` zero-alloc); heterogeneous per-memory `λᵢ` uses **Tropical Geometry convex-hull peeling** (`0.32 µs` exact top-10 across `N = 100,000` memories, `19,833×` faster than naive rescoring).
 - **Zero-index minted IDs.** `put_new()` returns an immutable 128-bit `MemoryId` encoding `(epoch, arena, offset, len_class, check_bits)`. Hot lookups bypass B-tree traversal completely while verifying hardware SSE4.2 CRC32C on every read and surviving GC via an `O(1)` granule rank-bitmap remap.
-- **Hot raw, cold language-aware + SIEVE cache.** `CompressionPolicy::HotRawColdRans` (default) keeps hot writes uncompressed for sub-microsecond recalls (`0.25 µs` p50), compacts cold tiers with an Order-1 rANS natural-language coder (`3.82 bits/char`) + BLAKE3/MinHash deduplication (`0.562×–0.663×` measured WA) + `GF(2⁸)` torn-sector parity, and fronts cold rANS arenas with a lock-free-hit **NSDI '24 SIEVE cache** (`1.07 µs → 0.07 µs` p50 under Zipfian reads).
+- **Unified Cognitive Retrieval (`put_memory_cognitive` / `search_cognitive`).** Built-in **TurboQuant + QJL** (`3 b/dim`, `7.7×–7.8×` smaller than `f32`, `98.3%` top-64 Rerank@10, `O(1)` deletes), **Seismic** block-summary sparse BM25 over Elias-Fano (`64.9%` block skip-rate), **HippoRAG-2** sparse Personalized PageRank (`2–3 hop` cross-session recall), **MUVERA** multi-vector FDE (`r = 0.917` vs `MaxSim`), `fact_key` knowledge-update superseding, and calibrated abstention — all persisted through the Light-Cone WAL + `GF(2⁸)` parity (`97.0%` Macro@5 / `100.0%` Macro@10 vs `44.0%` Exact `f32` + SQLite WAL on the 5-category `LongMemEval` battleground).
 
 ## Benchmarks
 
@@ -111,7 +111,7 @@ Full mathematical and silicon co-design details are in [ARCHITECTURE.md](ARCHITE
 
 ## Deterministic Simulation and Verification
 
-All 22,000 crash and torn-sector seeds run under our **deterministic volatile-device simulator** (`src/sim/`, modeling volatile OS page caches, per-lane `fdatasync`, unsynced frame reordering, duplicate replay, torn 512B/4KB data & parity sectors, blocking `output_gate()` with background flusher, and atomic mid-compaction swaps; physical power-cut / `dm-flakey` validation is planned future work). All 88 tests in `cargo test --release` complete in ~0.4s:
+All 22,000 crash and torn-sector seeds run under our **deterministic volatile-device simulator** (`src/sim/`, modeling volatile OS page caches, per-lane `fdatasync`, unsynced frame reordering, duplicate replay, torn 512B/4KB data & parity sectors, blocking `output_gate()` with background flusher, and atomic mid-compaction swaps; physical power-cut / `dm-flakey` validation is planned future work). All 96 tests in `cargo test --release` complete in ~0.30s:
 
 - **10,000 single-lane crash seeds** (`crash_simulator_10k_seeds_external_synchrony_and_crystals`): zero lost `output_gate` or `sync()` writes; recovered crystals equal recomputation from scratch.
 - **10,000 cross-lane causal-taint seeds** (`crash_simulator_10k_seeds_cross_lane_causal_taint`): Core A writes unsynced, Core B reads and writes, `output_gate` enforces transitive cross-lane durability across crashes.
@@ -186,11 +186,16 @@ Build `libkiban_omega_ffi.so` with `cargo build --release -p kiban-omega-ffi` an
 ## Reproducing
 
 ```bash
-# Rust tests (88 tests: 22k+ crash/healing seeds, 32k+ proptests, 8-thread stress, algorithmic primitives)
+# Rust tests (96 tests: 22k+ crash/healing seeds, 32k+ proptests, 8-thread stress, V1-V3 cognitive primitives)
 cargo test --release
 
-# Low-level primitive microbenchmarks (Seqlock, Tropical decay, Rateless IBLT, FusionIndex, BinaryFuse8, PtrHash, SIEVE, io_uring)
+# Low-level primitive & cognitive microbenchmarks
 cargo bench --bench micro_primitives
+cargo bench --bench v1_turboquant
+cargo bench --bench v2_retrieval
+
+# LongMemEval 5-category cognitive battleground (optional: --ollama-url http://127.0.0.1:11434 --model qwen3:4b)
+cargo run --release --manifest-path tools/longmemeval/Cargo.toml
 
 # Lint checks (workspace + standalone showdown crate)
 cargo clippy --workspace --all-targets -- -D warnings
