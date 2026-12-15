@@ -587,3 +587,40 @@ Zero-training, 100% online FWHT + analytical Lloyd-Max scalar quantization + 1-b
 | HNSW (`M=16`) + SQLite WAL | 25.0% | 25.0% | 0.0% | 5.0% | 100.0% | 31.0% | 50.0% | **78.5** / **154.3** | 4.19 MiB | **5.18** |
 
 *Honest V4 notes:* `KibanOmega` Cognitive achieves `97.0%` Macro@5 / `100.0%` Macro@10 using **`4.25×–4.60×` less index RAM** (`0.91 MiB` vs `3.87–4.19 MiB`) and 100% reopen verification, while using slightly more disk (`6.50 MB` vs `5.18 MB`) due to Light-Cone WAL framing and `GF(2^8)` parity stripes.
+
+#### Real 768-dim `nomic-embed-text` + Live `qwen2.5:3b` Pass
+**Command:** `cargo run --release --manifest-path tools/longmemeval/Cargo.toml -- --embed-model nomic-embed-text --ollama-url http://127.0.0.1:11434 --model qwen2.5:3b`
+Identical 768-dim `nomic-embed-text` embeddings cached on disk and shared across all 3 engines (2,640 docs, 100 queries, real NVMe):
+- **Live `qwen2.5:3b` QA Accuracy:** **`19/20` strict (`95.0%`) / `20/20` semantic (`100.0%`)** (sole string-match miss: asked about flight `LX39`, model answered `"Terminal G"`).
+- **Live `output_gate()` pre-satisfaction under real `qwen2.5:3b` inference:** **`20/20 (100.0%)`** (zero durability stall).
+
+| Engine (`d = 768`, `nomic-embed-text`) | Extraction | Multi-Hop | Temporal (@1) | Know-Update (@1) | Abstention | **Macro@5** | **Macro@10** | p50 / p99 (µs) | Index RAM | Disk (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`KibanOmega` Cognitive** | **100.0%** | **100.0%** | **95.0%** | **100.0%** | 50.0% | **89.0%** | **90.0%** | 170.5 / 582.1 | **1.39 MiB** | 12.99 |
+| Exact `f32` + SQLite WAL | **100.0%** | **100.0%** | 90.0% | 20.0% | 50.0% | 72.0% | **90.0%** | 302.7 / 768.7 | 7.73 MiB | **10.34** |
+| HNSW (`M=16`) + SQLite WAL | 25.0% | 80.0% | 55.0% | 20.0% | **55.0%** | 47.0% | 63.0% | **116.6** / **161.9** | 8.06 MiB | **10.34** |
+
+---
+
+## "Everyone on the Block" Agent-Memory Showdown (`tools/block_showdown`)
+
+**Command:** `tools/block_showdown/.venv/bin/python tools/block_showdown/run_showdown.py`
+Same machine, real NVMe, identical 10,000-record text corpus (`B-W1`–`B-W3`, `B-W5`) and identical cached 768-dim `nomic-embed-text` vectors (`B-W4`, 2,640 docs / 100 queries), 100% payload & reopen verified.
+
+| System | B-W1 Ingest (kops/s) | B-W1 p50/99 (µs) | B-W2 ID p50/99 (µs) | B-W3 Rec/Dec p50 (µs) | B-W4 `nomic` Rec@5 / p50 | B-W5 8-Thread (kops/s) | Disk (MB) | Reopen |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`KibanOmega` (Python `ctypes`, LC)** | 70.32 | 9.3 / 17.2 | 1.9 / 3.0 | 7.2 / 7.0 | 73.4% / **167 µs** | **80.82** (`p999=1.16 ms`) | 3.02 | 10,000/10,000 |
+| `SQLite WAL` (Python, `sync=NORMAL`) | 34.58 | 10.9 / 45.5 | 1.5 / 2.3 | 3.5 / 3.5 | N/A | 5.74 (`p999=631.0 ms`) | 1.91 | 10,000/10,000 |
+| `LMDB 3.0` (Python, `NO_SYNC`) | **140.38** | **6.7 / 10.1** | **0.3 / 0.8** | **1.5 / 1.5** | N/A | N/A (single writer) | **1.75** | 10,000/10,000 |
+| `ChromaDB 1.5.9` (`PersistentClient`) | 0.10 | 10,471 / 17,638 | 184.1 / 289.2 | N/A | 94.0% / 631 µs | N/A | 11.66 | 2,640/2,640 |
+| `Qdrant Local 1.20` (Mem0 backend) | 0.40 | 2,322 / 4,576 | 3.1 / 5.9 | N/A | **100.0%** / 3,639 µs | N/A | 20.73 | 2,640/2,640 |
+| `Mem0 OSS 2.2.1` (`qwen2.5:3b`+Qdrant) | 0.00003 | **29,192.7 ms** (`add`) | N/A | N/A | 15,337 µs (`search`) | N/A | 0.01 (5 facts) | — |
+| `KibanOmega MCP` (stdio JSON-RPC) | — | 3,884 µs (`remember`+gate) | — | — | — | — | — | — |
+
+**External / Hosted Systems (No Fabricated Numbers):**
+- **HelixDB (`v2.3.5`):** Local HTTP server backed by LMDB (`heed`); not prebuilt on host (see `../kiban/tools/agentbench/install.py`).
+- **Supermemory / HydraDB / Zep Cloud:** Hosted cloud APIs with no local embedded mode — skipped transparently when API keys (`SUPERMEMORY_API_KEY`, `HYDRADB_API_KEY`, `ZEP_API_KEY`) are unset.
+
+*Honest Block Showdown takeaways:*
+- Against real local agent vector stores, `KibanOmega` (Python `ctypes`) is **`703×` faster on ingest** and **`97×` faster on ID recall** than `ChromaDB 1.5.9`, **`176×` faster on ingest** and **`21.8×` faster on 768-dim semantic search** than `Qdrant Local 1.20`, and **`14.1×` faster (`545×` lower write p999)** than `SQLite WAL` under 8-thread Python concurrency — while `ChromaDB` (`94.0%`) and `Qdrant Local` (`100.0%`) trade `3.8×–6.9×` more disk and `3.8×–21.8×` higher query latency for higher raw vector-only Recall@5 than un-reranked `TurboQuant 2b+QJL` (`73.4%`).
+- `Mem0 OSS 2.2.1` runs synchronous LLM fact-extraction inside `add()` (`29.2 s/write` on local `qwen2.5:3b`) and `15.3 ms` `search()`, illustrating why separating the storage engine (`KibanOmega`, `9.3 µs` write / `167 µs` search) from asynchronous LLM extraction is essential for real-time agent fleets.

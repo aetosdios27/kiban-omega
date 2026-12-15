@@ -111,7 +111,7 @@ Full mathematical and silicon co-design details are in [ARCHITECTURE.md](ARCHITE
 
 ## Deterministic Simulation and Verification
 
-All 22,000 crash and torn-sector seeds run under our **deterministic volatile-device simulator** (`src/sim/`, modeling volatile OS page caches, per-lane `fdatasync`, unsynced frame reordering, duplicate replay, torn 512B/4KB data & parity sectors, blocking `output_gate()` with background flusher, and atomic mid-compaction swaps; physical power-cut / `dm-flakey` validation is planned future work). All 96 tests in `cargo test --release` complete in ~0.30s:
+All 22,000 crash and torn-sector seeds run under our **deterministic volatile-device simulator** (`src/sim/`, modeling volatile OS page caches, per-lane `fdatasync`, unsynced frame reordering, duplicate replay, torn 512B/4KB data & parity sectors, blocking `output_gate()` with background flusher, and atomic mid-compaction swaps; physical power-cut / `dm-flakey` validation is planned future work). All 97 tests in `cargo test --release` complete in ~0.30s:
 
 - **10,000 single-lane crash seeds** (`crash_simulator_10k_seeds_external_synchrony_and_crystals`): zero lost `output_gate` or `sync()` writes; recovered crystals equal recomputation from scratch.
 - **10,000 cross-lane causal-taint seeds** (`crash_simulator_10k_seeds_cross_lane_causal_taint`): Core A writes unsynced, Core B reads and writes, `output_gate` enforces transitive cross-lane durability across crashes.
@@ -186,7 +186,7 @@ Build `libkiban_omega_ffi.so` with `cargo build --release -p kiban-omega-ffi` an
 ## Reproducing
 
 ```bash
-# Rust tests (96 tests: 22k+ crash/healing seeds, 32k+ proptests, 8-thread stress, V1-V3 cognitive primitives)
+# Rust tests (97 tests: 22k+ crash/healing seeds, 32k+ proptests, 8-thread stress, V1-V3 cognitive primitives)
 cargo test --release
 
 # Low-level primitive & cognitive microbenchmarks
@@ -194,8 +194,12 @@ cargo bench --bench micro_primitives
 cargo bench --bench v1_turboquant
 cargo bench --bench v2_retrieval
 
-# LongMemEval 5-category cognitive battleground (optional: --ollama-url http://127.0.0.1:11434 --model qwen3:4b)
-cargo run --release --manifest-path tools/longmemeval/Cargo.toml
+# 5-Category LongMemEval-Format Suite (with real Ollama nomic-embed-text + live qwen2.5:3b)
+cargo run --release --manifest-path tools/longmemeval/Cargo.toml -- \
+  --embed-model nomic-embed-text --ollama-url http://127.0.0.1:11434 --model qwen2.5:3b
+
+# "Everyone on the Block" Agent-Memory Showdown (vs ChromaDB, Qdrant Local, Mem0 OSS, SQLite WAL, LMDB)
+tools/block_showdown/.venv/bin/python tools/block_showdown/run_showdown.py
 
 # Lint checks (workspace + standalone showdown crate)
 cargo clippy --workspace --all-targets -- -D warnings
