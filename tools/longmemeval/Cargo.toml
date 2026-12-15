@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "kiban-omega-longmemeval"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiban-omega = { path = "../.." }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

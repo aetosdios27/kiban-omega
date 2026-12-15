@@ -311,25 +311,30 @@ impl AgentCognitiveIndex {
         }
 
         // 3. Multi-hop Associative Graph (HippoRAG-2 Sparse PPR)
+        let seed_ents = extract_entities(query_text);
+        let any_ent_matched = seed_ents.iter().any(|e| self.graph.contains_entity(e));
         let mut seed_mems: Vec<(u64, f32)> = Vec::new();
-        if max_sem > 0.0 {
+        // Only seed PPR from semantic/lexical hits when they clear minimal relevance,
+        // and keep their weight modest when explicit query entities matched the graph
+        // so 2-hop/3-hop entity paths aren't drowned out by generic lexical matches.
+        let mem_seed_weight = if any_ent_matched { 0.15 } else { 0.5 };
+        if max_sem >= 0.30 {
             let mut top_sem: Vec<(usize, f32)> = sem_scores.iter().map(|(&i, &s)| (i, s)).collect();
             top_sem.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (slot, s) in top_sem.into_iter().take(4) {
-                seed_mems.push((slot as u64, s / max_sem));
+            for (slot, s) in top_sem.into_iter().take(3) {
+                seed_mems.push((slot as u64, mem_seed_weight * (s / max_sem)));
             }
         }
         if max_lex > 0.0 {
             let mut top_lex: Vec<(usize, f32)> = lex_scores.iter().map(|(&i, &s)| (i, s)).collect();
             top_lex.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (slot, s) in top_lex.into_iter().take(4) {
-                seed_mems.push((slot as u64, s / max_lex));
+            for (slot, s) in top_lex.into_iter().take(3) {
+                seed_mems.push((slot as u64, mem_seed_weight * (s / max_lex)));
             }
         }
-        let seed_ents = extract_entities(query_text);
         let ppr_hits = self
             .graph
-            .personalized_pagerank(&seed_ents, &seed_mems, cand_k, 10, 0.25);
+            .personalized_pagerank(&seed_ents, &seed_mems, cand_k, 10, 0.20);
         let mut graph_scores: HashMap<usize, f32> = HashMap::new();
         let mut max_graph = 0.0f32;
         for h in ppr_hits {
@@ -342,8 +347,8 @@ impl AgentCognitiveIndex {
         // Calibrated abstention check: if raw evidence across all modalities is below floor, abstain!
         if weights.abstention_threshold > 0.0 {
             let raw_evidence = max_sem
-                .max((max_lex / 6.0).min(1.0))
-                .max(if seed_ents.is_empty() { 0.0 } else { max_graph });
+                .max((max_lex / 8.0).min(1.0))
+                .max(if any_ent_matched { max_graph } else { 0.0 });
             if raw_evidence < weights.abstention_threshold {
                 return Vec::new();
             }

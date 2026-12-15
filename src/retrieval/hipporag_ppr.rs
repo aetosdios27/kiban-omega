@@ -148,6 +148,11 @@ impl HippoRagGraph {
         self.edge_count
     }
 
+    #[inline]
+    pub fn contains_entity(&self, name: &str) -> bool {
+        self.entity_to_id.contains_key(&name.trim().to_lowercase())
+    }
+
     fn intern_entity(&mut self, name: &str) -> u32 {
         let norm = name.trim().to_lowercase();
         if let Some(&id) = self.entity_to_id.get(&norm) {
