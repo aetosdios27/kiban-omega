@@ -359,6 +359,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                         rec.fact_key.as_deref(),
                     );
             }
+            for idx in cog_map.values_mut() {
+                idx.seal();
+            }
         }
 
         Ok(db)
@@ -1560,5 +1563,62 @@ mod tests {
             abs_hits.is_empty(),
             "out-of-domain query should abstain, got {abs_hits:?}"
         );
+    }
+
+    /// Regression test: `KibanOmega::open` must automatically `seal()` rebuilt cognitive
+    /// indexes so 2-hop HippoRAG-2 PPR and Elias-Fano Seismic work immediately after reopen
+    /// without requiring callers to invoke `seal_cognitive_index()` manually.
+    #[test]
+    fn reopen_auto_seals_cognitive_index_for_immediate_ppr_and_seismic() {
+        use crate::cognitive::HybridWeights;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiban_omega_cog_autoseal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let emb_a = vec![1.0, 0.0, 0.0, 0.0];
+        let emb_b = vec![0.0, 1.0, 0.0, 0.0];
+        let id_hop2 = {
+            let db = KibanOmega::open(&dir, opts.clone()).unwrap();
+            db.put_memory_cognitive(
+                9,
+                "Elena leads research on Project Solaris.",
+                &emb_a,
+                &["Elena", "Project Solaris"],
+                1e-6,
+                5.0,
+                100.0,
+                None,
+            )
+            .unwrap();
+            let (id2, _) = db
+                .put_memory_cognitive(
+                    9,
+                    "Project Solaris runs its telescope array in Atacama.",
+                    &emb_b,
+                    &["Project Solaris", "Atacama"],
+                    1e-6,
+                    5.0,
+                    110.0,
+                    None,
+                )
+                .unwrap();
+            db.sync_all().unwrap();
+            id2
+        };
+
+        // Reopen from disk and search immediately WITHOUT calling seal_cognitive_index()
+        let db2 = KibanOmega::open(&dir, opts).unwrap();
+        let hits = db2.search_cognitive(9, "Elena", &emb_a, 120.0, 5, HybridWeights::default());
+        assert!(
+            hits.iter().any(|h| h.memory_id == id_hop2),
+            "2-hop memory must be immediately retrievable after reopen without manual seal: {hits:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

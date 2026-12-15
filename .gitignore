@@ -6,3 +6,10 @@ __pycache__/
 *.pyc
 tools/showdown/target/
 tools/showdown/Cargo.lock
+tools/longmemeval/target/
+tools/longmemeval/Cargo.lock
+tools/block_showdown/target/
+tools/block_showdown/Cargo.lock
+tools/block_showdown/.venv/
+tools/longmemeval/*.bin
+tools/longmemeval/*.json

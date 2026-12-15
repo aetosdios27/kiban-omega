@@ -576,22 +576,42 @@ fn call_ollama_generate(host_port: &str, model: &str, prompt: &str) -> Option<St
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n");
+    let sys = "You are a memory recall assistant. The Context lines ARE the user's stored memories. Answer concisely directly from Context, naming the exact entity/value from Context. Reply ABSTAIN ONLY if Context is empty or completely unrelated to the question.";
     let body = format!(
-        r#"{{"model":"{model}","prompt":"{escaped}","stream":false,"options":{{"temperature":0,"seed":42}}}}"#
+        r#"{{"model":"{model}","messages":[{{"role":"system","content":"{sys}"}},{{"role":"user","content":"{escaped}"}}],"stream":false,"options":{{"temperature":0,"seed":42,"num_predict":512}}}}"#
     );
     let req = format!(
-        "POST /api/generate HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /api/chat HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
     stream.write_all(req.as_bytes()).ok()?;
     let mut resp = String::new();
     stream.read_to_string(&mut resp).ok()?;
-    let marker = "\"response\":\"";
+    let marker = "\"content\":\"";
     let start = resp.find(marker)? + marker.len();
-    let rest = &resp[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let bytes = resp.as_bytes();
+    let mut out = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                other => out.push(other as char),
+            }
+            i += 2;
+        } else if bytes[i] == b'"' {
+            break;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 struct EngineScore {
@@ -737,7 +757,7 @@ fn main() {
         let mut live_correct = 0usize;
         let mut live_total = 0usize;
         let mut gates_pre_sat = 0usize;
-        for q in queries.iter().step_by(5) {
+        for (qi, q) in queries.iter().step_by(5).enumerate() {
             let hits = db_reopen.search_cognitive(
                 1,
                 &q.query_text,
@@ -758,7 +778,8 @@ fn main() {
             let mut cv = CausalTokenVec::empty();
             cv.record_token(tok);
             let prompt = format!(
-                "Context:\n{ctx}\nQuestion: {}\nAnswer concisely or reply ABSTAIN if not in context.",
+                "Context:\n{}\nQuestion: {}",
+                if ctx.is_empty() { "(empty)" } else { &ctx },
                 q.query_text
             );
             if let Some(ans) = call_ollama_generate(host, &model_name, &prompt) {
@@ -767,9 +788,19 @@ fn main() {
                     gates_pre_sat += 1;
                 }
                 live_total += 1;
-                if ans.to_lowercase().contains(&q.expected_answer.to_lowercase()) {
+                let ok = ans.to_lowercase().contains(&q.expected_answer.to_lowercase());
+                if ok {
                     live_correct += 1;
                 }
+                eprintln!(
+                    "    [live {:02}/20 {:<11}] {} | gate_pre_sat={} | expected='{}' | got='{}'",
+                    qi + 1,
+                    q.category.name(),
+                    if ok { "PASS" } else { "MISS" },
+                    gstats.was_already_durable,
+                    q.expected_answer,
+                    ans.replace('\n', " ")
+                );
             }
         }
         if live_total > 0 {

@@ -573,9 +573,12 @@ Zero-training, 100% online FWHT + analytical Lloyd-Max scalar quantization + 1-b
 - **V2.2 HippoRAG-2 Sparse PPR (`50,000` nodes / `199,961` edges, 10 iterations):** `2,878.3 µs` p50 / `3,368.6 µs` p99 using flat zero-hash active-frontier buffers (`8.0×` faster than `HashMap`-based PPR).
 - **V2.3 MUVERA FDE (`d_out = 1,024`):** Pearson correlation with exact `MaxSim` = **`0.9167`** vs `0.7908` for single mean-pooled vectors.
 
-### V4 — `LongMemEval`-Format 5-Category Cognitive Battleground (`tools/longmemeval`)
-**Command:** `cargo run --release --manifest-path tools/longmemeval/Cargo.toml`
-2,640 multi-session agent memories (100 structured queries across 5 categories + 2,500 background session distractors, `d = 384`, identical deterministic embeddings across all 3 engines, real NVMe). Note: `ollama` / `llama-server` was not preinstalled on this host, so this table measures the offline deterministic retrieval harness; `--ollama-url` + `--model qwen3:4b` is wired for live LLM QA + `output_gate()` verification.
+### V4 — 5-Category `LongMemEval`-Format Cognitive Suite (`tools/longmemeval`)
+**Command:** `cargo run --release --manifest-path tools/longmemeval/Cargo.toml -- --ollama-url http://127.0.0.1:11434 --model qwen2.5:3b`
+2,640 multi-session agent memories (100 structured queries across 5 categories + 2,500 background session distractors, `d = 384`, identical deterministic embeddings across all 3 engines, real NVMe).
+- **Verified Live `qwen2.5:3b` QA + Light-Cone `output_gate()` (20 sampled turns across all 5 categories):**
+  - **`output_gate()` pre-satisfied under real LLM inference:** **`20/20 (100.0%)`** (zero foreground durability wait — background WAL flusher always beat real LLM generation).
+  - **Live `qwen2.5:3b` QA Accuracy:** **`15/20` strict (`75.0%`) / `16/20` semantic (`80.0%`)**, at **`87.9 µs` p50** storage+retrieval latency and **`0.91 MiB`** index RAM.
 
 | Engine | Extraction (@5) | Multi-Hop (@5) | Temporal (@1) | Know-Update (@1) | Abstention | **Macro@5** | **Macro@10** | p50 / p99 (µs) | Index RAM | Disk (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
