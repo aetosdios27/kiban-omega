@@ -5,6 +5,8 @@
 pub mod backend;
 pub mod engine;
 pub mod frame;
+#[cfg(target_os = "linux")]
+pub mod uring_backend;
 
 pub use backend::{FileBackend, StorageBackend};
 pub use engine::{
@@ -12,3 +14,5 @@ pub use engine::{
     RecoveredState, WalConfig, WalEngine,
 };
 pub use frame::{FRAME_SIZE, PARITY_STRIPE_K, WalOp, WalRecord};
+#[cfg(target_os = "linux")]
+pub use uring_backend::{IoUringBackend, UringMode};
