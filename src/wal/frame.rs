@@ -43,50 +43,99 @@ pub struct WalRecord {
 
 impl WalRecord {
     /// Serialized byte length of this record inside a WAL frame.
+    #[inline]
     pub fn encoded_len(&self) -> usize {
-        // 44 fixed + optional 16-byte (s0, t0) decay_meta + variable slices
-        44 + if self.decay_meta.is_some() { 16 } else { 0 }
-            + self.prefix.len()
-            + self.key.len()
-            + self.field.as_ref().map_or(0, Vec::len)
-            + self.value.len()
+        Self::encoded_len_slices(
+            self.decay_meta,
+            &self.prefix,
+            &self.key,
+            self.field.as_deref(),
+            &self.value,
+        )
+    }
+
+    /// Zero-allocation serialized byte length directly from borrowed slices.
+    #[inline]
+    pub fn encoded_len_slices(
+        decay_meta: Option<(u64, u64)>,
+        prefix: &[u8],
+        key: &[u8],
+        field: Option<&[u8]>,
+        value: &[u8],
+    ) -> usize {
+        44 + if decay_meta.is_some() { 16 } else { 0 }
+            + prefix.len()
+            + key.len()
+            + field.map_or(0, <[u8]>::len)
+            + value.len()
     }
 
     /// Appends the encoded record to `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
+        Self::encode_slices_into(
+            out,
+            self.op,
+            self.stamp,
+            self.memory_id,
+            self.rank_metric,
+            self.decay_meta,
+            &self.prefix,
+            &self.key,
+            self.field.as_deref(),
+            &self.value,
+            self.compressed,
+        );
+    }
+
+    /// Zero-allocation WAL record serialization directly from borrowed slices into `out`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn encode_slices_into(
+        out: &mut Vec<u8>,
+        op: WalOp,
+        stamp: HlcStamp,
+        memory_id: MemoryId,
+        rank_metric: Option<u64>,
+        decay_meta: Option<(u64, u64)>,
+        prefix: &[u8],
+        key: &[u8],
+        field: Option<&[u8]>,
+        value: &[u8],
+        compressed: bool,
+    ) {
         let mut flags = 0u8;
-        if self.rank_metric.is_some() {
+        if rank_metric.is_some() {
             flags |= 1 << 0;
         }
-        if self.field.is_some() {
+        if field.is_some() {
             flags |= 1 << 1;
         }
-        if self.compressed {
+        if compressed {
             flags |= 1 << 2;
         }
-        if self.decay_meta.is_some() {
+        if decay_meta.is_some() {
             flags |= 1 << 3;
         }
-        out.push(self.op as u8);
+        out.push(op as u8);
         out.push(flags);
-        out.extend_from_slice(&self.stamp.as_u64().to_le_bytes());
-        out.extend_from_slice(&self.memory_id.to_le_bytes());
-        out.extend_from_slice(&self.rank_metric.unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&(self.prefix.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(self.key.len() as u16).to_le_bytes());
-        let flen = self.field.as_ref().map_or(0, Vec::len);
+        out.extend_from_slice(&stamp.as_u64().to_le_bytes());
+        out.extend_from_slice(&memory_id.to_le_bytes());
+        out.extend_from_slice(&rank_metric.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&(prefix.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        let flen = field.map_or(0, <[u8]>::len);
         out.extend_from_slice(&(flen as u16).to_le_bytes());
-        out.extend_from_slice(&(self.value.len() as u32).to_le_bytes());
-        if let Some((s0_bits, t0_bits)) = self.decay_meta {
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        if let Some((s0_bits, t0_bits)) = decay_meta {
             out.extend_from_slice(&s0_bits.to_le_bytes());
             out.extend_from_slice(&t0_bits.to_le_bytes());
         }
-        out.extend_from_slice(&self.prefix);
-        out.extend_from_slice(&self.key);
-        if let Some(ref f) = self.field {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(key);
+        if let Some(f) = field {
             out.extend_from_slice(f);
         }
-        out.extend_from_slice(&self.value);
+        out.extend_from_slice(value);
     }
 
     /// Decodes a single record from `buf`, returning `(record, bytes_consumed)`.

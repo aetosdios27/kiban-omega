@@ -311,7 +311,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         let payload_ref: &[u8] = encoded_buf.as_deref().unwrap_or(value);
 
         let rank_key = self.decay_ns.rank_key(boosted_s0, ts_secs);
-        let (key, stamp) = {
+        let (global_seq, key, stamp) = {
             let mut shard = self.hot_shards[shard_idx].write().unwrap();
             shard.seq += 1;
             // Globally unique key sequence with zero shared atomic counter!
@@ -319,22 +319,23 @@ impl<B: StorageBackend> KibanOmega<B> {
             let stamp = shard.hlc.next(global_seq);
             let key = format_agent_key(&prefix, global_seq);
             shard.syndrome.toggle(hash_key_64(&key).max(1));
-            (key, stamp)
+            (global_seq, key, stamp)
         };
         if inline_rans && self.opts.enable_dedup {
             let _ = self.aux.lock().unwrap().dedup.put(payload_ref);
         }
 
-        let (mem_id, tok) = self.wal.put_flagged(
+        let (mem_id, tok) = self.wal.put_minted_zero_alloc(
             lane_id,
+            agent_id,
+            global_seq,
             &prefix,
             &key,
             payload_ref,
             is_compressed,
             logical_crc,
-            Some(rank_key.0),
-            Some((boosted_s0.to_bits(), ts_secs.to_bits())),
-            Some(b"mem"),
+            rank_key.0,
+            (boosted_s0.to_bits(), ts_secs.to_bits()),
         )?;
 
         {

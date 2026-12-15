@@ -257,11 +257,25 @@ impl LaneIoState {
     }
 }
 
+/// Compact `Copy` descriptor for a minted `put_new()` record stored in a flat
+/// per-shard `Vec<MintedMeta>` (bypassing `BTreeMap` and per-write heap allocations).
+#[derive(Clone, Copy, Debug)]
+pub struct MintedMeta {
+    pub memory_id: MemoryId,
+    pub stamp: HlcStamp,
+    pub agent_id: u32,
+    pub global_seq: u64,
+    pub rank_metric: u64,
+    pub s0_bits: u64,
+    pub t0_bits: u64,
+}
+
 /// In-memory engine state wired directly to the WAL (rebuilt identically on recovery).
 pub struct WiredState {
     pub manifold: ValueManifold,
     pub crystals: CrystalRegistry,
     pub live_keys: BTreeMap<Vec<u8>, BaseEntry>,
+    pub minted_log: Vec<MintedMeta>,
     pub live_count: usize,
 }
 
@@ -316,6 +330,7 @@ impl<B: StorageBackend> WalEngine<B> {
                     ),
                     crystals: CrystalRegistry::new(),
                     live_keys: BTreeMap::new(),
+                    minted_log: Vec::new(),
                     live_count: 0,
                 })
             })
@@ -390,6 +405,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 ),
                 crystals: CrystalRegistry::new(),
                 live_keys: BTreeMap::new(),
+                minted_log: Vec::new(),
                 live_count: 0,
             })
             .collect();
@@ -503,6 +519,22 @@ impl<B: StorageBackend> WalEngine<B> {
                 if let Some((mem_id, bytes, is_comp)) = st
                     .manifold
                     .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                {
+                    if is_comp {
+                        if let Some(c) = codec
+                            && let Some(dec) = c.decode(bytes)
+                        {
+                            lt.insert_kv(&mem_id.to_le_bytes(), &dec);
+                        }
+                    } else {
+                        lt.insert_kv(&mem_id.to_le_bytes(), bytes);
+                    }
+                }
+            }
+            for meta in &st.minted_log {
+                if let Some((mem_id, bytes, is_comp)) = st
+                    .manifold
+                    .get_at_locator(meta.memory_id.arena_id(), meta.memory_id.offset())
                 {
                     if is_comp {
                         if let Some(c) = codec
@@ -636,20 +668,90 @@ impl<B: StorageBackend> WalEngine<B> {
                     .collect()
             });
 
-            let rec = WalRecord {
-                op: WalOp::Put,
+            let mut front = self.fronts[lane_id as usize].lock().unwrap();
+            let tok = Self::append_slices_front(
+                &mut front,
+                WalOp::Put,
                 stamp,
-                memory_id: id,
+                id,
                 rank_metric,
                 decay_meta,
-                prefix: prefix.to_vec(),
-                key: key.to_vec(),
-                field: field.map(|f| f.to_vec()),
-                value: value.to_vec(),
+                prefix,
+                key,
+                field,
+                value,
                 compressed,
-            };
+            );
+            (id, tok)
+        };
+        Ok((memory_id, token))
+    }
+
+    /// Zero-allocation hot path for `KibanOmega::put_new`:
+    /// - Bypasses `BTreeMap<Vec<u8>, BaseEntry>` (records compact `Copy` `MintedMeta` in flat `Vec`)
+    /// - Updates `ValueManifold` + `CrystalRegistry` (zero-alloc `InlineKey`)
+    /// - Serializes `WalRecord` directly from borrowed slices into `LaneFront::pending_payload`
+    ///   with **zero heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn put_minted_zero_alloc(
+        &self,
+        lane_id: u16,
+        agent_id: u32,
+        global_seq: u64,
+        prefix: &[u8; 10],
+        key: &[u8; 21],
+        value: &[u8],
+        compressed: bool,
+        logical_crc: Option<u32>,
+        rank_metric: u64,
+        decay_meta: (u64, u64),
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
+        let (memory_id, token) = {
+            let mut st = self.shards[lane_id as usize].write().unwrap();
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
-            let tok = Self::append_record_front(&mut front, &rec);
+            let stamp = front.hlc.next(now_ns.max(1));
+
+            let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
+            let loc = ValueLocator::new(id.arena_id(), id.offset());
+            st.minted_log.push(MintedMeta {
+                memory_id: id,
+                stamp,
+                agent_id,
+                global_seq,
+                rank_metric,
+                s0_bits: decay_meta.0,
+                t0_bits: decay_meta.1,
+            });
+            st.live_count += 1;
+
+            let cw = CrystalWrite {
+                key,
+                prefix,
+                value,
+                stamp,
+                locator: loc,
+                is_delete: false,
+                rank_metric: Some(rank_metric),
+                field: Some(b"mem"),
+            };
+            // Append-only minted insert never retracts keys, so pass 0 for underflow check.
+            st.crystals.apply_write(&cw, false, 0, Vec::new);
+
+            let tok = Self::append_slices_front(
+                &mut front,
+                WalOp::Put,
+                stamp,
+                id,
+                Some(rank_metric),
+                Some(decay_meta),
+                prefix,
+                key,
+                Some(b"mem"),
+                value,
+                compressed,
+            );
             (id, tok)
         };
         Ok((memory_id, token))
@@ -745,7 +847,37 @@ impl<B: StorageBackend> WalEngine<B> {
 
     #[inline]
     fn append_record_front(front: &mut LaneFront, rec: &WalRecord) -> DurabilityToken {
-        let enc_len = rec.encoded_len();
+        Self::append_slices_front(
+            front,
+            rec.op,
+            rec.stamp,
+            rec.memory_id,
+            rec.rank_metric,
+            rec.decay_meta,
+            &rec.prefix,
+            &rec.key,
+            rec.field.as_deref(),
+            &rec.value,
+            rec.compressed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn append_slices_front(
+        front: &mut LaneFront,
+        op: WalOp,
+        stamp: HlcStamp,
+        memory_id: MemoryId,
+        rank_metric: Option<u64>,
+        decay_meta: Option<(u64, u64)>,
+        prefix: &[u8],
+        key: &[u8],
+        field: Option<&[u8]>,
+        value: &[u8],
+        compressed: bool,
+    ) -> DurabilityToken {
+        let enc_len = WalRecord::encoded_len_slices(decay_meta, prefix, key, field, value);
         assert!(
             enc_len <= FRAME_MAX_PAYLOAD,
             "WAL record ({enc_len}B) exceeds 4 KiB frame payload ({FRAME_MAX_PAYLOAD}B)"
@@ -755,10 +887,22 @@ impl<B: StorageBackend> WalEngine<B> {
         {
             front.seal_pending();
         }
-        rec.encode_into(&mut front.pending_payload);
+        WalRecord::encode_slices_into(
+            &mut front.pending_payload,
+            op,
+            stamp,
+            memory_id,
+            rank_metric,
+            decay_meta,
+            prefix,
+            key,
+            field,
+            value,
+            compressed,
+        );
         front.pending_records += 1;
-        if rec.stamp > front.pending_max_stamp {
-            front.pending_max_stamp = rec.stamp;
+        if stamp > front.pending_max_stamp {
+            front.pending_max_stamp = stamp;
         }
         let lsn = front.next_lsn;
         front.buffered_lsn = lsn;
@@ -1035,6 +1179,54 @@ impl<B: StorageBackend> WalEngine<B> {
                             prefix,
                             key: entry.key,
                             field: entry.field,
+                            value: final_bytes,
+                            compressed: is_compressed,
+                        });
+                    }
+                }
+
+                // Also compact all zero-alloc minted records in `st.minted_log`!
+                let minted_entries = st.minted_log.clone();
+                for meta in minted_entries {
+                    let Some((mem_id, cur_bytes, was_compressed)) = st
+                        .manifold
+                        .get_at_locator(meta.memory_id.arena_id(), meta.memory_id.offset())
+                    else {
+                        continue;
+                    };
+                    let cur_owned = cur_bytes.to_vec();
+                    let (final_bytes, is_compressed) = if !was_compressed
+                        && let Some(c) = codec
+                    {
+                        let enc = c.encode(&cur_owned);
+                        if enc.len() < cur_owned.len()
+                            && st.manifold.overwrite_compressed_in_place(mem_id, &enc)
+                        {
+                            compressed_count += 1;
+                            (enc, true)
+                        } else {
+                            (cur_owned, false)
+                        }
+                    } else {
+                        (cur_owned, was_compressed)
+                    };
+
+                    if let Some(ref mut d) = dedup_opt {
+                        let _ = d.put(&final_bytes);
+                    }
+
+                    if codec.is_some() {
+                        let prefix = format_minted_prefix(meta.agent_id);
+                        let key = format_minted_key(&prefix, meta.global_seq);
+                        per_lane[shard_idx].push(WalRecord {
+                            op: WalOp::Put,
+                            stamp: meta.stamp,
+                            memory_id: mem_id,
+                            rank_metric: Some(meta.rank_metric),
+                            decay_meta: Some((meta.s0_bits, meta.t0_bits)),
+                            prefix: prefix.to_vec(),
+                            key: key.to_vec(),
+                            field: Some(b"mem".to_vec()),
                             value: final_bytes,
                             compressed: is_compressed,
                         });
@@ -1323,6 +1515,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 manifold,
                 crystals,
                 live_keys,
+                minted_log: Vec::new(),
                 live_count: recovered_live_count,
             },
             durable_lsns,
@@ -1356,4 +1549,28 @@ fn infer_prefix_bytes(key: &[u8]) -> &[u8] {
         return &key[..=pos];
     }
     &key[..key.len().min(8)]
+}
+
+#[inline]
+fn format_minted_prefix(agent_id: u32) -> [u8; 10] {
+    let mut buf = *b"ag:000000:";
+    let mut n = agent_id % 1_000_000;
+    for i in (3..9).rev() {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    buf
+}
+
+#[inline]
+fn format_minted_key(prefix: &[u8; 10], seq: u64) -> [u8; 21] {
+    let mut buf = [b'0'; 21];
+    buf[..10].copy_from_slice(prefix);
+    buf[10] = b'm';
+    let mut n = seq;
+    for i in (11..21).rev() {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    buf
 }
