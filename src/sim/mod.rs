@@ -133,6 +133,24 @@ impl SimBackend {
         }
         true
     }
+
+    /// Injects a torn 512-byte sector into a durable `GF(2^8)` parity frame on disk.
+    pub fn inject_durable_parity_tear(
+        &self,
+        lane_id: u16,
+        stripe_id: u64,
+        sector_512_idx: usize,
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let Some(frame) = g.durable_parity.get_mut(&(lane_id, stripe_id)) else {
+            return false;
+        };
+        let start = (sector_512_idx % 8) * 512;
+        for b in &mut frame[start..start + 512] {
+            *b ^= 0x5A;
+        }
+        true
+    }
 }
 
 impl StorageBackend for SimBackend {
@@ -238,6 +256,69 @@ impl StorageBackend for SimBackend {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn truncate_lane(
+        &self,
+        lane_id: u16,
+        data_frames: u64,
+        parity_frames: u64,
+    ) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.pending_data
+            .retain(|&(l, idx), _| l != lane_id || idx < data_frames);
+        g.durable_data
+            .retain(|&(l, idx), _| l != lane_id || idx < data_frames);
+        g.pending_parity
+            .retain(|&(l, sid), _| l != lane_id || sid < parity_frames);
+        g.durable_parity
+            .retain(|&(l, sid), _| l != lane_id || sid < parity_frames);
+
+        // Match FileBackend::truncate_lane which fdatasyncs both lane files after set_len.
+        let data_keys: Vec<(u16, u64)> = g
+            .pending_data
+            .keys()
+            .copied()
+            .filter(|&(l, _)| l == lane_id)
+            .collect();
+        for k in data_keys {
+            if let Some(frame) = g.pending_data.remove(&k) {
+                g.durable_data.insert(k, frame);
+            }
+        }
+        let parity_keys: Vec<(u16, u64)> = g
+            .pending_parity
+            .keys()
+            .copied()
+            .filter(|&(l, _)| l == lane_id)
+            .collect();
+        for k in parity_keys {
+            if let Some(frame) = g.pending_parity.remove(&k) {
+                g.durable_parity.insert(k, frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_lane_atomic(
+        &self,
+        lane_id: u16,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+    ) -> io::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.pending_data.retain(|&(l, _), _| l != lane_id);
+        g.durable_data.retain(|&(l, _), _| l != lane_id);
+        g.pending_parity.retain(|&(l, _), _| l != lane_id);
+        g.durable_parity.retain(|&(l, _), _| l != lane_id);
+
+        for (idx, frame) in data_frames.iter().enumerate() {
+            g.durable_data.insert((lane_id, idx as u64), *frame);
+        }
+        for (sid, pframe) in parity_frames.iter().enumerate() {
+            g.durable_parity.insert((lane_id, sid as u64), *pframe);
+        }
+        Ok(())
     }
 }
 

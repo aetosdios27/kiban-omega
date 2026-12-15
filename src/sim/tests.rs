@@ -273,3 +273,207 @@ fn crash_simulator_10k_seeds_cross_lane_causal_taint() {
         assert!(rec.state.live_keys.contains_key(&key_b));
     }
 }
+
+/// Proves the real blocking `Condvar` wait/wakeup path in `output_gate`:
+/// starts the background flusher (`bg_flush_interval = 5ms`), performs an unsynced
+/// `put()`, immediately calls `output_gate(tok, || true)` WITHOUT calling
+/// `flush_and_sync_lane()`, verifies `stats.was_already_durable == false`,
+/// pulls the power plug via `crash_and_reboot`, and verifies 100% recovery.
+#[test]
+fn blocking_output_gate_with_background_flusher_and_crash() {
+    let num_lanes = 2usize;
+    let prefix = b"ag:bg:";
+    let backend = Arc::new(SimBackend::new(num_lanes));
+    let cfg = WalConfig {
+        num_lanes,
+        enable_parity: false,
+        bg_flush_interval: Duration::from_millis(5),
+        arena_capacity: 64 * 1024,
+    };
+    let engine = Arc::new(WalEngine::new(Arc::clone(&backend), cfg));
+    engine.start_background_flusher();
+
+    // Synchronize with the background flusher so it has just finished a sweep and
+    // entered its 5ms sleep window before our measured unsynced put().
+    let warmup_key = b"ag:bg:warmup";
+    let warmup_val = b"warmup_payload";
+    let (warmup_id, warmup_tok) = engine
+        .put(0, prefix, warmup_key, warmup_val, Some(1), None)
+        .unwrap();
+    let (warmup_released, _) = engine.output_gate(warmup_tok, || true);
+    assert!(warmup_released);
+
+    // Unsynced put immediately followed by output_gate WITHOUT flush_and_sync_lane().
+    let key = b"ag:bg:gated_key";
+    let val = b"blocking_condvar_wakeup_payload";
+    let (id, tok) = engine.put(0, prefix, key, val, Some(42), Some(b"mem")).unwrap();
+    let (released, stats) = engine.output_gate(tok, || true);
+    assert!(released);
+    assert!(
+        !stats.was_already_durable,
+        "expected output_gate to block on Condvar until background flusher synced"
+    );
+
+    // Pull the power plug immediately after output_gate releases!
+    let crashed_disk = backend.crash_and_reboot(0xB6F1_0540);
+    engine.stop_background_flusher();
+
+    let rec = WalEngine::recover(&crashed_disk, num_lanes, 64 * 1024, false).unwrap();
+    assert!(rec.state.live_keys.contains_key(warmup_key.as_slice()));
+    assert_eq!(
+        rec.state.manifold.get(warmup_id).unwrap().unwrap(),
+        warmup_val.as_slice()
+    );
+    assert!(rec.state.live_keys.contains_key(key.as_slice()));
+    assert_eq!(
+        rec.state.manifold.get(id).unwrap().unwrap(),
+        val.as_slice()
+    );
+}
+
+/// Writes 4 synced frames + parity on lane 0, injects a 512B tear into BOTH data
+/// frame 1 AND parity stripe 0, and verifies `WalEngine::recover(..., true)` does
+/// not panic or return garbage — it safely halts at LSN 1 (frame 0 intact, frame 1
+/// rejected by CRC32C/chain hash).
+#[test]
+fn torn_parity_frame_never_silently_corrupts_recovery() {
+    let num_lanes = 1usize;
+    let prefix = b"ag:tpar:";
+    let backend = Arc::new(SimBackend::new(num_lanes));
+    let cfg = WalConfig {
+        num_lanes,
+        enable_parity: true,
+        bg_flush_interval: Duration::from_millis(10),
+        arena_capacity: 64 * 1024,
+    };
+    let engine = WalEngine::new(Arc::clone(&backend), cfg);
+
+    let mut committed = Vec::new();
+    for i in 0..4usize {
+        let key = format!("ag:tpar:k{i}").into_bytes();
+        let val = vec![0x30 + i as u8; 128];
+        let (id, _) = engine
+            .put_durable(0, prefix, &key, &val, Some(10 + i as u64), None)
+            .unwrap();
+        committed.push((key, id, val));
+    }
+
+    let disk = backend.crash_and_reboot(0x70AA_9A21);
+    assert_eq!(
+        crate::wal::StorageBackend::lane_frame_count(&disk, 0).unwrap(),
+        4
+    );
+
+    // Tear BOTH data frame 1 AND parity stripe 0 (512B sector tears).
+    assert!(disk.inject_durable_sector_tear(0, 1, 2, false));
+    assert!(disk.inject_durable_parity_tear(0, 0, 3));
+
+    let rec = WalEngine::recover(&disk, num_lanes, 64 * 1024, true).unwrap();
+    assert_eq!(
+        rec.frames_healed_by_parity, 0,
+        "torn parity must never produce a falsely healed frame"
+    );
+    assert_eq!(
+        rec.durable_lsns[0], 1,
+        "recovery must safely halt at LSN 1 when frame 1 and parity stripe 0 are both torn"
+    );
+
+    // Frame 0 must be completely intact.
+    let (ref k0, id0, ref v0) = committed[0];
+    assert!(rec.state.live_keys.contains_key(k0));
+    assert_eq!(rec.state.manifold.get(id0).unwrap().unwrap(), v0.as_slice());
+
+    // Frames 1..4 must not be silently corrupted or partially applied.
+    for (k, _, _) in &committed[1..] {
+        assert!(!rec.state.live_keys.contains_key(k));
+    }
+}
+
+/// Writes records through `KibanOmega` over `SimBackend` with `LangCodec`, runs
+/// `db.compact()` (exercising `replace_lane_atomic`), crashes via `crash_and_reboot`,
+/// reopens, and verifies 100% of committed records recover bit-exact.
+#[test]
+fn atomic_compact_cold_records_survives_crash_and_reopen() {
+    use crate::compress::LangCodec;
+    use crate::db::{CompressionPolicy, KibanOmega, KibanOmegaOptions};
+
+    let corpus: &[&[u8]] = &[
+        b"The quick brown fox jumps over the lazy dog while verifying durable cold compaction.",
+        b"Agent memory record describing transactional WAL recovery and parity stripe integrity.",
+        b"Order-1 context rANS compression preserves exact logical bytes across atomic lane swap.",
+    ];
+    let codec = LangCodec::train(corpus.iter().copied());
+
+    let num_lanes = 2usize;
+    let opts = KibanOmegaOptions {
+        num_lanes,
+        enable_parity: true,
+        bg_flush_interval: Duration::from_millis(10),
+        arena_capacity: 64 * 1024,
+        enable_dedup: true,
+        lang_codec: Some(codec),
+        compression_policy: CompressionPolicy::HotRawColdRans,
+        ..KibanOmegaOptions::default()
+    };
+
+    let backend = Arc::new(SimBackend::new(num_lanes));
+    let db = KibanOmega::open_with_backend(Arc::clone(&backend), opts.clone()).unwrap();
+
+    let mut committed_ids = Vec::new();
+    for i in 0..12u32 {
+        let agent_id = i % 4;
+        let payload = format!(
+            "Agent memory record #{i:02}: the quick brown fox verifies Order-1 context rANS cold compaction and atomic lane replacement across power loss."
+        )
+        .into_bytes();
+        let (id, _) = db
+            .put_new(agent_id, 1.0 + i as f64, 100.0 + i as f64, &payload)
+            .unwrap();
+        committed_ids.push((id, payload));
+    }
+
+    let mut committed_kvs = Vec::new();
+    for i in 0..6u32 {
+        let key = format!("user:key:{i:02}").into_bytes();
+        let val = format!(
+            "Ordered key value #{i:02}: durable WAL recovery and parity stripe integrity."
+        )
+        .into_bytes();
+        db.put_key((i as u16) % (num_lanes as u16), &key, &val)
+            .unwrap();
+        committed_kvs.push((key, val));
+    }
+
+    db.sync_all().unwrap();
+
+    let report = db.compact();
+    assert!(report.lthash_verified, "LtHash compaction proof failed");
+    assert!(
+        report.crc_combine_verified,
+        "CRC32C-combine compaction proof failed"
+    );
+    assert!(
+        report.cold_compressed_records > 0,
+        "expected cold compaction to compress records with LangCodec"
+    );
+
+    // Pull the power plug after atomic compaction and reopen!
+    let crashed_disk = Arc::new(backend.crash_and_reboot(0xC049_AC70));
+    let reopened = KibanOmega::open_with_backend(crashed_disk, opts).unwrap();
+
+    for (id, expected) in &committed_ids {
+        assert_eq!(
+            reopened.get_id(*id).unwrap().as_deref(),
+            Some(expected.as_slice()),
+            "cold-compacted MemoryId {id:?} failed bit-exact recovery after crash"
+        );
+    }
+    for (k, expected) in &committed_kvs {
+        assert_eq!(
+            reopened.get_key(k).as_deref(),
+            Some(expected.as_slice()),
+            "ordered key {:?} failed bit-exact recovery after crash",
+            String::from_utf8_lossy(k)
+        );
+    }
+}
