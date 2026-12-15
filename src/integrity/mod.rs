@@ -3,8 +3,10 @@
 
 pub mod crc_combine;
 pub mod lthash;
+pub mod rateless_iblt;
 pub mod syndrome_diff;
 
 pub use crc_combine::{CompactionFault, CompactionProof, crc32c_combine};
 pub use lthash::LtHash;
+pub use rateless_iblt::{CodedSymbol, RatelessIbltDecoder, RatelessIbltEncoder, reconcile_sets};
 pub use syndrome_diff::SyndromeSketch;
