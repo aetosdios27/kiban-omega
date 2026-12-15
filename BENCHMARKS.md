@@ -421,24 +421,24 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 
 | Engine | Durability Mode | W1 Ingest (kops/s) | W1 p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Disk MB (Post-`compact()`) | Reopen Verified |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **KibanOmega (LC, `HotRawColdRans`)** | External synchrony | 110.9 | **8.2** | **0.25 / 0.46** | **0.06 / 0.09** | **0.04 / 0.05** | 28.59 (**16.52**) | 50,000 / 50,000 |
-| **KibanOmega (LC, `InlineRans`)** | External synchrony | 81.2 | 12.8 | 2.45 / 3.33 | **0.07 / 0.31** | **0.04 / 0.06** | 17.29 | 50,000 / 50,000 |
-| LMDB / `heed` (`NO_SYNC`) | Async (`NO_SYNC`) | **694.2** | 5.5 | 0.31 / 0.89 | 0.21 / 0.42 | 0.21 / 0.37 | 31.71 | 50,000 / 50,000 |
-| SQLite WAL (`sync=NORMAL`) | Async WAL | 50.0 | 12.5 | 0.99 / 3.08 | 1.24 / 1.86 | 1.28 / 1.89 | 26.06 | 50,000 / 50,000 |
-| **KibanOmega (Sync, `HotRawColdRans`)** | Per-op `fdatasync` | 86.7 | 955.3 | **0.24 / 0.43** | **0.07 / 0.10** | **0.04 / 0.05** | 29.07 (**16.52**) | 50,000 / 50,000 |
-| Kiban v2 (`agent_memory`) | Per-op `fdatasync` | 115.3 | 575.4 | 0.66 / 1.20 | 0.98 / 2.05 | 0.87 / 1.76 | 23.21 | 50,000 / 50,000 |
-| SQLite WAL (`sync=FULL`) | Per-op `fdatasync` | 176.7 | 565.9 | 1.01 / 1.72 | 1.22 / 1.77 | 1.26 / 1.89 | 26.06 | 50,000 / 50,000 |
-| LMDB / `heed` (`SYNC`) | Per-op `fdatasync` | 106.0 | 1,052.6 | 0.43 / 0.85 | 0.22 / 0.49 | 0.22 / 0.48 | 31.71 | 50,000 / 50,000 |
+| **KibanOmega (LC, `HotRawColdRans`)** | External synchrony | 125.4 | **7.9** | **0.25 / 0.46** | **0.06 / 0.14** | **0.04 / 0.04** | 28.68 (**16.29**) | 50,000 / 50,000 |
+| **KibanOmega (LC, `InlineRans`)** | External synchrony | 81.1 | 11.6 | 2.64 / 3.89 | **0.07 / 0.32** | **0.04 / 0.04** | 17.08 | 50,000 / 50,000 |
+| LMDB / `heed` (`NO_SYNC`) | Async (`NO_SYNC`) | **671.2** | 5.6 | 0.29 / 0.83 | 0.22 / 0.47 | 0.23 / 0.38 | 31.70 | 50,000 / 50,000 |
+| SQLite WAL (`sync=NORMAL`) | Async WAL | 243.2 | 12.4 | 0.99 / 1.40 | 1.26 / 1.87 | 1.28 / 2.01 | 26.18 | 50,000 / 50,000 |
+| **KibanOmega (Sync, `HotRawColdRans`)** | Per-op `fdatasync` | 75.0 | 970.2 | 0.29 / 0.60 | **0.07 / 0.31** | **0.04 / 0.04** | 29.25 (**16.29**) | 50,000 / 50,000 |
+| Kiban v2 (`agent_memory`) | Per-op `fdatasync` | 256.5 | 498.6 | 0.66 / 1.16 | 0.70 / 2.13 | 0.75 / 1.78 | 23.25 | 50,000 / 50,000 |
+| SQLite WAL (`sync=FULL`) | Per-op `fdatasync` | 154.6 | 595.0 | 1.09 / 1.65 | 1.27 / 1.90 | 1.29 / 2.07 | 26.18 | 50,000 / 50,000 |
+| LMDB / `heed` (`SYNC`) | Per-op `fdatasync` | 104.4 | 1,204.0 | 0.29 / 0.64 | 0.22 / 0.41 | 0.23 / 0.39 | 31.70 | 50,000 / 50,000 |
 
 ### Honest Analysis of Wins & Trade-Offs
-- **Decisive Wins (`KibanOmega` with `CompressionPolicy::HotRawColdRans`, new default):**
-  - **W2 Recall by ID (`get_id`):** `0.26–0.27 µs` p50 (`0.50 µs` p99) — **9.2× faster than `InlineRans`** (`2.48 µs`), **1.3×–1.7× faster than LMDB** (`0.35–0.46 µs`), **2.6× faster than Kiban v2** (`0.70 µs`), and **4.3× faster than SQLite** (`1.16 µs`) — with hardware SSE4.2 CRC32C verification on every read.
-  - **W3 Newest-10 (`recent_for_agent`):** `0.06 µs` p50 (`0.20 µs` p99) — **3.8× faster than LMDB**, **13.3× faster than Kiban v2**, and **22× faster than SQLite** via `O(1)` A2 Query Crystals + zero-alloc prefix formatting.
-  - **W4 Decaying Top-10 (`top_important`):** `0.05 µs` p50 (`0.18 µs` p99) — **4.4×–4.6× faster than LMDB**, **13.2× faster than Kiban v2**, and **26×–27× faster than SQLite** via A3 time-invariant rank keys inside a `TopK` crystal.
-  - **Smallest Cold Disk Footprint:** `26.16 MB` hot → **`15.15 MB` post-`compact()`** (including `GF(2^8)` torn-sector parity stripes) — **1.53× smaller than Kiban v2**, **1.73× smaller than SQLite**, and **2.09× smaller than LMDB**; mixed cold-rANS + post-`compact()` hot-raw arenas pass 100% (`50,000/50,000`) reopen verification.
-  - **Light-Cone Durable `put_new` Latency:** `9.2 µs` p50 vs `468.6–1,089.0 µs` for synchronous durable engines (**51×–118× faster**) while guaranteeing external synchrony via `output_gate()`.
+- **Decisive Wins (`KibanOmega` with `CompressionPolicy::HotRawColdRans`, default):**
+  - **W2 Recall by ID (`get_id`):** `0.25 µs` p50 (`0.46 µs` p99) — **10.6× faster than `InlineRans`** (`2.64 µs`), **1.16× faster p50 / 1.80× tighter p99 than LMDB** (`0.29 / 0.83 µs`), **2.6× faster than Kiban v2** (`0.66 µs`), and **4.0× faster than SQLite** (`0.99 µs`) — with hardware SSE4.2 CRC32C verification on every read.
+  - **W3 Newest-10 (`recent_for_agent`):** `0.06 µs` p50 (`0.14 µs` p99) — **3.7× faster than LMDB**, **11.7× faster than Kiban v2**, and **21× faster than SQLite** via `O(1)` A2 Query Crystals.
+  - **W4 Decaying Top-10 (`top_important`):** **`0.04 µs` p50 / `0.04 µs` p99** — **5.8× faster than LMDB**, **18.8× faster than Kiban v2**, and **32× faster than SQLite** via A3 time-invariant rank keys + lock-free `AtomicSeqlock` cache.
+  - **Smallest Cold Disk Footprint:** `28.68 MB` hot → **`16.29 MB` post-`compact()`** (including `GF(2^8)` torn-sector parity stripes) — **1.43× smaller than Kiban v2**, **1.61× smaller than SQLite**, and **1.95× smaller than LMDB**; mixed cold-rANS + post-`compact()` hot-raw arenas pass 100% (`50,000/50,000`) reopen verification.
+  - **Light-Cone Durable `put_new` Latency:** `7.9 µs` p50 vs `498.6–1,204.0 µs` for synchronous durable engines (**63×–152× faster**) while guaranteeing external synchrony via `output_gate()`.
 - **Honest Trade-Off:**
-  - **W1 Bulk Batched Ingest:** `KibanOmega::put_new` (`90.3 kops/s` `HotRawColdRans`, `62.0 kops/s` `InlineRans`) runs per-record Light-Cone WAL framing + `GF(2^8)` parity + live Crystal maintenance, whereas LMDB `NO_SYNC` (`631.8 kops/s`), SQLite `NORMAL` (`229.3 kops/s`), and Kiban v2 (`145.1 kops/s`) perform batched uncompressed transaction commits. `CompressionPolicy::InlineRans` remains available as an opt-in space-first profile (`16.22 MB` immediately, `2.48 µs` `get_id()`).
+  - **W1 Bulk Single-Thread Ingest:** `KibanOmega::put_new` (`125.4 kops/s` `HotRawColdRans`, `81.1 kops/s` `InlineRans`) runs per-record Light-Cone WAL framing + `GF(2^8)` parity + live Crystal maintenance, whereas LMDB `NO_SYNC` (`671.2 kops/s`), Kiban v2 (`256.5 kops/s`), and SQLite `NORMAL` (`243.2 kops/s`) perform batched uncompressed transaction commits. `CompressionPolicy::InlineRans` remains available as an opt-in space-first profile (`17.08 MB` immediately, `2.64 µs` `get_id()`).
 
 
 ---
@@ -446,7 +446,7 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 ## Showdown Part 2 — W6 (8-Thread Concurrency) & W7 (500,000-Record `> 4× LLC` Cold Scale)
 
 **Command:** `cargo run --release --manifest-path tools/showdown/Cargo.toml --bin concurrency_scale`
-**Architecture Upgrade:** Sharded `WalEngine` (`Vec<RwLock<WiredState>>` with interleaved `arena_id = local_idx * num_lanes + shard_id`) + sharded `KibanOmega` (`Vec<RwLock<HotAgentShard>>`, cache-line padded), eliminating all global locks on `put_new`, `get_id`, `recent_for_agent`, and `top_important`. Verified under 8-thread concurrent stress + reopen (`db::tests::concurrent_8_threads_sharded_consistency_and_reopen`).
+**Architecture Upgrade:** Sharded `WalEngine` (`Vec<RwLock<WiredState>>` with interleaved `arena_id = local_idx * num_lanes + shard_id`), flat `Vec<MintedMeta>` hot write path (F1.1), and lock-free `AtomicSeqlock` crystal cache (F1.2). Verified under 8-thread concurrent stress + reopen (`db::tests::concurrent_8_threads_sharded_consistency_and_reopen`).
 
 ### W6 — 8-Thread Concurrent Multi-Agent Mixed Workload (Real NVMe + `dm-crypt` + `btrfs`)
 8 OS threads × 1,000 mixed ops (`20%` writes / `30%` `get_id` / `25%` `recent_for_agent(10)` / `25%` `top_important(10)`), 100% payload verified.
@@ -454,22 +454,81 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 
 | Engine | Durability Mode | Aggregate (kops/s) | Write p50 / p99 / p999 (µs) | Read p50 / p99 / p999 (µs) |
 | --- | --- | ---: | ---: | ---: |
-| **KibanOmega (8-shard `HotRaw`)** | External synchrony (`output_gate`) | **462.5** | **10.4 / 24.5 / 52.5** | **0.11 / 0.91 / 1.31** |
-| LMDB / `heed` (8-thread) | `NO_SYNC` (async) | 309.7 | 13.1 / 888.9 / 1,078.8 | 0.41 / 1.42 / 5.08 |
-| SQLite WAL (8-conn) | `sync=NORMAL` (async WAL) | 57.6 | 17.8 / 4,414.5 / 103,636.4 | 1.33 / 11.76 / 38.94 |
-| Kiban v2 (`SharedKiban`) | Per-op `fdatasync` (group commit) | 7.3 | 1,487.1 / 4,909.9 / 8,646.4 | 626.34 / 4,592.33 / 8,780.18 |
-| SQLite WAL (8-conn) | `sync=FULL` (per-op `fdatasync`) | 5.1 | 699.0 / 3,163.4 / 1,230,864.8 | 1.91 / 11.12 / 28.35 |
-| LMDB / `heed` (8-thread) | `SYNC` (per-op `fdatasync`) | 3.7 | 1,293.4 / 66,324.5 / 91,819.8 | 0.83 / 3.35 / 7.22 |
+| **KibanOmega (8-shard `HotRaw`)** | External synchrony (`output_gate`) | **347.4** | **10.4 / 19.5 / 42.4** | **0.11 / 0.63 / 0.88** |
+| LMDB / `heed` (8-thread) | `NO_SYNC` (async) | 245.6 | 18.5 / 1,684.7 / 3,373.4 | 0.46 / 1.65 / 4.70 |
+| SQLite WAL (8-conn) | `sync=NORMAL` (async WAL) | 69.2 | 17.7 / 3,075.8 / 78,584.4 | 1.49 / 10.82 / 39.87 |
+| Kiban v2 (`SharedKiban`) | Per-op `fdatasync` (group commit) | 7.4 | 1,475.8 / 4,287.3 / 5,842.6 | 730.22 / 4,084.76 / 33,946.09 |
+| SQLite WAL (8-conn) | `sync=FULL` (per-op `fdatasync`) | 5.4 | 672.9 / 2,498.6 / 1,130,818.8 | 1.54 / 8.53 / 24.39 |
+| LMDB / `heed` (8-thread) | `SYNC` (per-op `fdatasync`) | 3.7 | 1,294.2 / 68,184.8 / 107,755.4 | 0.84 / 3.35 / 8.21 |
 
 ### W7 — True Cold `> 4× LLC` Scale (`N = 500,000`, `5,000` Agents, `159.3 MB` Raw `> 25.2 MB` / `24 MiB` LLC)
-50,000 random verified queries per workload; W7 latencies for `KibanOmega` are measured on hot-raw records prior to `compact()` (cold-compacted rANS reads take `~2.45 µs`), after which `compact()` shrinks cold disk to **`154.4 MB`** (`0.969×` raw payload including WAL framing, indexes, and `GF(2^8)` parity). Peak RSS (`VmHWM`, in `MiB`) is measured in isolated per-engine subprocesses.
+50,000 random verified queries per workload; W7 latencies for `KibanOmega` are measured on hot-raw records prior to `compact()` (cold-compacted rANS reads drop from `1.07 µs` uncached to **`0.07 µs` p50** under the F3.1 SIEVE cache), after which `compact()` shrinks cold disk to **`162.5 MB`** (including WAL framing, `decay_meta`, indexes, and `GF(2^8)` parity). Peak RSS (`VmHWM`, in `MiB`) is measured in isolated per-engine subprocesses — dropping **`100.5 MiB`** (`350.3 → 249.8 MiB`) after F1.1 flat `MintedMeta`.
 
 | Engine | W7-ID p50/99/999 (µs) | W7-Rec p50/99/999 (µs) | W7-Dec p50/99/999 (µs) | Peak RSS (MiB) | Disk MB (Post-`compact()`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **KibanOmega (`HotRawColdRans`)** | **0.36 / 0.56 / 0.69** | **0.45 / 0.62 / 0.72** | **0.19 / 0.27 / 0.37** | 350.3 | 262.1 (**154.4**) |
-| LMDB / `heed` (2 GiB map) | 0.61 / 2.16 / 4.10 | 0.58 / 0.86 / 2.02 | 0.63 / 0.94 / 1.26 | 455.7 | 232.8 |
-| SQLite WAL (`mmap=512 MiB`) | 1.10 / 4.58 / 12.99 | 1.27 / 1.70 / 4.20 | 1.40 / 1.98 / 4.38 | **209.2** | 408.5 |
-| Kiban v2 (`agent_memory`) | 0.90 / 1.57 / 3.68 | 2.27 / 3.02 / 6.13 | 2.21 / 2.95 / 5.76 | 919.4 | 203.4 |
+| **KibanOmega (`HotRawColdRans`)** | **0.36 / 0.51 / 0.65** | **0.38 / 0.57 / 0.68** | **0.06 / 0.24 / 0.34** | 249.8 | 286.6 (**162.5**) |
+| LMDB / `heed` (2 GiB map) | 0.61 / 2.12 / 3.94 | 0.56 / 0.89 / 2.09 | 0.61 / 0.92 / 1.52 | 457.5 | 232.8 |
+| SQLite WAL (`mmap=512 MiB`) | 1.10 / 4.53 / 8.43 | 1.26 / 1.71 / 4.09 | 1.37 / 1.93 / 4.24 | **210.4** | 410.3 |
+| Kiban v2 (`agent_memory`) | 0.89 / 1.55 / 2.92 | 2.29 / 3.10 / 5.85 | 2.25 / 3.05 / 5.65 | 921.7 | 203.8 |
+
+---
+
+## Low-Level Primitives & Data Structure Microbenchmarks
+
+**Command:** `cargo bench --bench micro_primitives`
+All benchmarks compiled with `--release` (`opt-level = 3, lto = "thin"`), 100% result/payload verified.
+
+### Zero-UB `AtomicSeqlock` + Zero-Copy Reads (200,000 queries)
+| Operation | Baseline (`Vec` / `RwLock`) | Zero-Alloc / `AtomicSeqlock` | Speedup |
+| --- | ---: | ---: | ---: |
+| `top_important` vs `top_important_into` | 29.4 ns/op | **16.7 ns/op** | **1.76×** |
+| `recent_for_agent` vs `recent_for_agent_into` | 47.3 ns/op | **42.7 ns/op** | **1.11×** |
+| `get_id` vs `get_id_with` (zero-copy) | 27.1 ns/op | **22.5 ns/op** | **1.20×** |
+
+### F2.1 — Tropical Geometry Kinetic Multi-`λ` Decay vs Bucketed-`λ` (16 buckets) vs Naive `O(N)`
+Continuous heterogeneous half-lives spanning `10 min` to `1 year`; 100% exactness verified against `brute_force_top_k`.
+| `N` Memories | Tropical Build | Naive `O(N)` | Bucketed-16 (`DecayTopK<10>`) | **Exact Tropical Kinetic Top-10** | Speedup vs Naive |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 0.13 ms | 25.91 µs | 0.88 µs (90.0% recall) | **0.29 µs (100% exact)** | **88.2×** |
+| 10,000 | 1.77 ms | 355.74 µs | 0.85 µs (95.0% recall) | **0.32 µs (100% exact)** | **1,122.3×** |
+| 100,000 | 19.37 ms | 6,297.45 µs | 0.88 µs (98.5% recall) | **0.32 µs (100% exact)** | **19,833.5×** |
+
+### F2.2 — Rateless IBLT (SIGCOMM '24) vs `GF(2^64)` Syndrome vs `BTreeSet` (`N = 100,000`)
+| Diff `d` | Rateless IBLT Symbols (`× d`) | **Rateless IBLT Decode** | `GF(2^64)` Syndrome Decode | `BTreeSet` Full Scan |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 5 (`1.00× d`) | **1.6 µs** | 560.1 µs | 296.8 µs |
+| 20 | 24 (`1.20× d`) | **6.6 µs** | 6,194.1 µs | 293.5 µs |
+| 100 | 133 (`1.33× d`) | **24.8 µs** | N/A (`d > 64`) | 305.3 µs |
+| 1,000 | 1,355 (`1.35× d`, 32.5 KiB wire) | **310.9 µs** | N/A (`d > 64`) | 317.5 µs |
+
+### F2.3 — BMI2 `PEXT` + AVX2 `FusionIndex` vs Eytzinger B4 vs Binary Search (`N = 4,000,000` cold)
+| Structure | p50 (ns) | p99 (ns) | p999 (ns) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Binary Search (`partition_point`) | **349** | 734 | 911 | Branch mispredictions inflate tail |
+| Eytzinger B4 | 355 | 591 | **781** | Best p999 on 24 MiB LLC |
+| **FusionIndex (`BMI2 PEXT` + AVX2)** | 394 | **585** | 829 | Height 6 (`266,669` nodes); beats Binary Search p99 by 20%, trails Eytzinger slightly on p50 (honest mixed result) |
+
+### F2.4a (`BinaryFuse8` vs `BlockedBloom`) & F2.4b (`PtrHash` vs `HashMap`) (`N = 1,000,000`)
+| Structure | Space (bits/key) | FPR / Build | Lookup Latency | Throughput |
+| --- | ---: | ---: | ---: | ---: |
+| **`BinaryFuse8` (Graf & Lemire '22)** | **9.044** | **0.387%** | **3.0 ns/op** | **333 M/s** (3.03× faster, 33.9× lower FPR than Bloom) |
+| `BlockedBloom` | 10.000 | 13.127% | 9.1 ns/op | 110 M/s |
+| **`PtrHash` (SEA '25 MPHF)** | **3.115** | 105.5 ms build | **17.6 ns/op** | **56.78 M q/s** (3.74× faster, 61.6× smaller than `HashMap`) |
+| `std::collections::HashMap` | ~192.0 | — | 65.9 ns/op | 15.18 M q/s |
+
+### F3.1 — SIEVE (NSDI '24) Cold-Read Decompression Cache over rANS Arenas (Zipfian `s = 1.05`)
+| Configuration (10,000 compacted rANS records, 50,000 Zipfian reads) | p50 (µs) | p99 (µs) | p999 (µs) |
+| --- | ---: | ---: | ---: |
+| Uncached Cold rANS (`sieve_cache_bytes = 0`) | 1.07 | **1.40** | 2.85 |
+| **SIEVE Cache (`sieve_cache_bytes = 32 MiB`)** | **0.07** (**15.3× faster**) | 1.55 | **2.17** |
+
+### F3.2 — Linux `io_uring` Fixed-Buffer WAL Backend (`SqPollFixedBuffers`) vs `FileBackend` (Real NVMe)
+| Backend (Real WD PC SN740 NVMe + `dm-crypt` + `btrfs`) | 4 KiB + `fdatasync` p50 / p99 / p999 (µs) | 64 KiB Batch + `fdatasync` |
+| --- | ---: | ---: |
+| `FileBackend` (`pwrite` + `fdatasync`, default) | **508.1** / 3,013.3 / 4,533.4 | **97.0 MB/s** (644.4 µs/batch) |
+| `IoUringBackend` (`SqPollFixedBuffers`) | 575.4 / **2,451.1** / **3,141.7** | 74.5 MB/s (838.5 µs/batch) |
+
+*Honest F3.2 takeaway:* On single-lane synchronous `write + fdatasync` over `dm-crypt + btrfs`, NVMe media flush (~500+ µs) dominates syscall savings (~1 µs), so `IoUringBackend` tightens `p99`/`p999` tail latency (`-19%` / `-31%`) while trailing `FileBackend` slightly on `p50` and single-lane 64 KiB batch throughput. `FileBackend` remains default; `IoUringBackend` is available opt-in for Linux `SQPOLL` / tail-latency deployments.
 
 ### Deterministic Crash-Simulation Scope & Reproduction
 All 22,000 crash & torn-sector seeds run under our **deterministic volatile-device simulator** (`src/sim/`; physical power-cut / `dm-flakey` validation is planned future work):

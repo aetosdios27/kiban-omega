@@ -72,6 +72,10 @@ harness = false
 name = "e2e_agent_turn"
 harness = false
 
+[[bench]]
+name = "micro_primitives"
+harness = false
+
 [workspace]
 members = ["crates/kiban-omega-ffi"]
 default-members = ["."]
