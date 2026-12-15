@@ -290,7 +290,7 @@ def main() -> None:
             for ci, c in enumerate(p["chunks"]):
                 mid, _ = kdb.put_memory_cognitive(
                     1, c["text"], embedding=D[ci].tolist(),
-                    entities=entities_of(c["text"], employees, companies),
+                    entities=[],  # zero external metadata: 100% identical raw text + embeddings across all 3 arms
                     decay_lambda=1e-12, importance=1.0, ts_secs=c["t"] or 1.0,
                     valid_from=c["t"] or 1.0, tx_time=c["t"] or 1.0,
                 )
