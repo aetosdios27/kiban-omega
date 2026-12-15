@@ -254,9 +254,18 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--embed", action="store_true", help="compute and cache embeddings first")
     ap.add_argument("--arms", default="vector,hybrid,kiban")
+    ap.add_argument(
+        "--kiban-weights",
+        default="",
+        help="comma-separated semantic,lexical,graph,temporal weights (empty = engine default)",
+    )
     ap.add_argument("--out", default=str(REPO / "target" / "herb_results.json"))
     args = ap.parse_args()
     arms = args.arms.split(",")
+    kiban_weights = None
+    if args.kiban_weights:
+        ws = [float(x) for x in args.kiban_weights.split(",")]
+        kiban_weights = {"semantic": ws[0], "lexical": ws[1], "graph": ws[2], "temporal": ws[3]}
 
     products, employees, companies = load()
     names = sorted(products)
@@ -294,7 +303,9 @@ def main() -> None:
                 if "hybrid" in arms:
                     rows.append((name, split, q["type"], "hybrid", k, score_question(q, arm_hybrid(p, D, Q[qi], q, k, bm25), art_text)))
                 if kdb is not None:
-                    hits = kdb.search_cognitive(1, q["question"], query_embedding=Q[qi].tolist(), now_t=2e9, k=k * 4)
+                    hits = kdb.search_cognitive(
+                        1, q["question"], query_embedding=Q[qi].tolist(), now_t=2e9, k=k * 4, weights=kiban_weights
+                    )
                     ret = dedupe([mid2chunk[h["memory_id"]] for h in hits], p["chunks"], k)
                     rows.append((name, split, q["type"], "kiban", k, score_question(q, ret, art_text)))
         if kdb is not None:

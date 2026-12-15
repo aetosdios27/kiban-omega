@@ -714,25 +714,34 @@ impl AgentCognitiveIndex {
             temp_scores.insert(slot, decayed);
         }
 
+        // Scale-invariant Reciprocal Rank Fusion (RRF, k = 60) across semantic, lexical, and
+        // HippoRAG-2 PPR modalities so anisotropic cosine bands and power-law PPR hop decay
+        // combine cleanly on the same [0, 1] scale without drowning out multi-hop graph hits.
+        const RRF_K: f32 = 60.0;
+        let to_rrf = |scores: &HashMap<usize, f32>| -> HashMap<usize, f32> {
+            let mut ranked: Vec<(usize, f32)> = scores
+                .iter()
+                .filter(|&(_, &sc)| sc > 0.0)
+                .map(|(&slot, &sc)| (slot, sc))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut map = HashMap::with_capacity(ranked.len());
+            for (rank, (slot, _)) in ranked.into_iter().enumerate() {
+                map.insert(slot, RRF_K / (RRF_K + rank as f32));
+            }
+            map
+        };
+        let sem_rrf = to_rrf(&sem_scores);
+        let lex_rrf = to_rrf(&lex_scores);
+        let graph_rrf = to_rrf(&graph_scores);
+
         // Fuse normalized scores + apply knowledge-update superseding penalty
         let mut out: Vec<CognitiveHit> = Vec::with_capacity(cands.len());
         for slot in cands.into_keys() {
             let m = &self.slots[slot];
-            let s_sem = if max_sem > 0.0 {
-                sem_scores.get(&slot).copied().unwrap_or(0.0) / max_sem
-            } else {
-                0.0
-            };
-            let s_lex = if max_lex > 0.0 {
-                lex_scores.get(&slot).copied().unwrap_or(0.0) / max_lex
-            } else {
-                0.0
-            };
-            let s_graph = if max_graph > 0.0 {
-                graph_scores.get(&slot).copied().unwrap_or(0.0) / max_graph
-            } else {
-                0.0
-            };
+            let s_sem = sem_rrf.get(&slot).copied().unwrap_or(0.0);
+            let s_lex = lex_rrf.get(&slot).copied().unwrap_or(0.0);
+            let s_graph = graph_rrf.get(&slot).copied().unwrap_or(0.0);
             let s_temp = if max_temp > 0.0 {
                 temp_scores.get(&slot).copied().unwrap_or(0.0) / max_temp
             } else {

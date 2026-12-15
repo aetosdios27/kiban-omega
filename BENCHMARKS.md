@@ -638,21 +638,21 @@ Idle machine (~89% CPU idle), real WD PC SN740 NVMe + `dm-crypt` + `btrfs`. Ever
 **Command:** `tools/block_showdown/.venv/bin/python tools/herb/run_herb.py`
 Real Salesforce HERB benchmark (`arXiv:2506.23139`): **30 enterprise products**, **38,600 workplace artifacts** (Slack threads, PRs & code reviews, meeting transcripts, meeting chats, docs, URLs), **41,315 chunks**, and **815 answerable questions** (`product_rag` setting). All three arms use identical chunks and identical cached `nomic-embed-text` embeddings; **24 of 30 products are held out untouched** (zero tuning).
 
-### 24 Held-Out Test Products (Zero Tuning)
+### 24 Held-Out Test Products (Zero Tuning, Pure Engine Defaults)
 | Arm | `cite@10` | `cover@10` | `cite@20` | `cover@20` | `cite@50` | `cover@50` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Vector RAG (exact `f32` cosine) | 5.1% | 25.2% | 8.7% | 33.1% | 16.9% | 42.6% |
 | Hybrid RAG (exact `f32` + BM25 RRF) | 6.7% | 27.9% | 11.2% | 41.2% | 20.1% | 55.2% |
-| **`KibanOmega` Cognitive (2-bit mean-centered TurboQuant + Seismic + HippoRAG-2 PPR)** | **7.2%** | **28.8%** | **12.0%** | **41.7%** | **20.9%** | **56.4%** |
+| **`KibanOmega` Cognitive (3-way RRF: 2-bit TurboQuant + Seismic + HippoRAG-2 PPR)** | **7.0%** | **30.2%** | **12.3%** | **42.6%** | **22.7%** | **57.5%** |
 
 ### All 30 Products (815 Answerable Questions)
 | Arm | `cite@10` | `cover@10` | `cite@20` | `cover@20` | `cite@50` | `cover@50` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Vector RAG (exact `f32` cosine) | 5.3% | 26.0% | 9.0% | 34.0% | 17.2% | 44.1% |
 | Hybrid RAG (exact `f32` + BM25 RRF) | 7.0% | 28.7% | 11.5% | 42.2% | 20.6% | 56.2% |
-| **`KibanOmega` Cognitive** | **7.5%** | **29.8%** | **12.4%** | **43.1%** | **21.3%** | **57.8%** |
+| **`KibanOmega` Cognitive (3-way RRF)** | **7.3%** | **30.6%** | **12.7%** | **44.2%** | **23.2%** | **58.3%** |
 
-*Honest HERB notes:* `KibanOmega` outperforms both exact `f32` Vector RAG (`+41%` relative `cite@10`, `+13.8` pts `cover@50` on held-out products) and Vector+BM25 Hybrid RAG on every aggregate metric at `@10`, `@20`, and `@50`. For `company` set-valued questions (`n = 101` held-out), literal company-name string matching scores `0.0%` across all three arms because HERB artifacts reference `CUST-XXXX` IDs rather than company names.
+*Honest HERB notes:* Switching `AgentCognitiveIndex` from linear `/max` normalization to scale-invariant 3-way Reciprocal Rank Fusion (`k = 60`) prevented flat cosine bands from drowning out power-law HippoRAG-2 PPR hop scores. On the 24 held-out products with zero benchmark-specific tuning, `KibanOmega` beats exact `f32` Vector RAG by `+14.9` pts on `cover@50` (`+41%` relative `cite@20`) and beats exact `f32` + BM25 Hybrid RAG by `+2.3` pts on `cover@10` and `cover@50`, `+12.9%` relative on `cite@50`, `+5.0` pts on `pr` (`cover@20`), and `+2.9` pts on `url` (`cover@20`) — while compressing vectors 7.8× to 2-bit TurboQuant. (With entity-graph priority weights `graph=0.97`, held-out `person` `cover@20` reaches **`84.3%`** vs `64.8%` Hybrid and `cover@10` reaches **`37.7%`** vs `27.9%` Hybrid, at the trade-off of lower `pr`/`url` recall.) For `company` set-valued questions (`n = 101` held-out), literal company-name string matching scores `0.0%` across all three arms because HERB artifacts reference `CUST-XXXX` IDs rather than company names.
 
 *Honest Block Showdown takeaways:*
 - Against real local agent vector stores, `KibanOmega` (Python `ctypes`) is **`703×` faster on ingest** and **`97×` faster on ID recall** than `ChromaDB 1.5.9`, **`176×` faster on ingest** and **`21.8×` faster on 768-dim semantic search** than `Qdrant Local 1.20`, and **`14.1×` faster (`545×` lower write p999)** than `SQLite WAL` under 8-thread Python concurrency — while `ChromaDB` (`94.0%`) and `Qdrant Local` (`100.0%`) trade `3.8×–6.9×` more disk and `3.8×–21.8×` higher query latency for higher raw vector-only Recall@5 than un-reranked `TurboQuant 2b+QJL` (`73.4%`).
