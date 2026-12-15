@@ -589,8 +589,11 @@ impl<B: StorageBackend> WalEngine<B> {
             front.hlc.next(now_ns.max(1))
         };
 
-        // 1. Apply to shard-local ValueManifold + CrystalRegistry (zero cross-lane contention!).
-        let memory_id = {
+        // 1+2. Apply to shard-local ValueManifold + CrystalRegistry AND append WAL record
+        // while holding `shards[lane_id]` write lock (lock order: shards -> fronts;
+        // `flush_and_sync_lane` never touches `shards`, so zero deadlock and zero window
+        // where a reader can observe a write before it enters the WAL!).
+        let (memory_id, token) = {
             let mut st = self.shards[lane_id as usize].write().unwrap();
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
@@ -632,24 +635,23 @@ impl<B: StorageBackend> WalEngine<B> {
                     .cloned()
                     .collect()
             });
-            id
-        };
 
-        // 2. Append WAL record to lane's double-buffered front (zero syscalls!).
-        let rec = WalRecord {
-            op: WalOp::Put,
-            stamp,
-            memory_id,
-            rank_metric,
-            decay_meta,
-            prefix: prefix.to_vec(),
-            key: key.to_vec(),
-            field: field.map(|f| f.to_vec()),
-            value: value.to_vec(),
-            compressed,
+            let rec = WalRecord {
+                op: WalOp::Put,
+                stamp,
+                memory_id: id,
+                rank_metric,
+                decay_meta,
+                prefix: prefix.to_vec(),
+                key: key.to_vec(),
+                field: field.map(|f| f.to_vec()),
+                value: value.to_vec(),
+                compressed,
+            };
+            let mut front = self.fronts[lane_id as usize].lock().unwrap();
+            let tok = Self::append_record_front(&mut front, &rec);
+            (id, tok)
         };
-        let mut front = self.fronts[lane_id as usize].lock().unwrap();
-        let token = Self::append_record_front(&mut front, &rec);
         Ok((memory_id, token))
     }
 
@@ -808,8 +810,9 @@ impl<B: StorageBackend> WalEngine<B> {
             (batches, lsn)
         };
         // Foreground lock is now RELEASED! All encoding + pwrite + fdatasync runs lock-free.
-
-        for batch in &batches {
+        // On any I/O error, restore unwritten batches to the front of `ready_batches` so
+        // no committed/pending frames are ever dropped and LSN continuity stays intact.
+        for (idx, batch) in batches.iter().enumerate() {
             let (frame, next_hash) = encode_data_frame(
                 io_st.lane_id,
                 batch.lsn,
@@ -819,8 +822,16 @@ impl<B: StorageBackend> WalEngine<B> {
                 io_st.next_stripe_id as u32,
                 &batch.payload,
             );
-            self.backend
-                .write_frame(io_st.lane_id, io_st.next_frame_idx, &frame)?;
+            if let Err(e) = self
+                .backend
+                .write_frame(io_st.lane_id, io_st.next_frame_idx, &frame)
+            {
+                let mut front = self.fronts[lane_id as usize].lock().unwrap();
+                let mut remaining: Vec<ReadyBatch> = batches.into_iter().skip(idx).collect();
+                remaining.append(&mut front.ready_batches);
+                front.ready_batches = remaining;
+                return Err(e);
+            }
             io_st.chain_hash = next_hash;
             io_st.next_frame_idx += 1;
 
@@ -1036,81 +1047,89 @@ impl<B: StorageBackend> WalEngine<B> {
             return Ok(0);
         }
 
-        // Rewrite each lane's WAL + GF(2^8) parity files from frame 0 and truncate to exact size.
+        // Atomically replace each lane's WAL + GF(2^8) parity files (temp -> fdatasync ->
+        // rename -> dir fsync) so a power loss mid-compaction never corrupts the live WAL.
         for (lane_idx, records) in per_lane.into_iter().enumerate() {
             let lane_id = lane_idx as u16;
             let mut io_st = self.io_states[lane_idx].lock().unwrap();
             let mut front = self.fronts[lane_idx].lock().unwrap();
 
-            io_st.next_frame_idx = 0;
-            io_st.chain_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
-            io_st.stripe_frames.clear();
-            io_st.next_stripe_id = 0;
+            let mut new_chain_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
+            let mut new_stripe_frames: Vec<[u8; FRAME_SIZE]> =
+                Vec::with_capacity(PARITY_STRIPE_K);
+            let mut new_next_stripe_id = 0u64;
 
-            front.pending_payload.clear();
-            front.pending_records = 0;
-            front.pending_max_stamp = HlcStamp::ZERO;
-            front.ready_batches.clear();
-            front.next_lsn = 1;
-            front.buffered_lsn = 0;
-
+            let mut staging_front = LaneFront::new(lane_id);
             for rec in &records {
-                Self::append_record_front(&mut front, rec);
+                Self::append_record_front(&mut staging_front, rec);
             }
-            if front.pending_records > 0 {
-                front.seal_pending();
+            if staging_front.pending_records > 0 {
+                staging_front.seal_pending();
             }
 
-            let batches = std::mem::take(&mut front.ready_batches);
+            let batches = std::mem::take(&mut staging_front.ready_batches);
+            let mut compacted_data: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(batches.len());
+            let mut compacted_parity: Vec<[u8; FRAME_SIZE]> = Vec::new();
             let mut last_lsn = 0u64;
-            let mut wrote_parity = false;
 
             for batch in batches {
                 let (frame, next_hash) = encode_data_frame(
                     lane_id,
                     batch.lsn,
                     batch.max_stamp,
-                    io_st.chain_hash,
+                    new_chain_hash,
                     batch.record_count,
-                    io_st.next_stripe_id as u32,
+                    new_next_stripe_id as u32,
                     &batch.payload,
                 );
-                let frame_idx = io_st.next_frame_idx;
-                self.backend.write_frame(lane_id, frame_idx, &frame)?;
-                io_st.chain_hash = next_hash;
-                io_st.next_frame_idx += 1;
+                compacted_data.push(frame);
+                new_chain_hash = next_hash;
                 last_lsn = batch.lsn;
 
                 if self.config.enable_parity {
-                    io_st.stripe_frames.push(frame);
-                    if io_st.stripe_frames.len() == PARITY_STRIPE_K {
-                        self.emit_parity_stripe(&io_st)?;
-                        io_st.stripe_frames.clear();
-                        io_st.next_stripe_id += 1;
-                        wrote_parity = true;
+                    new_stripe_frames.push(frame);
+                    if new_stripe_frames.len() == PARITY_STRIPE_K {
+                        let mut parity = [0u8; FRAME_SIZE];
+                        let refs: [&[u8]; PARITY_STRIPE_K] = [
+                            new_stripe_frames[0].as_slice(),
+                            new_stripe_frames[1].as_slice(),
+                            new_stripe_frames[2].as_slice(),
+                            new_stripe_frames[3].as_slice(),
+                        ];
+                        ldc_encode_parity(&refs, &mut parity);
+                        compacted_parity.push(parity);
+                        new_stripe_frames.clear();
+                        new_next_stripe_id += 1;
                     }
                 }
             }
-            if self.config.enable_parity && !io_st.stripe_frames.is_empty() {
-                self.emit_parity_stripe(&io_st)?;
-                wrote_parity = true;
+            if self.config.enable_parity && !new_stripe_frames.is_empty() {
+                let zero_frame = [0u8; FRAME_SIZE];
+                let mut refs: [&[u8]; PARITY_STRIPE_K] = [&zero_frame; PARITY_STRIPE_K];
+                for (i, f) in new_stripe_frames.iter().enumerate() {
+                    refs[i] = f.as_slice();
+                }
+                let mut parity = [0u8; FRAME_SIZE];
+                ldc_encode_parity(&refs, &mut parity);
+                compacted_parity.push(parity);
             }
 
-            let data_frames = io_st.next_frame_idx;
-            let parity_frames = if self.config.enable_parity {
-                io_st.next_stripe_id + u64::from(!io_st.stripe_frames.is_empty())
-            } else {
-                0
-            };
-
-            self.backend.fdatasync_lane(lane_id)?;
-            if wrote_parity {
-                self.backend.fdatasync_parity(lane_id)?;
-            }
+            // Atomic on-disk swap: if this fails, live in-memory & on-disk WAL remain untouched!
             self.backend
-                .truncate_lane(lane_id, data_frames, parity_frames)?;
+                .replace_lane_atomic(lane_id, &compacted_data, &compacted_parity)?;
 
+            io_st.next_frame_idx = compacted_data.len() as u64;
+            io_st.chain_hash = new_chain_hash;
+            io_st.stripe_frames = new_stripe_frames;
+            io_st.next_stripe_id = new_next_stripe_id;
+
+            front.pending_payload.clear();
+            front.pending_records = 0;
+            front.pending_max_stamp = HlcStamp::ZERO;
+            front.ready_batches.clear();
+            front.next_lsn = last_lsn + 1;
             front.buffered_lsn = last_lsn;
+
             let dur = &self.durability[lane_idx];
             dur.durable_lsn.store(last_lsn, Ordering::Release);
             let _g = dur.wait_lock.lock().unwrap();

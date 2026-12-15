@@ -5,12 +5,20 @@
 //! - `SimBackend` (`src/sim/`): deterministic volatile page-cache & crash simulator.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::manifold::fast_crc32;
 use crate::wal::frame::FRAME_SIZE;
+
+const META_MAGIC: &[u8; 8] = b"KOMEGA01";
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let d = File::open(dir)?;
+    d.sync_all()
+}
 
 /// Abstraction over durable per-lane WAL files and `GF(2^8)` parity stripe storage.
 pub trait StorageBackend: Send + Sync + 'static {
@@ -59,6 +67,27 @@ pub trait StorageBackend: Send + Sync + 'static {
     ) -> io::Result<()> {
         Ok(())
     }
+
+    /// Atomically replaces a lane's entire WAL + parity files (write temp -> fdatasync ->
+    /// atomic rename -> dir fsync) so a crash mid-compaction never corrupts the live WAL.
+    fn replace_lane_atomic(
+        &self,
+        lane_id: u16,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+    ) -> io::Result<()> {
+        for (idx, frame) in data_frames.iter().enumerate() {
+            self.write_frame(lane_id, idx as u64, frame)?;
+        }
+        for (sid, pframe) in parity_frames.iter().enumerate() {
+            self.write_parity_frame(lane_id, sid as u64, pframe)?;
+        }
+        self.fdatasync_lane(lane_id)?;
+        if !parity_frames.is_empty() {
+            self.fdatasync_parity(lane_id)?;
+        }
+        self.truncate_lane(lane_id, data_frames.len() as u64, parity_frames.len() as u64)
+    }
 }
 
 /// Real Linux filesystem backend: one WAL file + one parity file per lane,
@@ -70,9 +99,56 @@ pub struct FileBackend {
 }
 
 impl FileBackend {
-    /// Opens or creates `num_lanes` WAL lane files + parity files in `dir`.
+    /// Opens or creates `num_lanes` WAL lane files + parity files in `dir`,
+    /// persisting and validating `kiban_omega.meta` (`num_lanes` superblock) and
+    /// `fsync`-ing the directory so newly created WAL entries survive power loss.
     pub fn open(dir: &Path, num_lanes: usize) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
+        let meta_path = dir.join("kiban_omega.meta");
+        if meta_path.exists() {
+            let mut buf = [0u8; 16];
+            File::open(&meta_path)?.read_exact(&mut buf)?;
+            if &buf[0..8] != META_MAGIC {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt kiban_omega.meta superblock magic",
+                ));
+            }
+            let stored_lanes = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+            let stored_crc = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+            if fast_crc32(&buf[0..12]) != stored_crc {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt kiban_omega.meta superblock checksum",
+                ));
+            }
+            if stored_lanes != num_lanes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "num_lanes mismatch: database created with {stored_lanes} lanes, opened with {num_lanes}"
+                    ),
+                ));
+            }
+        } else {
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(META_MAGIC);
+            buf[8..12].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+            let crc = fast_crc32(&buf[0..12]);
+            buf[12..16].copy_from_slice(&crc.to_le_bytes());
+            let tmp_path = dir.join("kiban_omega.meta.tmp");
+            {
+                let mut tf = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp_path)?;
+                tf.write_all(&buf)?;
+                tf.sync_all()?;
+            }
+            std::fs::rename(&tmp_path, &meta_path)?;
+        }
+
         let mut lanes = Vec::with_capacity(num_lanes);
         let mut parities = Vec::with_capacity(num_lanes);
         for id in 0..num_lanes {
@@ -94,6 +170,7 @@ impl FileBackend {
                 .open(par_path)?;
             parities.push(Mutex::new(pf));
         }
+        sync_dir(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             lanes,
@@ -185,6 +262,59 @@ impl StorageBackend for FileBackend {
             pf.set_len(parity_frames * FRAME_SIZE as u64)?;
             pf.sync_data()?;
         }
+        Ok(())
+    }
+
+    fn replace_lane_atomic(
+        &self,
+        lane_id: u16,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+    ) -> io::Result<()> {
+        let wal_tmp = self.dir.join(format!("wal_lane_{lane_id:02}.log.tmp"));
+        let wal_final = self.dir.join(format!("wal_lane_{lane_id:02}.log"));
+        let par_tmp = self.dir.join(format!("wal_lane_{lane_id:02}.par.tmp"));
+        let par_final = self.dir.join(format!("wal_lane_{lane_id:02}.par"));
+
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&wal_tmp)?;
+            for frame in data_frames {
+                f.write_all(frame)?;
+            }
+            f.sync_data()?;
+        }
+        {
+            let mut pf = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&par_tmp)?;
+            for pframe in parity_frames {
+                pf.write_all(pframe)?;
+            }
+            pf.sync_data()?;
+        }
+
+        let mut lane_guard = self.lanes[lane_id as usize].lock().unwrap();
+        let mut par_guard = self.parities[lane_id as usize].lock().unwrap();
+        std::fs::rename(&wal_tmp, &wal_final)?;
+        std::fs::rename(&par_tmp, &par_final)?;
+        sync_dir(&self.dir)?;
+
+        *lane_guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal_final)?;
+        *par_guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&par_final)?;
         Ok(())
     }
 }

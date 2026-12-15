@@ -1161,4 +1161,34 @@ mod tests {
             );
         }
     }
+
+    /// Superblock `num_lanes` validation test: reopening a real-file database with
+    /// a different `num_lanes` must return `io::ErrorKind::InvalidInput`, never panic.
+    #[test]
+    fn reopen_with_mismatched_num_lanes_returns_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiban_omega_superblock_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let opts4 = KibanOmegaOptions {
+                num_lanes: 4,
+                ..KibanOmegaOptions::default()
+            };
+            let db = KibanOmega::open(&dir, opts4).unwrap();
+            db.put_new(1, 5.0, 100.0, b"hello").unwrap();
+            db.sync_all().unwrap();
+        }
+        let opts8 = KibanOmegaOptions {
+            num_lanes: 8,
+            ..KibanOmegaOptions::default()
+        };
+        let err = match KibanOmega::open(&dir, opts8) {
+            Ok(_) => panic!("expected InvalidInput on mismatched num_lanes"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
