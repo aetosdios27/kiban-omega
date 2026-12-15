@@ -8,6 +8,7 @@
 pub mod hlc;
 pub mod horizon;
 pub mod lattice;
+pub mod seqlock;
 pub mod topk;
 
 pub use hlc::{CoreHlc, HlcStamp};
@@ -16,6 +17,7 @@ pub use lattice::{
     BloomSummary, ConcreteKeySet, GaloisConnection, JoinSemilattice, KeyInterval, KeySetGalois,
     KeySetSummary, PrefixBitmask,
 };
+pub use seqlock::AtomicSeqlock;
 pub use topk::{TopKEntry, TopKLattice, ValueLocator};
 
 #[cfg(test)]

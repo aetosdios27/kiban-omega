@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::algebra::{CoreHlc, HlcStamp, ValueLocator};
+use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
 use crate::compress::LangCodec;
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
 use crate::exec::{MarkovPrefetcher, batch_transport_pipelined};
@@ -125,12 +125,35 @@ struct ColdAuxiliaryState {
     last_verified_lthash: LtHash,
 }
 
+/// Number of dense per-agent lock-free `AtomicSeqlock` fast-path slots (`agent_id < 8192`).
+const FAST_AGENT_SLOTS: usize = 8_192;
+
+/// Fixed-size `Copy` snapshot of an agent's top-10 decaying memories stored in a
+/// zero-UB `AtomicSeqlock` for lock-free, zero-allocation reads.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DecaySlot10 {
+    entries: [DecayTopKEntry; 10],
+    len: u64,
+}
+
+impl Default for DecaySlot10 {
+    fn default() -> Self {
+        Self {
+            entries: [DecayTopKEntry::EMPTY; 10],
+            len: 0,
+        }
+    }
+}
+
 /// Unified `KibanOmega` embedded storage engine.
 pub struct KibanOmega<B: StorageBackend> {
     wal: Arc<WalEngine<B>>,
     opts: KibanOmegaOptions,
     decay_ns: DecayNamespace,
     hot_shards: Vec<RwLock<HotAgentShard>>,
+    /// Lock-free `AtomicSeqlock` fast-path cache for `top_important_into(agent_id)` (`agent_id < 8192`).
+    decay_fast_slots: Box<[AtomicSeqlock<DecaySlot10, 52>]>,
     aux: Mutex<ColdAuxiliaryState>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
@@ -245,6 +268,23 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect();
         let transport = TransportIndex::build(&t_items, 1);
 
+        let decay_fast_slots: Box<[AtomicSeqlock<DecaySlot10, 52>]> = (0..FAST_AGENT_SLOTS)
+            .map(|_| AtomicSeqlock::new(DecaySlot10::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        for shard in &shard_states {
+            for (&agent_id, dt) in &shard.decay_crystals {
+                if (agent_id as usize) < FAST_AGENT_SLOTS {
+                    let mut snap = DecaySlot10::default();
+                    let top = dt.top_k();
+                    let n = top.len().min(10);
+                    snap.entries[..n].copy_from_slice(&top[..n]);
+                    snap.len = n as u64;
+                    decay_fast_slots[agent_id as usize].store(snap);
+                }
+            }
+        }
+
         let wal = Arc::new(WalEngine::from_recovered(backend, wal_cfg, recovered));
         let hot_shards = shard_states.into_iter().map(RwLock::new).collect();
         let aux = ColdAuxiliaryState {
@@ -264,6 +304,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             opts: opts.clone(),
             decay_ns,
             hot_shards,
+            decay_fast_slots,
             aux: Mutex::new(aux),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
@@ -352,6 +393,14 @@ impl<B: StorageBackend> KibanOmega<B> {
                 stamp,
                 ValueLocator::new(mem_id.arena_id(), mem_id.offset()),
             );
+            if (agent_id as usize) < FAST_AGENT_SLOTS {
+                let mut snap = DecaySlot10::default();
+                let top = dt.top_k();
+                let n = top.len().min(10);
+                snap.entries[..n].copy_from_slice(&top[..n]);
+                snap.len = n as u64;
+                self.decay_fast_slots[agent_id as usize].store(snap);
+            }
         }
 
         Ok((mem_id, tok))
@@ -375,15 +424,34 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// - Cold-compacted (or `InlineRans`) records flagged `FLAG_COMPRESSED` are
     ///   transparently decoded with A5 `LangCodec` and verified against `id.check_bits`.
     pub fn get_id(&self, id: MemoryId) -> Result<Option<Vec<u8>>, ManifoldError> {
-        let fetched = self.wal.with_id_shard(id, |st| {
-            st.manifold
-                .get_with_flags(id)
-                .map(|opt| opt.map(|(s, is_comp)| (s.to_vec(), is_comp)))
+        self.get_id_with(id, |bytes| bytes.to_vec())
+    }
+
+    /// Zero-copy `MemoryId` lookup: invokes `f(&[u8])` directly on the verified
+    /// `ValueManifold` arena slice for hot-raw records (zero heap allocation, zero copy).
+    #[inline]
+    pub fn get_id_with<R>(
+        &self,
+        id: MemoryId,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, ManifoldError> {
+        enum FastResult<R> {
+            Missing,
+            RawDone(R),
+            Compressed(Vec<u8>),
+        }
+        let mut f_opt = Some(f);
+        let res = self.wal.with_id_shard(id, |st| -> Result<FastResult<R>, ManifoldError> {
+            match st.manifold.get_with_flags(id)? {
+                None => Ok(FastResult::Missing),
+                Some((slice, false)) => Ok(FastResult::RawDone((f_opt.take().unwrap())(slice))),
+                Some((slice, true)) => Ok(FastResult::Compressed(slice.to_vec())),
+            }
         })?;
-        match fetched {
-            None => Ok(None),
-            Some((bytes, false)) => Ok(Some(bytes)),
-            Some((bytes, true)) => {
+        match res {
+            FastResult::Missing => Ok(None),
+            FastResult::RawDone(val) => Ok(Some(val)),
+            FastResult::Compressed(bytes) => {
                 let Some(ref codec) = self.opts.lang_codec else {
                     return Err(ManifoldError::InvalidMagic);
                 };
@@ -393,7 +461,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                 if !id.verify_check_bits(fast_crc32(&decoded)) {
                     return Err(ManifoldError::ChecksumMismatch);
                 }
-                Ok(Some(decoded))
+                Ok(Some((f_opt.take().unwrap())(&decoded)))
             }
         }
     }
@@ -426,17 +494,52 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect()
     }
 
-    /// A3: Returns the top-`k` most important decaying memories for `agent_id` in `O(1)`
-    /// under a shard-local shared `RwLock::read` (zero cross-lane contention).
-    pub fn top_important(&self, agent_id: u32, k: usize) -> Vec<DecayTopKEntry> {
+    /// A3: Zero-allocation, lock-free `AtomicSeqlock` read of the top-10 decaying
+    /// memories for `agent_id` directly into caller stack buffer `out` (`agent_id < 8192`).
+    #[inline]
+    pub fn top_important_into(&self, agent_id: u32, out: &mut [DecayTopKEntry; 10]) -> usize {
+        if (agent_id as usize) < FAST_AGENT_SLOTS {
+            let snap = self.decay_fast_slots[agent_id as usize].load();
+            let n = (snap.len as usize).min(10);
+            out[..n].copy_from_slice(&snap.entries[..n]);
+            return n;
+        }
         let shard = self.hot_shards[agent_id as usize % self.opts.num_lanes]
             .read()
             .unwrap();
-        shard
-            .decay_crystals
-            .get(&agent_id)
-            .map(|c| c.top_k().iter().take(k).copied().collect())
-            .unwrap_or_default()
+        if let Some(c) = shard.decay_crystals.get(&agent_id) {
+            let top = c.top_k();
+            let n = top.len().min(10);
+            out[..n].copy_from_slice(&top[..n]);
+            n
+        } else {
+            0
+        }
+    }
+
+    /// A3: Returns the top-`k` most important decaying memories for `agent_id` in `O(1)`.
+    pub fn top_important(&self, agent_id: u32, k: usize) -> Vec<DecayTopKEntry> {
+        let mut buf = [DecayTopKEntry::EMPTY; 10];
+        let n = self.top_important_into(agent_id, &mut buf).min(k);
+        buf[..n].to_vec()
+    }
+
+    /// A2: Zero-allocation stack-buffer read of the `<= 10` most recent memories for `agent_id`.
+    #[inline]
+    pub fn recent_for_agent_into(&self, agent_id: u32, out: &mut [TopKItem; 10]) -> usize {
+        let prefix = format_agent_prefix(agent_id);
+        let shard_idx = agent_id as usize % self.opts.num_lanes;
+        self.wal.with_shard(shard_idx, |st| {
+            st.crystals
+                .get(&prefix)
+                .and_then(|c| c.top_recent.as_deref())
+                .map_or(0, |tr| {
+                    let top = tr.top_k();
+                    let n = top.len().min(10);
+                    out[..n].copy_from_slice(&top[..n]);
+                    n
+                })
+        })
     }
 
     /// A2: Returns the `k` most recent memories for `agent_id` in `O(1)` from the
