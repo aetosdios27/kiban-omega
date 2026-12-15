@@ -175,3 +175,109 @@ fn punch_hole_arena_reclaims_disk_blocks_with_zero_remap() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gc_relocate_preserves_compressed_inplace_and_multishard_records() {
+    let mut rng = Rng::new(0x5A1A_C4E1);
+    let mut manifold = ValueManifold::with_shard(3, 8, 4096);
+
+    // Insert 40 records (~260–340 bytes each) so they span multiple 4096-byte arenas.
+    let mut records: Vec<(MemoryId, Vec<u8>, bool)> = Vec::with_capacity(40);
+    for i in 0..40usize {
+        let len = 260 + (i * 7) % 80;
+        let mut payload = vec![0u8; len];
+        rng.fill_bytes(&mut payload);
+        let id = manifold.put_new(&payload);
+        assert_eq!(id.arena_id() % 8, 3, "global arena_id must belong to shard 3");
+        records.push((id, payload, false));
+    }
+    assert!(
+        manifold.num_arenas() >= 3,
+        "expected >= 3 arenas, got {}",
+        manifold.num_arenas()
+    );
+
+    // Compress half of the records in-place with strictly smaller payloads.
+    for (i, (id, payload, is_compressed)) in records.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            let comp_len = 24 + (i * 5) % 48;
+            let mut compressed = vec![0u8; comp_len];
+            rng.fill_bytes(&mut compressed);
+            assert!(
+                manifold.overwrite_compressed_in_place(*id, &compressed),
+                "in-place compression failed for record {i}"
+            );
+            *payload = compressed;
+            *is_compressed = true;
+        }
+    }
+
+    // Identify all records in the first arena (global arena_id == 3) and delete 60% of them
+    // (including both raw and compressed-in-place records).
+    let first_arena_global_id = records[0].0.arena_id();
+    assert_eq!(first_arena_global_id, 3);
+    let first_arena_indices: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, (id, _, _))| id.arena_id() == first_arena_global_id)
+        .map(|(idx, _)| idx)
+        .collect();
+    let delete_count = (first_arena_indices.len() * 6).div_ceil(10); // >= 60%
+    let mut deleted_ids = Vec::new();
+    let mut deleted_mask = vec![false; records.len()];
+    for &idx in first_arena_indices.iter().take(delete_count) {
+        let id = records[idx].0;
+        assert!(manifold.delete(id).unwrap());
+        assert!(!manifold.delete(id).unwrap()); // idempotent double-delete
+        deleted_ids.push(id);
+        deleted_mask[idx] = true;
+    }
+
+    // Run GC sweep with density threshold 0.8 -> must relocate the first arena.
+    let stats = manifold.gc_sweep(0.8);
+    assert!(
+        stats.iter().any(|s| s.old_arena_id == first_arena_global_id),
+        "expected first arena ({first_arena_global_id}) to be relocated, got {stats:?}"
+    );
+    for s in &stats {
+        assert_eq!(s.new_arena_id % 8, 3, "new_arena_id must be a global shard-3 ID");
+        assert!(s.dead_bytes_reclaimed > 0);
+    }
+
+    // Verify 100% of surviving raw AND compressed records return exact bytes and flags.
+    let expected_live = records.len() - deleted_ids.len();
+    assert_eq!(manifold.live_records(), expected_live);
+    for (idx, (id, exp_bytes, exp_compressed)) in records.iter().enumerate() {
+        if deleted_mask[idx] {
+            assert_eq!(manifold.get_with_flags(*id).unwrap(), None);
+        } else {
+            let (got_bytes, got_compressed) = manifold
+                .get_with_flags(*id)
+                .expect("surviving record failed verification after GC")
+                .expect("surviving record vanished after GC");
+            assert_eq!(got_bytes, exp_bytes.as_slice(), "payload mismatch for record {idx}");
+            assert_eq!(got_compressed, *exp_compressed, "flag mismatch for record {idx}");
+        }
+    }
+
+    // Also verify a second-generation relocation on the relocated target arena (multi-hop remap).
+    let target_global_id = stats[0].new_arena_id;
+    let gen2 = manifold
+        .gc_relocate_arena(target_global_id)
+        .expect("second-generation relocation should succeed");
+    assert_eq!(gen2.old_arena_id, target_global_id);
+    assert_eq!(gen2.new_arena_id % 8, 3);
+
+    for (idx, (id, exp_bytes, exp_compressed)) in records.iter().enumerate() {
+        if deleted_mask[idx] {
+            assert_eq!(manifold.get_with_flags(*id).unwrap(), None);
+        } else {
+            let (got_bytes, got_compressed) = manifold
+                .get_with_flags(*id)
+                .expect("surviving record failed verification after gen2 GC")
+                .expect("surviving record vanished after gen2 GC");
+            assert_eq!(got_bytes, exp_bytes.as_slice());
+            assert_eq!(got_compressed, *exp_compressed);
+        }
+    }
+}

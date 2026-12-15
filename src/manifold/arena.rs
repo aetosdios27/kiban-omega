@@ -9,6 +9,8 @@ const RECORD_MAGIC: u16 = 0x4B57;
 const FLAG_LIVE: u16 = 0x0001;
 const FLAG_TOMBSTONE: u16 = 0x0002;
 const FLAG_COMPRESSED: u16 = 0x0004;
+const FLAG_SLACK_SHIFT: u32 = 4;
+const FLAG_MASK: u16 = 0x000F;
 
 /// Granule alignment (16 bytes) so every record starts on a granule boundary
 /// and order-preserving GC can map `old_granule -> rank1(live, old_granule)` in `O(1)`.
@@ -393,11 +395,6 @@ impl ValueManifold {
     }
 
     #[inline]
-    fn append_raw_record(arena: &mut ValueArena, id: MemoryId, payload_crc: u32, value: &[u8]) {
-        Self::append_raw_record_flagged(arena, id, FLAG_LIVE, payload_crc, value);
-    }
-
-    #[inline]
     fn append_raw_record_flagged(
         arena: &mut ValueArena,
         id: MemoryId,
@@ -540,6 +537,10 @@ impl ValueManifold {
         if u16::from_le_bytes([arena.data[off], arena.data[off + 1]]) != RECORD_MAGIC {
             return false;
         }
+        let existing_flags = u16::from_le_bytes([arena.data[off + 2], arena.data[off + 3]]);
+        if (existing_flags & FLAG_TOMBSTONE) != 0 {
+            return false;
+        }
         let existing_len = u32::from_le_bytes([
             arena.data[off + 4],
             arena.data[off + 5],
@@ -554,8 +555,15 @@ impl ValueManifold {
         if stored_id != id {
             return false;
         }
+        let existing_slack = (existing_flags >> FLAG_SLACK_SHIFT) as usize;
+        let old_aligned_len = align_up_granule(RECORD_HEADER_LEN + existing_len);
+        let new_aligned_len = align_up_granule(RECORD_HEADER_LEN + compressed.len());
+        let slack_granules = existing_slack + (old_aligned_len - new_aligned_len) / GRANULE_SIZE;
+        if slack_granules > (u16::MAX >> FLAG_SLACK_SHIFT) as usize {
+            return false;
+        }
         let comp_crc = fast_crc32(compressed);
-        let flags = FLAG_LIVE | FLAG_COMPRESSED;
+        let flags = (FLAG_LIVE | FLAG_COMPRESSED) | ((slack_granules as u16) << FLAG_SLACK_SHIFT);
         arena.data[off + 2..off + 4].copy_from_slice(&flags.to_le_bytes());
         arena.data[off + 4..off + 8].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
         arena.data[off + 24..off + 28].copy_from_slice(&comp_crc.to_le_bytes());
@@ -587,7 +595,7 @@ impl ValueManifold {
             return Err(ManifoldError::IdMismatch);
         }
         let flags = u16::from_le_bytes([arena.data[off + 2], arena.data[off + 3]]);
-        if flags == FLAG_TOMBSTONE {
+        if (flags & FLAG_TOMBSTONE) != 0 {
             return Ok(false);
         }
         let payload_len = u32::from_le_bytes([
@@ -596,13 +604,16 @@ impl ValueManifold {
             arena.data[off + 6],
             arena.data[off + 7],
         ]) as usize;
-        let tomb = FLAG_TOMBSTONE.to_le_bytes();
+        let slack_granules = (flags >> FLAG_SLACK_SHIFT) as usize;
+        let tomb_flags = FLAG_TOMBSTONE | (flags & !FLAG_MASK);
+        let tomb = tomb_flags.to_le_bytes();
         arena.data[off + 2] = tomb[0];
         arena.data[off + 3] = tomb[1];
 
         let aligned_len = align_up_granule(RECORD_HEADER_LEN + payload_len);
+        let slot_len = aligned_len + slack_granules * GRANULE_SIZE;
         arena.live_records = arena.live_records.saturating_sub(1);
-        arena.live_bytes = arena.live_bytes.saturating_sub(aligned_len);
+        arena.live_bytes = arena.live_bytes.saturating_sub(slot_len);
         self.total_live_records = self.total_live_records.saturating_sub(1);
         Ok(true)
     }
@@ -612,7 +623,7 @@ impl ValueManifold {
     /// Copies all live records in order into a fresh arena starting at `base_offset`,
     /// builds the compact `GranuleRankRemap`, and drops the old arena bytes.
     pub fn gc_relocate_arena(&mut self, old_arena_id: u32) -> Option<GcStats> {
-        let old_idx = old_arena_id as usize;
+        let old_idx = self.to_local_arena(old_arena_id)?;
         if old_idx >= self.arenas.len() || self.arenas[old_idx].relocated {
             return None;
         }
@@ -627,11 +638,11 @@ impl ValueManifold {
         let num_words = num_granules.div_ceil(64);
         let mut live_bits = vec![0u64; num_words];
 
-        let new_arena_id = self.alloc_arena(old_total.min(self.arena_capacity));
-        if self.active_arena == old_arena_id {
-            self.active_arena = new_arena_id;
+        let new_local_idx = self.alloc_arena(old_total.min(self.arena_capacity));
+        if self.active_arena == old_idx as u32 {
+            self.active_arena = new_local_idx;
         }
-        let base_offset = self.arenas[new_arena_id as usize].data.len() as u64;
+        let base_offset = self.arenas[new_local_idx as usize].data.len() as u64;
 
         let mut live_records_moved = 0usize;
         let mut live_bytes_moved = 0usize;
@@ -646,25 +657,34 @@ impl ValueManifold {
             let stored_id = MemoryId::from_le_bytes(hdr[8..24].try_into().unwrap());
             let stored_crc = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
             let aligned_len = align_up_granule(RECORD_HEADER_LEN + payload_len);
+            let slack_granules = (flags >> FLAG_SLACK_SHIFT) as usize;
 
-            if flags == FLAG_LIVE {
+            if (flags & FLAG_LIVE) != 0 && (flags & FLAG_TOMBSTONE) == 0 {
                 let start_g = cursor / GRANULE_SIZE;
                 let span_g = aligned_len / GRANULE_SIZE;
                 for g in start_g..(start_g + span_g) {
                     live_bits[g >> 6] |= 1u64 << (g & 63);
                 }
 
-                let payload = &old_data[cursor + RECORD_HEADER_LEN..cursor + RECORD_HEADER_LEN + payload_len];
-                let new_arena = &mut self.arenas[new_arena_id as usize];
-                Self::append_raw_record(new_arena, stored_id, stored_crc, payload);
+                let payload =
+                    &old_data[cursor + RECORD_HEADER_LEN..cursor + RECORD_HEADER_LEN + payload_len];
+                let preserved_flags = flags & (FLAG_LIVE | FLAG_COMPRESSED);
+                let new_arena = &mut self.arenas[new_local_idx as usize];
+                Self::append_raw_record_flagged(
+                    new_arena,
+                    stored_id,
+                    preserved_flags,
+                    stored_crc,
+                    payload,
+                );
                 live_records_moved += 1;
                 live_bytes_moved += aligned_len;
             }
-            cursor += aligned_len;
+            cursor += aligned_len + slack_granules * GRANULE_SIZE;
         }
 
         self.remaps[old_idx] = Some(GranuleRankRemap::from_live_bitmap(
-            new_arena_id,
+            new_local_idx,
             base_offset,
             num_granules,
             live_bits,
@@ -672,7 +692,7 @@ impl ValueManifold {
 
         Some(GcStats {
             old_arena_id,
-            new_arena_id,
+            new_arena_id: self.to_global_arena(new_local_idx),
             live_records_moved,
             live_bytes_moved,
             dead_bytes_reclaimed: old_total.saturating_sub(live_bytes_moved),
@@ -690,7 +710,7 @@ impl ValueManifold {
                     && a.total_bytes > 0
                     && a.live_density() < density_threshold
             })
-            .map(|(idx, _)| idx as u32)
+            .map(|(idx, _)| self.to_global_arena(idx as u32))
             .collect();
 
         candidates
@@ -701,7 +721,10 @@ impl ValueManifold {
 
     #[cfg(test)]
     pub(crate) fn corrupt_byte_for_test(&mut self, arena_id: u32, byte_offset: usize) {
-        self.arenas[arena_id as usize].data[byte_offset] ^= 0x01;
+        let local_idx = self
+            .to_local_arena(arena_id)
+            .expect("arena_id belongs to another shard");
+        self.arenas[local_idx].data[byte_offset] ^= 0x01;
     }
 }
 
