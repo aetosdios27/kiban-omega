@@ -3,6 +3,7 @@
 
 pub mod decay;
 pub mod registry;
+pub mod tropical_decay;
 pub mod views;
 
 #[cfg(test)]
@@ -13,6 +14,9 @@ pub use decay::{
     naive_decay_topk,
 };
 pub use registry::{BaseEntry, CrystalMask, CrystalRegistry, PrefixCrystals};
+pub use tropical_decay::{
+    DecayLine, KineticTopK, TropicalDecayIndex, TropicalUpperEnvelope, brute_force_top_k,
+};
 pub use views::{
     CountCrystal, CountSummary, Crystal, CrystalWrite, InlineKey, LatestPerFieldCrystal,
     LatestPerFieldSummary, MaxByCrystal, SeenSetCrystal, TopKCrystal, TopKItem, TopKSummary,
