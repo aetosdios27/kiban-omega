@@ -270,6 +270,7 @@ fn run_w6_kiban_omega(base_dir: &Path, eval_recs: &[Vec<u8>], lang: LangCodec) -
         enable_dedup: true,
         lang_codec: Some(lang),
         compression_policy: CompressionPolicy::HotRawColdRans,
+        ..KibanOmegaOptions::default()
     };
     let db = Arc::new(KibanOmega::open(&dir, opts).unwrap());
     let recs = Arc::new(eval_recs.to_vec());
@@ -764,6 +765,7 @@ fn run_w7_worker(engine: &str, eval_recs: &[Vec<u8>], lang: LangCodec) {
                 enable_dedup: true,
                 lang_codec: Some(lang),
                 compression_policy: CompressionPolicy::HotRawColdRans,
+                ..KibanOmegaOptions::default()
             };
             let db = KibanOmega::open(&dir, opts).unwrap();
             let mut ids = Vec::with_capacity(W7_RECORDS);

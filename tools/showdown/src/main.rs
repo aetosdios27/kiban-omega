@@ -191,6 +191,7 @@ fn run_kiban_omega(
         enable_dedup: true,
         lang_codec: Some(lang),
         compression_policy: policy,
+        ..KibanOmegaOptions::default()
     };
     let db = KibanOmega::open(&dir, opts.clone()).unwrap();
 

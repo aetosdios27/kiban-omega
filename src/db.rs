@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
-use crate::compress::LangCodec;
+use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
 use crate::exec::{MarkovPrefetcher, batch_transport_pipelined};
 use crate::filter::monkey::hash_key_64;
@@ -60,6 +60,8 @@ pub struct KibanOmegaOptions {
     pub enable_dedup: bool,
     pub lang_codec: Option<LangCodec>,
     pub compression_policy: CompressionPolicy,
+    /// Byte budget for the NSDI '24 SIEVE cold-read decompression cache (default: 32 MiB).
+    pub sieve_cache_bytes: usize,
 }
 
 impl Default for KibanOmegaOptions {
@@ -74,6 +76,7 @@ impl Default for KibanOmegaOptions {
             enable_dedup: true,
             lang_codec: None,
             compression_policy: CompressionPolicy::HotRawColdRans,
+            sieve_cache_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -154,6 +157,8 @@ pub struct KibanOmega<B: StorageBackend> {
     hot_shards: Vec<RwLock<HotAgentShard>>,
     /// Lock-free `AtomicSeqlock` fast-path cache for `top_important_into(agent_id)` (`agent_id < 8192`).
     decay_fast_slots: Box<[AtomicSeqlock<DecaySlot10, 52>]>,
+    /// NSDI '24 SIEVE decompression cache for cold-compacted rANS records (zero pointer mutation on hit).
+    cold_sieve_cache: RwLock<SieveCache<MemoryId, Vec<u8>>>,
     aux: Mutex<ColdAuxiliaryState>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
@@ -305,6 +310,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             decay_ns,
             hot_shards,
             decay_fast_slots,
+            cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
             aux: Mutex::new(aux),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
@@ -452,6 +458,16 @@ impl<B: StorageBackend> KibanOmega<B> {
             FastResult::Missing => Ok(None),
             FastResult::RawDone(val) => Ok(Some(val)),
             FastResult::Compressed(bytes) => {
+                // Fast path: check SIEVE cold-read cache under shared RwLock::read (zero list mutation!)
+                if self.opts.sieve_cache_bytes > 0
+                    && let Some(hit) = self
+                        .cold_sieve_cache
+                        .read()
+                        .unwrap()
+                        .get_with(&id, |v| (f_opt.take().unwrap())(v.as_slice()))
+                {
+                    return Ok(Some(hit));
+                }
                 let Some(ref codec) = self.opts.lang_codec else {
                     return Err(ManifoldError::InvalidMagic);
                 };
@@ -461,7 +477,15 @@ impl<B: StorageBackend> KibanOmega<B> {
                 if !id.verify_check_bits(fast_crc32(&decoded)) {
                     return Err(ManifoldError::ChecksumMismatch);
                 }
-                Ok(Some((f_opt.take().unwrap())(&decoded)))
+                let out = (f_opt.take().unwrap())(&decoded);
+                if self.opts.sieve_cache_bytes > 0 {
+                    let len = decoded.len();
+                    self.cold_sieve_cache
+                        .write()
+                        .unwrap()
+                        .insert(id, decoded, len);
+                }
+                Ok(Some(out))
             }
         }
     }
