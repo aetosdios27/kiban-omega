@@ -151,6 +151,54 @@ class KibanOmegaMcpServer:
             return {"synced": True}
         if name == "stats":
             return self.db.stats()
+        if name == "remember_cognitive":
+            agent_id = int(args["agent_id"])
+            text = str(args["content"])
+            embedding = [float(x) for x in args.get("embedding", [])]
+            entities = [str(e) for e in args.get("entities", [])]
+            decay_lambda = float(args.get("lambda", 1e-5))
+            importance = float(args.get("importance", 1.0))
+            ts_secs = args.get("ts_secs")
+            fact_key = args.get("fact_key")
+            mem_id, tok = self.db.put_memory_cognitive(
+                agent_id,
+                text,
+                embedding=embedding,
+                entities=entities,
+                decay_lambda=decay_lambda,
+                importance=importance,
+                ts_secs=float(ts_secs) if ts_secs is not None else None,
+                fact_key=str(fact_key) if fact_key is not None else None,
+            )
+            self.causal.record(tok)
+            return {
+                "memory_id": mem_id.to_hex(),
+                "lane_id": tok.lane_id,
+                "lsn": tok.lsn,
+            }
+        if name == "search_cognitive":
+            agent_id = int(args["agent_id"])
+            query_text = str(args.get("query", ""))
+            embedding = [float(x) for x in args.get("embedding", [])]
+            k = int(args.get("k", 10))
+            abstention = float(args.get("abstention_threshold", 0.0))
+            hits = self.db.search_cognitive(
+                agent_id,
+                query_text,
+                query_embedding=embedding,
+                k=k,
+                abstention_threshold=abstention,
+            )
+            return {
+                "hits": [
+                    {
+                        "memory_id": h["memory_id"].to_hex(),
+                        "score": h["score"],
+                        "superseded": h["superseded"],
+                    }
+                    for h in hits
+                ]
+            }
         raise ValueError(f"Unknown tool: {name}")
 
 

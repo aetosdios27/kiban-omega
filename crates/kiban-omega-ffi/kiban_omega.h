@@ -116,6 +116,48 @@ KoStatus ko_compact(KoDb *db, int *out_proof_ok);
 KoStatus ko_on_llm_wait_hint(KoDb *db, uint32_t agent_id);
 KoStatus ko_stats(KoDb *db, KoStats *out_stats);
 
+typedef struct {
+    KoMemoryId memory_id;
+    float score;
+    float semantic_score;
+    float lexical_score;
+    float graph_score;
+    float temporal_score;
+    int superseded;
+} KoCognitiveHit;
+
+KoStatus ko_put_memory_cognitive(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    KoMemoryId *out_id,
+    KoDurabilityToken *out_token
+);
+
+KoStatus ko_search_cognitive(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    float abstention_threshold,
+    KoCognitiveHit **out_hits,
+    size_t *out_len
+);
+
+void ko_free_cognitive_hits(KoCognitiveHit *ptr, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -444,3 +444,193 @@ pub unsafe extern "C" fn ko_stats(db: *mut KoDb, out_stats: *mut KoStats) -> KoS
         KoStatus::Ok
     })
 }
+
+/// C-ABI cognitive search hit returned by `ko_search_cognitive`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KoCognitiveHit {
+    pub memory_id: KoMemoryId,
+    pub score: f32,
+    pub semantic_score: f32,
+    pub lexical_score: f32,
+    pub graph_score: f32,
+    pub temporal_score: f32,
+    pub superseded: c_int,
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_put_memory_cognitive(
+    db: *mut KoDb,
+    agent_id: u32,
+    text_ptr: *const u8,
+    text_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    entities_csv: *const c_char,
+    lambda: f64,
+    s0: f64,
+    t0: f64,
+    fact_key: *const c_char,
+    out_id: *mut KoMemoryId,
+    out_token: *mut KoDurabilityToken,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (text_len > 0 && text_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_id.is_null()
+            || out_token.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(text_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let ents_owned: Vec<String> = if entities_csv.is_null() {
+            Vec::new()
+        } else {
+            match unsafe { CStr::from_ptr(entities_csv) }.to_str() {
+                Ok(s) => s
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+                Err(_) => return KoStatus::ErrInvalidArg,
+            }
+        };
+        let ent_refs: Vec<&str> = ents_owned.iter().map(|s| s.as_str()).collect();
+        let fk_opt: Option<&str> = if fact_key.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(fact_key) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return KoStatus::ErrInvalidArg,
+            }
+        };
+
+        match db
+            .inner
+            .put_memory_cognitive(agent_id, text, emb, &ent_refs, lambda, s0, t0, fk_opt)
+        {
+            Ok((id, tok)) => {
+                let raw = id.0;
+                unsafe {
+                    *out_id = KoMemoryId {
+                        lo: raw as u64,
+                        hi: (raw >> 64) as u64,
+                    };
+                    *out_token = KoDurabilityToken {
+                        lane_id: tok.lane_id,
+                        lsn: tok.lsn,
+                    };
+                }
+                KoStatus::Ok
+            }
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_search_cognitive(
+    db: *mut KoDb,
+    agent_id: u32,
+    query_ptr: *const u8,
+    query_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    now_t: f64,
+    k: usize,
+    abstention_threshold: f32,
+    out_hits: *mut *mut KoCognitiveHit,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_hits.is_null()
+            || out_len.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let q_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let Ok(query_text) = std::str::from_utf8(q_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let weights = kiban_omega::cognitive::HybridWeights {
+            abstention_threshold,
+            ..kiban_omega::cognitive::HybridWeights::default()
+        };
+        let hits: Vec<KoCognitiveHit> = db
+            .inner
+            .search_cognitive(agent_id, query_text, emb, now_t, k, weights)
+            .into_iter()
+            .map(|h| {
+                let raw = h.memory_id.0;
+                KoCognitiveHit {
+                    memory_id: KoMemoryId {
+                        lo: raw as u64,
+                        hi: (raw >> 64) as u64,
+                    },
+                    score: h.score,
+                    semantic_score: h.semantic_score,
+                    lexical_score: h.lexical_score,
+                    graph_score: h.graph_score,
+                    temporal_score: h.temporal_score,
+                    superseded: c_int::from(h.superseded),
+                }
+            })
+            .collect();
+
+        let len = hits.len();
+        if len == 0 {
+            unsafe {
+                *out_hits = std::ptr::null_mut();
+                *out_len = 0;
+            }
+        } else {
+            let boxed = hits.into_boxed_slice();
+            let ptr = Box::into_raw(boxed) as *mut KoCognitiveHit;
+            unsafe {
+                *out_hits = ptr;
+                *out_len = len;
+            }
+        }
+        KoStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_free_cognitive_hits(ptr: *mut KoCognitiveHit, len: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() && len > 0 {
+            let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+            let _ = unsafe { Box::from_raw(slice_ptr) };
+        }
+    }));
+}

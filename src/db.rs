@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
+use crate::cognitive::{
+    AgentCognitiveIndex, COGNITIVE_WAL_PREFIX, CognitiveHit, CognitiveRecord, HybridWeights,
+};
 use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
 use crate::exec::{MarkovPrefetcher, batch_transport_pipelined};
@@ -159,6 +162,8 @@ pub struct KibanOmega<B: StorageBackend> {
     decay_fast_slots: Box<[AtomicSeqlock<DecaySlot10, 52>]>,
     /// NSDI '24 SIEVE decompression cache for cold-compacted rANS records (zero pointer mutation on hit).
     cold_sieve_cache: RwLock<SieveCache<MemoryId, Vec<u8>>>,
+    /// Phase V3 per-agent cognitive retrieval indexes (lazily populated on `put_memory_cognitive`).
+    cognitive: RwLock<HashMap<u32, AgentCognitiveIndex>>,
     aux: Mutex<ColdAuxiliaryState>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
@@ -311,10 +316,50 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot_shards,
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
+            cognitive: RwLock::new(HashMap::new()),
             aux: Mutex::new(aux),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
         };
+
+        // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
+        let mut cog_records: Vec<CognitiveRecord> = Vec::new();
+        {
+            let aux_guard = db.aux.lock().unwrap();
+            for (k, v) in &aux_guard.ordered_map {
+                if k.starts_with(COGNITIVE_WAL_PREFIX)
+                    && let Some(rec) = CognitiveRecord::decode(v)
+                {
+                    cog_records.push(rec);
+                }
+            }
+        }
+        if !cog_records.is_empty() {
+            cog_records.sort_by(|a, b| a.t0.total_cmp(&b.t0));
+            let mut cog_map = db.cognitive.write().unwrap();
+            for rec in cog_records {
+                let text = db
+                    .get_id(rec.memory_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default();
+                let ent_refs: Vec<&str> = rec.entities.iter().map(|s| s.as_str()).collect();
+                cog_map
+                    .entry(rec.agent_id)
+                    .or_default()
+                    .insert(
+                        rec.memory_id,
+                        &text,
+                        &rec.embedding,
+                        &ent_refs,
+                        rec.lambda,
+                        rec.s0,
+                        rec.t0,
+                        rec.fact_key.as_deref(),
+                    );
+            }
+        }
 
         Ok(db)
     }
@@ -732,6 +777,74 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// Returns A6 `DedupManifold` statistics (measured WA, exact/near-dup hit rates).
     pub fn dedup_stats(&self) -> crate::manifold::DedupStats {
         self.aux.lock().unwrap().dedup.stats()
+    }
+
+    /// Phase V3 — Stores a cognitive agent memory through the Light-Cone WAL + `GF(2^8)` parity
+    /// and indexes it online across:
+    /// - **V1 TurboQuant + QJL** (`3 b/dim` unbiased vector search)
+    /// - **V2.1 Seismic** (SIGIR '24 sparse BM25 over B5 Elias-Fano)
+    /// - **V2.2 HippoRAG-2** (ICML '25 sparse Personalized PageRank entity graph)
+    /// - **Tropical Multi-`λ` Decay** + **`fact_key` Knowledge-Update Superseding**
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_cognitive(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        let (mem_id, _tok1) = self.put_new(agent_id, s0, t0, text.as_bytes())?;
+        let lane = (agent_id as usize) % self.opts.num_lanes;
+        let rec = CognitiveRecord {
+            agent_id,
+            memory_id: mem_id,
+            lambda,
+            s0,
+            t0,
+            fact_key: fact_key.map(|s| s.to_string()),
+            entities: entities.iter().map(|s| s.to_string()).collect(),
+            embedding: embedding.to_vec(),
+        };
+        let wal_key = CognitiveRecord::wal_key(agent_id, mem_id);
+        let payload = rec.encode();
+        let tok2 = self.put_key(lane as u16, &wal_key, &payload)?;
+
+        let mut cog = self.cognitive.write().unwrap();
+        cog.entry(agent_id).or_default().insert(
+            mem_id, text, embedding, entities, lambda, s0, t0, fact_key,
+        );
+        Ok((mem_id, tok2))
+    }
+
+    /// Phase V3 — Hybrid cognitive search fusing TurboQuant+QJL (semantic) + Seismic (lexical)
+    /// + HippoRAG-2 PPR (multi-hop) + heterogeneous exponential decay + `fact_key` superseding
+    /// + calibrated score-floor abstention.
+    pub fn search_cognitive(
+        &self,
+        agent_id: u32,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+    ) -> Vec<CognitiveHit> {
+        let cog = self.cognitive.read().unwrap();
+        match cog.get(&agent_id) {
+            Some(idx) => idx.search(query_text, query_embedding, now_t, k, weights),
+            None => Vec::new(),
+        }
+    }
+
+    /// Compresses Seismic posting lists into B5 Elias-Fano and tightens block-max upper bounds.
+    pub fn seal_cognitive_index(&self, agent_id: u32) {
+        let mut cog = self.cognitive.write().unwrap();
+        if let Some(idx) = cog.get_mut(&agent_id) {
+            idx.seal();
+        }
     }
 }
 
@@ -1318,5 +1431,134 @@ mod tests {
         };
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cognitive_reopen_and_crash_preserves_multihop_supersede_temporal_and_abstention() {
+        use crate::cognitive::HybridWeights;
+
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+
+        // Orthogonal 16-dim semantic basis vectors for deterministic testing
+        let basis = |idx: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; 16];
+            v[idx % 16] = 1.0;
+            v
+        };
+
+        let (id_city_old, id_city_new, id_hop1, id_hop2) = {
+            let db = KibanOmega::open_with_backend(backend.clone(), opts.clone()).unwrap();
+            let (id_city_old, _) = db
+                .put_memory_cognitive(
+                    7,
+                    "User currently lives in Tokyo near Shibuya.",
+                    &basis(0),
+                    &["Tokyo"],
+                    1e-5,
+                    10.0,
+                    100.0,
+                    Some("user:city"),
+                )
+                .unwrap();
+            let (id_city_new, _) = db
+                .put_memory_cognitive(
+                    7,
+                    "User relocated permanently to Zurich last week.",
+                    &basis(0),
+                    &["Zurich"],
+                    1e-5,
+                    10.0,
+                    200.0,
+                    Some("user:city"),
+                )
+                .unwrap();
+            let (id_hop1, _) = db
+                .put_memory_cognitive(
+                    7,
+                    "Alice leads engineering for Project Nebula.",
+                    &basis(1),
+                    &["Alice", "Project Nebula"],
+                    1e-5,
+                    5.0,
+                    150.0,
+                    None,
+                )
+                .unwrap();
+            let (id_hop2, tok) = db
+                .put_memory_cognitive(
+                    7,
+                    "Project Nebula deployed its primary cluster in Geneva.",
+                    &basis(2),
+                    &["Project Nebula", "Geneva"],
+                    1e-5,
+                    5.0,
+                    160.0,
+                    None,
+                )
+                .unwrap();
+            let mut cv = CausalTokenVec::default();
+            cv.record_token(tok);
+            db.sync_all().unwrap();
+            let _ = db.output_gate(&cv, || ());
+            (id_city_old, id_city_new, id_hop1, id_hop2)
+        };
+
+        // Simulate abrupt power-loss crash and reopen from durable WAL frames
+        let rebooted = Arc::new(backend.crash_and_reboot(0xC060_1234));
+        let db = KibanOmega::open_with_backend(rebooted, opts).unwrap();
+
+        // 1. Knowledge-update superseding: Zurich MUST outrank superseded Tokyo
+        let city_hits = db.search_cognitive(
+            7,
+            "where does the user live city",
+            &basis(0),
+            250.0,
+            5,
+            HybridWeights::default(),
+        );
+        assert_eq!(city_hits[0].memory_id, id_city_new);
+        assert!(!city_hits[0].superseded);
+        let old_hit = city_hits
+            .iter()
+            .find(|h| h.memory_id == id_city_old)
+            .expect("superseded fact still discoverable with penalty");
+        assert!(old_hit.superseded);
+
+        // 2. Multi-hop HippoRAG-2 PPR across reopen: querying "Alice" surfaces hop-2 Geneva
+        let hop_hits = db.search_cognitive(
+            7,
+            "Alice",
+            &basis(1),
+            250.0,
+            5,
+            HybridWeights::default(),
+        );
+        assert_eq!(hop_hits[0].memory_id, id_hop1);
+        assert!(
+            hop_hits.iter().any(|h| h.memory_id == id_hop2),
+            "2-hop memory must be recovered via PPR after crash/reopen: {hop_hits:?}"
+        );
+
+        // 3. Calibrated abstention: orthogonal out-of-domain query returns empty
+        let w_abs = HybridWeights {
+            abstention_threshold: 0.35,
+            ..HybridWeights::default()
+        };
+        let abs_hits = db.search_cognitive(
+            7,
+            "quantum banana recipe mars",
+            &basis(15),
+            250.0,
+            5,
+            w_abs,
+        );
+        assert!(
+            abs_hits.is_empty(),
+            "out-of-domain query should abstain, got {abs_hits:?}"
+        );
     }
 }

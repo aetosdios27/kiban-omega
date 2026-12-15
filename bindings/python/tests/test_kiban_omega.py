@@ -96,6 +96,46 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                 top_data = json.loads(top["result"]["content"][0]["text"])
                 self.assertEqual(len(top_data["entries"]), 1)
 
+                # Phase V3 Cognitive MCP tools (remember_cognitive + search_cognitive)
+                c1 = srv.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "remember_cognitive",
+                            "arguments": {
+                                "agent_id": 42,
+                                "content": "Alice works on Project Nebula in Zurich.",
+                                "embedding": [1.0, 0.0, 0.0, 0.0],
+                                "entities": ["Alice", "Project Nebula", "Zurich"],
+                                "fact_key": "alice:city",
+                                "ts_secs": 100.0,
+                            },
+                        },
+                    }
+                )
+                c1_id = json.loads(c1["result"]["content"][0]["text"])["memory_id"]
+                srch = srv.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search_cognitive",
+                            "arguments": {
+                                "agent_id": 42,
+                                "query": "Alice Zurich",
+                                "embedding": [1.0, 0.0, 0.0, 0.0],
+                                "k": 5,
+                            },
+                        },
+                    }
+                )
+                srch_hits = json.loads(srch["result"]["content"][0]["text"])["hits"]
+                self.assertEqual(srch_hits[0]["memory_id"], c1_id)
+                self.assertFalse(srch_hits[0]["superseded"])
+
 
 if __name__ == "__main__":
     unittest.main()

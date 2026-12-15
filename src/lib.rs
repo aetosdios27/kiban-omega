@@ -2,6 +2,7 @@
 //! ordered byte-key/byte-value storage engine.
 
 pub mod algebra;
+pub mod cognitive;
 pub mod compaction;
 pub mod compress;
 pub mod crystal;

@@ -89,6 +89,18 @@ class TopEntry:
     locator: int
 
 
+class _KoCognitiveHit(ctypes.Structure):
+    _fields_ = [
+        ("memory_id", _KoMemoryId),
+        ("score", ctypes.c_float),
+        ("semantic_score", ctypes.c_float),
+        ("lexical_score", ctypes.c_float),
+        ("graph_score", ctypes.c_float),
+        ("temporal_score", ctypes.c_float),
+        ("superseded", ctypes.c_int),
+    ]
+
+
 def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     candidates: List[Path] = []
     if lib_path:
@@ -208,6 +220,41 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
     lib.ko_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(_KoStats)]
     lib.ko_stats.restype = ctypes.c_int
+
+    lib.ko_put_memory_cognitive.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_char_p,
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.POINTER(_KoDurabilityToken),
+    ]
+    lib.ko_put_memory_cognitive.restype = ctypes.c_int
+
+    lib.ko_search_cognitive.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.POINTER(_KoCognitiveHit)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_search_cognitive.restype = ctypes.c_int
+
+    lib.ko_free_cognitive_hits.argtypes = [ctypes.POINTER(_KoCognitiveHit), ctypes.c_size_t]
+    lib.ko_free_cognitive_hits.restype = None
 
 
 class KibanOmega:
@@ -386,6 +433,90 @@ class KibanOmega:
             "frames_healed_on_open": st.frames_healed_on_open,
             "write_amplification": st.write_amplification,
         }
+
+    def put_memory_cognitive(
+        self,
+        agent_id: int,
+        text: str,
+        embedding: Optional[list[float]] = None,
+        entities: Optional[list[str]] = None,
+        decay_lambda: float = 1e-5,
+        importance: float = 1.0,
+        ts_secs: Optional[float] = None,
+        fact_key: Optional[str] = None,
+    ) -> Tuple[MemoryId, DurabilityToken]:
+        ts = time.time() if ts_secs is None else ts_secs
+        text_b = text.encode("utf-8")
+        emb_list = embedding or []
+        emb_arr = (ctypes.c_float * len(emb_list))(*emb_list) if emb_list else None
+        ent_csv = ",".join(entities).encode("utf-8") if entities else None
+        fk_b = fact_key.encode("utf-8") if fact_key else None
+        out_id = _KoMemoryId()
+        out_tok = _KoDurabilityToken()
+        rc = self._lib.ko_put_memory_cognitive(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            text_b,
+            len(text_b),
+            emb_arr,
+            len(emb_list),
+            ent_csv,
+            ctypes.c_double(decay_lambda),
+            ctypes.c_double(importance),
+            ctypes.c_double(ts),
+            fk_b,
+            ctypes.byref(out_id),
+            ctypes.byref(out_tok),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_put_memory_cognitive failed: {rc}")
+        return MemoryId(out_id.lo, out_id.hi), DurabilityToken(out_tok.lane_id, out_tok.lsn)
+
+    def search_cognitive(
+        self,
+        agent_id: int,
+        query_text: str,
+        query_embedding: Optional[list[float]] = None,
+        now_t: Optional[float] = None,
+        k: int = 10,
+        abstention_threshold: float = 0.0,
+    ) -> list[dict]:
+        ts = time.time() if now_t is None else now_t
+        q_b = query_text.encode("utf-8")
+        emb_list = query_embedding or []
+        emb_arr = (ctypes.c_float * len(emb_list))(*emb_list) if emb_list else None
+        out_ptr = ctypes.POINTER(_KoCognitiveHit)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_search_cognitive(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            q_b,
+            len(q_b),
+            emb_arr,
+            len(emb_list),
+            ctypes.c_double(ts),
+            k,
+            ctypes.c_float(abstention_threshold),
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_search_cognitive failed: {rc}")
+        try:
+            return [
+                {
+                    "memory_id": MemoryId(out_ptr[i].memory_id.lo, out_ptr[i].memory_id.hi),
+                    "score": out_ptr[i].score,
+                    "semantic_score": out_ptr[i].semantic_score,
+                    "lexical_score": out_ptr[i].lexical_score,
+                    "graph_score": out_ptr[i].graph_score,
+                    "temporal_score": out_ptr[i].temporal_score,
+                    "superseded": bool(out_ptr[i].superseded),
+                }
+                for i in range(out_len.value)
+            ]
+        finally:
+            self._lib.ko_free_cognitive_hits(out_ptr, out_len.value)
 
 
 __all__ = [
