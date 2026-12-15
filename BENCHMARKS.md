@@ -408,7 +408,7 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 
 ## Item 9B — External Head-to-Head Showdown (`tools/showdown/`)
 
-**Command:** `cargo run --release --manifest-path tools/showdown/Cargo.toml`
+**Command:** `cargo run --release --manifest-path tools/showdown/Cargo.toml --bin kiban-omega-showdown`
 **Environment:** Intel Core Ultra 9 185H (Meteor Lake, AVX2 + GFNI, 24 MiB LLC), real WD PC SN740 NVMe + `dm-crypt` + `btrfs`.
 **Corpus & Protocol:** `N = 50,000` records across `500` agents from `12,961` held-out real workspace chunks (avg `318.6 B`, disjoint from A5 training files), `50,000` queries per workload, **100% payload verification**, and **100% full-population (`50,000/50,000`) reopen verification** after closing every engine.
 **Competitor Tuning (Fair, Non-Default):**
@@ -417,18 +417,18 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 - **LMDB (`heed`):** `1 GiB` map, dedicated `by_id` + `by_recent` + `by_rank` databases, benchmarked in both `NO_SYNC` and durable `SYNC`.
 - **RocksDB:** System `librocksdb` not preinstalled on host; omitted cleanly without stalling.
 
-**Durability Contract (W1):** Light-Cone Commit (`LC`) provides **external synchrony** (writes return after lock-free WAL append and are batched via background `fdatasync`; `output_gate()` guarantees every causal write is on media before any external output leaves the agent), **not** per-op synchronous `fdatasync`. `KibanOmega (Sync, HotRawColdRans)` is included alongside for direct per-op `fdatasync` comparison. Raw payload is `15.93 MB` (`50,000 × 318.6 B`); post-`compact()` cold disk size is **`15.15 MB`** (`0.951×` raw payload including WAL framing, indexes, and `GF(2^8)` parity).
+**Durability Contract (W1):** Light-Cone Commit (`LC`) provides **external synchrony** (writes return after lock-free WAL append and are batched via background `fdatasync`; `output_gate()` guarantees every causal write is on media before any external output leaves the agent), **not** per-op synchronous `fdatasync`. `KibanOmega (Sync, HotRawColdRans)` is included alongside for direct per-op `fdatasync` comparison (all `Sync`/`FULL`/`SYNC` `W1 p50` values are true medians over 100 individual synced commits). Raw payload is `15.90 MB` (`50,000 × 317.9 B`); post-`compact()` cold disk size is **`16.52 MB`** (including WAL framing, `decay_meta`, indexes, and `GF(2^8)` parity).
 
 | Engine | Durability Mode | W1 Ingest (kops/s) | W1 p50 (µs) | W2 Recall by ID p50 / p99 (µs) | W3 Newest-10 p50 / p99 (µs) | W4 Decaying Top-10 p50 / p99 (µs) | Disk MB (Post-`compact()`) | Reopen Verified |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **KibanOmega (LC, `HotRawColdRans`)** | External synchrony | 90.3 | **9.2** | **0.27 / 0.50** | **0.06 / 0.20** | **0.05 / 0.18** | 26.16 (**15.15**) | 50,000 / 50,000 |
-| **KibanOmega (LC, `InlineRans`)** | External synchrony | 62.0 | 12.6 | 2.48 / 3.36 | **0.06 / 0.22** | **0.05 / 0.18** | 16.22 | 50,000 / 50,000 |
-| LMDB / `heed` (`NO_SYNC`) | Async (`NO_SYNC`) | **631.8** | 8.4 | 0.35 / 0.86 | 0.23 / 0.46 | 0.23 / 0.47 | 31.70 | 50,000 / 50,000 |
-| SQLite WAL (`sync=NORMAL`) | Async WAL | 229.3 | 12.9 | 1.16 / 2.11 | 1.33 / 2.17 | 1.31 / 1.97 | 26.17 | 50,000 / 50,000 |
-| **KibanOmega (Sync, `HotRawColdRans`)** | Per-op `fdatasync` | 50.5 | 966.8 | **0.26 / 0.53** | **0.06 / 0.20** | **0.05 / 0.19** | 26.17 (**15.15**) | 50,000 / 50,000 |
-| Kiban v2 (`agent_memory`) | Per-op `fdatasync` | 145.1 | 468.6 | 0.70 / 1.61 | 0.80 / 1.83 | 0.66 / 1.41 | 23.25 | 50,000 / 50,000 |
-| SQLite WAL (`sync=FULL`) | Per-op `fdatasync` | 144.6 | 590.1 | 1.16 / 3.33 | 1.34 / 2.33 | 1.35 / 2.19 | 26.17 | 50,000 / 50,000 |
-| LMDB / `heed` (`SYNC`) | Per-op `fdatasync` | 101.9 | 1,089.0 | 0.46 / 1.33 | 0.23 / 0.59 | 0.22 / 0.50 | 31.70 | 50,000 / 50,000 |
+| **KibanOmega (LC, `HotRawColdRans`)** | External synchrony | 110.9 | **8.2** | **0.25 / 0.46** | **0.06 / 0.09** | **0.04 / 0.05** | 28.59 (**16.52**) | 50,000 / 50,000 |
+| **KibanOmega (LC, `InlineRans`)** | External synchrony | 81.2 | 12.8 | 2.45 / 3.33 | **0.07 / 0.31** | **0.04 / 0.06** | 17.29 | 50,000 / 50,000 |
+| LMDB / `heed` (`NO_SYNC`) | Async (`NO_SYNC`) | **694.2** | 5.5 | 0.31 / 0.89 | 0.21 / 0.42 | 0.21 / 0.37 | 31.71 | 50,000 / 50,000 |
+| SQLite WAL (`sync=NORMAL`) | Async WAL | 50.0 | 12.5 | 0.99 / 3.08 | 1.24 / 1.86 | 1.28 / 1.89 | 26.06 | 50,000 / 50,000 |
+| **KibanOmega (Sync, `HotRawColdRans`)** | Per-op `fdatasync` | 86.7 | 955.3 | **0.24 / 0.43** | **0.07 / 0.10** | **0.04 / 0.05** | 29.07 (**16.52**) | 50,000 / 50,000 |
+| Kiban v2 (`agent_memory`) | Per-op `fdatasync` | 115.3 | 575.4 | 0.66 / 1.20 | 0.98 / 2.05 | 0.87 / 1.76 | 23.21 | 50,000 / 50,000 |
+| SQLite WAL (`sync=FULL`) | Per-op `fdatasync` | 176.7 | 565.9 | 1.01 / 1.72 | 1.22 / 1.77 | 1.26 / 1.89 | 26.06 | 50,000 / 50,000 |
+| LMDB / `heed` (`SYNC`) | Per-op `fdatasync` | 106.0 | 1,052.6 | 0.43 / 0.85 | 0.22 / 0.49 | 0.22 / 0.48 | 31.71 | 50,000 / 50,000 |
 
 ### Honest Analysis of Wins & Trade-Offs
 - **Decisive Wins (`KibanOmega` with `CompressionPolicy::HotRawColdRans`, new default):**
@@ -462,7 +462,7 @@ Concurrent 1,500 foreground 4 KiB random reads vs continuous 16 MiB background c
 | LMDB / `heed` (8-thread) | `SYNC` (per-op `fdatasync`) | 3.7 | 1,293.4 / 66,324.5 / 91,819.8 | 0.83 / 3.35 / 7.22 |
 
 ### W7 — True Cold `> 4× LLC` Scale (`N = 500,000`, `5,000` Agents, `159.3 MB` Raw `> 25.2 MB` / `24 MiB` LLC)
-50,000 random verified queries per workload; post-`compact()` cold disk for `KibanOmega` is **`154.4 MB`** (`0.969×` raw payload including WAL framing, indexes, and `GF(2^8)` parity). Peak RSS (`VmHWM`, in `MiB`) is measured in isolated per-engine subprocesses.
+50,000 random verified queries per workload; W7 latencies for `KibanOmega` are measured on hot-raw records prior to `compact()` (cold-compacted rANS reads take `~2.45 µs`), after which `compact()` shrinks cold disk to **`154.4 MB`** (`0.969×` raw payload including WAL framing, indexes, and `GF(2^8)` parity). Peak RSS (`VmHWM`, in `MiB`) is measured in isolated per-engine subprocesses.
 
 | Engine | W7-ID p50/99/999 (µs) | W7-Rec p50/99/999 (µs) | W7-Dec p50/99/999 (µs) | Peak RSS (MiB) | Disk MB (Post-`compact()`) |
 | --- | ---: | ---: | ---: | ---: | ---: |

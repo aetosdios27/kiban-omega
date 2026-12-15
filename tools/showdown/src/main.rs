@@ -208,11 +208,12 @@ fn run_kiban_omega(
         let t = Instant::now();
         let (id, tok) = db.put_new(agent, s0, ts, rec).unwrap();
         causal.record_token(tok);
-        // Classic sync samples 100 real fdatasync commits; batched sync every 500 for bulk ingest.
+        // Classic sync samples 100 real fdatasync commits; Light-Cone samples 200 put_new writes.
         if classic_sync && i < 100 {
             db.wal().flush_and_sync_lane(tok.lane_id).unwrap();
         }
-        if i < 200 {
+        let sample_limit = if classic_sync { 100 } else { 200 };
+        if i < sample_limit {
             w1_samples.push(t.elapsed().as_nanos() as u64);
         }
         ids.push(id);
@@ -315,7 +316,7 @@ fn run_kiban_v2(base_dir: &Path, eval_recs: &[Vec<u8>]) -> ShowdownResult {
     let mut db = Kiban::open_with_options(&dir, opts.clone()).unwrap();
     let ns = DecayNamespace::from_half_life(86_400.0 * 7.0, 0.0);
 
-    let mut w1_samples = Vec::with_capacity(200);
+    let mut w1_samples = Vec::with_capacity(100);
     let t_w1 = Instant::now();
     for i in 0..TOTAL_RECORDS {
         let agent = (i % NUM_AGENTS) as u32;
@@ -350,8 +351,6 @@ fn run_kiban_v2(base_dir: &Path, eval_recs: &[Vec<u8>]) -> ShowdownResult {
         db.put(dec_k, (i as u64).to_le_bytes()).unwrap();
         if i < 100 {
             db.sync().unwrap();
-        }
-        if i < 200 {
             w1_samples.push(t.elapsed().as_nanos() as u64);
         }
     }
