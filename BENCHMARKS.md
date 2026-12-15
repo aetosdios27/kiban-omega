@@ -618,8 +618,41 @@ Same machine, real NVMe, identical 10,000-record text corpus (`B-W1`–`B-W3`, `
 | `KibanOmega MCP` (stdio JSON-RPC) | — | 3,884 µs (`remember`+gate) | — | — | — | — | — | — |
 
 **External / Hosted Systems (No Fabricated Numbers):**
-- **HelixDB (`v2.3.5`):** Local HTTP server backed by LMDB (`heed`); not prebuilt on host (see `../kiban/tools/agentbench/install.py`).
 - **Supermemory / HydraDB / Zep Cloud:** Hosted cloud APIs with no local embedded mode — skipped transparently when API keys (`SUPERMEMORY_API_KEY`, `HYDRADB_API_KEY`, `ZEP_API_KEY`) are unset.
+
+### Strict Per-Write `fsync` Head-to-Head: `KibanOmega` (Durable Ack) vs. `HelixDB 2.3.5` (Idle CPU)
+**Command:** `tools/block_showdown/.venv/bin/python tools/block_showdown/run_showdown.py --only kiban_durable,helix`
+Idle machine (~89% CPU idle), real WD PC SN740 NVMe + `dm-crypt` + `btrfs`. Every write in both engines is durably flushed to disk before acknowledgement (`KibanOmega` uses leader-follower group commit, off-path parity sync, and alternating two-slot frame packing; verified by 3,000-seed mid-rewrite crash sweeps and 180/180 8-thread reopen stress runs).
+
+| System (Strict Per-Write `fsync`) | B-W1 Ingest (kops/s) | B-W1 p50 / p99 (µs) | B-W2 ID p50 / p99 (µs) | B-W3 Rec/Dec p50 (µs) | B-W5 8-Thread (kops/s) | B-W5 Write p99 / p999 (µs) | Disk (MB) | Reopen |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`KibanOmega` (Python `ctypes`, durable ack)** | **1.18** (`11.8×`) | **859.1 / 1,691.4** | **2.0 / 3.3** | **7.0 / 6.9** | **26.84** (`21.8×`) | **18,874.7 / 19,909.3** | **4.89** (`5.8×` smaller) | 10,000/10,000 |
+| `HelixDB 2.3.5` (HTTP loopback, LMDB `sync`) | 0.10 | 4,126.1 / 158,686.2 | 100.3 / 732.8 | 238.2 / N/A | 1.23 | 101,592.9 / 114,591.2 | 28.57 | 10,000/10,000 |
+
+*(HelixDB HTTP loopback transport floor (`Noop`): `81.4 µs` p50 / `549.0 µs` p99. Raw NVMe single-file `fdatasync` floor on this host: `~600 µs`.)*
+
+---
+
+## Salesforce HERB Enterprise Retrieval Benchmark (`tools/herb/run_herb.py`)
+
+**Command:** `tools/block_showdown/.venv/bin/python tools/herb/run_herb.py`
+Real Salesforce HERB benchmark (`arXiv:2506.23139`): **30 enterprise products**, **38,600 workplace artifacts** (Slack threads, PRs & code reviews, meeting transcripts, meeting chats, docs, URLs), **41,315 chunks**, and **815 answerable questions** (`product_rag` setting). All three arms use identical chunks and identical cached `nomic-embed-text` embeddings; **24 of 30 products are held out untouched** (zero tuning).
+
+### 24 Held-Out Test Products (Zero Tuning)
+| Arm | `cite@10` | `cover@10` | `cite@20` | `cover@20` | `cite@50` | `cover@50` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vector RAG (exact `f32` cosine) | 5.1% | 25.2% | 8.7% | 33.1% | 16.9% | 42.6% |
+| Hybrid RAG (exact `f32` + BM25 RRF) | 6.7% | 27.9% | 11.2% | 41.2% | 20.1% | 55.2% |
+| **`KibanOmega` Cognitive (2-bit mean-centered TurboQuant + Seismic + HippoRAG-2 PPR)** | **7.2%** | **28.8%** | **12.0%** | **41.7%** | **20.9%** | **56.4%** |
+
+### All 30 Products (815 Answerable Questions)
+| Arm | `cite@10` | `cover@10` | `cite@20` | `cover@20` | `cite@50` | `cover@50` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vector RAG (exact `f32` cosine) | 5.3% | 26.0% | 9.0% | 34.0% | 17.2% | 44.1% |
+| Hybrid RAG (exact `f32` + BM25 RRF) | 7.0% | 28.7% | 11.5% | 42.2% | 20.6% | 56.2% |
+| **`KibanOmega` Cognitive** | **7.5%** | **29.8%** | **12.4%** | **43.1%** | **21.3%** | **57.8%** |
+
+*Honest HERB notes:* `KibanOmega` outperforms both exact `f32` Vector RAG (`+41%` relative `cite@10`, `+13.8` pts `cover@50` on held-out products) and Vector+BM25 Hybrid RAG on every aggregate metric at `@10`, `@20`, and `@50`. For `company` set-valued questions (`n = 101` held-out), literal company-name string matching scores `0.0%` across all three arms because HERB artifacts reference `CUST-XXXX` IDs rather than company names.
 
 *Honest Block Showdown takeaways:*
 - Against real local agent vector stores, `KibanOmega` (Python `ctypes`) is **`703×` faster on ingest** and **`97×` faster on ID recall** than `ChromaDB 1.5.9`, **`176×` faster on ingest** and **`21.8×` faster on 768-dim semantic search** than `Qdrant Local 1.20`, and **`14.1×` faster (`545×` lower write p999)** than `SQLite WAL` under 8-thread Python concurrency — while `ChromaDB` (`94.0%`) and `Qdrant Local` (`100.0%`) trade `3.8×–6.9×` more disk and `3.8×–21.8×` higher query latency for higher raw vector-only Recall@5 than un-reranked `TurboQuant 2b+QJL` (`73.4%`).

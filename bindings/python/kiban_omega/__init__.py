@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -253,6 +254,29 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.ko_search_cognitive.restype = ctypes.c_int
 
+    lib.ko_put_memory_bitemporal.argtypes = list(lib.ko_put_memory_cognitive.argtypes[:11]) + [
+        ctypes.c_double,  # valid_from
+        ctypes.c_double,  # valid_to
+        ctypes.c_double,  # tx_time
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.POINTER(_KoDurabilityToken),
+    ]
+    lib.ko_put_memory_bitemporal.restype = ctypes.c_int
+
+    lib.ko_search_cognitive_tt.argtypes = list(lib.ko_search_cognitive.argtypes[:9]) + [
+        ctypes.c_float,  # w_semantic (negative = default)
+        ctypes.c_float,  # w_lexical
+        ctypes.c_float,  # w_graph
+        ctypes.c_float,  # w_temporal
+        ctypes.c_double,  # as_of_valid (NaN = unset)
+        ctypes.c_double,  # as_of_tx
+        ctypes.c_double,  # valid_between lo
+        ctypes.c_double,  # valid_between hi
+        ctypes.POINTER(ctypes.POINTER(_KoCognitiveHit)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_search_cognitive_tt.restype = ctypes.c_int
+
     lib.ko_free_cognitive_hits.argtypes = [ctypes.POINTER(_KoCognitiveHit), ctypes.c_size_t]
     lib.ko_free_cognitive_hits.restype = None
 
@@ -444,7 +468,13 @@ class KibanOmega:
         importance: float = 1.0,
         ts_secs: Optional[float] = None,
         fact_key: Optional[str] = None,
+        valid_from: Optional[float] = None,
+        valid_to: Optional[float] = None,
+        tx_time: Optional[float] = None,
     ) -> Tuple[MemoryId, DurabilityToken]:
+        """Store a cognitive memory. Bitemporal: ``valid_from``/``valid_to`` bound when the fact is
+        true in the world (default ``[ts_secs, +inf)``); ``tx_time`` is when it was learned
+        (default ``ts_secs``). Writes sharing a ``fact_key`` form a version chain."""
         ts = time.time() if ts_secs is None else ts_secs
         text_b = text.encode("utf-8")
         emb_list = embedding or []
@@ -453,7 +483,7 @@ class KibanOmega:
         fk_b = fact_key.encode("utf-8") if fact_key else None
         out_id = _KoMemoryId()
         out_tok = _KoDurabilityToken()
-        rc = self._lib.ko_put_memory_cognitive(
+        common = (
             self._ptr,
             ctypes.c_uint32(agent_id),
             text_b,
@@ -465,9 +495,18 @@ class KibanOmega:
             ctypes.c_double(importance),
             ctypes.c_double(ts),
             fk_b,
-            ctypes.byref(out_id),
-            ctypes.byref(out_tok),
         )
+        if valid_from is None and valid_to is None and tx_time is None:
+            rc = self._lib.ko_put_memory_cognitive(*common, ctypes.byref(out_id), ctypes.byref(out_tok))
+        else:
+            rc = self._lib.ko_put_memory_bitemporal(
+                *common,
+                ctypes.c_double(ts if valid_from is None else valid_from),
+                ctypes.c_double(math.inf if valid_to is None else valid_to),
+                ctypes.c_double(ts if tx_time is None else tx_time),
+                ctypes.byref(out_id),
+                ctypes.byref(out_tok),
+            )
         if rc != 0:
             raise KibanOmegaError(f"ko_put_memory_cognitive failed: {rc}")
         return MemoryId(out_id.lo, out_id.hi), DurabilityToken(out_tok.lane_id, out_tok.lsn)
@@ -480,14 +519,22 @@ class KibanOmega:
         now_t: Optional[float] = None,
         k: int = 10,
         abstention_threshold: float = 0.0,
+        *,
+        as_of_valid: Optional[float] = None,
+        as_of_tx: Optional[float] = None,
+        valid_between: Optional[Tuple[Optional[float], Optional[float]]] = None,
+        weights: Optional[dict] = None,
     ) -> list[dict]:
+        """Hybrid cognitive search. ``as_of_valid``: what was true at that valid time;
+        ``as_of_tx``: as known at that transaction time; ``valid_between=(a, b)``: true at any
+        point in [a, b]; ``weights``: override fusion weights (semantic/lexical/graph/temporal)."""
         ts = time.time() if now_t is None else now_t
         q_b = query_text.encode("utf-8")
         emb_list = query_embedding or []
         emb_arr = (ctypes.c_float * len(emb_list))(*emb_list) if emb_list else None
         out_ptr = ctypes.POINTER(_KoCognitiveHit)()
         out_len = ctypes.c_size_t()
-        rc = self._lib.ko_search_cognitive(
+        common = (
             self._ptr,
             ctypes.c_uint32(agent_id),
             q_b,
@@ -497,9 +544,26 @@ class KibanOmega:
             ctypes.c_double(ts),
             k,
             ctypes.c_float(abstention_threshold),
-            ctypes.byref(out_ptr),
-            ctypes.byref(out_len),
         )
+        if as_of_valid is None and as_of_tx is None and valid_between is None and not weights:
+            rc = self._lib.ko_search_cognitive(*common, ctypes.byref(out_ptr), ctypes.byref(out_len))
+        else:
+            w = weights or {}
+            nan = math.nan
+            lo, hi = valid_between if valid_between is not None else (None, None)
+            rc = self._lib.ko_search_cognitive_tt(
+                *common,
+                ctypes.c_float(w.get("semantic", -1.0)),
+                ctypes.c_float(w.get("lexical", -1.0)),
+                ctypes.c_float(w.get("graph", -1.0)),
+                ctypes.c_float(w.get("temporal", -1.0)),
+                ctypes.c_double(nan if as_of_valid is None else as_of_valid),
+                ctypes.c_double(nan if as_of_tx is None else as_of_tx),
+                ctypes.c_double(nan if lo is None else lo),
+                ctypes.c_double(nan if hi is None else hi),
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
         if rc != 0:
             raise KibanOmegaError(f"ko_search_cognitive failed: {rc}")
         try:

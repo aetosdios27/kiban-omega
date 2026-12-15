@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
 use crate::cognitive::{
-    AgentCognitiveIndex, COGNITIVE_WAL_PREFIX, CognitiveHit, CognitiveRecord, HybridWeights,
+    AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveHit, CognitiveRecord,
+    HybridWeights, TimeTravel,
 };
 use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
@@ -335,7 +336,13 @@ impl<B: StorageBackend> KibanOmega<B> {
             }
         }
         if !cog_records.is_empty() {
-            cog_records.sort_by(|a, b| a.t0.total_cmp(&b.t0));
+            // Replay in transaction-time order so version chains rebuild exactly as recorded.
+            cog_records.sort_by(|a, b| {
+                a.bitemporal
+                    .tx_time
+                    .total_cmp(&b.bitemporal.tx_time)
+                    .then(a.t0.total_cmp(&b.t0))
+            });
             let mut cog_map = db.cognitive.write().unwrap();
             for rec in cog_records {
                 let text = db
@@ -348,7 +355,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                 cog_map
                     .entry(rec.agent_id)
                     .or_default()
-                    .insert(
+                    .insert_bitemporal(
                         rec.memory_id,
                         &text,
                         &rec.embedding,
@@ -357,6 +364,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                         rec.s0,
                         rec.t0,
                         rec.fact_key.as_deref(),
+                        rec.bitemporal,
                     );
             }
             for idx in cog_map.values_mut() {
@@ -800,6 +808,30 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        self.put_memory_bitemporal(
+            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, Bitemporal::point(t0),
+        )
+    }
+
+    /// Bitemporal cognitive write: `bt.valid_from..bt.valid_to` is when the fact holds in the
+    /// world, `bt.tx_time` is when it was learned. Versions sharing a `fact_key` form a chain that
+    /// [`Self::search_cognitive_time_travel`] can query at any (valid time, transaction time).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_bitemporal(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        if bt.valid_from.is_nan() || bt.valid_to.is_nan() || bt.tx_time.is_nan() || bt.valid_from > bt.valid_to {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid bitemporal interval"));
+        }
         let (mem_id, _tok1) = self.put_new(agent_id, s0, t0, text.as_bytes())?;
         let lane = (agent_id as usize) % self.opts.num_lanes;
         let rec = CognitiveRecord {
@@ -811,14 +843,15 @@ impl<B: StorageBackend> KibanOmega<B> {
             fact_key: fact_key.map(|s| s.to_string()),
             entities: entities.iter().map(|s| s.to_string()).collect(),
             embedding: embedding.to_vec(),
+            bitemporal: bt,
         };
         let wal_key = CognitiveRecord::wal_key(agent_id, mem_id);
         let payload = rec.encode();
         let tok2 = self.put_key(lane as u16, &wal_key, &payload)?;
 
         let mut cog = self.cognitive.write().unwrap();
-        cog.entry(agent_id).or_default().insert(
-            mem_id, text, embedding, entities, lambda, s0, t0, fact_key,
+        cog.entry(agent_id).or_default().insert_bitemporal(
+            mem_id, text, embedding, entities, lambda, s0, t0, fact_key, bt,
         );
         Ok((mem_id, tok2))
     }
@@ -838,6 +871,27 @@ impl<B: StorageBackend> KibanOmega<B> {
         let cog = self.cognitive.read().unwrap();
         match cog.get(&agent_id) {
             Some(idx) => idx.search(query_text, query_embedding, now_t, k, weights),
+            None => Vec::new(),
+        }
+    }
+
+    /// Cognitive search seen through a bitemporal lens: only memories valid at `tt.as_of_valid`
+    /// (or overlapping `tt.valid_between`) and recorded by `tt.as_of_tx` participate, and fact
+    /// versions are resolved as they stood at that point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_cognitive_time_travel(
+        &self,
+        agent_id: u32,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        tt: TimeTravel,
+    ) -> Vec<CognitiveHit> {
+        let cog = self.cognitive.read().unwrap();
+        match cog.get(&agent_id) {
+            Some(idx) => idx.search_time_travel(query_text, query_embedding, now_t, k, weights, tt),
             None => Vec::new(),
         }
     }
@@ -1434,6 +1488,49 @@ mod tests {
         };
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bitemporal_version_chain_survives_crash_and_reopen() {
+        use crate::cognitive::{Bitemporal, HybridWeights, TimeTravel};
+
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions { num_lanes: 2, ..KibanOmegaOptions::default() };
+        let e = |i: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; 16];
+            v[i] = 1.0;
+            v
+        };
+        let bt = |vf: f64, tx: f64| Bitemporal { valid_from: vf, valid_to: f64::INFINITY, tx_time: tx };
+        let ids = {
+            let db = KibanOmega::open_with_backend(backend.clone(), opts.clone()).unwrap();
+            let mut ids = Vec::new();
+            for (text, vf, tx) in [("Alice is CEO", 100.0, 100.0), ("Bob is CEO", 200.0, 250.0), ("Carol is CEO", 150.0, 300.0)] {
+                let (id, _) = db
+                    .put_memory_bitemporal(3, text, &e(0), &["CEO"], 1e-9, 1.0, tx, Some("ceo"), bt(vf, tx))
+                    .unwrap();
+                ids.push(id);
+            }
+            assert!(db
+                .put_memory_bitemporal(3, "bad", &e(0), &[], 1e-9, 1.0, 1.0, None, Bitemporal { valid_from: 5.0, valid_to: 4.0, tx_time: 1.0 })
+                .is_err(), "inverted validity interval must be rejected");
+            db.sync_all().unwrap();
+            ids
+        };
+        let rebooted = Arc::new(backend.crash_and_reboot(0xB17E_4E00));
+        let db = KibanOmega::open_with_backend(rebooted, opts).unwrap();
+        let current = |tt: TimeTravel| -> Vec<MemoryId> {
+            db.search_cognitive_time_travel(3, "CEO", &e(0), 1000.0, 10, HybridWeights::default(), tt)
+                .into_iter()
+                .filter(|h| !h.superseded)
+                .map(|h| h.memory_id)
+                .collect()
+        };
+        assert_eq!(current(TimeTravel::default()), vec![ids[1]], "now: Bob");
+        let at = |v: f64, t: Option<f64>| TimeTravel { as_of_valid: Some(v), as_of_tx: t, ..Default::default() };
+        assert_eq!(current(at(170.0, None)), vec![ids[2]], "valid 170, full knowledge: Carol");
+        assert_eq!(current(at(170.0, Some(260.0))), vec![ids[0]], "valid 170 as known at tx 260: Alice");
+        assert_eq!(current(at(220.0, Some(230.0))), vec![ids[0]], "valid 220 as known at tx 230: Alice");
     }
 
     #[test]

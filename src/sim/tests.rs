@@ -155,13 +155,13 @@ fn gf256_parity_heals_durable_torn_sectors_1k_seeds() {
         let engine = WalEngine::new(Arc::clone(&backend), cfg);
 
         let mut committed: Vec<(Vec<u8>, MemoryId, Vec<u8>)> = Vec::new();
-        // Write enough frames across multiple stripes (syncing each frame so each
-        // occupies its own 4 KiB frame across 1..3 stripes per lane).
+        // Write enough frames across multiple stripes. Each value is large enough that two
+        // never share a 4 KiB frame, so every durable put occupies its own frame position.
         let num_frames = (rng.next_u64() % 7) as usize + 4; // 4..10 frames
         for f in 0..num_frames {
             let lane_id = (f % num_lanes) as u16;
             let key = format!("ag:ldc:k{f:03}").into_bytes();
-            let val = vec![((seed + f as u64 * 37) & 0xFF) as u8; 128];
+            let val = vec![((seed + f as u64 * 37) & 0xFF) as u8; 2_500];
             let (id, _) = engine
                 .put_durable(lane_id, prefix, &key, &val, Some(100 + f as u64), None)
                 .unwrap();
@@ -179,7 +179,7 @@ fn gf256_parity_heals_durable_torn_sectors_1k_seeds() {
 
         // Without parity healing, recovery MUST lose the torn frame (sanity check!).
         let rec_no_heal = WalEngine::recover(&disk, num_lanes, 64 * 1024, false).unwrap();
-        assert!(rec_no_heal.durable_lsns[0] <= tear_frame);
+        assert!(rec_no_heal.durable_lsns[0] >> 16 <= tear_frame); // token = frame_lsn << 16 | records
 
         // With A1c GF(2^8) parity healing, recovery MUST heal the torn frame with 0 lost writes!
         let rec_healed = WalEngine::recover(&disk, num_lanes, 64 * 1024, true).unwrap();
@@ -187,7 +187,7 @@ fn gf256_parity_heals_durable_torn_sectors_1k_seeds() {
             rec_healed.frames_healed_by_parity, 1,
             "seed {seed}: expected exactly 1 healed frame"
         );
-        assert_eq!(rec_healed.durable_lsns[0], lane0_frames);
+        assert_eq!(rec_healed.durable_lsns[0] >> 16, lane0_frames);
 
         for (k, mid, val) in &committed {
             assert!(rec_healed.state.live_keys.contains_key(k));
@@ -351,7 +351,7 @@ fn torn_parity_frame_never_silently_corrupts_recovery() {
     let mut committed = Vec::new();
     for i in 0..4usize {
         let key = format!("ag:tpar:k{i}").into_bytes();
-        let val = vec![0x30 + i as u8; 128];
+        let val = vec![0x30 + i as u8; 2_500]; // one record per 4 KiB frame
         let (id, _) = engine
             .put_durable(0, prefix, &key, &val, Some(10 + i as u64), None)
             .unwrap();
@@ -374,7 +374,7 @@ fn torn_parity_frame_never_silently_corrupts_recovery() {
         "torn parity must never produce a falsely healed frame"
     );
     assert_eq!(
-        rec.durable_lsns[0], 1,
+        rec.durable_lsns[0] >> 16, 1,
         "recovery must safely halt at LSN 1 when frame 1 and parity stripe 0 are both torn"
     );
 
@@ -475,5 +475,121 @@ fn atomic_compact_cold_records_survives_crash_and_reopen() {
             "ordered key {:?} failed bit-exact recovery after crash",
             String::from_utf8_lossy(k)
         );
+    }
+}
+
+/// Backend wrapper whose data `fdatasync` can be made to fail, leaving the frames written by
+/// that flush in the simulated page cache, where the next power loss drops, reorders or tears
+/// them. This opens exactly the window in which a still-filling frame is being rewritten.
+struct FlakySync {
+    inner: Arc<SimBackend>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl crate::wal::StorageBackend for FlakySync {
+    fn write_frame(&self, l: u16, i: u64, f: &[u8; crate::wal::FRAME_SIZE]) -> std::io::Result<()> {
+        self.inner.write_frame(l, i, f)
+    }
+    fn fdatasync_lane(&self, l: u16) -> std::io::Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected fdatasync failure"));
+        }
+        self.inner.fdatasync_lane(l)
+    }
+    fn read_frame(&self, l: u16, i: u64, o: &mut [u8; crate::wal::FRAME_SIZE]) -> std::io::Result<bool> {
+        self.inner.read_frame(l, i, o)
+    }
+    fn lane_frame_count(&self, l: u16) -> std::io::Result<u64> {
+        self.inner.lane_frame_count(l)
+    }
+    fn write_parity_frame(&self, l: u16, s: u64, f: &[u8; crate::wal::FRAME_SIZE]) -> std::io::Result<()> {
+        self.inner.write_parity_frame(l, s, f)
+    }
+    fn fdatasync_parity(&self, l: u16) -> std::io::Result<()> {
+        self.inner.fdatasync_parity(l)
+    }
+    fn read_parity_frame(&self, l: u16, s: u64, o: &mut [u8; crate::wal::FRAME_SIZE]) -> std::io::Result<bool> {
+        self.inner.read_parity_frame(l, s, o)
+    }
+}
+
+/// Small durable writes share one 4 KiB frame that is rewritten as it grows, alternating between
+/// two file positions. 3,000 seeds x two lifetimes: a burst of durable writes, then a flush whose
+/// `fdatasync` fails mid-rewrite, then power loss (unsynced frames dropped / reordered / torn).
+/// Every write acknowledged durable in either lifetime must be recovered byte-exact, and small
+/// writes must actually pack (disk grows by frames, not by writes).
+#[test]
+fn open_frame_rewrites_never_lose_acknowledged_writes_3k_seeds() {
+    use crate::wal::StorageBackend;
+    let prefix = b"ag:open:";
+    for seed in 0..3_000u64 {
+        let mut rng = Rng::new(seed ^ 0x0F3A_11CE);
+        let mut disk = Arc::new(SimBackend::new(1));
+        let mut acked: Vec<(Vec<u8>, MemoryId, Vec<u8>)> = Vec::new();
+        let mut recovered = None;
+        for life in 0..2u64 {
+            let flaky = Arc::new(FlakySync { inner: Arc::clone(&disk), fail: false.into() });
+            let cfg = WalConfig {
+                num_lanes: 1,
+                enable_parity: rng.next_u64().is_multiple_of(2),
+                bg_flush_interval: Duration::from_millis(10),
+                arena_capacity: 64 * 1024,
+            };
+            let engine = match recovered.take() {
+                None => WalEngine::new(Arc::clone(&flaky), cfg),
+                Some(r) => WalEngine::from_recovered(Arc::clone(&flaky), cfg, r),
+            };
+            let n = (rng.next_u64() % 60) as usize + 1;
+            let mut pending: Vec<(Vec<u8>, MemoryId, Vec<u8>)> = Vec::new();
+            for i in 0..n {
+                let key = format!("ag:open:{life}:{i}").into_bytes();
+                let len = 20 + (rng.next_u64() % 400) as usize;
+                let val: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+                let (id, tok) = engine.put(0, prefix, &key, &val, Some(i as u64), None).unwrap();
+                // Mix gated writes, ungated writes and background-style flushes so frames are
+                // sealed both by in-place rewrites and by skipping an already-durable copy.
+                match rng.next_u64() % 4 {
+                    0 => pending.push((key, id, val)),
+                    1 => {
+                        pending.push((key, id, val));
+                        engine.flush_and_sync_lane(0).unwrap();
+                        acked.append(&mut pending);
+                    }
+                    _ => {
+                        let (_, _) = engine.output_gate(tok, || ());
+                        pending.push((key, id, val));
+                        acked.append(&mut pending);
+                    }
+                }
+            }
+            pending.clear(); // never acknowledged: may or may not survive
+            // Sealed frames carry >= 3.5 KB of records each and occupy one or two positions (a
+            // frame that finished in its alternate slot leaves its base slot behind); every
+            // lifetime adds a partly filled frame plus a torn tail from the previous crash.
+            let frames = disk.lane_frame_count(0).unwrap();
+            let enc_bytes: usize = acked.iter().map(|a| a.2.len() + 80).sum();
+            let max_frames = 2 * enc_bytes.div_ceil(3_500) + 4 * (life as usize + 1);
+            assert!(
+                (frames as usize) <= max_frames,
+                "seed {seed}: {frames} frames for {} small writes: writes are not packing",
+                acked.len()
+            );
+            // Unacknowledged tail whose flush dies between pwrite and fdatasync.
+            flaky.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+            for i in 0..(rng.next_u64() % 4) as usize + 1 {
+                let key = format!("ag:open:{life}:x{i}").into_bytes();
+                engine.put(0, prefix, &key, b"unacked", Some(0), None).unwrap();
+                assert!(engine.flush_lane_for_commit(0).is_err());
+            }
+            let crashed = Arc::new(disk.crash_and_reboot(seed.wrapping_mul(31).wrapping_add(life)));
+            drop(engine);
+            let rec = WalEngine::recover(crashed.as_ref(), 1, 64 * 1024, true).unwrap();
+            for (k, id, v) in &acked {
+                assert!(rec.state.live_keys.contains_key(k), "seed {seed} life {life}: lost acked key");
+                assert_eq!(rec.state.manifold.get(*id).unwrap().unwrap(), v.as_slice(), "seed {seed}");
+            }
+            recovered = Some(rec);
+            disk = crashed;
+        }
     }
 }

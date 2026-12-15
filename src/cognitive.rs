@@ -7,6 +7,8 @@
 //! - **Tropical Multi-`λ` Decay** (heterogeneous per-memory exponential decay)
 //! - **Knowledge-Update Superseding** (`fact_key` demotion of outdated facts)
 //! - **Calibrated Abstention** (score-floor gating for unanswerable queries)
+//! - **Bitemporal Memory** (valid time × transaction time; time-travel queries on both axes)
+//! - **Exact Rerank** (f16 full-precision rescoring of quantized semantic candidates)
 
 use std::collections::HashMap;
 
@@ -16,7 +18,101 @@ use crate::vector::{TurboQuantConfig, TurboQuantIndex};
 
 /// Reserved ordered-key prefix used to persist cognitive metadata through the Light-Cone WAL.
 pub const COGNITIVE_WAL_PREFIX: &[u8] = b"\x00cog:";
-const COG_MAGIC: &[u8; 4] = b"KCG1";
+const COG_MAGIC_V1: &[u8; 4] = b"KCG1";
+const COG_MAGIC: &[u8; 4] = b"KCG2";
+
+/// Bitemporal coordinates of one memory.
+///
+/// * **Valid time** `[valid_from, valid_to)`: when the fact was true in the world.
+/// * **Transaction time** `tx_time`: when Kiban-Ω learned it.
+///
+/// Facts sharing a `fact_key` form a version chain. A version is never destroyed by a newer one:
+/// it stays the answer for valid times before its successor starts, and for any query made "as
+/// known" before the successor was recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bitemporal {
+    pub valid_from: f64,
+    pub valid_to: f64,
+    pub tx_time: f64,
+}
+
+impl Bitemporal {
+    /// Open-ended validity starting at `t`, recorded at `t` (the pre-bitemporal default).
+    pub fn point(t: f64) -> Self {
+        Self { valid_from: t, valid_to: f64::INFINITY, tx_time: t }
+    }
+}
+
+/// Time-travel filter for cognitive search. All `None` = current knowledge, current validity.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimeTravel {
+    /// "What was true at valid time V?"
+    pub as_of_valid: Option<f64>,
+    /// "…as the system knew it at transaction time T?" (ignores anything recorded after T)
+    pub as_of_tx: Option<f64>,
+    /// "What was true at any point during [a, b]?" (interval overlap)
+    pub valid_between: Option<(f64, f64)>,
+}
+
+impl TimeTravel {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.as_of_valid.is_some() || self.as_of_tx.is_some() || self.valid_between.is_some()
+    }
+}
+
+#[inline]
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (man | 0x80_0000) >> (1 - e);
+        let round = (m >> 12) & 1;
+        return sign | ((m >> 13) + round) as u16;
+    }
+    let mut h = sign as u32 | ((e as u32) << 10) | (man >> 13);
+    if (man >> 12) & 1 == 1 {
+        h += 1; // round-to-nearest; carry into the exponent is the correct overflow behaviour
+    }
+    h as u16
+}
+
+#[inline]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            let mut e: i32 = -14;
+            let mut m = man;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (((e + 127) as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
 
 /// Fusion weights and calibration knobs for [`KibanOmega::search_cognitive`](crate::db::KibanOmega::search_cognitive).
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +164,7 @@ pub struct CognitiveRecord {
     pub fact_key: Option<String>,
     pub entities: Vec<String>,
     pub embedding: Vec<f32>,
+    pub bitemporal: Bitemporal,
 }
 
 impl CognitiveRecord {
@@ -109,14 +206,23 @@ impl CognitiveRecord {
         for &v in &self.embedding {
             out.extend_from_slice(&v.to_le_bytes());
         }
+        // KCG2 trailer: bitemporal coordinates.
+        out.extend_from_slice(&self.bitemporal.valid_from.to_le_bytes());
+        out.extend_from_slice(&self.bitemporal.valid_to.to_le_bytes());
+        out.extend_from_slice(&self.bitemporal.tx_time.to_le_bytes());
         out
     }
 
     /// Decodes a cognitive sidecar record from bytes written by [`Self::encode`].
     pub fn decode(data: &[u8]) -> Option<Self> {
-        if data.len() < 4 + 4 + 16 + 24 + 1 + 2 + 2 + 2 || &data[0..4] != COG_MAGIC {
+        if data.len() < 4 + 4 + 16 + 24 + 1 + 2 + 2 + 2 {
             return None;
         }
+        let v2 = match &data[0..4] {
+            m if m == COG_MAGIC => true,
+            m if m == COG_MAGIC_V1 => false, // pre-bitemporal records still replay
+            _ => return None,
+        };
         let mut off = 4usize;
         let agent_id = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
         off += 4;
@@ -172,6 +278,15 @@ impl CognitiveRecord {
             embedding.push(f32::from_le_bytes(data[off..off + 4].try_into().ok()?));
             off += 4;
         }
+        let bitemporal = if v2 {
+            if off + 24 > data.len() {
+                return None;
+            }
+            let rd = |o: usize| f64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+            Bitemporal { valid_from: rd(off), valid_to: rd(off + 8), tx_time: rd(off + 16) }
+        } else {
+            Bitemporal::point(t0)
+        };
 
         Some(Self {
             agent_id,
@@ -182,6 +297,7 @@ impl CognitiveRecord {
             fact_key,
             entities,
             embedding,
+            bitemporal,
         })
     }
 }
@@ -192,17 +308,54 @@ struct MemMeta {
     lambda: f64,
     s0: f64,
     t0: f64,
+    /// Superseded under the *default* view (latest knowledge, latest validity).
     superseded: bool,
+    bt: Bitemporal,
+    /// Normalized `fact_key`, if this memory is one version of a versioned fact.
+    fact_key: Option<String>,
 }
 
-/// Per-agent hybrid cognitive index (TurboQuant+QJL + Seismic + HippoRAG-2 PPR + Decay + Fact Superseding).
+/// Per-agent hybrid cognitive index (TurboQuant+QJL + Seismic + HippoRAG-2 PPR + Decay +
+/// bitemporal fact versioning + f16 exact rerank).
 #[derive(Default)]
 pub struct AgentCognitiveIndex {
     vector: Option<TurboQuantIndex>,
     seismic: SeismicIndex,
     graph: HippoRagGraph,
     slots: Vec<MemMeta>,
-    latest_fact: HashMap<String, usize>,
+    /// Every version (slot) of every `fact_key`, in insertion order.
+    fact_versions: HashMap<String, Vec<usize>>,
+    /// f16 copies of the embeddings for exact rescoring of quantized candidates.
+    exact: Vec<u16>,
+    exact_dim: usize,
+    exact_off: Vec<u32>,
+    /// Mean of the stored embeddings, subtracted before quantization. Embedding models put most of
+    /// every vector's mass on one shared direction; quantizing `x - mean` spends the 2-bit budget on
+    /// the part that tells documents apart. `q . (x - mean)` differs from `q . x` by the same constant
+    /// for every document, so the scan order is unaffected by the shift itself.
+    center: Vec<f32>,
+}
+
+/// Re-centre (and rebuild the quantized index) when the embedding count reaches these sizes:
+/// doubling checkpoints keep the total rebuild work under 2x the insert work.
+const RECENTER_FIRST: usize = 64;
+const RECENTER_LAST: usize = 1 << 17;
+
+/// Total order of fact versions: later valid_from wins, then later tx_time, then later insert.
+#[inline]
+fn version_key(m: &MemMeta, slot: usize) -> (f64, f64, usize) {
+    (m.bt.valid_from, m.bt.tx_time, slot)
+}
+
+#[inline]
+fn version_newer(a: (f64, f64, usize), b: (f64, f64, usize)) -> bool {
+    match a.0.total_cmp(&b.0) {
+        std::cmp::Ordering::Equal => match a.1.total_cmp(&b.1) {
+            std::cmp::Ordering::Equal => a.2 > b.2,
+            o => o == std::cmp::Ordering::Greater,
+        },
+        o => o == std::cmp::Ordering::Greater,
+    }
 }
 
 impl AgentCognitiveIndex {
@@ -210,6 +363,7 @@ impl AgentCognitiveIndex {
         Self::default()
     }
 
+    /// Pre-bitemporal insert: open-ended validity from `t0`, recorded at `t0`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &mut self,
@@ -222,40 +376,75 @@ impl AgentCognitiveIndex {
         t0: f64,
         fact_key: Option<&str>,
     ) {
+        self.insert_bitemporal(
+            memory_id, text, embedding, entities, lambda, s0, t0, fact_key, Bitemporal::point(t0),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_bitemporal(
+        &mut self,
+        memory_id: MemoryId,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+    ) {
         let slot = self.slots.len();
+        let key = fact_key
+            .map(|fk| fk.trim().to_lowercase())
+            .filter(|k| !k.is_empty());
         self.slots.push(MemMeta {
             memory_id,
             lambda,
             s0,
             t0,
             superseded: false,
+            bt,
+            fact_key: key.clone(),
         });
 
-        // Knowledge-update superseding: mark older record with same fact_key as superseded
-        if let Some(fk) = fact_key {
-            let key = fk.trim().to_lowercase();
-            if !key.is_empty() {
-                if let Some(&old_slot) = self.latest_fact.get(&key) {
-                    // Only supersede if newer or equal timestamp
-                    if t0 >= self.slots[old_slot].t0 {
-                        self.slots[old_slot].superseded = true;
-                        self.latest_fact.insert(key, slot);
-                    } else {
-                        self.slots[slot].superseded = true;
-                    }
-                } else {
-                    self.latest_fact.insert(key, slot);
+        // Default-view superseding: only the newest version of a fact chain is "current".
+        if let Some(key) = key {
+            let versions = self.fact_versions.entry(key).or_default();
+            let me = version_key(&self.slots[slot], slot);
+            let mut newest_other: Option<usize> = None;
+            for &v in versions.iter() {
+                if !self.slots[v].superseded {
+                    newest_other = Some(v);
                 }
             }
+            match newest_other {
+                Some(v) if version_newer(version_key(&self.slots[v], v), me) => {
+                    self.slots[slot].superseded = true;
+                }
+                Some(v) => self.slots[v].superseded = true,
+                None => {}
+            }
+            versions.push(slot);
         }
 
-        if !embedding.is_empty() {
-            let vec_idx = self.vector.get_or_insert_with(|| {
-                TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, true))
-            });
-            if vec_idx.dim() == embedding.len() {
-                vec_idx.upsert(slot as u64, embedding);
+        if !embedding.is_empty() && self.exact_dim == 0 {
+            self.exact_dim = embedding.len();
+        }
+        if !embedding.is_empty() && embedding.len() == self.exact_dim {
+            self.exact_off.push((self.exact.len() / self.exact_dim) as u32);
+            self.exact.extend(embedding.iter().map(|&x| f32_to_f16_bits(x)));
+            let stored = self.exact.len() / self.exact_dim;
+            if (RECENTER_FIRST..=RECENTER_LAST).contains(&stored) && stored.is_power_of_two() {
+                self.recenter();
+            } else {
+                let centered = self.centered(embedding);
+                self.vector
+                    .get_or_insert_with(|| TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, true)))
+                    .upsert(slot as u64, &centered);
             }
+        } else {
+            self.exact_off.push(u32::MAX);
         }
 
         if !text.is_empty() {
@@ -268,6 +457,114 @@ impl AgentCognitiveIndex {
         self.seismic.seal();
     }
 
+    /// Is this memory part of the world as seen through `tt`?
+    #[inline]
+    fn visible(&self, slot: usize, tt: &TimeTravel) -> bool {
+        let bt = &self.slots[slot].bt;
+        if let Some(t) = tt.as_of_tx
+            && bt.tx_time > t
+        {
+            return false;
+        }
+        if let Some(v) = tt.as_of_valid
+            && !(bt.valid_from <= v && v < bt.valid_to)
+        {
+            return false;
+        }
+        if let Some((a, b)) = tt.valid_between
+            && !(bt.valid_from <= b && bt.valid_to >= a)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Is this version replaced by a newer version of the same fact, as seen through `tt`?
+    fn superseded_under(&self, slot: usize, tt: &TimeTravel) -> bool {
+        if !tt.is_active() {
+            return self.slots[slot].superseded;
+        }
+        let Some(key) = self.slots[slot].fact_key.as_ref() else {
+            return false;
+        };
+        let Some(versions) = self.fact_versions.get(key) else {
+            return false;
+        };
+        let mut best: Option<(f64, f64, usize)> = None;
+        for &v in versions {
+            let m = &self.slots[v];
+            if let Some(t) = tt.as_of_tx
+                && m.bt.tx_time > t
+            {
+                continue; // not yet known at this transaction time
+            }
+            if let Some(at) = tt.as_of_valid
+                && m.bt.valid_from > at
+            {
+                continue; // starts after the instant being asked about
+            }
+            if let Some((_, b)) = tt.valid_between
+                && m.bt.valid_from > b
+            {
+                continue;
+            }
+            let kv = version_key(m, v);
+            if best.is_none_or(|b| version_newer(kv, b)) {
+                best = Some(kv);
+            }
+        }
+        // In an interval query every version that overlaps the interval was true at some point.
+        if tt.valid_between.is_some() && tt.as_of_valid.is_none() {
+            return false;
+        }
+        best.is_some_and(|b| b.2 != slot)
+    }
+
+    #[inline]
+    fn centered(&self, v: &[f32]) -> Vec<f32> {
+        if self.center.len() == v.len() {
+            v.iter().zip(&self.center).map(|(x, m)| x - m).collect()
+        } else {
+            v.to_vec()
+        }
+    }
+
+    /// Recomputes the mean from the f16 copies and rebuilds the quantized index on centred vectors.
+    fn recenter(&mut self) {
+        let d = self.exact_dim;
+        let rows = self.exact.len() / d;
+        let mut mean = vec![0.0f64; d];
+        for row in self.exact.chunks_exact(d) {
+            for (m, &h) in mean.iter_mut().zip(row) {
+                *m += f16_bits_to_f32(h) as f64;
+            }
+        }
+        self.center = mean.into_iter().map(|m| (m / rows as f64) as f32).collect();
+        let mut idx = TurboQuantIndex::new(TurboQuantConfig::new(d, 2, true));
+        let mut buf = vec![0.0f32; d];
+        for (slot, &off) in self.exact_off.iter().enumerate() {
+            if off == u32::MAX {
+                continue;
+            }
+            let row = &self.exact[off as usize * d..(off as usize + 1) * d];
+            for ((b, &h), m) in buf.iter_mut().zip(row).zip(&self.center) {
+                *b = f16_bits_to_f32(h) - m;
+            }
+            idx.upsert(slot as u64, &buf);
+        }
+        self.vector = Some(idx);
+    }
+
+    fn exact_dot(&self, slot: usize, q: &[f32]) -> Option<f32> {
+        let off = *self.exact_off.get(slot)?;
+        if off == u32::MAX || q.len() != self.exact_dim {
+            return None;
+        }
+        let base = off as usize * self.exact_dim;
+        let v = &self.exact[base..base + self.exact_dim];
+        Some(v.iter().zip(q).map(|(&h, &x)| f16_bits_to_f32(h) * x).sum())
+    }
+
     pub fn search(
         &self,
         query_text: &str,
@@ -276,10 +573,23 @@ impl AgentCognitiveIndex {
         k: usize,
         weights: HybridWeights,
     ) -> Vec<CognitiveHit> {
+        self.search_time_travel(query_text, query_embedding, now_t, k, weights, TimeTravel::default())
+    }
+
+    pub fn search_time_travel(
+        &self,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        tt: TimeTravel,
+    ) -> Vec<CognitiveHit> {
         if k == 0 || self.slots.is_empty() {
             return Vec::new();
         }
-        let cand_k = (k * 6).max(32);
+        // Time-travel filters discard candidates after retrieval, so over-fetch when active.
+        let cand_k = (k * 6).max(32) * if tt.is_active() { 4 } else { 1 };
 
         // 1. Semantic (TurboQuant + QJL)
         let mut sem_scores: HashMap<usize, f32> = HashMap::new();
@@ -288,12 +598,31 @@ impl AgentCognitiveIndex {
             && !query_embedding.is_empty()
             && vidx.dim() == query_embedding.len()
         {
-            for h in vidx.search(query_embedding, cand_k, (cand_k * 2).max(64)) {
-                let s = h.score.max(0.0);
+            // Quantized scan over-fetches a pool; f16 exact dot products then decide the order,
+            // so 2-bit quantization error cannot evict a true nearest neighbour from the pool head.
+            let pool = (cand_k * 4).max(256);
+            let offset: f32 = if self.center.len() == query_embedding.len() {
+                query_embedding.iter().zip(&self.center).map(|(q, m)| q * m).sum()
+            } else {
+                0.0
+            };
+            let mut scored: Vec<(usize, f32)> = vidx
+                .search(query_embedding, pool, pool * 2)
+                .into_iter()
+                .map(|h| {
+                    let slot = h.id as usize;
+                    (slot, self.exact_dot(slot, query_embedding).unwrap_or(h.score + offset))
+                })
+                .filter(|&(slot, _)| self.visible(slot, &tt))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(cand_k);
+            for (slot, sc) in scored {
+                let s = sc.max(0.0);
                 if s > max_sem {
                     max_sem = s;
                 }
-                sem_scores.insert(h.id as usize, s);
+                sem_scores.insert(slot, s);
             }
         }
 
@@ -303,6 +632,9 @@ impl AgentCognitiveIndex {
         if !query_text.is_empty() {
             let (hits, _) = self.seismic.search(query_text, cand_k, true);
             for h in hits {
+                if !self.visible(h.id as usize, &tt) {
+                    continue;
+                }
                 if h.score > max_lex {
                     max_lex = h.score;
                 }
@@ -338,6 +670,9 @@ impl AgentCognitiveIndex {
         let mut graph_scores: HashMap<usize, f32> = HashMap::new();
         let mut max_graph = 0.0f32;
         for h in ppr_hits {
+            if !self.visible(h.memory_id as usize, &tt) {
+                continue;
+            }
             if h.score > max_graph {
                 max_graph = h.score;
             }
@@ -409,7 +744,8 @@ impl AgentCognitiveIndex {
                 + weights.graph * s_graph
                 + weights.temporal * s_temp;
 
-            if m.superseded {
+            let superseded = self.superseded_under(slot, &tt);
+            if superseded {
                 total *= weights.supersede_penalty;
             }
 
@@ -420,7 +756,7 @@ impl AgentCognitiveIndex {
                 lexical_score: s_lex,
                 graph_score: s_graph,
                 temporal_score: s_temp,
-                superseded: m.superseded,
+                superseded,
             });
         }
 
@@ -431,5 +767,179 @@ impl AgentCognitiveIndex {
         });
         out.truncate(k);
         out
+    }
+}
+
+#[cfg(test)]
+mod bitemporal_tests {
+    use super::*;
+
+    fn mid(n: u128) -> MemoryId {
+        MemoryId(n)
+    }
+
+    fn one_hot(i: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; 16];
+        v[i % 16] = 1.0;
+        v
+    }
+
+    /// Visible memory IDs for `query` through `tt`, with their superseded flags.
+    fn view(idx: &AgentCognitiveIndex, tt: TimeTravel) -> Vec<(u128, bool)> {
+        let mut out: Vec<(u128, bool)> = idx
+            .search_time_travel("CEO", &one_hot(0), 1_000.0, 10, HybridWeights::default(), tt)
+            .into_iter()
+            .map(|h| (h.memory_id.0, h.superseded))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The CEO chain: Alice (valid 100.., learned 100), Bob (valid 200.., learned 250), and a
+    /// late retroactive correction: Carol was actually CEO from 150 (learned 300).
+    fn ceo_chain() -> AgentCognitiveIndex {
+        let mut idx = AgentCognitiveIndex::new();
+        let bt = |vf: f64, tx: f64| Bitemporal { valid_from: vf, valid_to: f64::INFINITY, tx_time: tx };
+        idx.insert_bitemporal(mid(1), "Alice is CEO", &one_hot(0), &[], 1e-9, 1.0, 100.0, Some("ceo"), bt(100.0, 100.0));
+        idx.insert_bitemporal(mid(2), "Bob is CEO", &one_hot(0), &[], 1e-9, 1.0, 250.0, Some("ceo"), bt(200.0, 250.0));
+        idx.insert_bitemporal(mid(3), "Carol is CEO", &one_hot(0), &[], 1e-9, 1.0, 300.0, Some("ceo"), bt(150.0, 300.0));
+        idx
+    }
+
+    #[test]
+    fn default_view_is_latest_validity_latest_knowledge() {
+        let idx = ceo_chain();
+        assert_eq!(view(&idx, TimeTravel::default()), vec![(1, true), (2, false), (3, true)]);
+    }
+
+    #[test]
+    fn as_of_valid_returns_the_version_true_at_that_instant() {
+        let idx = ceo_chain();
+        let at = |v: f64| TimeTravel { as_of_valid: Some(v), ..Default::default() };
+        // 120: only Alice had started.
+        assert_eq!(view(&idx, at(120.0)), vec![(1, false)]);
+        // 170: with full knowledge, the retroactive correction says Carol.
+        assert_eq!(view(&idx, at(170.0)), vec![(1, true), (3, false)]);
+        // 220: Bob.
+        assert_eq!(view(&idx, at(220.0)), vec![(1, true), (2, false), (3, true)]);
+    }
+
+    #[test]
+    fn as_of_tx_reproduces_what_was_believed_before_later_writes() {
+        let idx = ceo_chain();
+        let tt = |v: f64, t: f64| TimeTravel { as_of_valid: Some(v), as_of_tx: Some(t), ..Default::default() };
+        // At tx 230 nobody had heard of Bob yet: at valid 220 the answer was still Alice.
+        assert_eq!(view(&idx, tt(220.0, 230.0)), vec![(1, false)]);
+        // At tx 260 Bob was known, the Carol correction was not: valid 170 was believed to be Alice.
+        assert_eq!(view(&idx, tt(170.0, 260.0)), vec![(1, false)]);
+        // At tx 310 the correction is known: valid 170 is Carol.
+        assert_eq!(view(&idx, tt(170.0, 310.0)), vec![(1, true), (3, false)]);
+        // Before anything was recorded, nothing is visible.
+        assert!(view(&idx, tt(170.0, 50.0)).is_empty());
+    }
+
+    #[test]
+    fn valid_between_returns_every_version_true_during_the_interval() {
+        let idx = ceo_chain();
+        let tt = TimeTravel { valid_between: Some((120.0, 180.0)), ..Default::default() };
+        // Alice (100..) and Carol (150..) were both true at some point in [120, 180]; Bob was not.
+        assert_eq!(view(&idx, tt), vec![(1, false), (3, false)]);
+    }
+
+    #[test]
+    fn explicit_valid_to_expires_a_fact() {
+        let mut idx = AgentCognitiveIndex::new();
+        let bt = Bitemporal { valid_from: 10.0, valid_to: 50.0, tx_time: 10.0 };
+        idx.insert_bitemporal(mid(9), "CEO promo code", &one_hot(0), &[], 1e-9, 1.0, 10.0, None, bt);
+        let at = |v: f64| TimeTravel { as_of_valid: Some(v), ..Default::default() };
+        assert_eq!(view(&idx, at(49.0)), vec![(9, false)]);
+        assert!(view(&idx, at(50.0)).is_empty(), "valid_to is exclusive");
+    }
+
+    #[test]
+    fn insertion_order_does_not_change_the_default_view() {
+        // Same chain inserted out of order must resolve identically (replay can reorder).
+        let mut idx = AgentCognitiveIndex::new();
+        let bt = |vf: f64, tx: f64| Bitemporal { valid_from: vf, valid_to: f64::INFINITY, tx_time: tx };
+        idx.insert_bitemporal(mid(2), "Bob is CEO", &one_hot(0), &[], 1e-9, 1.0, 250.0, Some("ceo"), bt(200.0, 250.0));
+        idx.insert_bitemporal(mid(1), "Alice is CEO", &one_hot(0), &[], 1e-9, 1.0, 100.0, Some("ceo"), bt(100.0, 100.0));
+        idx.insert_bitemporal(mid(3), "Carol is CEO", &one_hot(0), &[], 1e-9, 1.0, 300.0, Some("ceo"), bt(150.0, 300.0));
+        assert_eq!(view(&idx, TimeTravel::default()), vec![(1, true), (2, false), (3, true)]);
+    }
+
+    #[test]
+    fn record_roundtrips_and_v1_records_still_decode() {
+        let rec = CognitiveRecord {
+            agent_id: 4,
+            memory_id: mid(77),
+            lambda: 1e-6,
+            s0: 2.0,
+            t0: 123.0,
+            fact_key: Some("ceo".into()),
+            entities: vec!["Alice".into()],
+            embedding: vec![0.25, -1.5],
+            bitemporal: Bitemporal { valid_from: 100.0, valid_to: f64::INFINITY, tx_time: 130.0 },
+        };
+        let bytes = rec.encode();
+        let back = CognitiveRecord::decode(&bytes).unwrap();
+        assert_eq!(back.bitemporal, rec.bitemporal);
+        assert_eq!(back.embedding, rec.embedding);
+        // A KCG1 record is the same layout without the 24-byte trailer.
+        let mut v1 = bytes[..bytes.len() - 24].to_vec();
+        v1[0..4].copy_from_slice(b"KCG1");
+        let old = CognitiveRecord::decode(&v1).unwrap();
+        assert_eq!(old.bitemporal, Bitemporal::point(123.0));
+        // A truncated KCG2 trailer must be rejected, not misread.
+        assert!(CognitiveRecord::decode(&bytes[..bytes.len() - 5]).is_none());
+    }
+
+    #[test]
+    fn f16_codec_matches_reference_within_half_ulp() {
+        for &x in &[0.0f32, -0.0, 1.0, -2.5, 0.1, 1e-3, 6.1e-5, 1e-7, 65504.0, -0.333_333_34] {
+            let y = f16_bits_to_f32(f32_to_f16_bits(x));
+            let tol = (x.abs() * 4.9e-4).max(6e-8);
+            assert!((x - y).abs() <= tol, "{x} -> {y}");
+        }
+        assert!(f16_bits_to_f32(f32_to_f16_bits(1e9)).is_infinite());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+    }
+
+    #[test]
+    fn exact_rerank_recovers_true_neighbours_on_anisotropic_vectors() {
+        // Embedding-like geometry: a large shared mean direction plus small per-doc variation,
+        // the regime where 2-bit scan-only ranking collapses.
+        let (n, d) = (1500usize, 96usize);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0
+        };
+        let mean: Vec<f32> = (0..d).map(|_| rnd()).collect();
+        let mut docs = Vec::with_capacity(n);
+        let mut idx = AgentCognitiveIndex::new();
+        for i in 0..n {
+            let mut v: Vec<f32> = mean.iter().map(|&m| m + 0.35 * rnd()).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|x| *x /= norm);
+            idx.insert(mid(i as u128), "", &v, &[], 1e-9, 1.0, 1.0, None);
+            docs.push(v);
+        }
+        let w = HybridWeights { semantic: 1.0, lexical: 0.0, graph: 0.0, temporal: 0.0, ..Default::default() };
+        let (mut hit, mut total) = (0usize, 0usize);
+        for _ in 0..60 {
+            let q = &docs[(rnd().abs() * (n - 1) as f32) as usize];
+            let qn: Vec<f32> = q.iter().map(|&x| x + 0.05 * rnd()).collect();
+            let mut exact: Vec<(usize, f32)> =
+                docs.iter().enumerate().map(|(i, v)| (i, v.iter().zip(&qn).map(|(a, b)| a * b).sum())).collect();
+            exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let truth: std::collections::HashSet<u128> = exact[..5].iter().map(|e| e.0 as u128).collect();
+            let got = idx.search("", &qn, 1.0, 5, w);
+            hit += got.iter().filter(|h| truth.contains(&h.memory_id.0)).count();
+            total += 5;
+        }
+        let recall = hit as f64 / total as f64;
+        assert!(recall >= 0.98, "Rec@5 with exact rerank = {recall:.3}");
     }
 }

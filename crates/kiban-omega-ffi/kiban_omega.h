@@ -156,6 +156,51 @@ KoStatus ko_search_cognitive(
     size_t *out_len
 );
 
+/* Bitemporal write: the fact holds in the world during [valid_from, valid_to) (valid_to may be
+ * +INFINITY) and was learned at tx_time. Writes sharing fact_key form a version chain. */
+KoStatus ko_put_memory_bitemporal(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    double valid_from,
+    double valid_to,
+    double tx_time,
+    KoMemoryId *out_id,
+    KoDurabilityToken *out_token
+);
+
+/* Weighted, bitemporal search. Negative weight = engine default. NaN time = no filter:
+ * as_of_valid ("true at"), as_of_tx ("as known at"), [valid_between_lo, valid_between_hi]. */
+KoStatus ko_search_cognitive_tt(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    float abstention_threshold,
+    float w_semantic,
+    float w_lexical,
+    float w_graph,
+    float w_temporal,
+    double as_of_valid,
+    double as_of_tx,
+    double valid_between_lo,
+    double valid_between_hi,
+    KoCognitiveHit **out_hits,
+    size_t *out_len
+);
+
 void ko_free_cognitive_hits(KoCognitiveHit *ptr, size_t len);
 
 #ifdef __cplusplus

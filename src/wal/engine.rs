@@ -173,6 +173,16 @@ impl LaneDurability {
     }
 }
 
+/// Durability tokens address individual records, not frames: `(frame_lsn << 16) | records`.
+/// A frame that is still filling can be made durable several times as it grows, and a
+/// token is durable exactly when the frame version on disk already holds its record.
+const REC_SHIFT: u32 = 16;
+
+#[inline]
+const fn token_pos(frame_lsn: u64, records: u32) -> u64 {
+    (frame_lsn << REC_SHIFT) | records as u64
+}
+
 /// A full or sealed payload batch ready to be encoded and written to disk
 /// completely outside the foreground `LaneBuffer` lock!
 struct ReadyBatch {
@@ -180,6 +190,8 @@ struct ReadyBatch {
     max_stamp: HlcStamp,
     record_count: u32,
     payload: Vec<u8>,
+    /// `false` for a snapshot of the still-filling frame (rewritten later as it grows).
+    sealed: bool,
 }
 
 /// Foreground double-buffered append state for a single lane.
@@ -229,30 +241,98 @@ impl LaneFront {
             max_stamp: self.pending_max_stamp,
             record_count: self.pending_records,
             payload,
+            sealed: true,
         });
         self.next_lsn += 1;
         self.pending_records = 0;
         self.pending_max_stamp = HlcStamp::ZERO;
     }
+
+    /// Copy of the still-filling frame, so a commit can make it durable without sealing it.
+    fn snapshot_open(&self) -> Option<ReadyBatch> {
+        (self.pending_records > 0).then(|| ReadyBatch {
+            lsn: self.next_lsn,
+            max_stamp: self.pending_max_stamp,
+            record_count: self.pending_records,
+            payload: self.pending_payload.clone(),
+            sealed: false,
+        })
+    }
+}
+
+/// The frame that is still filling. Its versions alternate between file positions `base` and
+/// `base + 1`, so a torn rewrite can only damage the slot that does not hold the last durable
+/// version. Recovery keeps whichever valid copy holds more records.
+#[derive(Clone, Copy, Debug)]
+struct OpenFrame {
+    lsn: u64,
+    base: u64,
+    latest: u64,
+    records: u32,
+    hash_after: u64,
+}
+
+/// Contents of the last two parity stripes, keyed by stripe id (frame position / K).
+#[derive(Default)]
+struct StripeCache {
+    stripes: Vec<(u64, Box<[[u8; FRAME_SIZE]; PARITY_STRIPE_K]>)>,
+}
+
+impl StripeCache {
+    fn put(&mut self, pos: u64, frame: &[u8; FRAME_SIZE]) -> u64 {
+        let id = pos / PARITY_STRIPE_K as u64;
+        let slot = (pos % PARITY_STRIPE_K as u64) as usize;
+        if let Some(e) = self.stripes.iter_mut().find(|e| e.0 == id) {
+            e.1[slot] = *frame;
+        } else {
+            let mut blk = Box::new([[0u8; FRAME_SIZE]; PARITY_STRIPE_K]);
+            blk[slot] = *frame;
+            self.stripes.push((id, blk));
+            if self.stripes.len() > 2 {
+                let min = self.stripes.iter().map(|e| e.0).min().unwrap_or(0);
+                self.stripes.retain(|e| e.0 != min);
+            }
+        }
+        id
+    }
+
+    fn parity(&self, id: u64) -> Option<[u8; FRAME_SIZE]> {
+        let e = self.stripes.iter().find(|e| e.0 == id)?;
+        let refs: [&[u8]; PARITY_STRIPE_K] = std::array::from_fn(|i| e.1[i].as_slice());
+        let mut parity = [0u8; FRAME_SIZE];
+        ldc_encode_parity(&refs, &mut parity);
+        Some(parity)
+    }
+
+    fn seed(&mut self, first_pos: u64, frames: &[[u8; FRAME_SIZE]]) {
+        self.stripes.clear();
+        for (i, f) in frames.iter().enumerate() {
+            self.put(first_pos + i as u64, f);
+        }
+    }
 }
 
 /// Background-only I/O state for a single lane (never touched by foreground `put()`!).
 struct LaneIoState {
-    lane_id: u16,
+    /// File position of the next new frame (the open frame's `base` while one is open).
     next_frame_idx: u64,
+    /// Chain hash after the last sealed frame (the open frame's `prev_chain_hash`).
     chain_hash: u64,
-    stripe_frames: Vec<[u8; FRAME_SIZE]>,
-    next_stripe_id: u64,
+    open: Option<OpenFrame>,
+    stripes: StripeCache,
+    /// Parity frames written since the last parity `fdatasync` (parity is synced off the
+    /// commit path: it guards against media errors, not against losing acknowledged commits).
+    parity_dirty: bool,
 }
 
 impl LaneIoState {
     fn new(lane_id: u16) -> Self {
         Self {
-            lane_id,
             next_frame_idx: 0,
             chain_hash: 0x517C_C1B7_2722_0A95 ^ (lane_id as u64),
-            stripe_frames: Vec::with_capacity(PARITY_STRIPE_K),
-            next_stripe_id: 0,
+            open: None,
+            stripes: StripeCache::default(),
+            parity_dirty: false,
         }
     }
 }
@@ -289,6 +369,10 @@ pub struct RecoveredState {
     pub frames_replayed: usize,
     pub records_replayed: usize,
     pub frames_healed_by_parity: usize,
+    /// Chain frames that exist only because parity rebuilt them: `(lane, position, frame)`.
+    /// `from_recovered` writes them back durably before appending, so the recovered chain never
+    /// depends on parity healing succeeding a second time.
+    pub repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
 }
 
 /// Multi-lane WAL engine implementing Light-Cone Commit (A1a) + `GF(2^8)` parity (A1c).
@@ -352,11 +436,22 @@ impl<B: StorageBackend> WalEngine<B> {
     /// so reopened databases serve all prior records and continue appending seamlessly.
     pub fn from_recovered(backend: Arc<B>, config: WalConfig, recovered: RecoveredState) -> Self {
         assert!(config.num_lanes > 0 && config.num_lanes <= MAX_CAUSAL_LANES);
+        // Persist parity-healed chain frames before any append can overwrite a neighbouring slot.
+        let mut repaired_lanes: Vec<u16> = Vec::new();
+        for (lane, pos, frame) in &recovered.repaired_frames {
+            let _ = backend.write_frame(*lane, *pos, frame);
+            if !repaired_lanes.contains(lane) {
+                repaired_lanes.push(*lane);
+            }
+        }
+        for lane in repaired_lanes {
+            let _ = backend.fdatasync_lane(lane);
+        }
         let fronts = (0..config.num_lanes)
             .map(|i| {
                 let mut f = LaneFront::new(i as u16);
                 let d_lsn = recovered.durable_lsns.get(i).copied().unwrap_or(0);
-                f.next_lsn = d_lsn + 1;
+                f.next_lsn = (d_lsn >> REC_SHIFT) + 1;
                 f.buffered_lsn = d_lsn;
                 Mutex::new(f)
             })
@@ -366,12 +461,11 @@ impl<B: StorageBackend> WalEngine<B> {
                 let mut io_st = LaneIoState::new(i as u16);
                 let fc = recovered.lane_frame_counts.get(i).copied().unwrap_or(0);
                 io_st.next_frame_idx = fc;
-                io_st.next_stripe_id = fc / (PARITY_STRIPE_K as u64);
                 if let Some(&ch) = recovered.lane_chain_hashes.get(i) {
                     io_st.chain_hash = ch;
                 }
                 if let Some(partial) = recovered.lane_partial_stripes.get(i) {
-                    io_st.stripe_frames = partial.clone();
+                    io_st.stripes.seed(fc - partial.len() as u64, partial);
                 }
                 // Truncate any corrupt/torn tail frames beyond the last valid frame so
                 // future appends maintain strict LSN monotonicity across multi-crash cycles.
@@ -904,7 +998,7 @@ impl<B: StorageBackend> WalEngine<B> {
         if stamp > front.pending_max_stamp {
             front.pending_max_stamp = stamp;
         }
-        let lsn = front.next_lsn;
+        let lsn = token_pos(front.next_lsn, front.pending_records);
         front.buffered_lsn = lsn;
         DurabilityToken {
             lane_id: front.lane_id,
@@ -912,93 +1006,135 @@ impl<B: StorageBackend> WalEngine<B> {
         }
     }
 
-    fn emit_parity_stripe(&self, io_st: &LaneIoState) -> io::Result<()> {
-        if io_st.stripe_frames.is_empty() {
-            return Ok(());
-        }
-        let zero_frame = [0u8; FRAME_SIZE];
-        let mut refs: [&[u8]; PARITY_STRIPE_K] = [&zero_frame; PARITY_STRIPE_K];
-        for (i, f) in io_st.stripe_frames.iter().enumerate() {
-            refs[i] = f.as_slice();
-        }
-        let mut parity = [0u8; FRAME_SIZE];
-        ldc_encode_parity(&refs, &mut parity);
-        self.backend
-            .write_parity_frame(io_st.lane_id, io_st.next_stripe_id, &parity)
+    /// Writes every buffered record of `lane_id` and makes it durable, data and parity.
+    pub fn flush_and_sync_lane(&self, lane_id: u16) -> io::Result<u64> {
+        self.flush_lane(lane_id, true)
     }
 
-    /// Double-buffered lock-free flush: swaps out pending batches under a ~50 ns
-    /// front lock, then performs all framing, `pwrite`, parity encoding, and
-    /// `fdatasync` completely without blocking foreground `put()`!
-    pub fn flush_and_sync_lane(&self, lane_id: u16) -> io::Result<u64> {
-        // Hold `io_states[lane_id]` so multiple flushers on the same lane serialize I/O
-        // in strict LSN order while foreground `put()` never contends on `io_states`!
+    /// Commit-path flush: one `fdatasync` on the data file. Parity is written but synced later
+    /// by the background flusher or `sync_all`.
+    pub fn flush_lane_for_commit(&self, lane_id: u16) -> io::Result<u64> {
+        self.flush_lane(lane_id, false)
+    }
+
+    /// Double-buffered flush: takes sealed batches plus a copy of the still-filling frame under
+    /// a short front lock, then frames, writes and syncs them without blocking foreground `put()`.
+    fn flush_lane(&self, lane_id: u16, sync_parity: bool) -> io::Result<u64> {
+        // Holding `io_states[lane_id]` serializes flushers of one lane in strict LSN order;
+        // a waiter that blocks here joins the next group commit.
         let mut io_st = self.io_states[lane_id as usize].lock().unwrap();
+        let dur = &self.durability[lane_id as usize];
 
         let (batches, synced_lsn) = {
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
-            let already_durable = self.durability[lane_id as usize]
-                .durable_lsn
-                .load(Ordering::Acquire);
-            if front.buffered_lsn <= already_durable
-                && front.pending_records == 0
-                && front.ready_batches.is_empty()
-            {
+            let already_durable = dur.durable_lsn.load(Ordering::Acquire);
+            if front.buffered_lsn <= already_durable && front.ready_batches.is_empty() {
+                drop(front);
+                if sync_parity && io_st.parity_dirty {
+                    self.backend.fdatasync_parity(lane_id)?;
+                    io_st.parity_dirty = false;
+                }
                 return Ok(already_durable);
             }
-            if front.pending_records > 0 {
-                front.seal_pending();
-            }
-            let batches = std::mem::take(&mut front.ready_batches);
-            let lsn = front.buffered_lsn;
-            (batches, lsn)
-        };
-        // Foreground lock is now RELEASED! All encoding + pwrite + fdatasync runs lock-free.
-        // On any I/O error, restore unwritten batches to the front of `ready_batches` so
-        // no committed/pending frames are ever dropped and LSN continuity stays intact.
-        for (idx, batch) in batches.iter().enumerate() {
-            let (frame, next_hash) = encode_data_frame(
-                io_st.lane_id,
-                batch.lsn,
-                batch.max_stamp,
-                io_st.chain_hash,
-                batch.record_count,
-                io_st.next_stripe_id as u32,
-                &batch.payload,
-            );
-            if let Err(e) = self
-                .backend
-                .write_frame(io_st.lane_id, io_st.next_frame_idx, &frame)
+            let mut batches = std::mem::take(&mut front.ready_batches);
+            if token_pos(front.next_lsn, front.pending_records) > already_durable
+                && let Some(open) = front.snapshot_open()
             {
-                let mut front = self.fronts[lane_id as usize].lock().unwrap();
-                let mut remaining: Vec<ReadyBatch> = batches.into_iter().skip(idx).collect();
-                remaining.append(&mut front.ready_batches);
-                front.ready_batches = remaining;
-                return Err(e);
+                batches.push(open);
             }
-            io_st.chain_hash = next_hash;
-            io_st.next_frame_idx += 1;
+            (batches, front.buffered_lsn)
+        };
 
-            if self.config.enable_parity {
-                io_st.stripe_frames.push(frame);
-                if io_st.stripe_frames.len() == PARITY_STRIPE_K {
-                    self.emit_parity_stripe(&io_st)?;
-                    io_st.stripe_frames.clear();
-                    io_st.next_stripe_id += 1;
+        // Work on a copy of the I/O state and publish it only after `fdatasync` succeeds, so a
+        // failed attempt never moves the "latest durable slot" of the open frame.
+        let mut next_idx = io_st.next_frame_idx;
+        let mut chain = io_st.chain_hash;
+        let mut open = io_st.open;
+        let mut touched: Vec<u64> = Vec::with_capacity(2);
+        let result: io::Result<()> = (|| {
+            for batch in &batches {
+                if let Some(o) = open
+                    && o.lsn != batch.lsn
+                {
+                    // Defensive: an open frame is always sealed under its own LSN first.
+                    chain = o.hash_after;
+                    next_idx = o.latest + 1;
+                    open = None;
+                }
+                if let Some(o) = open
+                    && batch.sealed
+                    && o.records == batch.record_count
+                {
+                    // Sealing adds nothing the durable copy lacks: finalize it where it is.
+                    chain = o.hash_after;
+                    next_idx = o.latest + 1;
+                    open = None;
+                    continue;
+                }
+                let (base, pos) = match open {
+                    Some(o) => (o.base, if o.latest == o.base { o.base + 1 } else { o.base }),
+                    None => (next_idx, next_idx),
+                };
+                let (frame, next_hash) = encode_data_frame(
+                    lane_id,
+                    batch.lsn,
+                    batch.max_stamp,
+                    chain,
+                    batch.record_count,
+                    (pos / PARITY_STRIPE_K as u64) as u32,
+                    &batch.payload,
+                );
+                self.backend.write_frame(lane_id, pos, &frame)?;
+                if self.config.enable_parity {
+                    let id = io_st.stripes.put(pos, &frame);
+                    if !touched.contains(&id) {
+                        touched.push(id);
+                    }
+                }
+                if batch.sealed {
+                    chain = next_hash;
+                    // A rewritten frame owns both slots until this flush is durable: the slot not
+                    // written now may hold its last durable version, so the next frame skips it.
+                    next_idx = if open.is_some() { base + 2 } else { pos + 1 };
+                    open = None;
+                } else {
+                    open = Some(OpenFrame {
+                        lsn: batch.lsn,
+                        base,
+                        latest: pos,
+                        records: batch.record_count,
+                        hash_after: next_hash,
+                    });
                 }
             }
-        }
-        if self.config.enable_parity && !io_st.stripe_frames.is_empty() {
-            self.emit_parity_stripe(&io_st)?;
-        }
+            for &id in &touched {
+                if let Some(parity) = io_st.stripes.parity(id) {
+                    self.backend.write_parity_frame(lane_id, id, &parity)?;
+                }
+            }
+            self.backend.fdatasync_lane(lane_id)
+        })();
 
-        self.backend.fdatasync_lane(lane_id)?;
-        if self.config.enable_parity {
+        if let Err(e) = result {
+            // Nothing was published: hand the sealed batches back, in order, ahead of newer ones.
+            let mut front = self.fronts[lane_id as usize].lock().unwrap();
+            let mut remaining: Vec<ReadyBatch> = batches.into_iter().filter(|b| b.sealed).collect();
+            remaining.append(&mut front.ready_batches);
+            front.ready_batches = remaining;
+            return Err(e);
+        }
+        io_st.next_frame_idx = next_idx;
+        io_st.chain_hash = chain;
+        io_st.open = open;
+        if !touched.is_empty() {
+            io_st.parity_dirty = true;
+        }
+        if sync_parity && io_st.parity_dirty {
             self.backend.fdatasync_parity(lane_id)?;
+            io_st.parity_dirty = false;
         }
 
         let done_ns = self.epoch_start.elapsed().as_nanos() as u64;
-        let dur = &self.durability[lane_id as usize];
         dur.last_fsync_done_ns.store(done_ns, Ordering::Release);
         {
             let _g = dur.wait_lock.lock().unwrap();
@@ -1044,11 +1180,19 @@ impl<B: StorageBackend> WalEngine<B> {
         }
 
         let t_start = Instant::now();
-        let mut guard = dur.wait_lock.lock().unwrap();
+        // Leader-follower group commit: the waiter flushes the lane itself instead of sleeping
+        // until the background flusher's next round. Waiters that arrive while a flush is in
+        // flight queue on the lane's I/O lock and are covered by the next flush together.
         while dur.durable_lsn.load(Ordering::Acquire) < token.lsn {
-            guard = dur.wait_cv.wait(guard).unwrap();
+            if self.flush_lane_for_commit(token.lane_id).is_err() {
+                // I/O error: fall back to the background flusher, which retries.
+                let mut guard = dur.wait_lock.lock().unwrap();
+                while dur.durable_lsn.load(Ordering::Acquire) < token.lsn {
+                    guard = dur.wait_cv.wait(guard).unwrap();
+                }
+                break;
+            }
         }
-        drop(guard);
 
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
         let fsync_ns = dur.last_fsync_done_ns.load(Ordering::Acquire);
@@ -1250,6 +1394,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut new_stripe_frames: Vec<[u8; FRAME_SIZE]> =
                 Vec::with_capacity(PARITY_STRIPE_K);
             let mut new_next_stripe_id = 0u64;
+            let mut last_count = 0u32;
 
             let mut staging_front = LaneFront::new(lane_id);
             for rec in &records {
@@ -1277,6 +1422,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 compacted_data.push(frame);
                 new_chain_hash = next_hash;
                 last_lsn = batch.lsn;
+                last_count = batch.record_count;
 
                 if self.config.enable_parity {
                     new_stripe_frames.push(frame);
@@ -1312,18 +1458,22 @@ impl<B: StorageBackend> WalEngine<B> {
 
             io_st.next_frame_idx = compacted_data.len() as u64;
             io_st.chain_hash = new_chain_hash;
-            io_st.stripe_frames = new_stripe_frames;
-            io_st.next_stripe_id = new_next_stripe_id;
+            io_st.open = None;
+            io_st.parity_dirty = false;
+            io_st.stripes.seed(
+                new_next_stripe_id * PARITY_STRIPE_K as u64,
+                &new_stripe_frames,
+            );
 
             front.pending_payload.clear();
             front.pending_records = 0;
             front.pending_max_stamp = HlcStamp::ZERO;
             front.ready_batches.clear();
             front.next_lsn = last_lsn + 1;
-            front.buffered_lsn = last_lsn;
+            front.buffered_lsn = token_pos(last_lsn, last_count);
 
             let dur = &self.durability[lane_idx];
-            dur.durable_lsn.store(last_lsn, Ordering::Release);
+            dur.durable_lsn.store(token_pos(last_lsn, last_count), Ordering::Release);
             let _g = dur.wait_lock.lock().unwrap();
             dur.wait_cv.notify_all();
         }
@@ -1347,6 +1497,7 @@ impl<B: StorageBackend> WalEngine<B> {
             (0..num_lanes).map(|_| Vec::new()).collect();
         let mut frames_replayed = 0usize;
         let mut frames_healed_by_parity = 0usize;
+        let mut repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])> = Vec::new();
 
         for (lane_id, lane_durable_lsn) in durable_lsns.iter_mut().enumerate().take(num_lanes) {
             let count = backend.lane_frame_count(lane_id as u16)?;
@@ -1356,6 +1507,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut raw_frames: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(count as usize);
             let mut decoded: Vec<Option<(crate::wal::frame::FrameHeader, Vec<WalRecord>)>> =
                 Vec::with_capacity(count as usize);
+            let mut healed_pos: Vec<usize> = Vec::new();
 
             for idx in 0..count {
                 let mut buf = [0u8; FRAME_SIZE];
@@ -1404,36 +1556,66 @@ impl<B: StorageBackend> WalEngine<B> {
                                 raw_frames[bad_global] = healed;
                                 decoded[bad_global] = Some(dec);
                                 frames_healed_by_parity += 1;
+                                healed_pos.push(bad_global);
                             }
                         }
                     }
                 }
             }
 
+            // Walk the hash chain. A frame that was still filling may sit at two adjacent
+            // positions (same LSN, same predecessor); the valid copy with more records wins.
             let mut expected_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
-            let mut valid_frames_in_lane = 0u64;
-            for (expected_lsn, item) in (1u64..).zip(decoded) {
-                let Some((hdr, recs)) = item else {
-                    break;
-                };
-                if hdr.lane_id != lane_id as u16
-                    || hdr.lsn != expected_lsn
-                    || hdr.prev_chain_hash != expected_hash
+            let mut expected_lsn = 1u64;
+            let mut pos = 0usize;
+            let mut next_pos = 0usize;
+            let matches = |d: &Option<(crate::wal::frame::FrameHeader, Vec<WalRecord>)>,
+                           lsn: u64,
+                           prev: u64| {
+                d.as_ref().is_some_and(|(h, _)| {
+                    h.lane_id == lane_id as u16 && h.lsn == lsn && h.prev_chain_hash == prev
+                })
+            };
+            while pos < decoded.len() {
+                // A frame sealed by rewriting its base slot leaves an older copy of itself in the
+                // next position; the following frame's slots start after it.
+                if expected_lsn > 1
+                    && decoded[pos]
+                        .as_ref()
+                        .is_some_and(|(h, _)| h.lane_id == lane_id as u16 && h.lsn == expected_lsn - 1)
                 {
-                    break;
+                    pos += 1;
+                    continue;
                 }
+                let here = matches(&decoded[pos], expected_lsn, expected_hash);
+                let alt = pos + 1 < decoded.len() && matches(&decoded[pos + 1], expected_lsn, expected_hash);
+                // The base slot may be torn while the alternate holds the last durable version.
+                let sel = match (here, alt) {
+                    (false, false) => break,
+                    (true, false) => pos,
+                    (false, true) => pos + 1,
+                    (true, true) => {
+                        let count = |i: usize| decoded[i].as_ref().map_or(0, |(h, _)| h.record_count);
+                        if count(pos + 1) > count(pos) { pos + 1 } else { pos }
+                    }
+                };
+                if healed_pos.contains(&sel) {
+                    repaired_frames.push((lane_id as u16, sel as u64, raw_frames[sel]));
+                }
+                let (hdr, recs) = decoded[sel].take().expect("matched frame");
                 expected_hash = chain_hash(expected_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
-                *lane_durable_lsn = hdr.lsn;
-                valid_frames_in_lane += 1;
+                *lane_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
                 frames_replayed += 1;
                 all_records.extend(recs);
+                expected_lsn += 1;
+                next_pos = sel + 1;
+                pos = sel + 1;
             }
             lane_chain_hashes[lane_id] = expected_hash;
-            lane_frame_counts[lane_id] = valid_frames_in_lane;
-            let partial_rem = (valid_frames_in_lane as usize) % PARITY_STRIPE_K;
+            lane_frame_counts[lane_id] = next_pos as u64;
+            let partial_rem = next_pos % PARITY_STRIPE_K;
             if partial_rem > 0 {
-                let start_idx = (valid_frames_in_lane as usize) - partial_rem;
-                lane_partial_stripes[lane_id] = raw_frames[start_idx..valid_frames_in_lane as usize].to_vec();
+                lane_partial_stripes[lane_id] = raw_frames[next_pos - partial_rem..next_pos].to_vec();
             }
         }
 
@@ -1525,6 +1707,7 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_replayed,
             records_replayed,
             frames_healed_by_parity,
+            repaired_frames,
         })
     }
 }

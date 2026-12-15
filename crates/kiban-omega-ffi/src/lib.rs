@@ -625,6 +625,214 @@ pub unsafe extern "C" fn ko_search_cognitive(
     })
 }
 
+/// Bitemporal variant of `ko_put_memory_cognitive` (valid time `[valid_from, valid_to)`, transaction time `tx_time`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_put_memory_bitemporal(
+    db: *mut KoDb,
+    agent_id: u32,
+    text_ptr: *const u8,
+    text_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    entities_csv: *const c_char,
+    lambda: f64,
+    s0: f64,
+    t0: f64,
+    fact_key: *const c_char,
+    valid_from: f64,
+    valid_to: f64,
+    tx_time: f64,
+    out_id: *mut KoMemoryId,
+    out_token: *mut KoDurabilityToken,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (text_len > 0 && text_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_id.is_null()
+            || out_token.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(text_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let ents_owned: Vec<String> = if entities_csv.is_null() {
+            Vec::new()
+        } else {
+            match unsafe { CStr::from_ptr(entities_csv) }.to_str() {
+                Ok(s) => s
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+                Err(_) => return KoStatus::ErrInvalidArg,
+            }
+        };
+        let ent_refs: Vec<&str> = ents_owned.iter().map(|s| s.as_str()).collect();
+        let fk_opt: Option<&str> = if fact_key.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(fact_key) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return KoStatus::ErrInvalidArg,
+            }
+        };
+
+        match db
+            .inner
+            .put_memory_bitemporal(
+                agent_id,
+                text,
+                emb,
+                &ent_refs,
+                lambda,
+                s0,
+                t0,
+                fk_opt,
+                kiban_omega::cognitive::Bitemporal { valid_from, valid_to, tx_time },
+            )
+        {
+            Ok((id, tok)) => {
+                let raw = id.0;
+                unsafe {
+                    *out_id = KoMemoryId {
+                        lo: raw as u64,
+                        hi: (raw >> 64) as u64,
+                    };
+                    *out_token = KoDurabilityToken {
+                        lane_id: tok.lane_id,
+                        lsn: tok.lsn,
+                    };
+                }
+                KoStatus::Ok
+            }
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+/// Weighted, bitemporal variant of `ko_search_cognitive`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_search_cognitive_tt(
+    db: *mut KoDb,
+    agent_id: u32,
+    query_ptr: *const u8,
+    query_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    now_t: f64,
+    k: usize,
+    abstention_threshold: f32,
+    w_semantic: f32,
+    w_lexical: f32,
+    w_graph: f32,
+    w_temporal: f32,
+    as_of_valid: f64,
+    as_of_tx: f64,
+    valid_between_lo: f64,
+    valid_between_hi: f64,
+    out_hits: *mut *mut KoCognitiveHit,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_hits.is_null()
+            || out_len.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let q_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let Ok(query_text) = std::str::from_utf8(q_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        // Negative weight = engine default; NaN time = no filter on that axis.
+        let d = kiban_omega::cognitive::HybridWeights::default();
+        let pick = |w: f32, dflt: f32| if w < 0.0 { dflt } else { w };
+        let weights = kiban_omega::cognitive::HybridWeights {
+            semantic: pick(w_semantic, d.semantic),
+            lexical: pick(w_lexical, d.lexical),
+            graph: pick(w_graph, d.graph),
+            temporal: pick(w_temporal, d.temporal),
+            abstention_threshold,
+            ..d
+        };
+        let opt = |x: f64| if x.is_nan() { None } else { Some(x) };
+        let tt = kiban_omega::cognitive::TimeTravel {
+            as_of_valid: opt(as_of_valid),
+            as_of_tx: opt(as_of_tx),
+            valid_between: match (opt(valid_between_lo), opt(valid_between_hi)) {
+                (Some(a), Some(b)) => Some((a, b)),
+                (Some(a), None) => Some((a, f64::INFINITY)),
+                (None, Some(b)) => Some((f64::NEG_INFINITY, b)),
+                (None, None) => None,
+            },
+        };
+        let hits: Vec<KoCognitiveHit> = db
+            .inner
+            .search_cognitive_time_travel(agent_id, query_text, emb, now_t, k, weights, tt)
+            .into_iter()
+            .map(|h| {
+                let raw = h.memory_id.0;
+                KoCognitiveHit {
+                    memory_id: KoMemoryId {
+                        lo: raw as u64,
+                        hi: (raw >> 64) as u64,
+                    },
+                    score: h.score,
+                    semantic_score: h.semantic_score,
+                    lexical_score: h.lexical_score,
+                    graph_score: h.graph_score,
+                    temporal_score: h.temporal_score,
+                    superseded: c_int::from(h.superseded),
+                }
+            })
+            .collect();
+
+        let len = hits.len();
+        if len == 0 {
+            unsafe {
+                *out_hits = std::ptr::null_mut();
+                *out_len = 0;
+            }
+        } else {
+            let boxed = hits.into_boxed_slice();
+            let ptr = Box::into_raw(boxed) as *mut KoCognitiveHit;
+            unsafe {
+                *out_hits = ptr;
+                *out_len = len;
+            }
+        }
+        KoStatus::Ok
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ko_free_cognitive_hits(ptr: *mut KoCognitiveHit, len: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
