@@ -16,4 +16,5 @@ pub mod sched;
 pub mod sim;
 pub mod simd;
 pub mod transport;
+pub mod vector;
 pub mod wal;

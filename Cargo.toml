@@ -76,6 +76,10 @@ harness = false
 name = "micro_primitives"
 harness = false
 
+[[bench]]
+name = "v1_turboquant"
+harness = false
+
 [workspace]
 members = ["crates/kiban-omega-ffi"]
 default-members = ["."]
