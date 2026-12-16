@@ -1,0 +1,263 @@
+"""End-to-end Python ctypes FFI tests for newly exposed Kiban-Omega cognitive APIs."""
+
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+
+from kiban_omega import KibanOmega
+
+
+def _norm(vec: list[float]) -> list[float]:
+    n = math.sqrt(sum(x * x for x in vec))
+    return [x / n for x in vec] if n > 0 else vec
+
+
+class TestCognitiveFfiExtensions(unittest.TestCase):
+    def test_record_cognitive_feedback_and_static_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                agent = 11
+                m_a, _ = db.put_memory_cognitive(
+                    agent,
+                    "Deployment checklist for cluster alpha.",
+                    embedding=_norm([0.8, 0.6, 0.0, 0.0]),
+                    ts_secs=100.0,
+                )
+                m_b, _ = db.put_memory_cognitive(
+                    agent,
+                    "Deployment checklist for cluster beta.",
+                    embedding=_norm([0.8, -0.6, 0.0, 0.0]),
+                    ts_secs=100.0,
+                )
+
+                query_emb = _norm([1.0, 0.0, 0.0, 0.0])
+
+                # Valid feedback slate favoring m_a over m_b is recorded (True).
+                recorded = db.record_cognitive_feedback(
+                    agent,
+                    receipt_id=1001,
+                    query_embedding=query_emb,
+                    cited_ids=[m_a],
+                    ignored_ids=[m_b],
+                )
+                self.assertTrue(recorded)
+
+                # Empty cited_ids cannot form a feedback receipt and is skipped (False).
+                skipped = db.record_cognitive_feedback(
+                    agent,
+                    receipt_id=1002,
+                    query_embedding=query_emb,
+                    cited_ids=[],
+                    ignored_ids=[m_b],
+                )
+                self.assertFalse(skipped)
+
+                # Static offset pointing strongly toward m_b's y-component shifts ranking to m_b.
+                db.set_cognitive_static_offset(agent, [0.0, -2.0, 0.0, 0.0])
+                hits_b = db.search_cognitive(
+                    agent,
+                    "deployment checklist",
+                    query_embedding=query_emb,
+                    now_t=105.0,
+                    k=2,
+                    weights={"semantic": 1.0, "lexical": 0.0, "graph": 0.0, "temporal": 0.0},
+                )
+                self.assertEqual(len(hits_b), 2)
+                self.assertEqual(hits_b[0]["memory_id"], m_b)
+
+                # Clearing static offset restores feedback-adapted preference for m_a.
+                db.set_cognitive_static_offset(agent, [])
+                hits_a = db.search_cognitive(
+                    agent,
+                    "deployment checklist",
+                    query_embedding=query_emb,
+                    now_t=105.0,
+                    k=2,
+                    weights={"semantic": 1.0, "lexical": 0.0, "graph": 0.0, "temporal": 0.0},
+                )
+                self.assertEqual(len(hits_a), 2)
+                self.assertEqual(hits_a[0]["memory_id"], m_a)
+
+    def test_put_memory_with_context_and_search_cognitive_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                agent = 22
+                emb_base = _norm([1.0, 0.0, 0.0, 0.0])
+
+                m_int1, _ = db.put_memory_cognitive_with_context(
+                    agent,
+                    "Alice reviewed the Orion architecture RFC in eng-core.",
+                    embedding=_norm([0.99, 0.14, 0.0, 0.0]),
+                    entities=["Alice", "Orion"],
+                    ts_secs=1000.0,
+                    channel="eng-core",
+                    kind="slack_thread",
+                    is_external=False,
+                    typed_entities={"person": ["Alice"], "project": ["Orion"]},
+                    speakers=["u_alice"],
+                )
+                m_int2, _ = db.put_memory_cognitive_with_context(
+                    agent,
+                    "Bob approved the Orion rollout schedule in eng-core.",
+                    embedding=_norm([0.98, 0.20, 0.0, 0.0]),
+                    entities=["Bob", "Orion"],
+                    ts_secs=1060.0,
+                    channel="eng-core",
+                    kind="slack_thread",
+                    is_external=False,
+                    typed_entities={"person": ["Bob"], "project": ["Orion"]},
+                    speakers=["u_bob"],
+                )
+                m_ext, _ = db.put_memory_cognitive_with_context(
+                    agent,
+                    "External vendor email about Orion architecture rollout quote.",
+                    embedding=emb_base,
+                    entities=["Vendor", "Orion"],
+                    ts_secs=1120.0,
+                    channel="vendor-mail",
+                    kind="email",
+                    is_external=True,
+                    typed_entities={"org": ["Vendor"], "project": ["Orion"]},
+                    speakers=["ext_vendor"],
+                )
+
+                # With allow_external=False, external sessions are partitioned AFTER internal ones
+                # even though m_ext has the exact query embedding.
+                internal_first = db.search_cognitive_sessions(
+                    agent,
+                    "Orion architecture rollout",
+                    query_embedding=emb_base,
+                    now_t=1200.0,
+                    k=3,
+                    prefix_k=2,
+                    pool_size=20,
+                    target_entity_type="person",
+                    allow_external=False,
+                    gap_secs=3600.0,
+                )
+                self.assertEqual(len(internal_first), 3)
+                self.assertEqual({internal_first[0]["memory_id"], internal_first[1]["memory_id"]}, {m_int1, m_int2})
+                self.assertEqual(internal_first[2]["memory_id"], m_ext)
+
+                # With allow_external=True, m_ext is eligible in the top prefix.
+                all_hits = db.search_cognitive_sessions(
+                    agent,
+                    "Orion architecture rollout quote",
+                    query_embedding=emb_base,
+                    now_t=1200.0,
+                    k=3,
+                    prefix_k=2,
+                    pool_size=20,
+                    target_entity_type=None,
+                    allow_external=True,
+                    gap_secs=3600.0,
+                )
+                self.assertEqual(all_hits[0]["memory_id"], m_ext)
+
+    def test_search_cognitive_with_abstention_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                agent = 33
+                review_emb = [1.0, 0.0, 0.0, 0.0]
+
+                db.put_memory_cognitive_with_context(
+                    agent,
+                    "Code review for storage compaction scheduler and WAL durability guarantees.",
+                    embedding=review_emb,
+                    entities=["compaction"],
+                    ts_secs=1000.0,
+                    channel="pr-42",
+                    kind="code_review",
+                    is_external=False,
+                    typed_entities={"system": ["compaction"]},
+                    speakers=["alice", "bob"],
+                )
+                db.put_memory_cognitive_with_context(
+                    agent,
+                    "Weekly sync attendees alice bob carol discussed storage compaction scheduler.",
+                    embedding=review_emb,
+                    entities=["compaction"],
+                    ts_secs=1050.0,
+                    channel="sync-1",
+                    kind="meeting_transcript",
+                    is_external=False,
+                    typed_entities={"system": ["compaction"]},
+                    speakers=["alice", "bob", "carol"],
+                )
+
+                db.set_cognitive_constraint_schema(
+                    agent,
+                    predicates=[
+                        {
+                            "name": "reverted",
+                            "query_triggers": ["reverted", "rolled back"],
+                            "required_session_groups": [["reverted", "rollback"]],
+                        }
+                    ],
+                    role_directory={"bob": "Engineering Lead", "carol": "QA Specialist"},
+                    excluded_role_kinds=["meeting_transcript"],
+                    use_default_stopwords=True,
+                )
+
+                # 1. Supported in-distribution query -> Answer (0)
+                ans = db.search_cognitive_with_abstention(
+                    agent,
+                    "What did the Engineering Lead say about the compaction scheduler?",
+                    query_embedding=review_emb,
+                    now_t=2000.0,
+                    k=5,
+                    cosine_threshold=0.5,
+                )
+                self.assertEqual(ans["decision"], "answer")
+                self.assertEqual(ans["decision_code"], 0)
+                self.assertFalse(ans["should_abstain"])
+                self.assertGreaterEqual(ans["max_cosine"], 0.99)
+                self.assertGreaterEqual(len(ans["hits"]), 1)
+
+                # 2. Role-swapped Stage-2 (OOD-B): QA Specialist only appeared in excluded meeting_transcript
+                swapped = db.search_cognitive_with_abstention(
+                    agent,
+                    "What did the QA Specialist say about the compaction scheduler?",
+                    query_embedding=review_emb,
+                    now_t=2000.0,
+                    k=5,
+                    cosine_threshold=0.5,
+                )
+                self.assertEqual(swapped["decision"], "unsatisfied_constraint")
+                self.assertEqual(swapped["decision_code"], 2)
+                self.assertTrue(swapped["should_abstain"])
+                self.assertGreaterEqual(swapped["max_cosine"], 0.99)
+
+                # 3. Unsatisfied predicate Stage-2 (OOD-B): "reverted" not supported in anchor session
+                bad_pred = db.search_cognitive_with_abstention(
+                    agent,
+                    "Why was the compaction scheduler reverted?",
+                    query_embedding=review_emb,
+                    now_t=2000.0,
+                    k=5,
+                    cosine_threshold=0.5,
+                )
+                self.assertEqual(bad_pred["decision"], "unsatisfied_constraint")
+                self.assertEqual(bad_pred["decision_code"], 2)
+                self.assertTrue(bad_pred["should_abstain"])
+                self.assertGreaterEqual(bad_pred["max_cosine"], 0.99)
+
+                # 4. Cross-workspace Stage-1 (OOD-A): orthogonal embedding -> LowSemanticSimilarity (1)
+                ood_a = db.search_cognitive_with_abstention(
+                    agent,
+                    "What is the weather in Tokyo?",
+                    query_embedding=[0.0, 1.0, 0.0, 0.0],
+                    now_t=2000.0,
+                    k=5,
+                    cosine_threshold=0.5,
+                )
+                self.assertEqual(ood_a["decision"], "low_semantic_similarity")
+                self.assertEqual(ood_a["decision_code"], 1)
+                self.assertTrue(ood_a["should_abstain"])
+                self.assertLess(ood_a["max_cosine"], 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

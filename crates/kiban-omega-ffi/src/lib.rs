@@ -3,6 +3,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -10,6 +11,10 @@ use std::slice;
 
 use kiban_omega::db::{KibanOmega, KibanOmegaOptions};
 use kiban_omega::manifold::MemoryId;
+use kiban_omega::retrieval::anchor_verify::{
+    AbstentionDecision, ConstraintSchema, PredicateRule, Reason,
+};
+use kiban_omega::retrieval::session_burst::TypedCoverageConfig;
 use kiban_omega::wal::{CausalTokenVec, FileBackend, MAX_CAUSAL_LANES};
 
 /// Opaque database handle exposed over the C ABI.
@@ -841,4 +846,502 @@ pub unsafe extern "C" fn ko_free_cognitive_hits(ptr: *mut KoCognitiveHit, len: u
             let _ = unsafe { Box::from_raw(slice_ptr) };
         }
     }));
+}
+
+fn export_cognitive_hits(
+    hits: Vec<kiban_omega::cognitive::CognitiveHit>,
+    out_hits: *mut *mut KoCognitiveHit,
+    out_len: *mut usize,
+) {
+    let converted: Vec<KoCognitiveHit> = hits
+        .into_iter()
+        .map(|h| KoCognitiveHit {
+            memory_id: h.memory_id.into(),
+            score: h.score,
+            semantic_score: h.semantic_score,
+            lexical_score: h.lexical_score,
+            graph_score: h.graph_score,
+            temporal_score: h.temporal_score,
+            superseded: c_int::from(h.superseded),
+        })
+        .collect();
+    let len = converted.len();
+    if len == 0 {
+        unsafe {
+            *out_hits = std::ptr::null_mut();
+            *out_len = 0;
+        }
+    } else {
+        let boxed = converted.into_boxed_slice();
+        let ptr = Box::into_raw(boxed) as *mut KoCognitiveHit;
+        unsafe {
+            *out_hits = ptr;
+            *out_len = len;
+        }
+    }
+}
+
+unsafe fn parse_cstr_opt<'a>(ptr: *const c_char) -> Result<Option<&'a str>, KoStatus> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    match unsafe { CStr::from_ptr(ptr) }.to_str() {
+        Ok(s) if !s.is_empty() => Ok(Some(s)),
+        Ok(_) => Ok(None),
+        Err(_) => Err(KoStatus::ErrInvalidArg),
+    }
+}
+
+unsafe fn parse_csv_cstr(ptr: *const c_char) -> Result<Vec<String>, KoStatus> {
+    let Some(s) = (unsafe { parse_cstr_opt(ptr)? }) else {
+        return Ok(Vec::new());
+    };
+    Ok(s.split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect())
+}
+
+fn parse_typed_entities_lines(s: &str) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in s.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((ty, vals)) = line.split_once('=') {
+            let ty = ty.trim();
+            if ty.is_empty() {
+                continue;
+            }
+            let entry = map.entry(ty.to_string()).or_default();
+            for v in vals.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                entry.push(v.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Records a gated kernel online feedback receipt for `agent_id`.
+///
+/// Returns `1` if the feedback was recorded, `0` if skipped (duplicate/empty),
+/// or a negative `KoStatus` error code on failure.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_record_cognitive_feedback(
+    db: *mut KoDb,
+    agent_id: u32,
+    receipt_id: u64,
+    query_ptr: *const f32,
+    query_len: usize,
+    cited_ptr: *const KoMemoryId,
+    cited_len: usize,
+    ignored_ptr: *const KoMemoryId,
+    ignored_len: usize,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || (cited_len > 0 && cited_ptr.is_null())
+            || (ignored_len > 0 && ignored_ptr.is_null())
+        {
+            return KoStatus::ErrInvalidArg as c_int;
+        }
+        let db = unsafe { &*db };
+        let query = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let cited: Vec<MemoryId> = if cited_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { slice::from_raw_parts(cited_ptr, cited_len) }
+                .iter()
+                .copied()
+                .map(MemoryId::from)
+                .collect()
+        };
+        let ignored: Vec<MemoryId> = if ignored_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { slice::from_raw_parts(ignored_ptr, ignored_len) }
+                .iter()
+                .copied()
+                .map(MemoryId::from)
+                .collect()
+        };
+        c_int::from(
+            db.inner
+                .record_cognitive_feedback(agent_id, receipt_id, query, &cited, &ignored),
+        )
+    }))
+    .unwrap_or(KoStatus::ErrPanic as c_int)
+}
+
+/// Sets (or clears when `offset_len == 0`) the static model-keyed query offset for `agent_id`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_set_cognitive_static_offset(
+    db: *mut KoDb,
+    agent_id: u32,
+    offset_ptr: *const f32,
+    offset_len: usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || (offset_len > 0 && offset_ptr.is_null()) {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let offset = if offset_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { slice::from_raw_parts(offset_ptr, offset_len) }.to_vec()
+        };
+        db.inner.set_cognitive_static_offset(agent_id, offset);
+        KoStatus::Ok
+    })
+}
+
+/// Stores a cognitive memory with session-burst, external-boundary, typed-entity, and speaker
+/// context metadata.
+///
+/// `typed_entities_lines` is an optional UTF-8 string of newline-separated `type=val1,val2` lines.
+/// `speakers_csv` is an optional UTF-8 comma-separated list of speaker identifiers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_put_memory_cognitive_with_context(
+    db: *mut KoDb,
+    agent_id: u32,
+    text_ptr: *const u8,
+    text_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    entities_csv: *const c_char,
+    lambda: f64,
+    s0: f64,
+    t0: f64,
+    fact_key: *const c_char,
+    channel: *const c_char,
+    kind: *const c_char,
+    is_external: c_int,
+    typed_entities_lines: *const c_char,
+    speakers_csv: *const c_char,
+    out_id: *mut KoMemoryId,
+    out_token: *mut KoDurabilityToken,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (text_len > 0 && text_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_id.is_null()
+            || out_token.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(text_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let ents_owned = match unsafe { parse_csv_cstr(entities_csv) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let ent_refs: Vec<&str> = ents_owned.iter().map(|s| s.as_str()).collect();
+        let fk_opt = match unsafe { parse_cstr_opt(fact_key) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let channel_str = match unsafe { parse_cstr_opt(channel) } {
+            Ok(v) => v.unwrap_or(""),
+            Err(status) => return status,
+        };
+        let kind_str = match unsafe { parse_cstr_opt(kind) } {
+            Ok(v) => v.unwrap_or(""),
+            Err(status) => return status,
+        };
+        let typed_entities = match unsafe { parse_cstr_opt(typed_entities_lines) } {
+            Ok(Some(s)) => parse_typed_entities_lines(s),
+            Ok(None) => HashMap::new(),
+            Err(status) => return status,
+        };
+        let speakers = match unsafe { parse_csv_cstr(speakers_csv) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+
+        match db.inner.put_memory_cognitive_with_context(
+            agent_id,
+            text,
+            emb,
+            &ent_refs,
+            lambda,
+            s0,
+            t0,
+            fk_opt,
+            channel_str,
+            kind_str,
+            is_external != 0,
+            typed_entities,
+            speakers,
+        ) {
+            Ok((id, tok)) => {
+                unsafe {
+                    *out_id = id.into();
+                    *out_token = KoDurabilityToken {
+                        lane_id: tok.lane_id,
+                        lsn: tok.lsn,
+                    };
+                }
+                KoStatus::Ok
+            }
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+/// Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
+/// timestamp-gap session bursts, external-boundary partitioning, and typed budgeted max-coverage.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_search_cognitive_sessions(
+    db: *mut KoDb,
+    agent_id: u32,
+    query_ptr: *const u8,
+    query_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    now_t: f64,
+    k: usize,
+    abstention_threshold: f32,
+    prefix_k: usize,
+    pool_size: usize,
+    target_entity_type: *const c_char,
+    allow_external: c_int,
+    gap_secs: f64,
+    out_hits: *mut *mut KoCognitiveHit,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_hits.is_null()
+            || out_len.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let q_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let Ok(query_text) = std::str::from_utf8(q_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let target_type = match unsafe { parse_cstr_opt(target_entity_type) } {
+            Ok(v) => v.map(str::to_string),
+            Err(status) => return status,
+        };
+        let weights = kiban_omega::cognitive::HybridWeights {
+            abstention_threshold,
+            ..kiban_omega::cognitive::HybridWeights::default()
+        };
+        let coverage_cfg = TypedCoverageConfig {
+            pool_size,
+            prefix_k,
+            target_entity_type: target_type,
+            ..TypedCoverageConfig::default()
+        };
+        let hits = db.inner.search_cognitive_sessions(
+            agent_id,
+            query_text,
+            emb,
+            now_t,
+            k,
+            weights,
+            &coverage_cfg,
+            allow_external != 0,
+            gap_secs,
+        );
+        export_cognitive_hits(hits, out_hits, out_len);
+        KoStatus::Ok
+    })
+}
+
+/// Configures the workspace `ConstraintSchema` for Stage-2 (`OOD-B`) anchor-then-verify
+/// abstention on `agent_id`.
+///
+/// - `predicates_lines`: optional newline-separated rules `name|trig1,trig2|grp1a,grp1b;grp2a`
+/// - `roles_lines`: optional newline-separated `user_id=Role Name` mappings
+/// - `excluded_kinds_csv`: optional comma-separated session kinds excluded from role checks
+/// - `use_default_stopwords`: non-zero populates standard English stopwords
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_set_cognitive_constraint_schema(
+    db: *mut KoDb,
+    agent_id: u32,
+    predicates_lines: *const c_char,
+    roles_lines: *const c_char,
+    excluded_kinds_csv: *const c_char,
+    use_default_stopwords: c_int,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let mut schema = if use_default_stopwords != 0 {
+            ConstraintSchema::with_default_stopwords()
+        } else {
+            ConstraintSchema::default()
+        };
+        if let Some(pred_str) = match unsafe { parse_cstr_opt(predicates_lines) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        } {
+            for line in pred_str.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let mut parts = line.splitn(3, '|');
+                let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let triggers: Vec<String> = parts
+                    .next()
+                    .unwrap_or("")
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let groups: Vec<Vec<String>> = parts
+                    .next()
+                    .unwrap_or("")
+                    .split(';')
+                    .map(|grp| {
+                        grp.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<String>>()
+                    })
+                    .filter(|grp| !grp.is_empty())
+                    .collect();
+                schema
+                    .predicates
+                    .push(PredicateRule::new(name, triggers, groups));
+            }
+        }
+        if let Some(role_str) = match unsafe { parse_cstr_opt(roles_lines) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        } {
+            for line in role_str.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if let Some((uid, role)) = line.split_once('=') {
+                    let uid = uid.trim();
+                    let role = role.trim();
+                    if !uid.is_empty() && !role.is_empty() {
+                        schema
+                            .role_directory
+                            .insert(uid.to_string(), role.to_string());
+                    }
+                }
+            }
+        }
+        schema.excluded_role_kinds = match unsafe { parse_csv_cstr(excluded_kinds_csv) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        db.inner.set_cognitive_constraint_schema(agent_id, schema);
+        KoStatus::Ok
+    })
+}
+
+/// Two-stage calibrated abstention cognitive search (`OOD-A` cosine threshold +
+/// `OOD-B` typed anchor-then-verify constraint verification).
+///
+/// Writes `out_decision`:
+/// - `0`: `Answer`
+/// - `1`: `Abstain(LowSemanticSimilarity)`
+/// - `2`: `Abstain(UnsatisfiedConstraint)`
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_search_cognitive_with_abstention(
+    db: *mut KoDb,
+    agent_id: u32,
+    query_ptr: *const u8,
+    query_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    now_t: f64,
+    k: usize,
+    abstention_threshold: f32,
+    cosine_threshold: f32,
+    out_decision: *mut c_int,
+    out_max_cosine: *mut f32,
+    out_hits: *mut *mut KoCognitiveHit,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_decision.is_null()
+            || out_max_cosine.is_null()
+            || out_hits.is_null()
+            || out_len.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let q_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let Ok(query_text) = std::str::from_utf8(q_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let weights = kiban_omega::cognitive::HybridWeights {
+            abstention_threshold,
+            ..kiban_omega::cognitive::HybridWeights::default()
+        };
+        let outcome = db.inner.search_cognitive_with_abstention(
+            agent_id,
+            query_text,
+            emb,
+            now_t,
+            k,
+            weights,
+            cosine_threshold,
+        );
+        let decision_code: c_int = match outcome.decision {
+            AbstentionDecision::Answer => 0,
+            AbstentionDecision::Abstain(Reason::LowSemanticSimilarity) => 1,
+            AbstentionDecision::Abstain(Reason::UnsatisfiedConstraint) => 2,
+        };
+        unsafe {
+            *out_decision = decision_code;
+            *out_max_cosine = outcome.max_cosine;
+        }
+        export_cognitive_hits(outcome.hits, out_hits, out_len);
+        KoStatus::Ok
+    })
 }

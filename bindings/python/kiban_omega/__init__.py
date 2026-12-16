@@ -280,6 +280,77 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.ko_free_cognitive_hits.argtypes = [ctypes.POINTER(_KoCognitiveHit), ctypes.c_size_t]
     lib.ko_free_cognitive_hits.restype = None
 
+    lib.ko_record_cognitive_feedback.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.c_size_t,
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.c_size_t,
+    ]
+    lib.ko_record_cognitive_feedback.restype = ctypes.c_int
+
+    lib.ko_set_cognitive_static_offset.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.ko_set_cognitive_static_offset.restype = ctypes.c_int
+
+    lib.ko_put_memory_cognitive_with_context.argtypes = (
+        list(lib.ko_put_memory_cognitive.argtypes[:11])
+        + [
+            ctypes.c_char_p,  # channel
+            ctypes.c_char_p,  # kind
+            ctypes.c_int,  # is_external
+            ctypes.c_char_p,  # typed_entities_lines
+            ctypes.c_char_p,  # speakers_csv
+            ctypes.POINTER(_KoMemoryId),
+            ctypes.POINTER(_KoDurabilityToken),
+        ]
+    )
+    lib.ko_put_memory_cognitive_with_context.restype = ctypes.c_int
+
+    lib.ko_search_cognitive_sessions.argtypes = (
+        list(lib.ko_search_cognitive.argtypes[:9])
+        + [
+            ctypes.c_size_t,  # prefix_k
+            ctypes.c_size_t,  # pool_size
+            ctypes.c_char_p,  # target_entity_type
+            ctypes.c_int,  # allow_external
+            ctypes.c_double,  # gap_secs
+            ctypes.POINTER(ctypes.POINTER(_KoCognitiveHit)),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+    )
+    lib.ko_search_cognitive_sessions.restype = ctypes.c_int
+
+    lib.ko_set_cognitive_constraint_schema.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,  # predicates_lines
+        ctypes.c_char_p,  # roles_lines
+        ctypes.c_char_p,  # excluded_kinds_csv
+        ctypes.c_int,  # use_default_stopwords
+    ]
+    lib.ko_set_cognitive_constraint_schema.restype = ctypes.c_int
+
+    lib.ko_search_cognitive_with_abstention.argtypes = (
+        list(lib.ko_search_cognitive.argtypes[:9])
+        + [
+            ctypes.c_float,  # cosine_threshold
+            ctypes.POINTER(ctypes.c_int),  # out_decision
+            ctypes.POINTER(ctypes.c_float),  # out_max_cosine
+            ctypes.POINTER(ctypes.POINTER(_KoCognitiveHit)),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+    )
+    lib.ko_search_cognitive_with_abstention.restype = ctypes.c_int
+
 
 class KibanOmega:
     """Embedded Kiban-Omega storage engine handle."""
@@ -567,20 +638,292 @@ class KibanOmega:
         if rc != 0:
             raise KibanOmegaError(f"ko_search_cognitive failed: {rc}")
         try:
-            return [
-                {
-                    "memory_id": MemoryId(out_ptr[i].memory_id.lo, out_ptr[i].memory_id.hi),
-                    "score": out_ptr[i].score,
-                    "semantic_score": out_ptr[i].semantic_score,
-                    "lexical_score": out_ptr[i].lexical_score,
-                    "graph_score": out_ptr[i].graph_score,
-                    "temporal_score": out_ptr[i].temporal_score,
-                    "superseded": bool(out_ptr[i].superseded),
-                }
-                for i in range(out_len.value)
-            ]
+            return self._extract_cognitive_hits(out_ptr, out_len.value)
         finally:
             self._lib.ko_free_cognitive_hits(out_ptr, out_len.value)
+
+    @staticmethod
+    def _extract_cognitive_hits(
+        out_ptr: "ctypes._Pointer[_KoCognitiveHit]", count: int
+    ) -> list[dict]:
+        return [
+            {
+                "memory_id": MemoryId(out_ptr[i].memory_id.lo, out_ptr[i].memory_id.hi),
+                "score": out_ptr[i].score,
+                "semantic_score": out_ptr[i].semantic_score,
+                "lexical_score": out_ptr[i].lexical_score,
+                "graph_score": out_ptr[i].graph_score,
+                "temporal_score": out_ptr[i].temporal_score,
+                "superseded": bool(out_ptr[i].superseded),
+            }
+            for i in range(count)
+        ]
+
+    def record_cognitive_feedback(
+        self,
+        agent_id: int,
+        receipt_id: int,
+        query_embedding: list[float],
+        cited_ids: list[MemoryId],
+        ignored_ids: list[MemoryId],
+    ) -> bool:
+        """Record a gated kernel online feedback receipt from cited vs. ignored memories.
+
+        Returns ``True`` if recorded, ``False`` if skipped (e.g. duplicate receipt or empty).
+        """
+        q_arr = (
+            (ctypes.c_float * len(query_embedding))(*query_embedding)
+            if query_embedding
+            else None
+        )
+        cited_arr = (
+            (_KoMemoryId * len(cited_ids))(*(_KoMemoryId(m.lo, m.hi) for m in cited_ids))
+            if cited_ids
+            else None
+        )
+        ignored_arr = (
+            (_KoMemoryId * len(ignored_ids))(*(_KoMemoryId(m.lo, m.hi) for m in ignored_ids))
+            if ignored_ids
+            else None
+        )
+        rc = self._lib.ko_record_cognitive_feedback(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            ctypes.c_uint64(receipt_id),
+            q_arr,
+            len(query_embedding),
+            cited_arr,
+            len(cited_ids),
+            ignored_arr,
+            len(ignored_ids),
+        )
+        if rc < 0:
+            raise KibanOmegaError(f"ko_record_cognitive_feedback failed: {rc}")
+        return rc == 1
+
+    def set_cognitive_static_offset(
+        self,
+        agent_id: int,
+        offset: Optional[list[float]],
+    ) -> None:
+        """Set (or clear when empty/None) the static model-keyed query offset for ``agent_id``."""
+        off_list = offset or []
+        off_arr = (ctypes.c_float * len(off_list))(*off_list) if off_list else None
+        rc = self._lib.ko_set_cognitive_static_offset(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            off_arr,
+            len(off_list),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_set_cognitive_static_offset failed: {rc}")
+
+    def put_memory_cognitive_with_context(
+        self,
+        agent_id: int,
+        text: str,
+        embedding: Optional[list[float]] = None,
+        entities: Optional[list[str]] = None,
+        decay_lambda: float = 1e-5,
+        importance: float = 1.0,
+        ts_secs: Optional[float] = None,
+        fact_key: Optional[str] = None,
+        channel: str = "",
+        kind: str = "",
+        is_external: bool = False,
+        typed_entities: Optional[dict[str, list[str]]] = None,
+        speakers: Optional[list[str]] = None,
+    ) -> Tuple[MemoryId, DurabilityToken]:
+        """Store a cognitive memory with session-burst, external-boundary, typed-entity,
+        and speaker context metadata."""
+        ts = time.time() if ts_secs is None else ts_secs
+        text_b = text.encode("utf-8")
+        emb_list = embedding or []
+        emb_arr = (ctypes.c_float * len(emb_list))(*emb_list) if emb_list else None
+        ent_csv = ",".join(entities).encode("utf-8") if entities else None
+        fk_b = fact_key.encode("utf-8") if fact_key else None
+        chan_b = channel.encode("utf-8") if channel else None
+        kind_b = kind.encode("utf-8") if kind else None
+        typed_b = (
+            "\n".join(f"{k}={','.join(vs)}" for k, vs in typed_entities.items() if k).encode(
+                "utf-8"
+            )
+            if typed_entities
+            else None
+        )
+        speakers_b = ",".join(speakers).encode("utf-8") if speakers else None
+        out_id = _KoMemoryId()
+        out_tok = _KoDurabilityToken()
+        rc = self._lib.ko_put_memory_cognitive_with_context(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            text_b,
+            len(text_b),
+            emb_arr,
+            len(emb_list),
+            ent_csv,
+            ctypes.c_double(decay_lambda),
+            ctypes.c_double(importance),
+            ctypes.c_double(ts),
+            fk_b,
+            chan_b,
+            kind_b,
+            ctypes.c_int(1 if is_external else 0),
+            typed_b,
+            speakers_b,
+            ctypes.byref(out_id),
+            ctypes.byref(out_tok),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_put_memory_cognitive_with_context failed: {rc}")
+        return MemoryId(out_id.lo, out_id.hi), DurabilityToken(out_tok.lane_id, out_tok.lsn)
+
+    def search_cognitive_sessions(
+        self,
+        agent_id: int,
+        query_text: str,
+        query_embedding: Optional[list[float]] = None,
+        now_t: Optional[float] = None,
+        k: int = 10,
+        abstention_threshold: float = 0.0,
+        prefix_k: int = 8,
+        pool_size: int = 100,
+        target_entity_type: Optional[str] = None,
+        allow_external: bool = False,
+        gap_secs: float = 86400.0,
+    ) -> list[dict]:
+        """Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
+        timestamp-gap session bursts, external-boundary partitioning, and typed budgeted
+        maximum-coverage prefix selection."""
+        ts = time.time() if now_t is None else now_t
+        q_b = query_text.encode("utf-8")
+        emb_list = query_embedding or []
+        emb_arr = (ctypes.c_float * len(emb_list))(*emb_list) if emb_list else None
+        target_b = target_entity_type.encode("utf-8") if target_entity_type else None
+        out_ptr = ctypes.POINTER(_KoCognitiveHit)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_search_cognitive_sessions(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            q_b,
+            len(q_b),
+            emb_arr,
+            len(emb_list),
+            ctypes.c_double(ts),
+            k,
+            ctypes.c_float(abstention_threshold),
+            prefix_k,
+            pool_size,
+            target_b,
+            ctypes.c_int(1 if allow_external else 0),
+            ctypes.c_double(gap_secs),
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_search_cognitive_sessions failed: {rc}")
+        try:
+            return self._extract_cognitive_hits(out_ptr, out_len.value)
+        finally:
+            self._lib.ko_free_cognitive_hits(out_ptr, out_len.value)
+
+    def set_cognitive_constraint_schema(
+        self,
+        agent_id: int,
+        predicates: Optional[list[dict]] = None,
+        role_directory: Optional[dict[str, str]] = None,
+        excluded_role_kinds: Optional[list[str]] = None,
+        use_default_stopwords: bool = True,
+    ) -> None:
+        """Configure the workspace constraint schema for Stage-2 (``OOD-B``) abstention.
+
+        Each predicate dict should have keys ``name`` (str), ``query_triggers`` (list[str]),
+        and ``required_session_groups`` (list[list[str]]).
+        """
+        pred_lines = []
+        for p in predicates or []:
+            name = p["name"]
+            triggers = ",".join(p.get("query_triggers", []))
+            groups = ";".join(",".join(g) for g in p.get("required_session_groups", []))
+            pred_lines.append(f"{name}|{triggers}|{groups}")
+        pred_b = "\n".join(pred_lines).encode("utf-8") if pred_lines else None
+        roles_b = (
+            "\n".join(f"{u}={r}" for u, r in role_directory.items()).encode("utf-8")
+            if role_directory
+            else None
+        )
+        excl_b = ",".join(excluded_role_kinds).encode("utf-8") if excluded_role_kinds else None
+        rc = self._lib.ko_set_cognitive_constraint_schema(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            pred_b,
+            roles_b,
+            excl_b,
+            ctypes.c_int(1 if use_default_stopwords else 0),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_set_cognitive_constraint_schema failed: {rc}")
+
+    def search_cognitive_with_abstention(
+        self,
+        agent_id: int,
+        query_text: str,
+        query_embedding: Optional[list[float]] = None,
+        now_t: Optional[float] = None,
+        k: int = 10,
+        cosine_threshold: float = 0.5,
+        abstention_threshold: float = 0.0,
+    ) -> dict:
+        """Two-stage calibrated abstention cognitive search (``OOD-A`` cosine threshold +
+        ``OOD-B`` typed anchor-then-verify constraint verification).
+
+        Returns a dict with keys ``decision`` (``"answer"`` | ``"low_semantic_similarity"`` |
+        ``"unsatisfied_constraint"``), ``decision_code`` (0/1/2), ``should_abstain`` (bool),
+        ``max_cosine`` (float), and ``hits`` (list[dict]).
+        """
+        ts = time.time() if now_t is None else now_t
+        q_b = query_text.encode("utf-8")
+        emb_list = query_embedding or []
+        emb_arr = (ctypes.c_float * len(emb_list))(*emb_list) if emb_list else None
+        out_decision = ctypes.c_int()
+        out_max_cosine = ctypes.c_float()
+        out_ptr = ctypes.POINTER(_KoCognitiveHit)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_search_cognitive_with_abstention(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            q_b,
+            len(q_b),
+            emb_arr,
+            len(emb_list),
+            ctypes.c_double(ts),
+            k,
+            ctypes.c_float(abstention_threshold),
+            ctypes.c_float(cosine_threshold),
+            ctypes.byref(out_decision),
+            ctypes.byref(out_max_cosine),
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_search_cognitive_with_abstention failed: {rc}")
+        decision_map = {
+            0: "answer",
+            1: "low_semantic_similarity",
+            2: "unsatisfied_constraint",
+        }
+        try:
+            hits = self._extract_cognitive_hits(out_ptr, out_len.value)
+        finally:
+            self._lib.ko_free_cognitive_hits(out_ptr, out_len.value)
+        code = int(out_decision.value)
+        return {
+            "decision": decision_map.get(code, "unknown"),
+            "decision_code": code,
+            "should_abstain": code != 0,
+            "max_cosine": float(out_max_cosine.value),
+            "hits": hits,
+        }
 
 
 __all__ = [
