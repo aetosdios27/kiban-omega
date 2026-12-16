@@ -7,7 +7,13 @@
 /// Portable scalar dot product over `f32` slices.
 #[inline]
 pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "dot_f32_scalar: slice length mismatch ({} vs {})",
+        a.len(),
+        b.len()
+    );
     let mut sum = 0.0f32;
     for (&x, &y) in a.iter().zip(b.iter()) {
         sum += x * y;
@@ -65,13 +71,20 @@ unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
 /// Hardware-dispatched `f32` dot product (`AVX2 + FMA` on x86-64, scalar fallback).
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "dot_f32: slice length mismatch ({} vs {})",
+        a.len(),
+        b.len()
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
-            // SAFETY: AVX2 and FMA verified by runtime feature detection.
+            // SAFETY: AVX2 and FMA verified by runtime feature detection, and
+            // `a.len() == b.len()` is asserted above in all build profiles.
             return unsafe { dot_f32_avx2_fma(a, b) };
         }
     }
@@ -84,7 +97,14 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// Used by Stage-2 QJL residual scoring (`sign(P_qjl * r) · (P_qjl * y)`).
 #[inline]
 pub fn qjl_asymmetric_dot_scalar(sign_bits: &[u64], q: &[f32]) -> f32 {
-    debug_assert!(sign_bits.len() * 64 >= q.len());
+    let required_words = q.len().div_ceil(64);
+    assert!(
+        sign_bits.len() >= required_words,
+        "qjl_asymmetric_dot_scalar: sign_bits too short ({} words < {} required for len {})",
+        sign_bits.len(),
+        required_words,
+        q.len()
+    );
     let mut acc = 0.0f32;
     let mut idx = 0usize;
     for &word in sign_bits {
@@ -104,7 +124,13 @@ pub fn qjl_asymmetric_dot_scalar(sign_bits: &[u64], q: &[f32]) -> f32 {
 /// returns `d - 2 * hamming_distance(a, b)`, i.e. `sum_i (+1 if equal else -1)`.
 #[inline]
 pub fn binary_popcnt_dot_scalar(a: &[u64], b: &[u64], dim: usize) -> i32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "binary_popcnt_dot_scalar: slice length mismatch ({} vs {})",
+        a.len(),
+        b.len()
+    );
     let mut diff = 0u32;
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff += (x ^ y).count_ones();
@@ -174,10 +200,19 @@ unsafe fn qjl_asymmetric_dot_avx2(sign_bits: &[u64], q: &[f32]) -> f32 {
 /// Hardware-dispatched asymmetric 1-bit QJL dot product (`AVX2` + scalar fallback).
 #[inline]
 pub fn qjl_asymmetric_dot(sign_bits: &[u64], q: &[f32]) -> f32 {
+    let required_words = q.len().div_ceil(64);
+    assert!(
+        sign_bits.len() >= required_words,
+        "qjl_asymmetric_dot: sign_bits too short ({} words < {} required for len {})",
+        sign_bits.len(),
+        required_words,
+        q.len()
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified at runtime.
+            // SAFETY: AVX2 verified at runtime, and `sign_bits.len() >= q.len().div_ceil(64)`
+            // is asserted above in all build profiles.
             return unsafe { qjl_asymmetric_dot_avx2(sign_bits, q) };
         }
     }
@@ -199,8 +234,20 @@ pub fn fastscan_4bit_lut_32_scalar(
     luts: &[[u8; 16]],
     out: &mut [u16; 32],
 ) {
+    assert_eq!(
+        luts.len() % 2,
+        0,
+        "fastscan_4bit_lut_32_scalar: luts length ({}) must be even",
+        luts.len()
+    );
     let num_groups = luts.len() / 2;
-    debug_assert_eq!(packed_codes.len(), num_groups * 32);
+    assert_eq!(
+        packed_codes.len(),
+        num_groups * 32,
+        "fastscan_4bit_lut_32_scalar: packed_codes length ({}) != num_groups * 32 ({})",
+        packed_codes.len(),
+        num_groups * 32
+    );
     *out = [0u16; 32];
     for g in 0..num_groups {
         let lut_lo = &luts[2 * g];
@@ -220,6 +267,10 @@ pub fn fastscan_4bit_lut_32_scalar(
 /// AVX2 `VPSHUFB` 4-bit LUT FastScan kernel: evaluates 32 vectors × 2 coordinates per
 /// 32-byte code group in ~4 AVX2 instructions (zero branches, 100% bit-identical to
 /// [`fastscan_4bit_lut_32_scalar`]).
+///
+/// # Safety
+/// Caller must ensure AVX2 is available, `luts.len()` is even, and
+/// `packed_codes.len() == (luts.len() / 2) * 32`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn fastscan_4bit_lut_32_avx2(
@@ -235,7 +286,6 @@ unsafe fn fastscan_4bit_lut_32_avx2(
     };
 
     let num_groups = luts.len() / 2;
-    debug_assert_eq!(packed_codes.len(), num_groups * 32);
 
     let low_mask = _mm256_set1_epi8(0x0F);
     let mut acc_lo = _mm256_setzero_si256(); // vectors 0..16 as u16
@@ -274,10 +324,26 @@ unsafe fn fastscan_4bit_lut_32_avx2(
 /// Hardware-dispatched 4-bit LUT FastScan over 32 vectors (`AVX2 VPSHUFB` + scalar fallback).
 #[inline]
 pub fn fastscan_4bit_lut_32(packed_codes: &[u8], luts: &[[u8; 16]], out: &mut [u16; 32]) {
+    assert_eq!(
+        luts.len() % 2,
+        0,
+        "fastscan_4bit_lut_32: luts length ({}) must be even",
+        luts.len()
+    );
+    let num_groups = luts.len() / 2;
+    assert_eq!(
+        packed_codes.len(),
+        num_groups * 32,
+        "fastscan_4bit_lut_32: packed_codes length ({}) != num_groups * 32 ({})",
+        packed_codes.len(),
+        num_groups * 32
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified at runtime.
+            // SAFETY: AVX2 verified at runtime, and `luts.len()` evenness and
+            // `packed_codes.len() == (luts.len() / 2) * 32` are asserted above
+            // in all build profiles.
             unsafe { fastscan_4bit_lut_32_avx2(packed_codes, luts, out) };
             return;
         }
@@ -350,5 +416,72 @@ mod tests {
                 "fastscan_4bit_lut_32 bit mismatch at groups={groups}"
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "slice length mismatch")]
+    fn dot_f32_panics_on_mismatched_lengths() {
+        let a = vec![1.0f32; 32];
+        let b = vec![1.0f32; 16];
+        let _ = dot_f32(&a, &b);
+    }
+
+    #[test]
+    #[should_panic(expected = "slice length mismatch")]
+    fn dot_f32_scalar_panics_on_mismatched_lengths() {
+        let a = vec![1.0f32; 8];
+        let b = vec![1.0f32; 7];
+        let _ = dot_f32_scalar(&a, &b);
+    }
+
+    #[test]
+    #[should_panic(expected = "sign_bits too short")]
+    fn qjl_asymmetric_dot_panics_on_short_sign_bits() {
+        let sign_bits = [0u64; 1];
+        let q = vec![1.0f32; 128];
+        let _ = qjl_asymmetric_dot(&sign_bits, &q);
+    }
+
+    #[test]
+    #[should_panic(expected = "sign_bits too short")]
+    fn qjl_asymmetric_dot_scalar_panics_on_short_sign_bits() {
+        let sign_bits = [0u64; 1];
+        let q = vec![1.0f32; 65];
+        let _ = qjl_asymmetric_dot_scalar(&sign_bits, &q);
+    }
+
+    #[test]
+    #[should_panic(expected = "slice length mismatch")]
+    fn binary_popcnt_dot_scalar_panics_on_mismatched_lengths() {
+        let a = [0u64; 4];
+        let b = [0u64; 3];
+        let _ = binary_popcnt_dot_scalar(&a, &b, 256);
+    }
+
+    #[test]
+    #[should_panic(expected = "packed_codes length")]
+    fn fastscan_4bit_lut_32_panics_on_mismatched_codes_len() {
+        let codes = vec![0u8; 32];
+        let luts = vec![[0u8; 16]; 4]; // 2 groups => requires 64 bytes
+        let mut out = [0u16; 32];
+        fastscan_4bit_lut_32(&codes, &luts, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "must be even")]
+    fn fastscan_4bit_lut_32_panics_on_odd_luts_len() {
+        let codes = vec![0u8; 32];
+        let luts = vec![[0u8; 16]; 3];
+        let mut out = [0u16; 32];
+        fastscan_4bit_lut_32(&codes, &luts, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "packed_codes length")]
+    fn fastscan_4bit_lut_32_scalar_panics_on_mismatched_codes_len() {
+        let codes = vec![0u8; 31];
+        let luts = vec![[0u8; 16]; 2];
+        let mut out = [0u16; 32];
+        fastscan_4bit_lut_32_scalar(&codes, &luts, &mut out);
     }
 }
