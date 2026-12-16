@@ -153,6 +153,21 @@ impl HippoRagGraph {
         self.entity_to_id.contains_key(&name.trim().to_lowercase())
     }
 
+    /// Returns `true` if `name` exists in the graph and is linked to at least one live,
+    /// visible memory according to `is_visible`.
+    pub fn contains_visible_entity<F>(&self, name: &str, mut is_visible: F) -> bool
+    where
+        F: FnMut(u64) -> bool,
+    {
+        let key = name.trim().to_lowercase();
+        let Some(&e_id) = self.entity_to_id.get(&key) else {
+            return false;
+        };
+        self.entity_adj[e_id as usize].iter().any(|&m_slot| {
+            self.mem_live[m_slot as usize] && is_visible(self.mem_ext_ids[m_slot as usize])
+        })
+    }
+
     fn intern_entity(&mut self, name: &str) -> u32 {
         let norm = name.trim().to_lowercase();
         if let Some(&id) = self.entity_to_id.get(&norm) {
@@ -208,6 +223,22 @@ impl HippoRagGraph {
         false
     }
 
+    /// Runs sparse Personalized PageRank seeded from `seed_entities` (default 10 iterations,
+    /// `alpha = 0.20`) while excluding any memory `doc_id` with `!is_visible(doc_id)` from the
+    /// random walk so invisible/future/expired/superseded passages cannot bridge mass.
+    pub fn ppr_with_visibility<F>(
+        &self,
+        seed_entities: &[&str],
+        top_k: usize,
+        is_visible: F,
+    ) -> Vec<PprHit>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        let owned: Vec<String> = seed_entities.iter().map(|s| (*s).to_string()).collect();
+        self.personalized_pagerank_with_visibility(&owned, &[], top_k, 10, 0.20, is_visible)
+    }
+
     /// Runs `iterations` (default 10) of active-frontier sparse Personalized PageRank
     /// (`alpha = 0.25` teleport probability) over the bipartite `Entity <-> Memory` graph.
     ///
@@ -223,12 +254,61 @@ impl HippoRagGraph {
         iterations: usize,
         alpha: f32,
     ) -> Vec<PprHit> {
+        self.personalized_pagerank_with_visibility(
+            seed_entities,
+            seed_memories,
+            k,
+            iterations,
+            alpha,
+            |_| true,
+        )
+    }
+
+    /// Visibility-gated sparse Personalized PageRank over the bipartite `Entity <-> Memory` graph.
+    ///
+    /// Any memory `doc_id` with `!is_visible(doc_id)` is completely excluded from the random walk:
+    /// - It is never seeded and receives strictly `0.0` probability mass,
+    /// - Entity -> Memory transitions are re-normalized strictly over visible neighbor memories
+    ///   (entities with zero visible memories teleport back to the seed distribution like dangling
+    ///   nodes),
+    /// - Seed entity degrees are computed strictly over visible neighbors so future/invisible
+    ///   memories cannot perturb historical PPR scores or bridge mass across entities.
+    pub fn personalized_pagerank_with_visibility<F>(
+        &self,
+        seed_entities: &[String],
+        seed_memories: &[(u64, f32)],
+        k: usize,
+        iterations: usize,
+        alpha: f32,
+        mut is_visible: F,
+    ) -> Vec<PprHit>
+    where
+        F: FnMut(u64) -> bool,
+    {
         if k == 0 || self.mem_ext_ids.is_empty() {
             return Vec::new();
         }
 
         let num_e = self.entity_adj.len();
         let num_m = self.mem_ext_ids.len();
+        // On-demand visibility cache per memory slot: 0 = unknown, 1 = invisible, 2 = visible.
+        let mut vis_cache = vec![0u8; num_m];
+        let mut check_vis = |m_slot: u32| -> bool {
+            let idx = m_slot as usize;
+            if !self.mem_live[idx] {
+                return false;
+            }
+            match vis_cache[idx] {
+                2 => true,
+                1 => false,
+                _ => {
+                    let v = is_visible(self.mem_ext_ids[idx]);
+                    vis_cache[idx] = if v { 2 } else { 1 };
+                    v
+                }
+            }
+        };
+
         let mut seed_e: Vec<(u32, f32)> = Vec::new();
         let mut seed_m: Vec<(u32, f32)> = Vec::new();
         let mut total_seed = 0.0f32;
@@ -236,8 +316,16 @@ impl HippoRagGraph {
         for e in seed_entities {
             let key = e.trim().to_lowercase();
             if let Some(&e_id) = self.entity_to_id.get(&key) {
-                let deg = self.entity_adj[e_id as usize].len().max(1) as f32;
-                let w = 1.0 / deg.sqrt();
+                let mut vis_deg = 0usize;
+                for &m_slot in &self.entity_adj[e_id as usize] {
+                    if check_vis(m_slot) {
+                        vis_deg += 1;
+                    }
+                }
+                if vis_deg == 0 {
+                    continue;
+                }
+                let w = 1.0 / (vis_deg as f32).sqrt();
                 seed_e.push((e_id, w));
                 total_seed += w;
             }
@@ -245,7 +333,7 @@ impl HippoRagGraph {
         for &(m_ext, w) in seed_memories {
             if w > 0.0
                 && let Some(&m_slot) = self.mem_id_to_slot.get(&m_ext)
-                && self.mem_live[m_slot as usize]
+                && check_vis(m_slot)
             {
                 seed_m.push((m_slot, w));
                 total_seed += w;
@@ -308,7 +396,9 @@ impl HippoRagGraph {
                 *slot += alpha * w;
             }
 
-            // Propagate Entity -> Memory
+            let mut dangling_mass = 0.0f32;
+
+            // Propagate Entity -> visible Memory (strictly re-normalized over visible neighbors)
             for &e_id in &active_e {
                 let mass = p_e[e_id as usize];
                 p_e[e_id as usize] = 0.0;
@@ -316,12 +406,19 @@ impl HippoRagGraph {
                     continue;
                 }
                 let nbrs = &self.entity_adj[e_id as usize];
-                if nbrs.is_empty() {
+                let mut vis_count = 0usize;
+                for &m_slot in nbrs {
+                    if check_vis(m_slot) {
+                        vis_count += 1;
+                    }
+                }
+                if vis_count == 0 {
+                    dangling_mass += stay * mass;
                     continue;
                 }
-                let share = stay * mass / (nbrs.len() as f32);
+                let share = stay * mass / (vis_count as f32);
                 for &m_slot in nbrs {
-                    if self.mem_live[m_slot as usize] {
+                    if check_vis(m_slot) {
                         let dst = &mut next_m[m_slot as usize];
                         if *dst == 0.0 {
                             next_active_m.push(m_slot);
@@ -331,7 +428,7 @@ impl HippoRagGraph {
                 }
             }
 
-            // Propagate Memory -> Entity
+            // Propagate visible Memory -> Entity (invisible memories never enter active_m)
             for &m_slot in &active_m {
                 let mass = p_m[m_slot as usize];
                 p_m[m_slot as usize] = 0.0;
@@ -340,6 +437,7 @@ impl HippoRagGraph {
                 }
                 let nbrs = &self.mem_adj[m_slot as usize];
                 if nbrs.is_empty() {
+                    dangling_mass += stay * mass;
                     continue;
                 }
                 let share = stay * mass / (nbrs.len() as f32);
@@ -352,6 +450,24 @@ impl HippoRagGraph {
                 }
             }
 
+            // Teleport dangling-node mass back to the seed distribution
+            if dangling_mass > 0.0 {
+                for &(e_id, w) in &seed_e {
+                    let slot = &mut next_e[e_id as usize];
+                    if *slot == 0.0 {
+                        next_active_e.push(e_id);
+                    }
+                    *slot += dangling_mass * w;
+                }
+                for &(m_slot, w) in &seed_m {
+                    let slot = &mut next_m[m_slot as usize];
+                    if *slot == 0.0 {
+                        next_active_m.push(m_slot);
+                    }
+                    *slot += dangling_mass * w;
+                }
+            }
+
             std::mem::swap(&mut p_e, &mut next_e);
             std::mem::swap(&mut p_m, &mut next_m);
             std::mem::swap(&mut active_e, &mut next_active_e);
@@ -360,7 +476,7 @@ impl HippoRagGraph {
 
         let mut hits: Vec<PprHit> = active_m
             .into_iter()
-            .filter(|&slot| self.mem_live[slot as usize] && p_m[slot as usize] > 0.0)
+            .filter(|&slot| check_vis(slot) && p_m[slot as usize] > 0.0)
             .map(|slot| PprHit {
                 memory_id: self.mem_ext_ids[slot as usize],
                 score: p_m[slot as usize],
@@ -424,6 +540,64 @@ mod tests {
         assert!(
             ids.contains(&3),
             "3-hop associative memory 3 missing: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn ppr_with_visibility_blocks_future_bridge_causality_leak() {
+        // T1-only baseline graph: Fact A (Alpha, Bridge) and Fact C (Gamma) are disconnected.
+        let mut g_t1 = HippoRagGraph::new();
+        g_t1.upsert_memory(1, "", &["Alpha", "Bridge"]);
+        g_t1.upsert_memory(3, "", &["Gamma"]);
+
+        // T2 graph adds Bridge Fact B (Bridge, Gamma) connecting A -> Bridge -> B -> Gamma -> C.
+        let mut g_t2 = g_t1.clone();
+        g_t2.upsert_memory(2, "", &["Bridge", "Gamma"]);
+
+        // Querying g_t2 with visibility restricted to T1 (id != 2):
+        // 1. Fact C must receive strictly 0.0 PPR mass (absent from hits).
+        // 2. Fact B must receive strictly 0.0 PPR mass.
+        // 3. Fact A's score must exactly match the T1-only graph (zero degree/mass perturbation).
+        let hits_t1_view = g_t2.ppr_with_visibility(&["Alpha"], 10, |id| id != 2);
+        let hits_t1_pure = g_t1.ppr_with_visibility(&["Alpha"], 10, |_| true);
+
+        let score_of = |hits: &[PprHit], id: u64| -> f32 {
+            hits.iter()
+                .find(|h| h.memory_id == id)
+                .map(|h| h.score)
+                .unwrap_or(0.0)
+        };
+
+        assert!(
+            score_of(&hits_t1_view, 1) > 0.0,
+            "Fact A must be reachable at T1: {hits_t1_view:?}"
+        );
+        assert_eq!(
+            score_of(&hits_t1_view, 2),
+            0.0,
+            "Invisible future bridge Fact B must receive 0.0 mass: {hits_t1_view:?}"
+        );
+        assert_eq!(
+            score_of(&hits_t1_view, 3),
+            0.0,
+            "Disconnected Fact C must receive strictly 0.0 PPR mass at T1 (no causality leak): {hits_t1_view:?}"
+        );
+        assert!(
+            (score_of(&hits_t1_view, 1) - score_of(&hits_t1_pure, 1)).abs() < 1e-6,
+            "Future bridge perturbed T1 score: view={} vs pure={}",
+            score_of(&hits_t1_view, 1),
+            score_of(&hits_t1_pure, 1)
+        );
+
+        // Querying g_t2 at T2 (all facts visible): Fact C MUST now receive positive PPR mass via Fact B.
+        let hits_t2_view = g_t2.ppr_with_visibility(&["Alpha"], 10, |_| true);
+        assert!(
+            score_of(&hits_t2_view, 2) > 0.0,
+            "Bridge Fact B must receive positive mass at T2: {hits_t2_view:?}"
+        );
+        assert!(
+            score_of(&hits_t2_view, 3) > 0.0,
+            "Fact C must receive positive PPR mass at T2 via Fact B: {hits_t2_view:?}"
         );
     }
 }

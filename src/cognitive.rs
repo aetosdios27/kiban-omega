@@ -523,9 +523,9 @@ impl AgentCognitiveIndex {
                 continue; // not yet known at this transaction time
             }
             if let Some(at) = tt.as_of_valid
-                && m.bt.valid_from > at
+                && !(m.bt.valid_from <= at && at < m.bt.valid_to)
             {
-                continue; // starts after the instant being asked about
+                continue; // not valid at the instant being asked about
             }
             if let Some((_, b)) = tt.valid_between
                 && m.bt.valid_from > b
@@ -667,8 +667,18 @@ impl AgentCognitiveIndex {
         }
 
         // 3. Multi-hop Associative Graph (HippoRAG-2 Sparse PPR)
+        // Enforce bitemporal visibility and historical fact_key supersession *inside* the random
+        // walk so invisible/future/expired/superseded passages can never bridge probability mass.
+        let graph_visible = |doc_id: u64| -> bool {
+            let slot = doc_id as usize;
+            slot < self.slots.len()
+                && self.visible(slot, &tt)
+                && !self.superseded_under(slot, &tt)
+        };
         let seed_ents = extract_entities(query_text);
-        let any_ent_matched = seed_ents.iter().any(|e| self.graph.contains_entity(e));
+        let any_ent_matched = seed_ents
+            .iter()
+            .any(|e| self.graph.contains_visible_entity(e, graph_visible));
         let mut seed_mems: Vec<(u64, f32)> = Vec::new();
         // Only seed PPR from semantic/lexical hits when they clear minimal relevance,
         // and keep their weight modest when explicit query entities matched the graph
@@ -688,15 +698,17 @@ impl AgentCognitiveIndex {
                 seed_mems.push((slot as u64, mem_seed_weight * (s / max_lex)));
             }
         }
-        let ppr_hits = self
-            .graph
-            .personalized_pagerank(&seed_ents, &seed_mems, cand_k, 10, 0.20);
+        let ppr_hits = self.graph.personalized_pagerank_with_visibility(
+            &seed_ents,
+            &seed_mems,
+            cand_k,
+            10,
+            0.20,
+            graph_visible,
+        );
         let mut graph_scores: HashMap<usize, f32> = HashMap::new();
         let mut max_graph = 0.0f32;
         for h in ppr_hits {
-            if !self.visible(h.memory_id as usize, &tt) {
-                continue;
-            }
             if h.score > max_graph {
                 max_graph = h.score;
             }
@@ -974,5 +986,228 @@ mod bitemporal_tests {
         }
         let recall = hit as f64 / total as f64;
         assert!(recall >= 0.98, "Rec@5 with exact rerank = {recall:.3}");
+    }
+
+    #[test]
+    fn time_travel_ppr_blocks_future_bridge_causality_leak() {
+        let mut idx = AgentCognitiveIndex::new();
+        let t1 = 100.0;
+        let t2 = 200.0;
+
+        // At T1, Fact A (Alpha, Bridge) and Fact C (Gamma) are completely disconnected.
+        idx.insert_bitemporal(
+            mid(1),
+            "Alpha links to Bridge",
+            &[],
+            &["Alpha", "Bridge"],
+            1e-9,
+            1.0,
+            t1,
+            None,
+            Bitemporal::point(t1),
+        );
+        idx.insert_bitemporal(
+            mid(3),
+            "Gamma isolated target",
+            &[],
+            &["Gamma"],
+            1e-9,
+            1.0,
+            t1,
+            None,
+            Bitemporal::point(t1),
+        );
+        // At T2 > T1, Bridge Fact B (Bridge, Gamma) connects A -> Bridge -> B -> Gamma -> C.
+        idx.insert_bitemporal(
+            mid(2),
+            "Bridge connects to Gamma",
+            &[],
+            &["Bridge", "Gamma"],
+            1e-9,
+            1.0,
+            t2,
+            None,
+            Bitemporal::point(t2),
+        );
+        idx.seal();
+
+        let weights = HybridWeights {
+            semantic: 0.0,
+            lexical: 0.0,
+            graph: 1.0,
+            temporal: 0.0,
+            ..Default::default()
+        };
+
+        // Historical query as_of_tx = T1: Fact B does not exist yet, so Fact C MUST receive
+        // strictly 0.0 PPR mass (zero future-information causality leak).
+        let hits_t1 = idx.search_time_travel(
+            "Alpha",
+            &[],
+            t2,
+            10,
+            weights,
+            TimeTravel {
+                as_of_tx: Some(t1),
+                ..Default::default()
+            },
+        );
+        let graph_score_of = |hits: &[CognitiveHit], id: u128| -> f32 {
+            hits.iter()
+                .find(|h| h.memory_id == mid(id))
+                .map(|h| h.graph_score)
+                .unwrap_or(0.0)
+        };
+
+        assert!(
+            graph_score_of(&hits_t1, 1) > 0.0,
+            "Fact A must receive positive PPR mass at T1: {hits_t1:?}"
+        );
+        assert_eq!(
+            graph_score_of(&hits_t1, 2),
+            0.0,
+            "Future Fact B must not appear at T1: {hits_t1:?}"
+        );
+        assert_eq!(
+            graph_score_of(&hits_t1, 3),
+            0.0,
+            "Fact C must receive strictly 0.0 PPR mass at T1 (causality leak detected!): {hits_t1:?}"
+        );
+
+        // Query as_of_tx = T2: Fact B is now visible and bridges PPR mass to Fact C.
+        let hits_t2 = idx.search_time_travel(
+            "Alpha",
+            &[],
+            t2,
+            10,
+            weights,
+            TimeTravel {
+                as_of_tx: Some(t2),
+                ..Default::default()
+            },
+        );
+        assert!(
+            graph_score_of(&hits_t2, 2) > 0.0,
+            "Bridge Fact B must receive positive PPR mass at T2: {hits_t2:?}"
+        );
+        assert!(
+            graph_score_of(&hits_t2, 3) > 0.0,
+            "Fact C must receive positive PPR mass at T2 via Fact B: {hits_t2:?}"
+        );
+    }
+
+    #[test]
+    fn time_travel_ppr_respects_fact_key_supersession() {
+        let mut idx = AgentCognitiveIndex::new();
+        let t1 = 100.0;
+        let t2 = 200.0;
+
+        idx.insert_bitemporal(
+            mid(1),
+            "Alpha hub Bridge",
+            &[],
+            &["Alpha", "Bridge"],
+            1e-9,
+            1.0,
+            t1,
+            None,
+            Bitemporal::point(t1),
+        );
+        idx.insert_bitemporal(
+            mid(3),
+            "Gamma target",
+            &[],
+            &["Gamma"],
+            1e-9,
+            1.0,
+            t1,
+            None,
+            Bitemporal::point(t1),
+        );
+        idx.insert_bitemporal(
+            mid(4),
+            "Delta target",
+            &[],
+            &["Delta"],
+            1e-9,
+            1.0,
+            t1,
+            None,
+            Bitemporal::point(t1),
+        );
+        // Version 1 of "route" at T1: Bridge -> Gamma
+        idx.insert_bitemporal(
+            mid(10),
+            "Bridge routes to Gamma",
+            &[],
+            &["Bridge", "Gamma"],
+            1e-9,
+            1.0,
+            t1,
+            Some("route"),
+            Bitemporal::point(t1),
+        );
+        // Version 2 of "route" at T2: Bridge -> Delta (supersedes Version 1!)
+        idx.insert_bitemporal(
+            mid(11),
+            "Bridge routes to Delta",
+            &[],
+            &["Bridge", "Delta"],
+            1e-9,
+            1.0,
+            t2,
+            Some("route"),
+            Bitemporal::point(t2),
+        );
+        idx.seal();
+
+        let weights = HybridWeights {
+            semantic: 0.0,
+            lexical: 0.0,
+            graph: 1.0,
+            temporal: 0.0,
+            ..Default::default()
+        };
+        let graph_score_of = |hits: &[CognitiveHit], id: u128| -> f32 {
+            hits.iter()
+                .find(|h| h.memory_id == mid(id))
+                .map(|h| h.graph_score)
+                .unwrap_or(0.0)
+        };
+
+        // At T1: Version 1 (Bridge -> Gamma) is active, so Gamma is reachable and Delta is NOT.
+        let hits_t1 = idx.search_time_travel(
+            "Alpha",
+            &[],
+            t2,
+            10,
+            weights,
+            TimeTravel {
+                as_of_tx: Some(t1),
+                ..Default::default()
+            },
+        );
+        assert!(graph_score_of(&hits_t1, 3) > 0.0, "Gamma must be reachable at T1");
+        assert_eq!(graph_score_of(&hits_t1, 4), 0.0, "Delta must NOT be reachable at T1");
+
+        // At T2: Version 1 is superseded by Version 2 (Bridge -> Delta), so Delta is reachable
+        // and superseded Version 1 can no longer bridge PPR mass to Gamma.
+        let hits_t2 = idx.search_time_travel(
+            "Alpha",
+            &[],
+            t2,
+            10,
+            weights,
+            TimeTravel {
+                as_of_tx: Some(t2),
+                ..Default::default()
+            },
+        );
+        assert!(graph_score_of(&hits_t2, 4) > 0.0, "Delta must be reachable at T2");
+        assert_eq!(
+            graph_score_of(&hits_t2, 3),
+            0.0,
+            "Superseded Version 1 must not bridge PPR mass to Gamma at T2"
+        );
     }
 }
