@@ -10,11 +10,22 @@ pub const FRAME_SIZE: usize = 4096;
 pub const FRAME_HEADER_LEN: usize = 48;
 /// Maximum payload bytes inside a single 4 KiB frame.
 pub const FRAME_MAX_PAYLOAD: usize = FRAME_SIZE - FRAME_HEADER_LEN;
+/// Maximum serialized byte length of a single WAL record (16 MiB).
+pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+/// Header bytes inside a multi-frame large-record chunk (`[total_len: u32, chunk_offset: u32]`).
+pub const LARGE_CHUNK_HEADER_LEN: usize = 8;
+/// Maximum raw record bytes carried per multi-frame continuation chunk.
+pub const LARGE_CHUNK_MAX_DATA: usize = FRAME_MAX_PAYLOAD - LARGE_CHUNK_HEADER_LEN;
 /// Number of data frames per `GF(2^8)` parity stripe (A1c).
 pub const PARITY_STRIPE_K: usize = 4;
 
 const FRAME_MAGIC: u32 = 0x4B57_414C; // "KWAL"
-const FLAG_DATA: u16 = 0;
+/// Standard data frame containing one or more complete `WalRecord`s.
+pub const FLAG_DATA: u16 = 0;
+/// First frame of a multi-frame large `WalRecord`.
+pub const FLAG_LARGE_START: u16 = 1;
+/// Continuation (or final) frame of a multi-frame large `WalRecord`.
+pub const FLAG_LARGE_CONT: u16 = 2;
 
 /// Operation kind stored inside a WAL record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +74,54 @@ impl WalRecord {
         field: Option<&[u8]>,
         value: &[u8],
     ) -> usize {
-        44 + if decay_meta.is_some() { 16 } else { 0 }
-            + prefix.len()
-            + key.len()
-            + field.map_or(0, <[u8]>::len)
-            + value.len()
+        44usize
+            .saturating_add(if decay_meta.is_some() { 16 } else { 0 })
+            .saturating_add(prefix.len())
+            .saturating_add(key.len())
+            .saturating_add(field.map_or(0, <[u8]>::len))
+            .saturating_add(value.len())
+    }
+
+    /// Validates that record slices fit within wire field widths and `MAX_RECORD_BYTES`
+    /// without panicking, returning the serialized byte length on success.
+    #[inline]
+    pub fn validate_slices(
+        decay_meta: Option<(u64, u64)>,
+        prefix: &[u8],
+        key: &[u8],
+        field: Option<&[u8]>,
+        value: &[u8],
+    ) -> std::io::Result<usize> {
+        if prefix.len() > u16::MAX as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("WAL prefix length ({}) exceeds u16::MAX", prefix.len()),
+            ));
+        }
+        if key.len() > u16::MAX as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("WAL key length ({}) exceeds u16::MAX", key.len()),
+            ));
+        }
+        if let Some(f) = field
+            && f.len() > u16::MAX as usize
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("WAL field length ({}) exceeds u16::MAX", f.len()),
+            ));
+        }
+        let enc_len = Self::encoded_len_slices(decay_meta, prefix, key, field, value);
+        if enc_len > MAX_RECORD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "WAL record ({enc_len} bytes) exceeds MAX_RECORD_BYTES ({MAX_RECORD_BYTES} bytes)"
+                ),
+            ));
+        }
+        Ok(enc_len)
     }
 
     /// Appends the encoded record to `out`.
@@ -241,10 +295,26 @@ pub fn chain_hash(prev_hash: u64, lane_id: u16, lsn: u64, frame_crc: u32) -> u64
     h ^ (h >> 31)
 }
 
-/// Encodes a batch of records (already serialized in `payload_bytes`) into a
-/// self-verifying 4 KiB WAL frame, returning `(frame_bytes, new_chain_hash)`.
-pub fn encode_data_frame(
+/// Decoded payload of a verified 4 KiB WAL frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodedFramePayload {
+    /// Normal frame (`FLAG_DATA`) carrying zero or more complete records.
+    Records(Vec<WalRecord>),
+    /// Chunk of a multi-frame large record (`FLAG_LARGE_START` or `FLAG_LARGE_CONT`).
+    LargeChunk {
+        is_start: bool,
+        total_len: u32,
+        chunk_offset: u32,
+        data: Vec<u8>,
+    },
+}
+
+/// Encodes a payload into a self-verifying 4 KiB WAL frame with explicit frame `flags`,
+/// returning `(frame_bytes, new_chain_hash)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_frame_with_flags(
     lane_id: u16,
+    flags: u16,
     lsn: u64,
     max_stamp: HlcStamp,
     prev_chain_hash: u64,
@@ -259,7 +329,7 @@ pub fn encode_data_frame(
     let mut frame = [0u8; FRAME_SIZE];
     frame[0..4].copy_from_slice(&FRAME_MAGIC.to_le_bytes());
     frame[4..6].copy_from_slice(&lane_id.to_le_bytes());
-    frame[6..8].copy_from_slice(&FLAG_DATA.to_le_bytes());
+    frame[6..8].copy_from_slice(&flags.to_le_bytes());
     frame[8..16].copy_from_slice(&lsn.to_le_bytes());
     frame[16..24].copy_from_slice(&max_stamp.as_u64().to_le_bytes());
     frame[24..32].copy_from_slice(&prev_chain_hash.to_le_bytes());
@@ -274,9 +344,32 @@ pub fn encode_data_frame(
     (frame, next_hash)
 }
 
-/// Validates and decodes a 4 KiB WAL data frame.
-/// Returns `None` if magic, CRC32C, bounds, or record decoding fail (e.g. torn sector).
-pub fn decode_data_frame(frame: &[u8; FRAME_SIZE]) -> Option<(FrameHeader, Vec<WalRecord>)> {
+/// Encodes a batch of records (already serialized in `payload_bytes`) into a
+/// self-verifying 4 KiB WAL frame, returning `(frame_bytes, new_chain_hash)`.
+pub fn encode_data_frame(
+    lane_id: u16,
+    lsn: u64,
+    max_stamp: HlcStamp,
+    prev_chain_hash: u64,
+    record_count: u32,
+    stripe_id: u32,
+    payload_bytes: &[u8],
+) -> ([u8; FRAME_SIZE], u64) {
+    encode_frame_with_flags(
+        lane_id,
+        FLAG_DATA,
+        lsn,
+        max_stamp,
+        prev_chain_hash,
+        record_count,
+        stripe_id,
+        payload_bytes,
+    )
+}
+
+/// Validates and decodes a 4 KiB WAL frame (standard data frame or multi-frame large chunk).
+/// Returns `None` if magic, CRC32C, bounds, flags, or record decoding fail (e.g. torn sector).
+pub fn decode_frame(frame: &[u8; FRAME_SIZE]) -> Option<(FrameHeader, DecodedFramePayload)> {
     let magic = u32::from_le_bytes(frame[0..4].try_into().ok()?);
     if magic != FRAME_MAGIC {
         return None;
@@ -298,21 +391,66 @@ pub fn decode_data_frame(frame: &[u8; FRAME_SIZE]) -> Option<(FrameHeader, Vec<W
         frame_crc: stored_crc,
     };
 
-    if hdr.flags != FLAG_DATA || (hdr.used_bytes as usize) > FRAME_MAX_PAYLOAD {
+    if (hdr.used_bytes as usize) > FRAME_MAX_PAYLOAD {
         return None;
     }
 
     let payload = &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
-    let mut records = Vec::with_capacity(hdr.record_count as usize);
-    let mut cursor = 0usize;
-    for _ in 0..hdr.record_count {
-        let (rec, used) = WalRecord::decode_from(&payload[cursor..])?;
-        records.push(rec);
-        cursor += used;
+    match hdr.flags {
+        FLAG_DATA => {
+            let mut records = Vec::with_capacity(hdr.record_count as usize);
+            let mut cursor = 0usize;
+            for _ in 0..hdr.record_count {
+                let (rec, used) = WalRecord::decode_from(&payload[cursor..])?;
+                records.push(rec);
+                cursor += used;
+            }
+            if cursor != payload.len() {
+                return None;
+            }
+            Some((hdr, DecodedFramePayload::Records(records)))
+        }
+        FLAG_LARGE_START | FLAG_LARGE_CONT => {
+            if payload.len() <= LARGE_CHUNK_HEADER_LEN {
+                return None;
+            }
+            let total_len = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+            let chunk_offset = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+            let chunk_data = &payload[LARGE_CHUNK_HEADER_LEN..];
+            if total_len == 0 || (total_len as usize) > MAX_RECORD_BYTES {
+                return None;
+            }
+            let is_start = hdr.flags == FLAG_LARGE_START;
+            if is_start && chunk_offset != 0 {
+                return None;
+            }
+            if !is_start && chunk_offset == 0 {
+                return None;
+            }
+            let end = (chunk_offset as usize).checked_add(chunk_data.len())?;
+            if end > total_len as usize {
+                return None;
+            }
+            Some((
+                hdr,
+                DecodedFramePayload::LargeChunk {
+                    is_start,
+                    total_len,
+                    chunk_offset,
+                    data: chunk_data.to_vec(),
+                },
+            ))
+        }
+        _ => None,
     }
-    if cursor != payload.len() {
-        return None;
-    }
+}
 
-    Some((hdr, records))
+/// Validates and decodes a 4 KiB WAL data frame (`FLAG_DATA` only).
+/// Returns `None` if magic, CRC32C, bounds, or record decoding fail (e.g. torn sector).
+pub fn decode_data_frame(frame: &[u8; FRAME_SIZE]) -> Option<(FrameHeader, Vec<WalRecord>)> {
+    let (hdr, payload) = decode_frame(frame)?;
+    match payload {
+        DecodedFramePayload::Records(records) => Some((hdr, records)),
+        DecodedFramePayload::LargeChunk { .. } => None,
+    }
 }

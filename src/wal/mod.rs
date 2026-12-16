@@ -13,6 +13,6 @@ pub use engine::{
     CausalTokenVec, DurabilityToken, DurableFrontier, GateWaitStats, MAX_CAUSAL_LANES,
     RecoveredState, WalConfig, WalEngine,
 };
-pub use frame::{FRAME_SIZE, PARITY_STRIPE_K, WalOp, WalRecord};
+pub use frame::{FRAME_SIZE, MAX_RECORD_BYTES, PARITY_STRIPE_K, WalOp, WalRecord};
 #[cfg(target_os = "linux")]
 pub use uring_backend::{IoUringBackend, UringMode};

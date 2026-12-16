@@ -19,8 +19,9 @@ use crate::manifold::{DedupManifold, MemoryId, ValueManifold};
 use crate::simd::gf256::{ldc_encode_parity, ldc_reconstruct_stripe};
 use crate::wal::backend::StorageBackend;
 use crate::wal::frame::{
-    FRAME_MAX_PAYLOAD, FRAME_SIZE, PARITY_STRIPE_K, WalOp, WalRecord, chain_hash,
-    decode_data_frame, encode_data_frame,
+    DecodedFramePayload, FLAG_DATA, FLAG_LARGE_CONT, FLAG_LARGE_START, FRAME_MAX_PAYLOAD,
+    FRAME_SIZE, LARGE_CHUNK_HEADER_LEN, LARGE_CHUNK_MAX_DATA, PARITY_STRIPE_K, WalOp, WalRecord,
+    chain_hash, decode_frame, encode_frame_with_flags,
 };
 
 /// Maximum lanes tracked in a fixed-size stack `CausalTokenVec`.
@@ -192,6 +193,8 @@ struct ReadyBatch {
     payload: Vec<u8>,
     /// `false` for a snapshot of the still-filling frame (rewritten later as it grows).
     sealed: bool,
+    /// Frame flag (`FLAG_DATA`, `FLAG_LARGE_START`, or `FLAG_LARGE_CONT`).
+    flags: u16,
 }
 
 /// Foreground double-buffered append state for a single lane.
@@ -242,6 +245,7 @@ impl LaneFront {
             record_count: self.pending_records,
             payload,
             sealed: true,
+            flags: FLAG_DATA,
         });
         self.next_lsn += 1;
         self.pending_records = 0;
@@ -256,6 +260,7 @@ impl LaneFront {
             record_count: self.pending_records,
             payload: self.pending_payload.clone(),
             sealed: false,
+            flags: FLAG_DATA,
         })
     }
 }
@@ -386,6 +391,10 @@ pub struct WalEngine<B: StorageBackend> {
     /// Per-lane sharded `ValueManifold` + `CrystalRegistry` + `live_keys` under `RwLock`
     /// so concurrent threads across lanes never contend on a global lock.
     shards: Vec<RwLock<WiredState>>,
+    /// Reader-writer barrier between concurrent foreground writes (`read()`) and
+    /// cold-tier WAL compaction (`write()`), preventing any write from being dropped
+    /// between snapshot and atomic WAL replacement.
+    compaction_lock: RwLock<()>,
     stop_flag: Arc<AtomicBool>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -427,6 +436,7 @@ impl<B: StorageBackend> WalEngine<B> {
             io_states,
             durability,
             shards,
+            compaction_lock: RwLock::new(()),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
@@ -567,6 +577,7 @@ impl<B: StorageBackend> WalEngine<B> {
             io_states,
             durability,
             shards,
+            compaction_lock: RwLock::new(()),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
@@ -709,6 +720,9 @@ impl<B: StorageBackend> WalEngine<B> {
         decay_meta: Option<(u64, u64)>,
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        // Validate record size BEFORE acquiring locks or mutating any shard/index state.
+        WalRecord::validate_slices(decay_meta, prefix, key, field, value)?;
+        let _compact_guard = self.compaction_lock.read().unwrap();
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
         let stamp = {
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
@@ -801,6 +815,9 @@ impl<B: StorageBackend> WalEngine<B> {
         rank_metric: u64,
         decay_meta: (u64, u64),
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        // Validate record size BEFORE acquiring locks or mutating any shard/index state.
+        WalRecord::validate_slices(Some(decay_meta), prefix, key, Some(b"mem"), value)?;
+        let _compact_guard = self.compaction_lock.read().unwrap();
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
         let (memory_id, token) = {
             let mut st = self.shards[lane_id as usize].write().unwrap();
@@ -873,6 +890,8 @@ impl<B: StorageBackend> WalEngine<B> {
         memory_id: MemoryId,
         field: Option<&[u8]>,
     ) -> io::Result<DurabilityToken> {
+        WalRecord::validate_slices(None, prefix, key, field, &[])?;
+        let _compact_guard = self.compaction_lock.read().unwrap();
         let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
         let stamp = {
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
@@ -972,17 +991,48 @@ impl<B: StorageBackend> WalEngine<B> {
         compressed: bool,
     ) -> DurabilityToken {
         let enc_len = WalRecord::encoded_len_slices(decay_meta, prefix, key, field, value);
-        assert!(
-            enc_len <= FRAME_MAX_PAYLOAD,
-            "WAL record ({enc_len}B) exceeds 4 KiB frame payload ({FRAME_MAX_PAYLOAD}B)"
-        );
-        if !front.pending_payload.is_empty()
-            && front.pending_payload.len() + enc_len > FRAME_MAX_PAYLOAD
-        {
+        if enc_len <= FRAME_MAX_PAYLOAD {
+            if !front.pending_payload.is_empty()
+                && front.pending_payload.len() + enc_len > FRAME_MAX_PAYLOAD
+            {
+                front.seal_pending();
+            }
+            WalRecord::encode_slices_into(
+                &mut front.pending_payload,
+                op,
+                stamp,
+                memory_id,
+                rank_metric,
+                decay_meta,
+                prefix,
+                key,
+                field,
+                value,
+                compressed,
+            );
+            front.pending_records += 1;
+            if stamp > front.pending_max_stamp {
+                front.pending_max_stamp = stamp;
+            }
+            let lsn = token_pos(front.next_lsn, front.pending_records);
+            front.buffered_lsn = lsn;
+            return DurabilityToken {
+                lane_id: front.lane_id,
+                lsn,
+            };
+        }
+
+        // Large record (> FRAME_MAX_PAYLOAD): seal any pending small records first,
+        // then split into sealed multi-frame continuation chunks (`FLAG_LARGE_START`
+        // followed by `FLAG_LARGE_CONT`), each protected by its own CRC32C, chain hash,
+        // and GF(2^8) parity stripe. Recovery commits the record atomically only when
+        // every chunk up to `total_len` is intact.
+        if front.pending_records > 0 {
             front.seal_pending();
         }
+        let mut raw = Vec::with_capacity(enc_len);
         WalRecord::encode_slices_into(
-            &mut front.pending_payload,
+            &mut raw,
             op,
             stamp,
             memory_id,
@@ -994,11 +1044,36 @@ impl<B: StorageBackend> WalEngine<B> {
             value,
             compressed,
         );
-        front.pending_records += 1;
-        if stamp > front.pending_max_stamp {
-            front.pending_max_stamp = stamp;
+        let total_len = raw.len() as u32;
+        let mut offset = 0usize;
+        let mut last_lsn = front.next_lsn;
+        while offset < raw.len() {
+            let chunk_end = (offset + LARGE_CHUNK_MAX_DATA).min(raw.len());
+            let is_start = offset == 0;
+            let is_last = chunk_end == raw.len();
+            let mut payload = Vec::with_capacity(LARGE_CHUNK_HEADER_LEN + (chunk_end - offset));
+            payload.extend_from_slice(&total_len.to_le_bytes());
+            payload.extend_from_slice(&(offset as u32).to_le_bytes());
+            payload.extend_from_slice(&raw[offset..chunk_end]);
+
+            let lsn = front.next_lsn;
+            front.next_lsn += 1;
+            last_lsn = lsn;
+            front.ready_batches.push(ReadyBatch {
+                lsn,
+                max_stamp: stamp,
+                record_count: if is_last { 1 } else { 0 },
+                payload,
+                sealed: true,
+                flags: if is_start {
+                    FLAG_LARGE_START
+                } else {
+                    FLAG_LARGE_CONT
+                },
+            });
+            offset = chunk_end;
         }
-        let lsn = token_pos(front.next_lsn, front.pending_records);
+        let lsn = token_pos(last_lsn, 1);
         front.buffered_lsn = lsn;
         DurabilityToken {
             lane_id: front.lane_id,
@@ -1075,8 +1150,9 @@ impl<B: StorageBackend> WalEngine<B> {
                     Some(o) => (o.base, if o.latest == o.base { o.base + 1 } else { o.base }),
                     None => (next_idx, next_idx),
                 };
-                let (frame, next_hash) = encode_data_frame(
+                let (frame, next_hash) = encode_frame_with_flags(
                     lane_id,
+                    batch.flags,
                     batch.lsn,
                     batch.max_stamp,
                     chain,
@@ -1086,6 +1162,20 @@ impl<B: StorageBackend> WalEngine<B> {
                 );
                 self.backend.write_frame(lane_id, pos, &frame)?;
                 if self.config.enable_parity {
+                    let new_id = pos / PARITY_STRIPE_K as u64;
+                    // Flush any completed stripe that would be evicted by inserting `new_id`
+                    // (StripeCache retains the last 2 stripes).
+                    let mut still_touched = Vec::with_capacity(touched.len());
+                    for &old_id in &touched {
+                        if old_id + 1 < new_id {
+                            if let Some(parity) = io_st.stripes.parity(old_id) {
+                                self.backend.write_parity_frame(lane_id, old_id, &parity)?;
+                            }
+                        } else {
+                            still_touched.push(old_id);
+                        }
+                    }
+                    touched = still_touched;
                     let id = io_st.stripes.put(pos, &frame);
                     if !touched.contains(&id) {
                         touched.push(id);
@@ -1267,6 +1357,11 @@ impl<B: StorageBackend> WalEngine<B> {
         codec: Option<&LangCodec>,
         dedup: Option<&mut DedupManifold>,
     ) -> io::Result<usize> {
+        // Exclusive compaction barrier: foreground writers take a shared `read()` guard
+        // (zero contention among foreground writers), while compaction holds `write()`
+        // across sync -> snapshot -> atomic WAL swap -> state update so zero concurrent
+        // writes can ever slip in and be dropped.
+        let _compact_guard = self.compaction_lock.write().unwrap();
         let _ = self.sync_all()?;
 
         let num_lanes = self.config.num_lanes;
@@ -1389,6 +1484,13 @@ impl<B: StorageBackend> WalEngine<B> {
             let lane_id = lane_idx as u16;
             let mut io_st = self.io_states[lane_idx].lock().unwrap();
             let mut front = self.fronts[lane_idx].lock().unwrap();
+            let dur = &self.durability[lane_idx];
+
+            // Preserve strict LSN / durability-position monotonicity across compaction:
+            // compacted frames start strictly after the highest prior frame LSN so
+            // `durable_lsn` NEVER resets backward and outstanding tokens remain valid!
+            let old_durable = dur.durable_lsn.load(Ordering::Acquire);
+            let old_frame_lsn = (old_durable >> REC_SHIFT).max(front.next_lsn.saturating_sub(1));
 
             let mut new_chain_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
             let mut new_stripe_frames: Vec<[u8; FRAME_SIZE]> =
@@ -1397,6 +1499,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut last_count = 0u32;
 
             let mut staging_front = LaneFront::new(lane_id);
+            staging_front.next_lsn = old_frame_lsn + 1;
             for rec in &records {
                 Self::append_record_front(&mut staging_front, rec);
             }
@@ -1407,11 +1510,12 @@ impl<B: StorageBackend> WalEngine<B> {
             let batches = std::mem::take(&mut staging_front.ready_batches);
             let mut compacted_data: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(batches.len());
             let mut compacted_parity: Vec<[u8; FRAME_SIZE]> = Vec::new();
-            let mut last_lsn = 0u64;
+            let mut last_lsn = old_frame_lsn;
 
             for batch in batches {
-                let (frame, next_hash) = encode_data_frame(
+                let (frame, next_hash) = encode_frame_with_flags(
                     lane_id,
+                    batch.flags,
                     batch.lsn,
                     batch.max_stamp,
                     new_chain_hash,
@@ -1465,15 +1569,20 @@ impl<B: StorageBackend> WalEngine<B> {
                 &new_stripe_frames,
             );
 
+            let new_durable = if compacted_data.is_empty() {
+                old_durable
+            } else {
+                token_pos(last_lsn, last_count).max(old_durable)
+            };
+
             front.pending_payload.clear();
             front.pending_records = 0;
             front.pending_max_stamp = HlcStamp::ZERO;
             front.ready_batches.clear();
             front.next_lsn = last_lsn + 1;
-            front.buffered_lsn = token_pos(last_lsn, last_count);
+            front.buffered_lsn = new_durable;
 
-            let dur = &self.durability[lane_idx];
-            dur.durable_lsn.store(token_pos(last_lsn, last_count), Ordering::Release);
+            dur.durable_lsn.fetch_max(new_durable, Ordering::Release);
             let _g = dur.wait_lock.lock().unwrap();
             dur.wait_cv.notify_all();
         }
@@ -1505,8 +1614,9 @@ impl<B: StorageBackend> WalEngine<B> {
                 continue;
             }
             let mut raw_frames: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(count as usize);
-            let mut decoded: Vec<Option<(crate::wal::frame::FrameHeader, Vec<WalRecord>)>> =
-                Vec::with_capacity(count as usize);
+            let mut decoded: Vec<
+                Option<(crate::wal::frame::FrameHeader, DecodedFramePayload)>,
+            > = Vec::with_capacity(count as usize);
             let mut healed_pos: Vec<usize> = Vec::new();
 
             for idx in 0..count {
@@ -1514,7 +1624,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 if !backend.read_frame(lane_id as u16, idx, &mut buf)? {
                     break;
                 }
-                let dec = decode_data_frame(&buf);
+                let dec = decode_frame(&buf);
                 raw_frames.push(buf);
                 decoded.push(dec);
             }
@@ -1552,7 +1662,7 @@ impl<B: StorageBackend> WalEngine<B> {
                             }
                             let mut healed = [0u8; FRAME_SIZE];
                             ldc_reconstruct_stripe(bad_local, &surviving, &parity, &mut healed);
-                            if let Some(dec) = decode_data_frame(&healed) {
+                            if let Some(dec) = decode_frame(&healed) {
                                 raw_frames[bad_global] = healed;
                                 decoded[bad_global] = Some(dec);
                                 frames_healed_by_parity += 1;
@@ -1565,30 +1675,52 @@ impl<B: StorageBackend> WalEngine<B> {
 
             // Walk the hash chain. A frame that was still filling may sit at two adjacent
             // positions (same LSN, same predecessor); the valid copy with more records wins.
+            // Multi-frame large records are reassembled across consecutive LSNs and committed
+            // atomically only once all chunks up to `total_len` are intact.
             let mut expected_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
-            let mut expected_lsn = 1u64;
+            let mut expected_lsn: Option<u64> = None;
             let mut pos = 0usize;
             let mut next_pos = 0usize;
-            let matches = |d: &Option<(crate::wal::frame::FrameHeader, Vec<WalRecord>)>,
-                           lsn: u64,
+
+            struct LargeReassembly {
+                total_len: usize,
+                buf: Vec<u8>,
+            }
+            let mut in_progress: Option<LargeReassembly> = None;
+            let mut committed_hash = expected_hash;
+            let mut committed_next_pos = 0usize;
+            let mut committed_durable_lsn = 0u64;
+            let mut committed_frames_replayed = frames_replayed;
+            let mut committed_repaired_len = repaired_frames.len();
+            let mut aborted_large = false;
+
+            let matches = |d: &Option<(crate::wal::frame::FrameHeader, DecodedFramePayload)>,
+                           lsn: Option<u64>,
                            prev: u64| {
                 d.as_ref().is_some_and(|(h, _)| {
-                    h.lane_id == lane_id as u16 && h.lsn == lsn && h.prev_chain_hash == prev
+                    h.lane_id == lane_id as u16
+                        && h.prev_chain_hash == prev
+                        && match lsn {
+                            Some(exp) => h.lsn == exp,
+                            None => h.lsn >= 1,
+                        }
                 })
             };
             while pos < decoded.len() {
                 // A frame sealed by rewriting its base slot leaves an older copy of itself in the
                 // next position; the following frame's slots start after it.
-                if expected_lsn > 1
+                if let Some(exp) = expected_lsn
+                    && exp > 1
                     && decoded[pos]
                         .as_ref()
-                        .is_some_and(|(h, _)| h.lane_id == lane_id as u16 && h.lsn == expected_lsn - 1)
+                        .is_some_and(|(h, _)| h.lane_id == lane_id as u16 && h.lsn == exp - 1)
                 {
                     pos += 1;
                     continue;
                 }
                 let here = matches(&decoded[pos], expected_lsn, expected_hash);
-                let alt = pos + 1 < decoded.len() && matches(&decoded[pos + 1], expected_lsn, expected_hash);
+                let alt = pos + 1 < decoded.len()
+                    && matches(&decoded[pos + 1], expected_lsn, expected_hash);
                 // The base slot may be torn while the alternate holds the last durable version.
                 let sel = match (here, alt) {
                     (false, false) => break,
@@ -1602,14 +1734,103 @@ impl<B: StorageBackend> WalEngine<B> {
                 if healed_pos.contains(&sel) {
                     repaired_frames.push((lane_id as u16, sel as u64, raw_frames[sel]));
                 }
-                let (hdr, recs) = decoded[sel].take().expect("matched frame");
+                let (hdr, payload) = decoded[sel].take().expect("matched frame");
                 expected_hash = chain_hash(expected_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
-                *lane_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
+                expected_lsn = Some(hdr.lsn + 1);
                 frames_replayed += 1;
-                all_records.extend(recs);
-                expected_lsn += 1;
                 next_pos = sel + 1;
                 pos = sel + 1;
+
+                match payload {
+                    DecodedFramePayload::Records(recs) => {
+                        if in_progress.is_some() {
+                            aborted_large = true;
+                            break;
+                        }
+                        *lane_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
+                        all_records.extend(recs);
+                        committed_hash = expected_hash;
+                        committed_next_pos = next_pos;
+                        committed_durable_lsn = *lane_durable_lsn;
+                        committed_frames_replayed = frames_replayed;
+                        committed_repaired_len = repaired_frames.len();
+                    }
+                    DecodedFramePayload::LargeChunk {
+                        is_start,
+                        total_len,
+                        chunk_offset,
+                        data,
+                    } => {
+                        if is_start {
+                            if in_progress.is_some() || chunk_offset != 0 {
+                                aborted_large = true;
+                                break;
+                            }
+                            let mut buf = Vec::with_capacity(total_len as usize);
+                            buf.extend_from_slice(&data);
+                            if buf.len() == total_len as usize {
+                                match WalRecord::decode_from(&buf) {
+                                    Some((rec, used)) if used == buf.len() => {
+                                        *lane_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
+                                        all_records.push(rec);
+                                        committed_hash = expected_hash;
+                                        committed_next_pos = next_pos;
+                                        committed_durable_lsn = *lane_durable_lsn;
+                                        committed_frames_replayed = frames_replayed;
+                                        committed_repaired_len = repaired_frames.len();
+                                    }
+                                    _ => {
+                                        aborted_large = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                in_progress = Some(LargeReassembly {
+                                    total_len: total_len as usize,
+                                    buf,
+                                });
+                            }
+                        } else {
+                            let Some(ref mut reasm) = in_progress else {
+                                aborted_large = true;
+                                break;
+                            };
+                            if reasm.total_len != total_len as usize
+                                || reasm.buf.len() != chunk_offset as usize
+                                || reasm.buf.len() + data.len() > reasm.total_len
+                            {
+                                aborted_large = true;
+                                break;
+                            }
+                            reasm.buf.extend_from_slice(&data);
+                            if reasm.buf.len() == reasm.total_len {
+                                let completed = in_progress.take().unwrap();
+                                match WalRecord::decode_from(&completed.buf) {
+                                    Some((rec, used)) if used == completed.buf.len() => {
+                                        *lane_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
+                                        all_records.push(rec);
+                                        committed_hash = expected_hash;
+                                        committed_next_pos = next_pos;
+                                        committed_durable_lsn = *lane_durable_lsn;
+                                        committed_frames_replayed = frames_replayed;
+                                        committed_repaired_len = repaired_frames.len();
+                                    }
+                                    _ => {
+                                        aborted_large = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if aborted_large || in_progress.is_some() {
+                expected_hash = committed_hash;
+                next_pos = committed_next_pos;
+                *lane_durable_lsn = committed_durable_lsn;
+                frames_replayed = committed_frames_replayed;
+                repaired_frames.truncate(committed_repaired_len);
             }
             lane_chain_hashes[lane_id] = expected_hash;
             lane_frame_counts[lane_id] = next_pos as u64;

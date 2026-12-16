@@ -36,8 +36,8 @@ use crate::manifold::{DedupManifold, ManifoldError, MemoryId, fast_crc32};
 use crate::sched::PkIoScheduler;
 use crate::transport::TransportIndex;
 use crate::wal::{
-    CausalTokenVec, DurabilityToken, DurableFrontier, FileBackend, GateWaitStats, StorageBackend,
-    WalConfig, WalEngine,
+    CausalTokenVec, DurabilityToken, DurableFrontier, FileBackend, GateWaitStats, MAX_RECORD_BYTES,
+    StorageBackend, WalConfig, WalEngine, WalRecord,
 };
 
 /// Controls when A5 `LangCodec` (Order-1 rANS) and A6 `DedupManifold` run.
@@ -412,6 +412,15 @@ impl<B: StorageBackend> KibanOmega<B> {
             (None, false, None, importance_s0)
         };
         let payload_ref: &[u8] = encoded_buf.as_deref().unwrap_or(value);
+        let decay_meta = (boosted_s0.to_bits(), ts_secs.to_bits());
+        // Validate WAL record size BEFORE mutating `hot_shards` or `aux.dedup`.
+        WalRecord::validate_slices(
+            Some(decay_meta),
+            &prefix,
+            &[0u8; 21],
+            Some(b"mem"),
+            payload_ref,
+        )?;
 
         let rank_key = self.decay_ns.rank_key(boosted_s0, ts_secs);
         let (global_seq, key, stamp) = {
@@ -829,8 +838,54 @@ impl<B: StorageBackend> KibanOmega<B> {
         fact_key: Option<&str>,
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        if bt.valid_from.is_nan() || bt.valid_to.is_nan() || bt.tx_time.is_nan() || bt.valid_from > bt.valid_to {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid bitemporal interval"));
+        if bt.valid_from.is_nan()
+            || bt.valid_to.is_nan()
+            || bt.tx_time.is_nan()
+            || bt.valid_from > bt.valid_to
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid bitemporal interval",
+            ));
+        }
+        // Validate BOTH the text record and the cognitive sidecar record BEFORE mutating state.
+        let prefix = format_agent_prefix(agent_id);
+        WalRecord::validate_slices(
+            Some((s0.to_bits(), t0.to_bits())),
+            &prefix,
+            &[0u8; 21],
+            Some(b"mem"),
+            text.as_bytes(),
+        )?;
+        let cog_encoded_len = 4usize
+            .saturating_add(4)
+            .saturating_add(16)
+            .saturating_add(24)
+            .saturating_add(1)
+            .saturating_add(2)
+            .saturating_add(fact_key.map_or(0, str::len))
+            .saturating_add(2)
+            .saturating_add(
+                entities
+                    .iter()
+                    .fold(0usize, |acc, e| acc.saturating_add(2).saturating_add(e.len())),
+            )
+            .saturating_add(2)
+            .saturating_add(embedding.len().saturating_mul(4))
+            .saturating_add(24);
+        let dummy_wal_key = CognitiveRecord::wal_key(agent_id, MemoryId::from_le_bytes([0u8; 16]));
+        let cog_wal_len = 44usize
+            .saturating_add(b"kv:".len())
+            .saturating_add(dummy_wal_key.len())
+            .saturating_add(cog_encoded_len);
+        if cog_wal_len > MAX_RECORD_BYTES || embedding.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cognitive record ({cog_wal_len} bytes, {} dims) exceeds WAL/wire limits",
+                    embedding.len()
+                ),
+            ));
         }
         let (mem_id, _tok1) = self.put_new(agent_id, s0, t0, text.as_bytes())?;
         let lane = (agent_id as usize) % self.opts.num_lanes;
@@ -1716,6 +1771,384 @@ mod tests {
             hits.iter().any(|h| h.memory_id == id_hop2),
             "2-hop memory must be immediately retrievable after reopen without manual seal: {hits:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test: 1,536-dim (6,144 B) and 3,072-dim (12,288 B) cognitive embeddings
+    /// and multi-kilobyte raw values persist via multi-frame WAL continuation chunks,
+    /// survive reopen bit-exact, support immediate cognitive search, heal torn chunks via
+    /// GF(2^8) parity, and recover atomically (all-or-nothing) on truncated large-record tails.
+    #[test]
+    fn large_1536_and_3072_dim_embeddings_persist_and_reopen_atomically() {
+        use crate::cognitive::HybridWeights;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiban_omega_large_emb_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let opts = KibanOmegaOptions {
+            num_lanes: 4,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(5),
+            arena_capacity: 512 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+
+        let make_emb = |dims: usize, hot_idx: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dims];
+            for (i, slot) in v.iter_mut().enumerate() {
+                *slot = ((i % 17) as f32) * 0.001;
+            }
+            v[hot_idx] = 10.0;
+            v
+        };
+        let emb_1536_a = make_emb(1536, 42);
+        let emb_1536_b = make_emb(1536, 999);
+        let emb_3072_a = make_emb(3072, 123);
+        let emb_3072_b = make_emb(3072, 2500);
+        let large_blob: Vec<u8> = (0..32_768usize).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+
+        let (id_1536_a, id_3072_a, id_blob) = {
+            let db = KibanOmega::open(&dir, opts.clone()).unwrap();
+            let mut causal = CausalTokenVec::bottom();
+
+            let (id_1536_a, t1) = db
+                .put_memory_cognitive(
+                    1,
+                    "OpenAI text-embedding-3-small 1536-dim architecture note for vector indexing.",
+                    &emb_1536_a,
+                    &["VectorIndex", "OpenAI"],
+                    1e-6,
+                    10.0,
+                    100.0,
+                    None,
+                )
+                .unwrap();
+            causal.record_token(t1);
+            let (_, t2) = db
+                .put_memory_cognitive(
+                    1,
+                    "Unrelated gardening memo about tomatoes and basil.",
+                    &emb_1536_b,
+                    &["Garden"],
+                    1e-6,
+                    5.0,
+                    101.0,
+                    None,
+                )
+                .unwrap();
+            causal.record_token(t2);
+
+            let (id_3072_a, t3) = db
+                .put_memory_cognitive(
+                    2,
+                    "OpenAI text-embedding-3-large 3072-dim storage engine durability specification.",
+                    &emb_3072_a,
+                    &["Durability", "WAL"],
+                    1e-6,
+                    10.0,
+                    200.0,
+                    None,
+                )
+                .unwrap();
+            causal.record_token(t3);
+            let (_, t4) = db
+                .put_memory_cognitive(
+                    2,
+                    "Unrelated recipe for sourdough pancakes.",
+                    &emb_3072_b,
+                    &["Kitchen"],
+                    1e-6,
+                    5.0,
+                    201.0,
+                    None,
+                )
+                .unwrap();
+            causal.record_token(t4);
+
+            let (id_blob, t5) = db.put_new(3, 8.0, 300.0, &large_blob).unwrap();
+            causal.record_token(t5);
+
+            db.sync_all().unwrap();
+            let (ok, _) = db.output_gate(&causal, || true);
+            assert!(ok);
+            (id_1536_a, id_3072_a, id_blob)
+        };
+
+        // Reopen from disk and verify exact round-trip + cognitive search!
+        {
+            let db = KibanOmega::open(&dir, opts.clone()).unwrap();
+            assert_eq!(
+                db.get_id(id_1536_a).unwrap().as_deref(),
+                Some(b"OpenAI text-embedding-3-small 1536-dim architecture note for vector indexing.".as_slice())
+            );
+            assert_eq!(
+                db.get_id(id_3072_a).unwrap().as_deref(),
+                Some(b"OpenAI text-embedding-3-large 3072-dim storage engine durability specification.".as_slice())
+            );
+            assert_eq!(db.get_id(id_blob).unwrap().as_deref(), Some(large_blob.as_slice()));
+
+            let hits_1536 = db.search_cognitive(
+                1,
+                "vector indexing architecture",
+                &emb_1536_a,
+                150.0,
+                5,
+                HybridWeights::default(),
+            );
+            assert!(!hits_1536.is_empty());
+            assert_eq!(hits_1536[0].memory_id, id_1536_a);
+
+            let hits_3072 = db.search_cognitive(
+                2,
+                "durability specification WAL",
+                &emb_3072_a,
+                250.0,
+                5,
+                HybridWeights::default(),
+            );
+            assert!(!hits_3072.is_empty());
+            assert_eq!(hits_3072[0].memory_id, id_3072_a);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Also verify GF(2^8) parity healing + atomic all-or-nothing crash recovery
+        // on a multi-frame large record over SimBackend.
+        let sim = Arc::new(SimBackend::new(2));
+        let sim_opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: true,
+            ..KibanOmegaOptions::default()
+        };
+        let (small_id, large_id) = {
+            let db = KibanOmega::open_with_backend(Arc::clone(&sim), sim_opts.clone()).unwrap();
+            let (s_id, _) = db.put_new(0, 5.0, 10.0, b"baseline_before_large").unwrap();
+            let (l_id, _) = db.put_new(0, 6.0, 20.0, &large_blob).unwrap();
+            db.sync_all().unwrap();
+            (s_id, l_id)
+        };
+
+        // 1. Corrupt a middle chunk of the large record -> parity heals it completely!
+        let crashed_heal = Arc::new(sim.crash_and_reboot(0x1536_3072));
+        assert!(crashed_heal.inject_durable_sector_tear(0, 2, 0, false));
+        let db_healed = KibanOmega::open_with_backend(crashed_heal, sim_opts.clone()).unwrap();
+        assert_eq!(db_healed.frames_healed_on_open(), 1);
+        assert_eq!(db_healed.get_id(small_id).unwrap().as_deref(), Some(b"baseline_before_large".as_slice()));
+        assert_eq!(db_healed.get_id(large_id).unwrap().as_deref(), Some(large_blob.as_slice()));
+
+        // 2. Corrupt the final chunk WITHOUT parity healing -> large record is discarded
+        //    atomically while the baseline record before it remains 100% intact!
+        let crashed_atomic = Arc::new(sim.crash_and_reboot(0xA704_1C00));
+        let last_idx = crate::wal::StorageBackend::lane_frame_count(crashed_atomic.as_ref(), 0).unwrap() - 1;
+        assert!(crashed_atomic.inject_durable_sector_tear(0, last_idx, 0, false));
+        let rec = WalEngine::recover(crashed_atomic.as_ref(), 2, 512 * 1024, false).unwrap();
+        assert_eq!(
+            rec.state.manifold.get(small_id).unwrap(),
+            Some(b"baseline_before_large".as_slice())
+        );
+        assert_eq!(rec.state.live_count, 1, "only baseline record should survive incomplete large-record tail");
+        assert!(
+            !matches!(rec.state.manifold.get(large_id), Ok(Some(_))),
+            "incomplete multi-frame record must be discarded atomically on recovery"
+        );
+    }
+
+    /// Regression test: records exceeding `MAX_RECORD_BYTES` (16 MiB) return
+    /// `Err(ErrorKind::InvalidInput)` cleanly with zero panic and zero state mutation.
+    #[test]
+    fn oversized_record_returns_clean_error_without_mutating_state() {
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+
+        let (base_id, _) = db.put_new(0, 5.0, 100.0, b"baseline_value").unwrap();
+        db.put_key(1, b"k0", b"v0").unwrap();
+        db.sync_all().unwrap();
+
+        let snap_before = db.snapshot();
+        let frontier_before = db.wal().durable_frontier();
+        let live_before = db.wal().total_live_count();
+
+        let oversized = vec![0xABu8; super::MAX_RECORD_BYTES + 1024];
+
+        let err_new = db.put_new(0, 10.0, 200.0, &oversized).unwrap_err();
+        assert_eq!(err_new.kind(), std::io::ErrorKind::InvalidInput);
+
+        let err_key = db.put_key(1, b"too_big", &oversized).unwrap_err();
+        assert_eq!(err_key.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Verify ZERO state mutation after rejected oversized writes.
+        let snap_after = db.snapshot();
+        assert_eq!(db.wal().total_live_count(), live_before);
+        assert_eq!(snap_after.live_keys, snap_before.live_keys);
+        assert_eq!(snap_after.stamp, snap_before.stamp);
+        assert_eq!(snap_after.lthash, snap_before.lthash);
+        assert_eq!(snap_after.syndrome, snap_before.syndrome);
+        assert_eq!(db.wal().durable_frontier(), frontier_before);
+        assert!(db.get_key(b"too_big").is_none());
+        assert_eq!(db.get_id(base_id).unwrap().as_deref(), Some(b"baseline_value".as_slice()));
+    }
+
+    /// Regression test: 4 concurrent foreground writer threads hammering `put_new` while a
+    /// compactor thread repeatedly runs `compact_cold_records()` must NEVER lose a single
+    /// acknowledged write (across compaction AND reopen) and must keep every durability
+    /// position and token strictly monotonic!
+    #[test]
+    fn concurrent_writes_during_compact_cold_records_never_lose_acknowledged_writes_and_keep_tokens_monotonic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use super::CompressionPolicy;
+        use crate::compress::LangCodec;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiban_omega_concurrent_compact_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let corpus: Vec<Vec<u8>> = (0..32)
+            .map(|i| {
+                format!(
+                    "Concurrent compaction stress record #{i}: validating RwLock compaction barrier \
+                     and strictly monotonic durability positions across repeated atomic WAL swaps."
+                )
+                .into_bytes()
+            })
+            .collect();
+        let codec = LangCodec::train(corpus.iter().map(Vec::as_slice));
+
+        let opts = KibanOmegaOptions {
+            num_lanes: 4,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(2),
+            arena_capacity: 256 * 1024,
+            enable_dedup: true,
+            lang_codec: Some(codec.clone()),
+            compression_policy: CompressionPolicy::HotRawColdRans,
+            ..KibanOmegaOptions::default()
+        };
+
+        let all_written: Vec<(MemoryId, Vec<u8>)> = {
+            let db = Arc::new(KibanOmega::open(&dir, opts.clone()).unwrap());
+
+            // Seed a pre-compaction token and verify it stays valid across all compactions.
+            let mut pre_causal = CausalTokenVec::bottom();
+            let mut initial_records = Vec::new();
+            for lane in 0..4u32 {
+                let val = format!(
+                    "Pre-compaction seed record for lane {lane}: validating RwLock compaction barrier \
+                     and strictly monotonic durability positions across repeated atomic WAL swaps."
+                )
+                .into_bytes();
+                let (id, tok) = db.put_new(lane, 1.0, 10.0 + lane as f64, &val).unwrap();
+                pre_causal.record_token(tok);
+                initial_records.push((id, val));
+            }
+            let (ok, _) = db.output_gate(&pre_causal, || true);
+            assert!(ok);
+
+            let stop_compactor = Arc::new(AtomicBool::new(false));
+            let db_comp = Arc::clone(&db);
+            let stop_c = Arc::clone(&stop_compactor);
+            let codec_c = codec.clone();
+            let compactor = std::thread::spawn(move || {
+                let mut prev_frontier = db_comp.wal().durable_frontier();
+                let mut compactions = 0usize;
+                while !stop_c.load(Ordering::Acquire) || compactions < 5 {
+                    let _ = db_comp
+                        .wal()
+                        .compact_cold_records(Some(&codec_c), None)
+                        .unwrap();
+                    let cur_frontier = db_comp.wal().durable_frontier();
+                    for lane in 0..cur_frontier.lane_lsns.len() {
+                        assert!(
+                            cur_frontier.lane_lsns[lane] >= prev_frontier.lane_lsns[lane],
+                            "durable_lsn regressed on lane {lane}: {} < {}",
+                            cur_frontier.lane_lsns[lane],
+                            prev_frontier.lane_lsns[lane]
+                        );
+                    }
+                    prev_frontier = cur_frontier;
+                    compactions += 1;
+                    if stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                compactions
+            });
+
+            let mut writer_handles = Vec::new();
+            for tid in 0..4u32 {
+                let db_w = Arc::clone(&db);
+                writer_handles.push(std::thread::spawn(move || {
+                    let mut mine: Vec<(MemoryId, Vec<u8>)> = Vec::with_capacity(150);
+                    let mut prev_lsn = 0u64;
+                    let mut causal = CausalTokenVec::bottom();
+                    for step in 0..150u32 {
+                        let val = format!(
+                            "Writer {tid} step {step:03}: validating RwLock compaction barrier \
+                             and strictly monotonic durability positions across repeated atomic WAL swaps."
+                        )
+                        .into_bytes();
+                        let (id, tok) = db_w
+                            .put_new(tid, 2.0 + step as f64, 100.0 + step as f64, &val)
+                            .unwrap();
+                        assert_eq!(tok.lane_id, tid as u16);
+                        assert!(
+                            tok.lsn > prev_lsn,
+                            "non-monotonic token on lane {tid}: {} <= {}",
+                            tok.lsn,
+                            prev_lsn
+                        );
+                        prev_lsn = tok.lsn;
+                        causal.record_token(tok);
+                        mine.push((id, val));
+                    }
+                    let (ok, _) = db_w.output_gate(&causal, || true);
+                    assert!(ok);
+                    mine
+                }));
+            }
+
+            let mut combined = initial_records;
+            for h in writer_handles {
+                combined.extend(h.join().unwrap());
+            }
+            stop_compactor.store(true, Ordering::Release);
+            let compactions = compactor.join().unwrap();
+            assert!(compactions >= 1, "compactor must have executed at least once");
+
+            // Pre-compaction token MUST still satisfy output_gate immediately after compactions!
+            let (pre_ok, pre_stats) = db.output_gate(&pre_causal, || true);
+            assert!(pre_ok && pre_stats.was_already_durable);
+
+            db.sync_all().unwrap();
+            for (id, expected) in &combined {
+                assert_eq!(
+                    db.get_id(*id).unwrap().as_deref(),
+                    Some(expected.as_slice()),
+                    "in-memory mismatch after concurrent compaction for {id:?}"
+                );
+            }
+            combined
+        };
+
+        // Reopen from disk and assert EVERY SINGLE acknowledged write survived!
+        {
+            let db = KibanOmega::open(&dir, opts).unwrap();
+            for (id, expected) in &all_written {
+                assert_eq!(
+                    db.get_id(*id).unwrap().as_deref(),
+                    Some(expected.as_slice()),
+                    "reopen lost acknowledged write {id:?} after concurrent compaction"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
