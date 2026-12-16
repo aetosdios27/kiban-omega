@@ -84,6 +84,10 @@ harness = false
 name = "v2_retrieval"
 harness = false
 
+[[bench]]
+name = "v3_frontier_math"
+harness = false
+
 [workspace]
 members = ["crates/kiban-omega-ffi"]
 default-members = ["."]
