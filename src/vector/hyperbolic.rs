@@ -1,0 +1,1256 @@
+//! Lorentz-Hyperbolic (`H^d`) Vector Index over `TurboQuant + QJL` + Hyperbolic Cone Pruning.
+//!
+//! Embeds hierarchical data on the upper sheet of the `d`-dimensional Lorentz hyperboloid
+//! `H_c^d = { (x_0, x_s) ∈ R × R^d : -x_0^2 + ||x_s||^2 = -1/c, x_0 > 0 }` (isometric to the
+//! Poincaré ball `B_c^d` of constant negative curvature `-c`):
+//!
+//! 1. **Lorentz ↔ Poincaré Isometry & Origin Exponential Map:**
+//!    Exact stereographic isometry with safe boundary clamping and bounded hyperbolic radius
+//!    to prevent catastrophic cancellation in `f32` Lorentzian inner products.
+//! 2. **`HyperbolicIndex` over `TurboQuant + QJL`:**
+//!    Stores the spatial coordinates `x_s` in Kiban-Omega's online 2-bit `TurboQuant + 1-bit QJL`
+//!    index (`TurboQuantIndex`) while keeping the time/abstraction coordinate `x_0` exact in `f32`,
+//!    scoring candidates via `score = q_0 x_0 - <q_s, x_s>_hat` with optional exact Lorentz rerank
+//!    and `search_by_abstraction` radius zooming.
+//! 3. **`HyperbolicConeIndex` (Exact Branch-and-Bound Pruning):**
+//!    Partitions Lorentz points into hierarchical subtree cones with Lorentzian centroids and
+//!    exact bounding radii, pruning entire subtrees via the hyperbolic triangle inequality
+//!    `d_H(q, x) >= max(0, d_H(q, c) - max_radius(c))` with 100% exact recall.
+
+use std::collections::HashMap;
+
+use crate::simd::vector::dot_f32;
+use crate::vector::turboquant::{TurboQuantConfig, TurboQuantIndex};
+
+/// Safety margin away from the Poincaré ball boundary `c * ||u||^2 = 1` to avoid NaN/Inf.
+const POINCARE_BOUNDARY_EPS: f32 = 1e-5;
+
+/// Default maximum scaled hyperbolic radius `sqrt(c) * r_max` for [`exp_map_origin`].
+/// Bounds `cosh(sqrt(c) * r) <= cosh(6.0) ≈ 201.7` to prevent catastrophic cancellation in `f32`.
+pub const DEFAULT_MAX_SCALED_RADIUS: f32 = 6.0;
+
+/// Small additive safety slack on cone bounding radii so floating-point rounding never
+/// causes a false branch-and-bound prune.
+const CONE_RADIUS_EPS: f32 = 1e-5;
+
+#[inline]
+fn validate_curvature(curvature: f32) {
+    assert!(
+        curvature.is_finite() && curvature > 0.0,
+        "curvature must be finite and strictly positive (got {curvature})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1. Lorentz Hyperboloid & Poincaré Ball Isometry
+// ---------------------------------------------------------------------------
+
+/// Maps a point `u` in the Poincaré ball `B_c^d` (`||u|| < 1/sqrt(c)`) onto the upper sheet
+/// of the Lorentz hyperboloid `H_c^d`, returning `(x_0, x_s)` with `x_0 = sqrt(1/c + ||x_s||^2)`.
+///
+/// Points on or outside the boundary `||u|| >= 1/sqrt(c)` are safely clamped inside the ball
+/// so the output is always finite and free of `NaN`/`Inf`.
+pub fn poincare_to_lorentz(u: &[f32], curvature: f32) -> (f32, Vec<f32>) {
+    validate_curvature(curvature);
+    let norm_sq = dot_f32(u, u);
+    let max_c_norm_sq = 1.0 - POINCARE_BOUNDARY_EPS;
+    let c_norm_sq = curvature * norm_sq;
+
+    let (scale_u, effective_c_norm_sq) = if c_norm_sq > max_c_norm_sq {
+        let clamped_norm = (max_c_norm_sq / curvature).sqrt();
+        let norm = norm_sq.sqrt().max(1e-12);
+        (clamped_norm / norm, max_c_norm_sq)
+    } else {
+        (1.0, c_norm_sq)
+    };
+
+    let denom = (1.0 - effective_c_norm_sq).max(POINCARE_BOUNDARY_EPS);
+    let factor = (2.0 * scale_u) / denom;
+    let xs: Vec<f32> = u.iter().map(|&v| v * factor).collect();
+    let xs_norm_sq = dot_f32(&xs, &xs);
+    let x0 = (1.0 / curvature + xs_norm_sq).sqrt();
+    (x0, xs)
+}
+
+/// Maps a point `(x_0, x_s)` on the upper sheet of the Lorentz hyperboloid `H_c^d`
+/// back to the Poincaré ball `B_c^d`: `u = x_s / (1 + sqrt(c) * x_0)`.
+pub fn lorentz_to_poincare(x0: f32, xs: &[f32], curvature: f32) -> Vec<f32> {
+    validate_curvature(curvature);
+    let sqrt_c = curvature.sqrt();
+    let denom = (1.0 + sqrt_c * x0).max(1e-12);
+    let inv = 1.0 / denom;
+    xs.iter().map(|&v| v * inv).collect()
+}
+
+/// Exponential map at the hyperboloid origin `o = (1/sqrt(c), 0, ..., 0)` with an explicit
+/// upper bound `max_scaled_radius` on `sqrt(c) * ||tangent||`.
+pub fn exp_map_origin_clamped(
+    tangent: &[f32],
+    curvature: f32,
+    max_scaled_radius: f32,
+) -> (f32, Vec<f32>) {
+    validate_curvature(curvature);
+    assert!(
+        max_scaled_radius.is_finite() && max_scaled_radius > 0.0,
+        "max_scaled_radius must be finite and positive"
+    );
+    let sqrt_c = curvature.sqrt();
+    let norm_sq = dot_f32(tangent, tangent);
+    let norm = norm_sq.sqrt();
+    if norm < 1e-7 {
+        let xs = tangent.to_vec();
+        let x0 = (1.0 / curvature + dot_f32(&xs, &xs)).sqrt();
+        return (x0, xs);
+    }
+
+    let max_r = max_scaled_radius / sqrt_c;
+    let r = norm.min(max_r);
+    let sr = sqrt_c * r;
+    let factor = sr.sinh() / (sqrt_c * norm);
+    let xs: Vec<f32> = tangent.iter().map(|&v| v * factor).collect();
+    let x0 = (1.0 / curvature + dot_f32(&xs, &xs)).sqrt();
+    (x0, xs)
+}
+
+/// Exponential map at the origin `o = (1/sqrt(c), 0, ..., 0)` mapping a Euclidean tangent vector
+/// onto the Lorentz hyperboloid `H_c^d`, clamped to [`DEFAULT_MAX_SCALED_RADIUS`] to prevent
+/// catastrophic cancellation.
+pub fn exp_map_origin(tangent: &[f32], curvature: f32) -> (f32, Vec<f32>) {
+    exp_map_origin_clamped(tangent, curvature, DEFAULT_MAX_SCALED_RADIUS)
+}
+
+/// Minkowski / Lorentzian inner product: `<x, y>_L = -x_0 * y_0 + <x_s, y_s>`.
+#[inline]
+pub fn lorentz_inner(x0: f32, xs: &[f32], y0: f32, ys: &[f32]) -> f32 {
+    assert_eq!(
+        xs.len(),
+        ys.len(),
+        "lorentz spatial dimension mismatch ({} vs {})",
+        xs.len(),
+        ys.len()
+    );
+    -x0 * y0 + dot_f32(xs, ys)
+}
+
+/// Geodesic distance on the Lorentz hyperboloid `H_c^d`:
+/// `d_L(x, y) = (1 / sqrt(c)) * acosh(max(1.0, -c * <x, y>_L))`.
+#[inline]
+pub fn lorentz_distance(x0: f32, xs: &[f32], y0: f32, ys: &[f32], curvature: f32) -> f32 {
+    validate_curvature(curvature);
+    let inner = lorentz_inner(x0, xs, y0, ys);
+    let arg = (-curvature * inner).max(1.0);
+    arg.acosh() / curvature.sqrt()
+}
+
+/// Geodesic distance in the Poincaré ball `B_c^d` of constant negative curvature `-c`.
+pub fn poincare_distance(u: &[f32], v: &[f32], curvature: f32) -> f32 {
+    validate_curvature(curvature);
+    assert_eq!(
+        u.len(),
+        v.len(),
+        "poincare dimension mismatch ({} vs {})",
+        u.len(),
+        v.len()
+    );
+    let u_sq = dot_f32(u, u);
+    let v_sq = dot_f32(v, v);
+    let mut diff_sq = 0.0f32;
+    for (&a, &b) in u.iter().zip(v.iter()) {
+        let d = a - b;
+        diff_sq += d * d;
+    }
+    let denom = ((1.0 - curvature * u_sq) * (1.0 - curvature * v_sq)).max(POINCARE_BOUNDARY_EPS);
+    let arg = (1.0 + (2.0 * curvature * diff_sq) / denom).max(1.0);
+    arg.acosh() / curvature.sqrt()
+}
+
+/// Hyperbolic radius (abstraction / hierarchy depth coordinate) from the origin:
+/// `R(x) = acosh(max(1.0, sqrt(c) * x_0)) / sqrt(c)`.
+#[inline]
+pub fn hyperbolic_radius(x0: f32, curvature: f32) -> f32 {
+    validate_curvature(curvature);
+    let sqrt_c = curvature.sqrt();
+    (sqrt_c * x0).max(1.0).acosh() / sqrt_c
+}
+
+#[inline]
+fn distance_from_positive_score(score: f32, curvature: f32) -> f32 {
+    (curvature * score).max(1.0).acosh() / curvature.sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// 2. HyperbolicConfig, HyperbolicHit & HyperbolicIndex
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`HyperbolicIndex`].
+#[derive(Clone, Copy, Debug)]
+pub struct HyperbolicConfig {
+    /// Spatial dimension `d` of `H_c^d`.
+    pub dim: usize,
+    /// Positive curvature parameter `c` (sectional curvature is `-c`).
+    pub curvature: f32,
+    /// Stage-1 scalar quantization bits for the inner [`TurboQuantIndex`] (`1..=4`).
+    pub stage1_bits: u8,
+    /// Enable Stage-2 1-bit QJL unbiased residual sketch in the inner [`TurboQuantIndex`].
+    pub enable_qjl: bool,
+    /// Store exact `f32` spatial vectors for optional exact Lorentz reranking.
+    pub store_exact: bool,
+    /// Maximum scaled hyperbolic radius `sqrt(c) * r_max` for tangent insertions.
+    pub max_scaled_radius: f32,
+    /// Deterministic PRNG seed for FWHT orthogonal rotations.
+    pub seed: u64,
+}
+
+impl HyperbolicConfig {
+    /// Creates a default configuration (`curvature = 1.0`, 2-bit TurboQuant + 1-bit QJL, exact rerank enabled).
+    pub fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            curvature: 1.0,
+            stage1_bits: 2,
+            enable_qjl: true,
+            store_exact: true,
+            max_scaled_radius: DEFAULT_MAX_SCALED_RADIUS,
+            seed: 0x4859_5045_5242_0001,
+        }
+    }
+
+    pub fn with_curvature(mut self, curvature: f32) -> Self {
+        validate_curvature(curvature);
+        self.curvature = curvature;
+        self
+    }
+
+    pub fn with_stage1_bits(mut self, bits: u8) -> Self {
+        assert!(matches!(bits, 1..=4), "stage1_bits must be 1, 2, 3, or 4");
+        self.stage1_bits = bits;
+        self
+    }
+
+    pub fn with_qjl(mut self, enable_qjl: bool) -> Self {
+        self.enable_qjl = enable_qjl;
+        self
+    }
+
+    pub fn with_store_exact(mut self, store_exact: bool) -> Self {
+        self.store_exact = store_exact;
+        self
+    }
+
+    pub fn with_max_scaled_radius(mut self, max_scaled_radius: f32) -> Self {
+        assert!(
+            max_scaled_radius.is_finite() && max_scaled_radius > 0.0,
+            "max_scaled_radius must be finite and positive"
+        );
+        self.max_scaled_radius = max_scaled_radius;
+        self
+    }
+
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+}
+
+/// Search hit returned by [`HyperbolicIndex`] and [`HyperbolicConeIndex`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HyperbolicHit {
+    pub id: u64,
+    /// Hyperbolic geodesic distance `d_L(q, x)`.
+    pub distance: f32,
+    /// Negative Lorentz inner product `q_0 * x_0 - <q_s, x_s>` (smaller is closer).
+    pub score: f32,
+    /// Hyperbolic abstraction radius `R(x)` of this point.
+    pub radius: f32,
+}
+
+/// Lorentz-Hyperbolic (`H_c^d`) vector index backed by [`TurboQuantIndex`] for spatial coordinates.
+#[derive(Clone, Debug)]
+pub struct HyperbolicIndex {
+    cfg: HyperbolicConfig,
+    tq: TurboQuantIndex,
+    slot_ids: Vec<u64>,
+    live: Vec<bool>,
+    x0: Vec<f32>,
+    radii: Vec<f32>,
+    exact_xs: Vec<Vec<f32>>,
+    id_to_slot: HashMap<u64, usize>,
+    live_count: usize,
+}
+
+impl HyperbolicIndex {
+    pub fn new(cfg: HyperbolicConfig) -> Self {
+        validate_curvature(cfg.curvature);
+        let mut tq_cfg = TurboQuantConfig::new(cfg.dim, cfg.stage1_bits, cfg.enable_qjl);
+        tq_cfg.seed = cfg.seed;
+        Self {
+            cfg,
+            tq: TurboQuantIndex::new(tq_cfg),
+            slot_ids: Vec::new(),
+            live: Vec::new(),
+            x0: Vec::new(),
+            radii: Vec::new(),
+            exact_xs: Vec::new(),
+            id_to_slot: HashMap::new(),
+            live_count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn config(&self) -> HyperbolicConfig {
+        self.cfg
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.cfg.dim
+    }
+
+    #[inline]
+    pub fn curvature(&self) -> f32 {
+        self.cfg.curvature
+    }
+
+    /// Inserts or updates a point `(x_0, x_s)` directly on the Lorentz hyperboloid `H_c^d`.
+    pub fn insert_lorentz(&mut self, id: u64, x0: f32, xs: &[f32]) {
+        assert_eq!(
+            xs.len(),
+            self.cfg.dim,
+            "hyperbolic spatial dimension mismatch"
+        );
+        let radius = hyperbolic_radius(x0, self.cfg.curvature);
+        self.tq.upsert(id, xs);
+
+        if let Some(&slot) = self.id_to_slot.get(&id) {
+            if !self.live[slot] {
+                self.live[slot] = true;
+                self.live_count += 1;
+            }
+            self.x0[slot] = x0;
+            self.radii[slot] = radius;
+            if self.cfg.store_exact {
+                self.exact_xs[slot].clear();
+                self.exact_xs[slot].extend_from_slice(xs);
+            }
+        } else {
+            let slot = self.slot_ids.len();
+            self.slot_ids.push(id);
+            self.live.push(true);
+            self.x0.push(x0);
+            self.radii.push(radius);
+            if self.cfg.store_exact {
+                self.exact_xs.push(xs.to_vec());
+            }
+            self.id_to_slot.insert(id, slot);
+            self.live_count += 1;
+        }
+    }
+
+    /// Inserts or updates a point `u` given in the Poincaré ball `B_c^d`.
+    pub fn insert_poincare(&mut self, id: u64, u: &[f32]) {
+        assert_eq!(u.len(), self.cfg.dim, "poincare dimension mismatch");
+        let (x0, xs) = poincare_to_lorentz(u, self.cfg.curvature);
+        self.insert_lorentz(id, x0, &xs);
+    }
+
+    /// Inserts or updates a Euclidean tangent vector `v` at the origin via [`exp_map_origin`].
+    ///
+    /// If `abstraction_radius` is `Some(r)`, `v` is rescaled to hyperbolic radius `r` (clamped
+    /// to `max_scaled_radius / sqrt(c)`) before applying the exponential map.
+    pub fn insert_tangent(&mut self, id: u64, v: &[f32], abstraction_radius: Option<f32>) {
+        assert_eq!(v.len(), self.cfg.dim, "tangent dimension mismatch");
+        let (x0, xs) = match abstraction_radius {
+            Some(r) => {
+                let r_clamped = r.max(0.0);
+                let norm = dot_f32(v, v).sqrt();
+                if norm < 1e-12 || r_clamped == 0.0 {
+                    (1.0 / self.cfg.curvature.sqrt(), vec![0.0f32; self.cfg.dim])
+                } else {
+                    let scale = r_clamped / norm;
+                    let scaled: Vec<f32> = v.iter().map(|&x| x * scale).collect();
+                    exp_map_origin_clamped(
+                        &scaled,
+                        self.cfg.curvature,
+                        self.cfg.max_scaled_radius,
+                    )
+                }
+            }
+            None => exp_map_origin_clamped(v, self.cfg.curvature, self.cfg.max_scaled_radius),
+        };
+        self.insert_lorentz(id, x0, &xs);
+    }
+
+    /// `O(1)` tombstone delete matching [`TurboQuantIndex::delete`].
+    pub fn delete(&mut self, id: u64) -> bool {
+        if let Some(&slot) = self.id_to_slot.get(&id)
+            && self.live[slot]
+        {
+            self.live[slot] = false;
+            self.live_count -= 1;
+            self.tq.delete(id);
+            return true;
+        }
+        false
+    }
+
+    /// Top-`k` nearest neighbor search on `H_c^d` using `TurboQuant + QJL` spatial inner-product
+    /// estimation (`score = q_0 * x_0 - <q_s, x_s>_hat`) and optional exact Lorentz reranking
+    /// over the top `rerank_candidates` slots.
+    pub fn search_lorentz(
+        &self,
+        q0: f32,
+        qs: &[f32],
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<HyperbolicHit> {
+        self.search_filtered(q0, qs, k, rerank_candidates, None)
+    }
+
+    /// Convenience wrapper searching from a Poincaré ball query `u`.
+    pub fn search_poincare(
+        &self,
+        u: &[f32],
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<HyperbolicHit> {
+        let (q0, qs) = poincare_to_lorentz(u, self.cfg.curvature);
+        self.search_lorentz(q0, &qs, k, rerank_candidates)
+    }
+
+    /// Abstraction-zoom search: returns top-`k` nearest Lorentz neighbors whose hyperbolic radius
+    /// lies within `[min_radius, max_radius]`.
+    pub fn search_by_abstraction(
+        &self,
+        q0: f32,
+        qs: &[f32],
+        min_radius: f32,
+        max_radius: f32,
+        k: usize,
+    ) -> Vec<HyperbolicHit> {
+        if min_radius > max_radius {
+            return Vec::new();
+        }
+        let rerank_k = if self.cfg.store_exact {
+            (k.saturating_mul(4)).max(k)
+        } else {
+            0
+        };
+        self.search_filtered(q0, qs, k, rerank_k, Some((min_radius, max_radius)))
+    }
+
+    fn search_filtered(
+        &self,
+        q0: f32,
+        qs: &[f32],
+        k: usize,
+        rerank_candidates: usize,
+        radius_band: Option<(f32, f32)>,
+    ) -> Vec<HyperbolicHit> {
+        assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
+        if k == 0 || self.live_count == 0 {
+            return Vec::new();
+        }
+
+        let do_exact_rerank = self.cfg.store_exact && rerank_candidates > 0;
+        let cand_k = if do_exact_rerank {
+            rerank_candidates.max(k)
+        } else {
+            k
+        };
+
+        let pq = self.tq.prepare_query(qs);
+        let spatial_dots = self.tq.score_all_stage1_prepared(&pq);
+        debug_assert_eq!(spatial_dots.len(), self.slot_ids.len());
+
+        let stage1_k = if self.cfg.enable_qjl {
+            cand_k.saturating_mul(4).max(64)
+        } else {
+            cand_k
+        };
+        let flush_len = stage1_k.saturating_mul(2) + 64;
+        let mut cands: Vec<(u32, f32)> = Vec::with_capacity(flush_len.min(self.live_count) + 1);
+        let mut max_cand_score = f32::INFINITY;
+
+        if let Some((min_r, max_r)) = radius_band {
+            for (slot, &est_spatial_dot) in spatial_dots.iter().enumerate() {
+                if !self.live[slot] {
+                    continue;
+                }
+                let r = self.radii[slot];
+                if r < min_r || r > max_r {
+                    continue;
+                }
+                let score = q0 * self.x0[slot] - est_spatial_dot;
+                if cands.len() < stage1_k || score < max_cand_score {
+                    cands.push((slot as u32, score));
+                    if cands.len() >= flush_len {
+                        cands.select_nth_unstable_by(stage1_k - 1, |a, b| a.1.total_cmp(&b.1));
+                        cands.truncate(stage1_k);
+                        max_cand_score = cands
+                            .iter()
+                            .map(|x| x.1)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                    }
+                }
+            }
+        } else {
+            for (slot, &est_spatial_dot) in spatial_dots.iter().enumerate() {
+                if !self.live[slot] {
+                    continue;
+                }
+                let score = q0 * self.x0[slot] - est_spatial_dot;
+                if cands.len() < stage1_k || score < max_cand_score {
+                    cands.push((slot as u32, score));
+                    if cands.len() >= flush_len {
+                        cands.select_nth_unstable_by(stage1_k - 1, |a, b| a.1.total_cmp(&b.1));
+                        cands.truncate(stage1_k);
+                        max_cand_score = cands
+                            .iter()
+                            .map(|x| x.1)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                    }
+                }
+            }
+        }
+
+        if self.cfg.enable_qjl {
+            if cands.len() > stage1_k {
+                cands.select_nth_unstable_by(stage1_k - 1, |a, b| a.1.total_cmp(&b.1));
+                cands.truncate(stage1_k);
+            }
+            // Stage-2 unbiased QJL residual correction on top FastScan shortlist.
+            for (slot_u32, score) in &mut cands {
+                let slot = *slot_u32 as usize;
+                *score -= self.tq.qjl_correction_slot(slot, &pq);
+            }
+        }
+
+        if cands.len() > cand_k {
+            cands.select_nth_unstable_by(cand_k - 1, |a, b| a.1.total_cmp(&b.1));
+            cands.truncate(cand_k);
+        }
+
+        let curvature = self.cfg.curvature;
+        let mut hits: Vec<HyperbolicHit> = if do_exact_rerank {
+            cands
+                .into_iter()
+                .map(|(slot_u32, _)| {
+                    let slot = slot_u32 as usize;
+                    let exact_score = -lorentz_inner(q0, qs, self.x0[slot], &self.exact_xs[slot]);
+                    let distance = distance_from_positive_score(exact_score, curvature);
+                    HyperbolicHit {
+                        id: self.slot_ids[slot],
+                        distance,
+                        score: exact_score,
+                        radius: self.radii[slot],
+                    }
+                })
+                .collect()
+        } else {
+            cands
+                .into_iter()
+                .map(|(slot_u32, score)| {
+                    let slot = slot_u32 as usize;
+                    HyperbolicHit {
+                        id: self.slot_ids[slot],
+                        distance: distance_from_positive_score(score, curvature),
+                        score,
+                        radius: self.radii[slot],
+                    }
+                })
+                .collect()
+        };
+
+        hits.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.score.total_cmp(&b.score))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        hits.truncate(k);
+        hits
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Hyperbolic Cone Branch-and-Bound Index
+// ---------------------------------------------------------------------------
+
+/// Pruning statistics returned alongside exact search results by [`HyperbolicConeIndex`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConeSearchStats {
+    pub cones_checked: usize,
+    pub cones_pruned: usize,
+    pub vectors_scanned: usize,
+    pub total_vectors: usize,
+}
+
+/// A single hyperbolic subtree cone storing its Lorentzian centroid, exact bounding radius,
+/// and member vector indices.
+#[derive(Clone, Debug)]
+pub struct HyperbolicCone {
+    pub c0: f32,
+    pub cs: Vec<f32>,
+    pub max_radius: f32,
+    pub members: Vec<usize>,
+}
+
+/// Exact branch-and-bound Lorentz-Hyperbolic index partitioning points into hierarchical
+/// subtree cones and pruning via the hyperbolic triangle inequality:
+/// `d_H(q, x) >= max(0, d_H(q, c) - max_radius(c))`.
+#[derive(Clone, Debug)]
+pub struct HyperbolicConeIndex {
+    dim: usize,
+    curvature: f32,
+    num_cones: usize,
+    ids: Vec<u64>,
+    x0: Vec<f32>,
+    xs: Vec<Vec<f32>>,
+    radii: Vec<f32>,
+    cones: Vec<HyperbolicCone>,
+    built: bool,
+}
+
+impl HyperbolicConeIndex {
+    pub fn new(dim: usize, curvature: f32, num_cones: usize) -> Self {
+        validate_curvature(curvature);
+        assert!(num_cones >= 1, "num_cones must be at least 1");
+        Self {
+            dim,
+            curvature,
+            num_cones,
+            ids: Vec::new(),
+            x0: Vec::new(),
+            xs: Vec::new(),
+            radii: Vec::new(),
+            cones: Vec::new(),
+            built: false,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    #[inline]
+    pub fn cones(&self) -> &[HyperbolicCone] {
+        &self.cones
+    }
+
+    /// Inserts a Lorentz point `(x_0, x_s)`. Call [`Self::build`] after batch insertions
+    /// to partition points into cones for branch-and-bound pruning.
+    pub fn insert_lorentz(&mut self, id: u64, x0: f32, xs: &[f32]) {
+        assert_eq!(xs.len(), self.dim, "cone spatial dimension mismatch");
+        self.ids.push(id);
+        self.x0.push(x0);
+        self.xs.push(xs.to_vec());
+        self.radii.push(hyperbolic_radius(x0, self.curvature));
+        self.built = false;
+    }
+
+    /// Inserts a point given in the Poincaré ball `B_c^d`.
+    pub fn insert_poincare(&mut self, id: u64, u: &[f32]) {
+        let (x0, xs) = poincare_to_lorentz(u, self.curvature);
+        self.insert_lorentz(id, x0, &xs);
+    }
+
+    /// Partitions all inserted points into up to `num_cones` tight hyperbolic cones using
+    /// deterministic farthest-first seeding followed by Lorentzian centroid (k-means) refinement.
+    pub fn build(&mut self) {
+        let n = self.ids.len();
+        self.cones.clear();
+        if n == 0 {
+            self.built = true;
+            return;
+        }
+
+        let k = self.num_cones.min(n);
+
+        // 1. Deterministic farthest-first traversal (Gonzalez 2-approx to hyperbolic k-center).
+        let mut centroids: Vec<(f32, Vec<f32>)> = Vec::with_capacity(k);
+        centroids.push((self.x0[0], self.xs[0].clone()));
+
+        let mut min_dist = vec![f32::INFINITY; n];
+        for _ in 1..k {
+            let (last_c0, last_cs) = centroids.last().unwrap();
+            let mut farthest_idx = 0usize;
+            let mut farthest_d = -1.0f32;
+            for i in 0..n {
+                let d = lorentz_distance(
+                    self.x0[i],
+                    &self.xs[i],
+                    *last_c0,
+                    last_cs,
+                    self.curvature,
+                );
+                if d < min_dist[i] {
+                    min_dist[i] = d;
+                }
+                if min_dist[i] > farthest_d {
+                    farthest_d = min_dist[i];
+                    farthest_idx = i;
+                }
+            }
+            centroids.push((self.x0[farthest_idx], self.xs[farthest_idx].clone()));
+        }
+
+        // 2. Lorentzian Lloyd refinement iterations (exact closed-form hyperbolic centroid).
+        let mut assignments = vec![0usize; n];
+        const MAX_ITERS: usize = 8;
+        for _ in 0..MAX_ITERS {
+            let mut changed = false;
+            for i in 0..n {
+                let mut best_c = 0usize;
+                let mut best_score = f32::INFINITY;
+                for (ci, (c0, cs)) in centroids.iter().enumerate() {
+                    let score = -lorentz_inner(self.x0[i], &self.xs[i], *c0, cs);
+                    if score < best_score {
+                        best_score = score;
+                        best_c = ci;
+                    }
+                }
+                if assignments[i] != best_c {
+                    assignments[i] = best_c;
+                    changed = true;
+                }
+            }
+
+            if !changed {
+                break;
+            }
+
+            // Recompute Lorentzian centroid per non-empty cone:
+            // mu = sum(x_i), c = mu / sqrt(c_curv * (mu_0^2 - ||mu_s||^2))
+            let mut sum_x0 = vec![0.0f64; k];
+            let mut sum_xs = vec![vec![0.0f64; self.dim]; k];
+            let mut counts = vec![0usize; k];
+
+            for i in 0..n {
+                let ci = assignments[i];
+                counts[ci] += 1;
+                sum_x0[ci] += self.x0[i] as f64;
+                for d in 0..self.dim {
+                    sum_xs[ci][d] += self.xs[i][d] as f64;
+                }
+            }
+
+            for ci in 0..k {
+                if counts[ci] == 0 {
+                    continue;
+                }
+                let mu0 = sum_x0[ci];
+                let mu_s_sq: f64 = sum_xs[ci].iter().map(|&v| v * v).sum();
+                let lorentz_norm_sq = (mu0 * mu0 - mu_s_sq).max(1e-12);
+                let inv_scale = 1.0 / ((self.curvature as f64) * lorentz_norm_sq).sqrt();
+                let cs: Vec<f32> = sum_xs[ci].iter().map(|&v| (v * inv_scale) as f32).collect();
+                let c0 = (1.0 / self.curvature + dot_f32(&cs, &cs)).sqrt();
+                centroids[ci] = (c0, cs);
+            }
+        }
+
+        // 3. Final assignment & exact bounding radius per non-empty cone.
+        let mut members_by_cone: Vec<Vec<usize>> = vec![Vec::new(); k];
+        for i in 0..n {
+            let mut best_c = 0usize;
+            let mut best_score = f32::INFINITY;
+            for (ci, (c0, cs)) in centroids.iter().enumerate() {
+                let score = -lorentz_inner(self.x0[i], &self.xs[i], *c0, cs);
+                if score < best_score {
+                    best_score = score;
+                    best_c = ci;
+                }
+            }
+            members_by_cone[best_c].push(i);
+        }
+
+        for (ci, members) in members_by_cone.into_iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            let (c0, cs) = centroids[ci].clone();
+            let mut max_r = 0.0f32;
+            for &idx in &members {
+                let d = lorentz_distance(c0, &cs, self.x0[idx], &self.xs[idx], self.curvature);
+                if d > max_r {
+                    max_r = d;
+                }
+            }
+            self.cones.push(HyperbolicCone {
+                c0,
+                cs,
+                max_radius: max_r + CONE_RADIUS_EPS,
+                members,
+            });
+        }
+
+        self.built = true;
+    }
+
+    /// Exact branch-and-bound top-`k` Lorentz search using the hyperbolic triangle inequality
+    /// `d_H(q, x) >= max(0, d_H(q, c) - max_radius(c))`.
+    pub fn search_lorentz(
+        &self,
+        q0: f32,
+        qs: &[f32],
+        k: usize,
+    ) -> (Vec<HyperbolicHit>, ConeSearchStats) {
+        assert_eq!(qs.len(), self.dim, "cone query spatial dimension mismatch");
+        let total_vectors = self.ids.len();
+        if k == 0 || total_vectors == 0 {
+            return (
+                Vec::new(),
+                ConeSearchStats {
+                    cones_checked: 0,
+                    cones_pruned: 0,
+                    vectors_scanned: 0,
+                    total_vectors,
+                },
+            );
+        }
+
+        if !self.built || self.cones.is_empty() {
+            // Fallback exact linear scan if build() has not yet been called.
+            let mut hits: Vec<HyperbolicHit> = (0..total_vectors)
+                .map(|idx| {
+                    let score = -lorentz_inner(q0, qs, self.x0[idx], &self.xs[idx]);
+                    HyperbolicHit {
+                        id: self.ids[idx],
+                        distance: distance_from_positive_score(score, self.curvature),
+                        score,
+                        radius: self.radii[idx],
+                    }
+                })
+                .collect();
+            hits.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.score.total_cmp(&b.score))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            hits.truncate(k);
+            return (
+                hits,
+                ConeSearchStats {
+                    cones_checked: 0,
+                    cones_pruned: 0,
+                    vectors_scanned: total_vectors,
+                    total_vectors,
+                },
+            );
+        }
+
+        // Compute triangle-inequality lower bound for every cone and visit best-first.
+        let mut cone_order: Vec<(usize, f32)> = self
+            .cones
+            .iter()
+            .enumerate()
+            .map(|(ci, cone)| {
+                let d_qc = lorentz_distance(q0, qs, cone.c0, &cone.cs, self.curvature);
+                let lb = (d_qc - cone.max_radius).max(0.0);
+                (ci, lb)
+            })
+            .collect();
+        cone_order.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let mut top: Vec<HyperbolicHit> = Vec::with_capacity(k + 1);
+        let mut tau = f32::INFINITY;
+        let mut stats = ConeSearchStats {
+            cones_checked: 0,
+            cones_pruned: 0,
+            vectors_scanned: 0,
+            total_vectors,
+        };
+
+        for (pos, &(ci, lb)) in cone_order.iter().enumerate() {
+            if top.len() == k && lb > tau {
+                stats.cones_pruned += cone_order.len() - pos;
+                break;
+            }
+            stats.cones_checked += 1;
+            let cone = &self.cones[ci];
+            for &idx in &cone.members {
+                stats.vectors_scanned += 1;
+                let score = -lorentz_inner(q0, qs, self.x0[idx], &self.xs[idx]);
+                let distance = distance_from_positive_score(score, self.curvature);
+                if top.len() < k || distance < tau {
+                    let hit = HyperbolicHit {
+                        id: self.ids[idx],
+                        distance,
+                        score,
+                        radius: self.radii[idx],
+                    };
+                    top.push(hit);
+                    top.sort_by(|a, b| {
+                        a.distance
+                            .total_cmp(&b.distance)
+                            .then_with(|| a.score.total_cmp(&b.score))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    if top.len() > k {
+                        top.pop();
+                    }
+                    if top.len() == k {
+                        tau = top[k - 1].distance;
+                    }
+                }
+            }
+        }
+
+        (top, stats)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Comprehensive Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_f32(&mut self) -> f32 {
+            (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32)
+        }
+        fn next_normal(&mut self) -> f32 {
+            let mut s = 0.0f32;
+            for _ in 0..12 {
+                s += self.next_f32();
+            }
+            s - 6.0
+        }
+        fn unit_vec(&mut self, dim: usize) -> Vec<f32> {
+            let mut v: Vec<f32> = (0..dim).map(|_| self.next_normal()).collect();
+            let n = dot_f32(&v, &v).sqrt().max(1e-12);
+            for x in &mut v {
+                *x /= n;
+            }
+            v
+        }
+    }
+
+    #[test]
+    fn poincare_lorentz_isometry_round_trip_and_distance() {
+        let mut rng = Rng(0x150A_E731_CAFE_BABE);
+        let dim = 32usize;
+
+        for &c in &[0.5f32, 1.0, 2.5] {
+            let max_r = 0.85 / c.sqrt();
+            let mut pts_b = Vec::new();
+            let mut pts_l = Vec::new();
+
+            for _ in 0..40 {
+                let dir = rng.unit_vec(dim);
+                let r = rng.next_f32() * max_r;
+                let u: Vec<f32> = dir.iter().map(|&x| x * r).collect();
+                let (x0, xs) = poincare_to_lorentz(&u, c);
+
+                // Upper sheet invariant: -x0^2 + ||xs||^2 == -1/c
+                let sheet_err = (lorentz_inner(x0, &xs, x0, &xs) + 1.0 / c).abs();
+                assert!(sheet_err < 1e-4, "sheet error too large: {sheet_err}");
+
+                // Round-trip: lorentz_to_poincare(poincare_to_lorentz(u)) ≈ u
+                let u_rt = lorentz_to_poincare(x0, &xs, c);
+                for (&a, &b) in u.iter().zip(u_rt.iter()) {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "round-trip mismatch: {a} vs {b} (c={c})"
+                    );
+                }
+
+                pts_b.push(u);
+                pts_l.push((x0, xs));
+            }
+
+            // Exact distance isometry: d_B(u, v) == d_L(phi(u), phi(v)) to < 1e-4
+            for i in 0..pts_b.len() {
+                for j in (i + 1)..pts_b.len() {
+                    let db = poincare_distance(&pts_b[i], &pts_b[j], c);
+                    let dl = lorentz_distance(
+                        pts_l[i].0,
+                        &pts_l[i].1,
+                        pts_l[j].0,
+                        &pts_l[j].1,
+                        c,
+                    );
+                    assert!(
+                        (db - dl).abs() < 1e-4,
+                        "isometry distance mismatch at c={c}: d_B={db}, d_L={dl}"
+                    );
+                }
+            }
+        }
+
+        // Boundary safety: ||u|| >= 1/sqrt(c) must not produce NaN or Inf.
+        let boundary = vec![10.0f32; dim];
+        let (x0, xs) = poincare_to_lorentz(&boundary, 1.0);
+        assert!(x0.is_finite() && x0 >= 1.0);
+        assert!(xs.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn lorentz_distance_metric_axioms_and_exp_map() {
+        let mut rng = Rng(0x781A_A61E_1234_5678);
+        let dim = 24usize;
+        let c = 1.0f32;
+
+        let mut pts = Vec::new();
+        for _ in 0..30 {
+            let dir = rng.unit_vec(dim);
+            let r = rng.next_f32() * 3.5;
+            let tangent: Vec<f32> = dir.iter().map(|&x| x * r).collect();
+            let (x0, xs) = exp_map_origin(&tangent, c);
+            let measured_r = hyperbolic_radius(x0, c);
+            assert!(
+                (measured_r - r).abs() < 1e-3,
+                "exp_map_origin radius mismatch: expected {r}, got {measured_r}"
+            );
+            pts.push((x0, xs));
+        }
+
+        // Non-negativity, symmetry, and triangle inequality
+        for i in 0..pts.len() {
+            let d_ii = lorentz_distance(pts[i].0, &pts[i].1, pts[i].0, &pts[i].1, c);
+            assert!((0.0..1e-2).contains(&d_ii), "d(x, x) = {d_ii}");
+            for j in 0..pts.len() {
+                let d_ij = lorentz_distance(pts[i].0, &pts[i].1, pts[j].0, &pts[j].1, c);
+                let d_ji = lorentz_distance(pts[j].0, &pts[j].1, pts[i].0, &pts[i].1, c);
+                assert!(d_ij >= 0.0);
+                assert!((d_ij - d_ji).abs() < 1e-4);
+                for k in 0..pts.len() {
+                    let d_ik = lorentz_distance(pts[i].0, &pts[i].1, pts[k].0, &pts[k].1, c);
+                    let d_jk = lorentz_distance(pts[j].0, &pts[j].1, pts[k].0, &pts[k].1, c);
+                    assert!(
+                        d_ik <= d_ij + d_jk + 1e-3,
+                        "triangle inequality violated: {d_ik} > {d_ij} + {d_jk}"
+                    );
+                }
+            }
+        }
+
+        // Huge tangent norm is clamped cleanly (no NaN/Inf).
+        let huge = vec![1_000.0f32; dim];
+        let (x0, xs) = exp_map_origin(&huge, c);
+        assert!(x0.is_finite() && xs.iter().all(|v| v.is_finite()));
+        assert!(hyperbolic_radius(x0, c) <= DEFAULT_MAX_SCALED_RADIUS / c.sqrt() + 1e-2);
+    }
+
+    /// Generates a synthetic 4-level hierarchical tree embedded on the Lorentz hyperboloid `H_1^d`.
+    /// Level 0 (roots): r ≈ 0.6, Level 1: r ≈ 1.4, Level 2: r ≈ 2.2, Level 3 (leaves): r ≈ 3.0.
+    fn build_synthetic_4_level_tree(
+        dim: usize,
+        seed: u64,
+    ) -> Vec<(u64, f32, Vec<f32>, usize)> {
+        let mut rng = Rng(seed);
+        let c = 1.0f32;
+        let level_radii = [0.6f32, 1.4, 2.2, 3.0];
+        let branching = [4usize, 4, 4, 4]; // 4 + 16 + 64 + 256 = 340 nodes
+
+        let mut nodes: Vec<(u64, f32, Vec<f32>, usize)> = Vec::new();
+        let mut next_id = 1u64;
+
+        // Track unit directions per parent node
+        let mut prev_dirs: Vec<Vec<f32>> = Vec::new();
+
+        // Level 0: well-separated roots
+        for _ in 0..branching[0] {
+            let dir = rng.unit_vec(dim);
+            let r = level_radii[0] + (rng.next_f32() - 0.5) * 0.1;
+            let tang: Vec<f32> = dir.iter().map(|&x| x * r).collect();
+            let (x0, xs) = exp_map_origin(&tang, c);
+            nodes.push((next_id, x0, xs, 0));
+            prev_dirs.push(dir);
+            next_id += 1;
+        }
+
+        // Levels 1..=3: perturb parent direction and push outward in hyperbolic radius
+        for level in 1..4usize {
+            let mut curr_dirs = Vec::new();
+            let noise_scale = 0.45f32 / (level as f32);
+            for p_dir in &prev_dirs {
+                for _ in 0..branching[level] {
+                    let noise = rng.unit_vec(dim);
+                    let mut child_dir: Vec<f32> = p_dir
+                        .iter()
+                        .zip(noise.iter())
+                        .map(|(&p, &n)| p + noise_scale * n)
+                        .collect();
+                    let norm = dot_f32(&child_dir, &child_dir).sqrt().max(1e-12);
+                    for v in &mut child_dir {
+                        *v /= norm;
+                    }
+                    let r = level_radii[level] + (rng.next_f32() - 0.5) * 0.15;
+                    let tang: Vec<f32> = child_dir.iter().map(|&x| x * r).collect();
+                    let (x0, xs) = exp_map_origin(&tang, c);
+                    nodes.push((next_id, x0, xs, level));
+                    curr_dirs.push(child_dir);
+                    next_id += 1;
+                }
+            }
+            prev_dirs = curr_dirs;
+        }
+
+        nodes
+    }
+
+    #[test]
+    fn hyperbolic_index_recall_at_10_on_4_level_tree_and_abstraction_zoom() {
+        let dim = 64usize;
+        let c = 1.0f32;
+        let nodes = build_synthetic_4_level_tree(dim, 0x78EE_41E0_0001);
+
+        let cfg = HyperbolicConfig::new(dim)
+            .with_curvature(c)
+            .with_stage1_bits(2)
+            .with_qjl(true)
+            .with_store_exact(true);
+        let mut index = HyperbolicIndex::new(cfg);
+
+        for &(id, x0, ref xs, _) in &nodes {
+            index.insert_lorentz(id, x0, xs);
+        }
+        assert_eq!(index.len(), nodes.len());
+
+        // Evaluate Recall@10 across 40 queries sampled from all levels (perturbed slightly)
+        let mut rng = Rng(0x90E8_1E50_4321);
+        let k = 10usize;
+        let rerank_candidates = 64usize;
+        let num_queries = 40usize;
+        let mut total_hits = 0usize;
+
+        for qi in 0..num_queries {
+            let &(_, bx0, ref bxs, _) = &nodes[(qi * 7) % nodes.len()];
+            let base_u = lorentz_to_poincare(bx0, bxs, c);
+            let noise = rng.unit_vec(dim);
+            let q_u: Vec<f32> = base_u
+                .iter()
+                .zip(noise.iter())
+                .map(|(&u, &n)| u + 0.02 * n)
+                .collect();
+            let (q0, qs) = poincare_to_lorentz(&q_u, c);
+
+            // Ground-truth exact top-k
+            let mut truth: Vec<(u64, f32)> = nodes
+                .iter()
+                .map(|&(id, x0, ref xs, _)| (id, lorentz_distance(q0, &qs, x0, xs, c)))
+                .collect();
+            truth.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let truth_ids: Vec<u64> = truth.into_iter().take(k).map(|(id, _)| id).collect();
+
+            let approx = index.search_lorentz(q0, &qs, k, rerank_candidates);
+            assert_eq!(approx.len(), k);
+            let hits = approx.iter().filter(|h| truth_ids.contains(&h.id)).count();
+            total_hits += hits;
+        }
+
+        let recall = total_hits as f64 / (num_queries * k) as f64;
+        assert!(
+            recall >= 0.90,
+            "HyperbolicIndex Recall@10 too low: {recall:.4} (expected >= 0.90)"
+        );
+
+        // Verify search_by_abstraction returns ONLY points inside the requested radius band
+        let &(_, q0, ref qs, _) = nodes.last().unwrap();
+        let zoom_hits = index.search_by_abstraction(q0, qs, 0.3, 1.1, 10);
+        assert!(!zoom_hits.is_empty());
+        for h in &zoom_hits {
+            assert!(
+                h.radius >= 0.3 && h.radius <= 1.1,
+                "abstraction zoom returned radius {} outside [0.3, 1.1]",
+                h.radius
+            );
+        }
+
+        // Verify insert_tangent with explicit abstraction_radius and O(1) delete
+        let dir = rng.unit_vec(dim);
+        index.insert_tangent(999_999, &dir, Some(1.75));
+        assert_eq!(index.len(), nodes.len() + 1);
+        let tangent_hits = index.search_by_abstraction(q0, qs, 1.70, 1.80, 50);
+        assert!(tangent_hits.iter().any(|h| h.id == 999_999));
+        assert!(index.delete(999_999));
+        assert_eq!(index.len(), nodes.len());
+    }
+
+    #[test]
+    fn hyperbolic_cone_index_exact_recall_and_genuine_pruning() {
+        let dim = 32usize;
+        let c = 1.0f32;
+        let nodes = build_synthetic_4_level_tree(dim, 0xC0AE_5EED_9999);
+
+        let mut cone_idx = HyperbolicConeIndex::new(dim, c, 16);
+        for &(id, x0, ref xs, _) in &nodes {
+            cone_idx.insert_lorentz(id, x0, xs);
+        }
+        cone_idx.build();
+        assert!(!cone_idx.cones().is_empty());
+
+        let k = 10usize;
+        let mut total_scanned = 0usize;
+        let mut total_possible = 0usize;
+        let mut total_pruned_cones = 0usize;
+
+        // Test 30 leaf/branch queries against brute-force ground truth
+        for qi in 0..30usize {
+            let &(_, q0, ref qs, _) = &nodes[nodes.len() - 1 - qi * 5];
+
+            let mut truth: Vec<(u64, f32)> = nodes
+                .iter()
+                .map(|&(id, x0, ref xs, _)| (id, lorentz_distance(q0, qs, x0, xs, c)))
+                .collect();
+            truth.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            truth.truncate(k);
+
+            let (hits, stats) = cone_idx.search_lorentz(q0, qs, k);
+            assert_eq!(hits.len(), k);
+            assert_eq!(stats.total_vectors, nodes.len());
+
+            // Exact 100% recall vs brute-force
+            for (h, &(tid, tdist)) in hits.iter().zip(truth.iter()) {
+                assert_eq!(
+                    h.id, tid,
+                    "cone index missed exact neighbor at query {qi}: got {} (d={}), expected {} (d={})",
+                    h.id, h.distance, tid, tdist
+                );
+                assert!((h.distance - tdist).abs() < 1e-5);
+            }
+
+            total_scanned += stats.vectors_scanned;
+            total_possible += stats.total_vectors;
+            total_pruned_cones += stats.cones_pruned;
+        }
+
+        assert!(
+            total_pruned_cones > 0,
+            "expected HyperbolicConeIndex to prune cones"
+        );
+        assert!(
+            total_scanned < total_possible,
+            "expected genuine pruning speedup: vectors_scanned ({total_scanned}) < total_vectors ({total_possible})"
+        );
+    }
+}

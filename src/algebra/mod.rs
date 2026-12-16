@@ -5,12 +5,17 @@
 //! `HlcStamp` total ordering, `TopKLattice<K>` prefix summaries, and
 //! `SealedHorizon` for lock-free linearizable snapshots.
 
+pub mod cow_branch;
 pub mod hlc;
 pub mod horizon;
 pub mod lattice;
 pub mod seqlock;
 pub mod topk;
 
+pub use cow_branch::{
+    BranchEntry, CloneDiff, CloneDiffError, CowMemoryStore, MergeReceipt, ShadowClone,
+    diff_clones_iblt, reconcile_clones,
+};
 pub use hlc::{CoreHlc, HlcStamp};
 pub use horizon::{SealedHorizon, SnapshotGuard};
 pub use lattice::{

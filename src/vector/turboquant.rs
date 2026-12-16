@@ -206,6 +206,12 @@ impl TurboQuantIndex {
         self.cfg.dim
     }
 
+    /// Total allocated dense slot capacity (including tombstoned slots).
+    #[inline]
+    pub fn slot_len(&self) -> usize {
+        self.slot_ids.len()
+    }
+
     /// Bytes per vector for quantized payload + metadata (excluding `HashMap` lookup overhead).
     pub fn quantized_bytes_per_vector(&self) -> f64 {
         let s1_bytes = match self.cfg.stage1_bits {
@@ -602,19 +608,92 @@ impl TurboQuantIndex {
         acc * inv_sqrt_d * self.norms[slot]
     }
 
+    /// Computes only the Stage-2 QJL residual correction `qjl_scale * <sign(P_qjl r), P_qjl y>`
+    /// for a dense `slot` (returns `0.0` if QJL is disabled or the slot is tombstoned).
+    #[inline]
+    pub fn qjl_correction_slot(&self, slot: usize, pq: &PreparedQuery) -> f32 {
+        if !self.cfg.enable_qjl || !self.live[slot] {
+            return 0.0;
+        }
+        let bits = &self.qjl_bits[slot * self.qjl_words..(slot + 1) * self.qjl_words];
+        self.qjl_scales[slot] * qjl_asymmetric_dot(bits, &pq.y_qjl)
+    }
+
+    /// Computes the full unbiased TurboQuant + QJL inner-product estimate for a dense `slot`
+    /// without a `HashMap` lookup. Returns `0.0` for tombstoned slots.
+    #[inline]
+    pub fn estimate_inner_product_slot(&self, slot: usize, pq: &PreparedQuery) -> f32 {
+        if !self.live[slot] {
+            return 0.0;
+        }
+        let s1 = self.stage1_exact_slot(slot, &pq.y_rot);
+        if !self.cfg.enable_qjl {
+            return s1;
+        }
+        s1 + self.qjl_correction_slot(slot, pq)
+    }
+
     /// Computes the full unbiased TurboQuant + QJL inner-product estimate for a given `id`.
     pub fn estimate_inner_product(&self, id: u64, pq: &PreparedQuery) -> Option<f32> {
         let &slot = self.id_to_slot.get(&id)?;
         if !self.live[slot] {
             return None;
         }
-        let s1 = self.stage1_exact_slot(slot, &pq.y_rot);
-        if !self.cfg.enable_qjl {
-            return Some(s1);
+        Some(self.estimate_inner_product_slot(slot, pq))
+    }
+
+    /// Batch Stage-1 inner-product estimation for every dense slot in `0..self.slot_len()`
+    /// using the contiguous AVX2 `VPSHUFB` 32-vector FastScan path (`B ∈ {1, 2, 4}`) or
+    /// 3-bit packed scan (`B = 3`). Tombstoned slots are written as `0.0`.
+    pub fn score_all_stage1_prepared(&self, pq: &PreparedQuery) -> Vec<f32> {
+        let n_slots = self.slot_ids.len();
+        let mut out = vec![0.0f32; n_slots];
+        if n_slots == 0 || self.live_count == 0 {
+            return out;
         }
-        let bits = &self.qjl_bits[slot * self.qjl_words..(slot + 1) * self.qjl_words];
-        let qjl_dot = qjl_asymmetric_dot(bits, &pq.y_qjl);
-        Some(s1 + self.qjl_scales[slot] * qjl_dot)
+
+        if self.cfg.stage1_bits == 3 {
+            for (slot, dst) in out.iter_mut().enumerate() {
+                if self.live[slot] {
+                    *dst = self.stage1_exact_slot(slot, &pq.y_rot);
+                }
+            }
+            return out;
+        }
+
+        let mut acc = [0u16; 32];
+        for (blk_idx, blk) in self.blocks.iter().enumerate() {
+            fastscan_4bit_lut_32(&blk.codes, &pq.luts, &mut acc);
+            let base_slot = blk_idx * 32;
+            let end_lane = (n_slots - base_slot).min(32);
+            for (lane, &raw_u16) in acc.iter().enumerate().take(end_lane) {
+                let slot = base_slot + lane;
+                if self.live[slot] {
+                    let unit_dot = pq.lut_offset + (raw_u16 as f32) * pq.lut_scale;
+                    out[slot] = unit_dot * self.norms[slot];
+                }
+            }
+        }
+        out
+    }
+
+    /// Contiguous batch inner-product estimation for every dense slot in `0..self.slot_len()`,
+    /// combining AVX2 `VPSHUFB` 32-vector FastScan (Stage 1) with AVX2 1-bit QJL residual
+    /// correction (Stage 2, when enabled) with zero `HashMap` lookups.
+    pub fn score_all_prepared(&self, pq: &PreparedQuery) -> Vec<f32> {
+        let mut out = self.score_all_stage1_prepared(pq);
+        if !self.cfg.enable_qjl || self.live_count == 0 {
+            return out;
+        }
+        let words = self.qjl_words;
+        for (slot, dst) in out.iter_mut().enumerate() {
+            if self.live[slot] {
+                let bits = &self.qjl_bits[slot * words..(slot + 1) * words];
+                let qjl_dot = qjl_asymmetric_dot(bits, &pq.y_qjl);
+                *dst += self.qjl_scales[slot] * qjl_dot;
+            }
+        }
+        out
     }
 
     /// Top-`k` inner-product search using AVX2 `VPSHUFB` FastScan Stage-1 +
