@@ -363,6 +363,30 @@ impl AgentCognitiveIndex {
         Self::default()
     }
 
+    /// Returns `(quantized_vector_bytes, fp16_rerank_bytes)` currently held in RAM.
+    ///
+    /// Note: `TurboQuantIndex` alone is `~392 B/vec` at `d = 768` (`7.8x` smaller than `f32`),
+    /// while `AgentCognitiveIndex` also retains `f16` copies (`2 * dim` bytes/vec) in `self.exact`
+    /// for full-precision candidate rescoring (`~1,928 B/vec` combined, `1.59x` smaller than `f32`).
+    pub fn vector_ram_bytes(&self) -> (usize, usize) {
+        let q_bytes = self
+            .vector
+            .as_ref()
+            .map(|v| (v.len() as f64 * v.quantized_bytes_per_vector()).round() as usize)
+            .unwrap_or(0);
+        let fp16_bytes = self.exact.len() * std::mem::size_of::<u16>()
+            + self.exact_off.len() * std::mem::size_of::<u32>()
+            + self.center.len() * std::mem::size_of::<f32>();
+        (q_bytes, fp16_bytes)
+    }
+
+    /// Total estimated vector + slot metadata RAM in bytes (explicitly including the `f16` rerank store).
+    pub fn estimated_ram_bytes(&self) -> usize {
+        let (q_bytes, fp16_bytes) = self.vector_ram_bytes();
+        let meta_bytes = self.slots.len() * std::mem::size_of::<MemMeta>();
+        q_bytes + fp16_bytes + meta_bytes
+    }
+
     /// Pre-bitemporal insert: open-ended validity from `t0`, recorded at `t0`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert(

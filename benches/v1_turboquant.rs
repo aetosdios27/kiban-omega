@@ -284,8 +284,9 @@ fn run_dim_suite(dim: usize, n: usize, n_queries: usize) {
         let bias = (bias_sum / eval_n as f64).abs();
         let rmse = (sq_err / eval_n as f64).sqrt();
 
-        // Measure Recall@10 (raw) and Recall@10 (top-64 exact rerank) + latency
-        let mut lat = Vec::with_capacity(n_queries);
+        // Measure Recall@10 (raw) and Recall@10 (top-64 exact rerank) + both raw and end-to-end latency
+        let mut lat_raw = Vec::with_capacity(n_queries);
+        let mut lat_e2e = Vec::with_capacity(n_queries);
         let mut raw_hits = 0usize;
         let mut rerank_hits = 0usize;
         let mut acc = 0u64;
@@ -293,17 +294,9 @@ fn run_dim_suite(dim: usize, n: usize, n_queries: usize) {
         for (qi, q) in queries.iter().enumerate() {
             let t0 = Instant::now();
             let top64 = idx.search(q, 64, 128);
-            lat.push(t0.elapsed().as_nanos() as u64);
+            lat_raw.push(t0.elapsed().as_nanos() as u64);
 
-            let gt = &gt_top10[qi];
-            for h in top64.iter().take(10) {
-                acc = acc.wrapping_add(h.id);
-                if gt.contains(&h.id) {
-                    raw_hits += 1;
-                }
-            }
-
-            // Top-64 exact f32 rerank
+            // Top-64 exact f32 rerank (timed end-to-end from t0 so recall and latency match!)
             let mut reranked: Vec<(u64, f32)> = top64
                 .iter()
                 .map(|h| {
@@ -312,6 +305,15 @@ fn run_dim_suite(dim: usize, n: usize, n_queries: usize) {
                 })
                 .collect();
             reranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            lat_e2e.push(t0.elapsed().as_nanos() as u64);
+
+            let gt = &gt_top10[qi];
+            for h in top64.iter().take(10) {
+                acc = acc.wrapping_add(h.id);
+                if gt.contains(&h.id) {
+                    raw_hits += 1;
+                }
+            }
             for &(id, _) in reranked.iter().take(10) {
                 if gt.contains(&id) {
                     rerank_hits += 1;
@@ -319,10 +321,11 @@ fn run_dim_suite(dim: usize, n: usize, n_queries: usize) {
             }
         }
         black_box(acc);
-        let (p50, p99) = percentiles_us(lat);
+        let (p50_raw, p99_raw) = percentiles_us(lat_raw);
+        let (p50_e2e, p99_e2e) = percentiles_us(lat_e2e);
         let b_per_v = idx.quantized_bytes_per_vector();
         println!(
-            "{:<30} | {:>7.1} | {:>5.1}x | {:>8.5} | {:>7.4} | {:>8.2}% | {:>9.2}% | {:>5.0}/{:>6.0}",
+            "{:<30} | {:>7.1} | {:>5.1}x | {:>8.5} | {:>7.4} | {:>8.2}% | {:>9.2}% | {:>5.0}/{:>6.0} (e2e {:>5.0}/{:>6.0})",
             label,
             b_per_v,
             raw_bytes / b_per_v,
@@ -330,8 +333,10 @@ fn run_dim_suite(dim: usize, n: usize, n_queries: usize) {
             rmse,
             raw_hits as f64 / (n_queries * 10) as f64 * 100.0,
             rerank_hits as f64 / (n_queries * 10) as f64 * 100.0,
-            p50,
-            p99
+            p50_raw,
+            p99_raw,
+            p50_e2e,
+            p99_e2e
         );
     }
 

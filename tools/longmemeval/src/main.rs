@@ -1056,7 +1056,10 @@ fn main() {
 
     let (ko50, ko99, ko999) = percentiles_us(ko_lat);
     let tq_bytes_per_vec = (dim.next_power_of_two() * 3) / 8 + 8;
-    let ko_ram_mib = (docs.len() * (tq_bytes_per_vec + 160)) as f64 / (1024.0 * 1024.0);
+    let fp16_rerank_bytes_per_vec = dim * 2;
+    let ko_ram_mib =
+        (docs.len() * (tq_bytes_per_vec + fp16_rerank_bytes_per_vec + 160)) as f64
+            / (1024.0 * 1024.0);
     let ko_disk_mb = dir_size_bytes(&ko_dir) as f64 / (1024.0 * 1024.0);
 
     // 2. Exact f32 Brute-Force + SQLite WAL
