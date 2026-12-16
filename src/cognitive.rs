@@ -10,10 +10,16 @@
 //! - **Bitemporal Memory** (valid time × transaction time; time-travel queries on both axes)
 //! - **Exact Rerank** (f16 full-precision rescoring of quantized semantic candidates)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::manifold::MemoryId;
-use crate::retrieval::{HippoRagGraph, SeismicIndex, extract_entities};
+use crate::retrieval::{
+    AbstentionDecision, AnchorSession, AnchorVerifier, ArtifactMeta, ConstraintSchema,
+    FeedbackReceipt, HippoRagGraph, KernelFeedbackMemory, Reason, SeismicIndex, SessionSegmenter,
+    SessionUnit, TypedCoverageConfig, VerificationOutcome, cascade_abstain, compose_hybrid_result,
+    extract_entities, score_sessions_rrf,
+    session_burst::{DEFAULT_BURST_KINDS, DEFAULT_EXTERNAL_THRESHOLD, DEFAULT_RRF_K, DEFAULT_SESSION_GAP_SECS},
+};
 use crate::vector::{TurboQuantConfig, TurboQuantIndex};
 
 /// Reserved ordered-key prefix used to persist cognitive metadata through the Light-Cone WAL.
@@ -151,6 +157,17 @@ pub struct CognitiveHit {
     pub graph_score: f32,
     pub temporal_score: f32,
     pub superseded: bool,
+}
+
+/// Outcome of [`AgentCognitiveIndex::search_with_abstention`] /
+/// [`KibanOmega::search_cognitive_with_abstention`](crate::db::KibanOmega::search_cognitive_with_abstention),
+/// pairing ranked hits with the two-stage (`OOD-A` cosine + `OOD-B` anchor-verify) abstention decision.
+#[derive(Clone, Debug)]
+pub struct CognitiveSearchOutcome {
+    pub hits: Vec<CognitiveHit>,
+    pub max_cosine: f32,
+    pub decision: AbstentionDecision,
+    pub verification: Option<VerificationOutcome>,
 }
 
 /// Persisted cognitive sidecar payload for a single memory.
@@ -313,16 +330,31 @@ struct MemMeta {
     bt: Bitemporal,
     /// Normalized `fact_key`, if this memory is one version of a versioned fact.
     fact_key: Option<String>,
+    /// Optional logical channel / thread identifier for session burst segmentation.
+    channel: String,
+    /// Optional artifact kind (e.g. `"slack"`, `"chat"`, `"code_review"`, `"meeting_transcript"`).
+    kind: String,
+    /// Whether this memory originated from an external/untrusted boundary.
+    is_external: bool,
+    /// Extracted entities grouped by entity type (e.g. `"person" -> ["alice"]`).
+    typed_entities: HashMap<String, Vec<String>>,
+    /// Ordered speakers / participants (opener first) for role-constraint verification.
+    speakers: Vec<String>,
+    /// Raw text retained for session-level BM25 and anchor-then-verify constraint checks.
+    text_raw: String,
 }
 
 /// Per-agent hybrid cognitive index (TurboQuant+QJL + Seismic + HippoRAG-2 PPR + Decay +
-/// bitemporal fact versioning + f16 exact rerank).
+/// bitemporal fact versioning + f16 exact rerank + gated kernel online feedback +
+/// session-burst retrieval + typed anchor-then-verify abstention).
 #[derive(Default)]
 pub struct AgentCognitiveIndex {
     vector: Option<TurboQuantIndex>,
     seismic: SeismicIndex,
     graph: HippoRagGraph,
     slots: Vec<MemMeta>,
+    /// Fast `MemoryId -> slot` lookup for feedback receipt extraction and context attachment.
+    id_to_slot: HashMap<MemoryId, usize>,
     /// Every version (slot) of every `fact_key`, in insertion order.
     fact_versions: HashMap<String, Vec<usize>>,
     /// f16 copies of the embeddings for exact rescoring of quantized candidates.
@@ -334,6 +366,12 @@ pub struct AgentCognitiveIndex {
     /// the part that tells documents apart. `q . (x - mean)` differs from `q . x` by the same constant
     /// for every document, so the scan order is unaffected by the shift itself.
     center: Vec<f32>,
+    /// Commutative set-union online query-warp feedback memory (zero-rebuild adaptation).
+    feedback_memory: KernelFeedbackMemory,
+    /// Monotonic logical sequence number for recorded feedback receipts.
+    feedback_lsn: u64,
+    /// Optional workspace constraint schema for Stage-2 (`OOD-B`) anchor-then-verify abstention.
+    constraint_schema: Option<ConstraintSchema>,
 }
 
 /// Re-centre (and rebuild the quantized index) when the embedding count reaches these sizes:
@@ -430,7 +468,14 @@ impl AgentCognitiveIndex {
             superseded: false,
             bt,
             fact_key: key.clone(),
+            channel: String::new(),
+            kind: String::new(),
+            is_external: false,
+            typed_entities: HashMap::new(),
+            speakers: Vec::new(),
+            text_raw: text.to_string(),
         });
+        self.id_to_slot.insert(memory_id, slot);
 
         // Default-view superseding: only the newest version of a fact chain is "current".
         if let Some(key) = key {
@@ -475,6 +520,119 @@ impl AgentCognitiveIndex {
             self.seismic.insert(slot as u64, text);
         }
         self.graph.upsert_memory(slot as u64, text, entities);
+    }
+
+    /// Inserts a cognitive memory with session-burst, external-boundary, typed-entity,
+    /// and speaker context metadata for session-hybrid retrieval and anchor-then-verify abstention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_context(
+        &mut self,
+        memory_id: MemoryId,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        channel: &str,
+        kind: &str,
+        is_external: bool,
+        typed_entities: HashMap<String, Vec<String>>,
+        speakers: Vec<String>,
+    ) {
+        self.insert_bitemporal(
+            memory_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            Bitemporal::point(t0),
+        );
+        self.attach_context(memory_id, channel, kind, is_external, typed_entities, speakers);
+    }
+
+    /// Attaches session, boundary, typed-entity, and speaker context to an already-inserted memory.
+    pub fn attach_context(
+        &mut self,
+        memory_id: MemoryId,
+        channel: &str,
+        kind: &str,
+        is_external: bool,
+        typed_entities: HashMap<String, Vec<String>>,
+        speakers: Vec<String>,
+    ) {
+        if let Some(&slot) = self.id_to_slot.get(&memory_id)
+            && let Some(meta) = self.slots.get_mut(slot)
+        {
+            meta.channel = channel.to_string();
+            meta.kind = kind.to_string();
+            meta.is_external = is_external;
+            meta.typed_entities = typed_entities;
+            meta.speakers = speakers;
+        }
+    }
+
+    /// Records a gated kernel online feedback receipt from cited vs. ignored memory IDs.
+    ///
+    /// Returns `true` if a valid receipt was constructed and recorded, or `false` if no valid
+    /// embeddings were found for `cited_ids`/`ignored_ids` or dimensions mismatched.
+    pub fn record_feedback(
+        &mut self,
+        receipt_id: u64,
+        query_embedding: &[f32],
+        cited_ids: &[MemoryId],
+        ignored_ids: &[MemoryId],
+    ) -> bool {
+        let cited_vecs: Vec<Vec<f32>> = cited_ids
+            .iter()
+            .filter_map(|id| self.id_to_slot.get(id).copied())
+            .filter_map(|slot| self.exact_vec_f32(slot))
+            .collect();
+        let ignored_vecs: Vec<Vec<f32>> = ignored_ids
+            .iter()
+            .filter_map(|id| self.id_to_slot.get(id).copied())
+            .filter_map(|slot| self.exact_vec_f32(slot))
+            .collect();
+        let cited_refs: Vec<&[f32]> = cited_vecs.iter().map(Vec::as_slice).collect();
+        let ignored_refs: Vec<&[f32]> = ignored_vecs.iter().map(Vec::as_slice).collect();
+        let Some(receipt) = FeedbackReceipt::from_slate(
+            receipt_id,
+            self.feedback_lsn,
+            query_embedding,
+            &cited_refs,
+            &ignored_refs,
+        ) else {
+            return false;
+        };
+        self.feedback_lsn = self.feedback_lsn.saturating_add(1);
+        self.feedback_memory.record(receipt);
+        true
+    }
+
+    /// Sets (or clears when empty) the static model-keyed query offset `b_0` in online feedback memory.
+    pub fn set_static_query_offset(&mut self, offset: Vec<f32>) {
+        self.feedback_memory.set_static_offset(if offset.is_empty() {
+            None
+        } else {
+            Some(offset)
+        });
+    }
+
+    /// Merges another [`KernelFeedbackMemory`] into this index via commutative CRDT set-union.
+    pub fn merge_feedback(&mut self, other: &KernelFeedbackMemory) {
+        self.feedback_memory.merge(other);
+        if let Some(max_lsn) = self.feedback_memory.receipts().values().map(|r| r.lsn).max() {
+            self.feedback_lsn = self.feedback_lsn.max(max_lsn.saturating_add(1));
+        }
+    }
+
+    /// Configures the workspace [`ConstraintSchema`] used by [`Self::search_with_abstention`].
+    pub fn set_constraint_schema(&mut self, schema: ConstraintSchema) {
+        self.constraint_schema = Some(schema);
     }
 
     pub fn seal(&mut self) {
@@ -589,6 +747,37 @@ impl AgentCognitiveIndex {
         Some(v.iter().zip(q).map(|(&h, &x)| f16_bits_to_f32(h) * x).sum())
     }
 
+    fn exact_vec_f32(&self, slot: usize) -> Option<Vec<f32>> {
+        let off = *self.exact_off.get(slot)?;
+        if off == u32::MAX || self.exact_dim == 0 {
+            return None;
+        }
+        let base = off as usize * self.exact_dim;
+        let row = &self.exact[base..base + self.exact_dim];
+        Some(row.iter().map(|&h| f16_bits_to_f32(h)).collect())
+    }
+
+    fn exact_cosine(&self, slot: usize, q: &[f32], q_norm: f32) -> Option<f32> {
+        let off = *self.exact_off.get(slot)?;
+        if off == u32::MAX || q.len() != self.exact_dim || q_norm <= 1e-12 {
+            return None;
+        }
+        let base = off as usize * self.exact_dim;
+        let v = &self.exact[base..base + self.exact_dim];
+        let mut dot = 0.0f32;
+        let mut v_sq = 0.0f32;
+        for (&h, &x) in v.iter().zip(q) {
+            let vf = f16_bits_to_f32(h);
+            dot += vf * x;
+            v_sq += vf * vf;
+        }
+        let v_norm = v_sq.sqrt();
+        if v_norm <= 1e-12 {
+            return None;
+        }
+        Some((dot / (v_norm * q_norm)).clamp(-1.0, 1.0))
+    }
+
     pub fn search(
         &self,
         query_text: &str,
@@ -609,38 +798,71 @@ impl AgentCognitiveIndex {
         weights: HybridWeights,
         tt: TimeTravel,
     ) -> Vec<CognitiveHit> {
+        self.search_time_travel_inner(query_text, query_embedding, now_t, k, weights, tt).0
+    }
+
+    fn search_time_travel_inner(
+        &self,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        tt: TimeTravel,
+    ) -> (Vec<CognitiveHit>, f32) {
         if k == 0 || self.slots.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0.0);
         }
         // Time-travel filters discard candidates after retrieval, so over-fetch when active.
         let cand_k = (k * 6).max(32) * if tt.is_active() { 4 } else { 1 };
 
+        // Apply gated kernel online feedback query warp only when feedback or static offset exists.
+        let warped_buf: Option<Vec<f32>> = if !query_embedding.is_empty()
+            && (!self.feedback_memory.is_empty() || self.feedback_memory.static_offset().is_some())
+        {
+            Some(self.feedback_memory.warp_query(query_embedding, self.feedback_lsn))
+        } else {
+            None
+        };
+        let effective_query: &[f32] = warped_buf.as_deref().unwrap_or(query_embedding);
+
         // 1. Semantic (TurboQuant + QJL)
         let mut sem_scores: HashMap<usize, f32> = HashMap::new();
         let mut max_sem = 0.0f32;
+        let mut max_cosine = 0.0f32;
         if let Some(ref vidx) = self.vector
-            && !query_embedding.is_empty()
-            && vidx.dim() == query_embedding.len()
+            && !effective_query.is_empty()
+            && vidx.dim() == effective_query.len()
         {
             // Quantized scan over-fetches a pool; f16 exact dot products then decide the order,
             // so 2-bit quantization error cannot evict a true nearest neighbour from the pool head.
             let pool = (cand_k * 4).max(256);
-            let offset: f32 = if self.center.len() == query_embedding.len() {
-                query_embedding.iter().zip(&self.center).map(|(q, m)| q * m).sum()
+            let offset: f32 = if self.center.len() == effective_query.len() {
+                effective_query.iter().zip(&self.center).map(|(q, m)| q * m).sum()
             } else {
                 0.0
             };
             let mut scored: Vec<(usize, f32)> = vidx
-                .search(query_embedding, pool, pool * 2)
+                .search(effective_query, pool, pool * 2)
                 .into_iter()
                 .map(|h| {
                     let slot = h.id as usize;
-                    (slot, self.exact_dot(slot, query_embedding).unwrap_or(h.score + offset))
+                    (slot, self.exact_dot(slot, effective_query).unwrap_or(h.score + offset))
                 })
                 .filter(|&(slot, _)| self.visible(slot, &tt))
                 .collect();
             scored.sort_by(|a, b| b.1.total_cmp(&a.1));
             scored.truncate(cand_k);
+
+            let q_norm = effective_query.iter().map(|&x| x * x).sum::<f32>().sqrt();
+            for &(slot, _) in scored.iter().take(4) {
+                if let Some(cos) = self.exact_cosine(slot, effective_query, q_norm)
+                    && cos > max_cosine
+                {
+                    max_cosine = cos;
+                }
+            }
+
             for (slot, sc) in scored {
                 let s = sc.max(0.0);
                 if s > max_sem {
@@ -721,7 +943,7 @@ impl AgentCognitiveIndex {
                 .max((max_lex / 8.0).min(1.0))
                 .max(if any_ent_matched { max_graph } else { 0.0 });
             if raw_evidence < weights.abstention_threshold {
-                return Vec::new();
+                return (Vec::new(), max_cosine);
             }
         }
 
@@ -811,7 +1033,337 @@ impl AgentCognitiveIndex {
                 .then_with(|| a.memory_id.0.cmp(&b.memory_id.0))
         });
         out.truncate(k);
+        (out, max_cosine)
+    }
+
+    /// Session-aware hybrid cognitive search combining:
+    /// 1. Chunk-level hybrid retrieval (`self.search`),
+    /// 2. Timestamp-gap temporal session segmentation (`SessionSegmenter::segment`),
+    /// 3. Session-level RRF fusion of session BM25 + top-3 chunk reciprocal ranks (`score_sessions_rrf`),
+    /// 4. External-boundary partitioning (`partition_by_boundary`), and
+    /// 5. Typed budgeted max-coverage prefix + chronological session expansion (`compose_hybrid_result`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_session_hybrid(
+        &self,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        coverage_cfg: &TypedCoverageConfig,
+        allow_external: bool,
+        gap_secs: f64,
+    ) -> Vec<CognitiveHit> {
+        if k == 0 || self.slots.is_empty() {
+            return Vec::new();
+        }
+
+        let cand_k = (k * 8)
+            .max(coverage_cfg.pool_size)
+            .max(64)
+            .min(self.slots.len());
+        let chunk_hits = self.search(query_text, query_embedding, now_t, cand_k, weights);
+
+        let mut hit_by_slot: HashMap<usize, CognitiveHit> = HashMap::with_capacity(chunk_hits.len());
+        let mut ranked_candidates: Vec<u64> = Vec::with_capacity(chunk_hits.len());
+        let mut chunk_rankings: Vec<(u64, usize)> = Vec::with_capacity(chunk_hits.len());
+        for (idx, hit) in chunk_hits.into_iter().enumerate() {
+            if let Some(&slot) = self.id_to_slot.get(&hit.memory_id) {
+                ranked_candidates.push(slot as u64);
+                chunk_rankings.push((slot as u64, idx + 1));
+                hit_by_slot.insert(slot, hit);
+            }
+        }
+
+        let mut artifacts: Vec<ArtifactMeta> = Vec::with_capacity(self.slots.len());
+        let mut artifacts_map: HashMap<u64, ArtifactMeta> = HashMap::with_capacity(self.slots.len());
+        for (slot, meta) in self.slots.iter().enumerate() {
+            let art = ArtifactMeta {
+                id: slot as u64,
+                channel: meta.channel.clone(),
+                kind: meta.kind.clone(),
+                timestamp_secs: meta.t0,
+                is_external: meta.is_external,
+                typed_entities: meta.typed_entities.clone(),
+            };
+            artifacts_map.insert(slot as u64, art.clone());
+            artifacts.push(art);
+        }
+
+        let units = SessionSegmenter::segment(&artifacts, gap_secs, DEFAULT_BURST_KINDS);
+        let art_to_unit = SessionSegmenter::artifact_to_unit_map(&units);
+        let bm25_session_ranks = bm25_score_sessions(query_text, &units, &self.slots);
+        let scored_sessions = score_sessions_rrf(
+            &bm25_session_ranks,
+            &chunk_rankings,
+            &art_to_unit,
+            DEFAULT_RRF_K,
+        );
+
+        let mut session_score_by_unit: HashMap<usize, f32> =
+            HashMap::with_capacity(scored_sessions.len());
+        let mut ranked_unit_indices: Vec<usize> = Vec::with_capacity(scored_sessions.len());
+        for s in &scored_sessions {
+            session_score_by_unit.insert(s.unit_idx, s.rrf_score);
+            ranked_unit_indices.push(s.unit_idx);
+        }
+
+        // When external decoys are disallowed, keep the typed coverage prefix restricted to
+        // internal candidates when any exist; compose_hybrid_result also partitions sessions
+        // by external_ratio so external sessions only appear after all internal sessions.
+        let prefix_candidates: Vec<u64> = if allow_external {
+            ranked_candidates
+        } else {
+            let internal: Vec<u64> = ranked_candidates
+                .iter()
+                .copied()
+                .filter(|&slot_id| !self.slots[slot_id as usize].is_external)
+                .collect();
+            if internal.is_empty() {
+                ranked_candidates
+            } else {
+                internal
+            }
+        };
+
+        let composed_slots = compose_hybrid_result(
+            &prefix_candidates,
+            &artifacts_map,
+            &ranked_unit_indices,
+            &units,
+            DEFAULT_EXTERNAL_THRESHOLD,
+            allow_external,
+            coverage_cfg,
+            k,
+        );
+
+        let mut out = Vec::with_capacity(composed_slots.len());
+        for slot_u64 in composed_slots {
+            let slot = slot_u64 as usize;
+            if let Some(hit) = hit_by_slot.get(&slot) {
+                out.push(hit.clone());
+            } else if let Some(meta) = self.slots.get(slot) {
+                let sess_score = art_to_unit
+                    .get(&slot_u64)
+                    .and_then(|uid| session_score_by_unit.get(uid))
+                    .copied()
+                    .unwrap_or(0.0);
+                out.push(CognitiveHit {
+                    memory_id: meta.memory_id,
+                    score: sess_score,
+                    semantic_score: 0.0,
+                    lexical_score: 0.0,
+                    graph_score: 0.0,
+                    temporal_score: 0.0,
+                    superseded: meta.superseded,
+                });
+            }
+        }
         out
+    }
+
+    /// Two-stage calibrated abstention search:
+    /// - Stage 1 (`OOD-A`): cosine similarity threshold (`max_cosine < cosine_threshold`)
+    /// - Stage 2 (`OOD-B`): typed anchor-then-verify constraint checking when `constraint_schema` is set.
+    pub fn search_with_abstention(
+        &self,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        cosine_threshold: f32,
+    ) -> CognitiveSearchOutcome {
+        let (hits, max_cosine) = self.search_time_travel_inner(
+            query_text,
+            query_embedding,
+            now_t,
+            k,
+            weights,
+            TimeTravel::default(),
+        );
+
+        match &self.constraint_schema {
+            Some(schema) => {
+                let sessions = build_anchor_sessions(&self.slots);
+                let verifier = AnchorVerifier::new(schema.clone(), sessions);
+                let outcome = verifier.verify_default(query_text);
+                let decision = cascade_abstain(max_cosine, cosine_threshold, &outcome);
+                CognitiveSearchOutcome {
+                    hits,
+                    max_cosine,
+                    decision,
+                    verification: Some(outcome),
+                }
+            }
+            None => {
+                let decision = if !max_cosine.is_finite() || max_cosine < cosine_threshold {
+                    AbstentionDecision::Abstain(Reason::LowSemanticSimilarity)
+                } else {
+                    AbstentionDecision::Answer
+                };
+                CognitiveSearchOutcome {
+                    hits,
+                    max_cosine,
+                    decision,
+                    verification: None,
+                }
+            }
+        }
+    }
+}
+
+/// Tokenizes text into lowercase alphanumeric tokens of length >= 2 for session-level BM25.
+fn tokenize_session_text(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Pure-`std` Okapi BM25 over segmented [`SessionUnit`] texts.
+fn bm25_score_sessions(
+    query_text: &str,
+    units: &[SessionUnit],
+    slots: &[MemMeta],
+) -> Vec<(usize, f32)> {
+    if query_text.is_empty() || units.is_empty() {
+        return Vec::new();
+    }
+    let query_terms: HashSet<String> = tokenize_session_text(query_text).into_iter().collect();
+    if query_terms.is_empty() {
+        return Vec::new();
+    }
+
+    let n = units.len() as f64;
+    let mut doc_tfs: Vec<(usize, HashMap<String, usize>, usize)> = Vec::with_capacity(units.len());
+    let mut df: HashMap<String, usize> = HashMap::new();
+    let mut total_len = 0usize;
+
+    for (unit_idx, unit) in units.iter().enumerate() {
+        let mut tf: HashMap<String, usize> = HashMap::new();
+        let mut dl = 0usize;
+        for &aid in &unit.artifact_ids {
+            if let Some(meta) = slots.get(aid as usize) {
+                for tok in tokenize_session_text(&meta.text_raw) {
+                    dl += 1;
+                    if query_terms.contains(&tok) {
+                        *tf.entry(tok).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        total_len += dl;
+        for term in tf.keys() {
+            *df.entry(term.clone()).or_insert(0) += 1;
+        }
+        doc_tfs.push((unit_idx, tf, dl));
+    }
+
+    let avgdl = (total_len as f64 / n).max(1.0);
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+
+    let mut scores = Vec::new();
+    for (unit_idx, tf, dl) in doc_tfs {
+        if tf.is_empty() {
+            continue;
+        }
+        let mut score = 0.0_f64;
+        for (term, &freq) in &tf {
+            let doc_freq = df.get(term).copied().unwrap_or(0) as f64;
+            let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln().max(0.0);
+            let f = freq as f64;
+            let denom = f + K1 * (1.0 - B + B * (dl as f64 / avgdl));
+            if denom > 0.0 {
+                score += idf * (f * (K1 + 1.0)) / denom;
+            }
+        }
+        if score > 0.0 && score.is_finite() {
+            scores.push((unit_idx, score as f32));
+        }
+    }
+    scores
+}
+
+/// Groups indexed memories into [`AnchorSession`]s by `(channel, 24h-session)` when `channel` is
+/// non-empty, or as singleton sessions otherwise.
+fn build_anchor_sessions(slots: &[MemMeta]) -> Vec<AnchorSession> {
+    let mut by_channel_kind: BTreeMap<(&str, &str), Vec<(usize, &MemMeta)>> = BTreeMap::new();
+    let mut singletons: Vec<(usize, &MemMeta)> = Vec::new();
+
+    for (slot, meta) in slots.iter().enumerate() {
+        if meta.channel.is_empty() {
+            singletons.push((slot, meta));
+        } else {
+            by_channel_kind
+                .entry((meta.channel.as_str(), meta.kind.as_str()))
+                .or_default()
+                .push((slot, meta));
+        }
+    }
+
+    let mut sessions = Vec::with_capacity(by_channel_kind.len() + singletons.len());
+
+    for ((channel, kind), mut group) in by_channel_kind {
+        group.sort_by(|a, b| a.1.t0.total_cmp(&b.1.t0).then_with(|| a.0.cmp(&b.0)));
+
+        let mut start = 0usize;
+        let mut burst_idx = 0usize;
+        for i in 1..group.len() {
+            let delta = group[i].1.t0 - group[i - 1].1.t0;
+            if !delta.is_finite() || delta > DEFAULT_SESSION_GAP_SECS {
+                sessions.push(build_anchor_session_from_slice(
+                    format!("{channel}:{kind}:{burst_idx}"),
+                    kind,
+                    &group[start..i],
+                ));
+                burst_idx += 1;
+                start = i;
+            }
+        }
+        sessions.push(build_anchor_session_from_slice(
+            format!("{channel}:{kind}:{burst_idx}"),
+            kind,
+            &group[start..],
+        ));
+    }
+
+    for (_slot, meta) in singletons {
+        sessions.push(AnchorSession {
+            id: format!("mem:{}", meta.memory_id.0),
+            kind: meta.kind.clone(),
+            text: meta.text_raw.clone(),
+            speakers: meta.speakers.clone(),
+            doc_author: None,
+        });
+    }
+
+    sessions
+}
+
+fn build_anchor_session_from_slice(
+    id: String,
+    kind: &str,
+    members: &[(usize, &MemMeta)],
+) -> AnchorSession {
+    let mut text = String::new();
+    let mut speakers = Vec::new();
+    for &(_, meta) in members {
+        if !meta.text_raw.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&meta.text_raw);
+        }
+        speakers.extend(meta.speakers.iter().cloned());
+    }
+    AnchorSession {
+        id,
+        kind: kind.to_string(),
+        text,
+        speakers,
+        doc_author: None,
     }
 }
 

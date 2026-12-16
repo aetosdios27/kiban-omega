@@ -24,7 +24,7 @@ use std::time::Duration;
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
 use crate::cognitive::{
     AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveHit, CognitiveRecord,
-    HybridWeights, TimeTravel,
+    CognitiveSearchOutcome, HybridWeights, TimeTravel,
 };
 use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
@@ -33,6 +33,7 @@ use crate::filter::monkey::hash_key_64;
 use crate::governor::MirrorDescentGovernor;
 use crate::integrity::{CompactionProof, LtHash, SyndromeSketch};
 use crate::manifold::{DedupManifold, ManifoldError, MemoryId, fast_crc32};
+use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
 use crate::sched::PkIoScheduler;
 use crate::transport::TransportIndex;
 use crate::wal::{
@@ -958,6 +959,138 @@ impl<B: StorageBackend> KibanOmega<B> {
             idx.seal();
         }
     }
+
+    /// Records a gated kernel online feedback receipt for `agent_id` from cited vs. ignored
+    /// memory IDs, adapting subsequent semantic queries with zero index rebuilds.
+    pub fn record_cognitive_feedback(
+        &self,
+        agent_id: u32,
+        receipt_id: u64,
+        query_embedding: &[f32],
+        cited_ids: &[MemoryId],
+        ignored_ids: &[MemoryId],
+    ) -> bool {
+        let mut cog = self.cognitive.write().unwrap();
+        cog.entry(agent_id)
+            .or_default()
+            .record_feedback(receipt_id, query_embedding, cited_ids, ignored_ids)
+    }
+
+    /// Sets (or clears when empty) the static model-keyed query offset `b_0` for `agent_id`.
+    pub fn set_cognitive_static_offset(&self, agent_id: u32, offset: Vec<f32>) {
+        let mut cog = self.cognitive.write().unwrap();
+        cog.entry(agent_id)
+            .or_default()
+            .set_static_query_offset(offset);
+    }
+
+    /// Stores a cognitive memory through the Light-Cone WAL and attaches session-burst,
+    /// external-boundary, typed-entity, and speaker context metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_cognitive_with_context(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        channel: &str,
+        kind: &str,
+        is_external: bool,
+        typed_entities: HashMap<String, Vec<String>>,
+        speakers: Vec<String>,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        let (mem_id, tok) = self.put_memory_cognitive(
+            agent_id, text, embedding, entities, lambda, s0, t0, fact_key,
+        )?;
+        let mut cog = self.cognitive.write().unwrap();
+        if let Some(idx) = cog.get_mut(&agent_id) {
+            idx.attach_context(mem_id, channel, kind, is_external, typed_entities, speakers);
+        }
+        Ok((mem_id, tok))
+    }
+
+    /// Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
+    /// timestamp-gap session bursts, external-boundary partitioning, and typed budgeted max-coverage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_cognitive_sessions(
+        &self,
+        agent_id: u32,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        coverage_cfg: &TypedCoverageConfig,
+        allow_external: bool,
+        gap_secs: f64,
+    ) -> Vec<CognitiveHit> {
+        let cog = self.cognitive.read().unwrap();
+        match cog.get(&agent_id) {
+            Some(idx) => idx.search_session_hybrid(
+                query_text,
+                query_embedding,
+                now_t,
+                k,
+                weights,
+                coverage_cfg,
+                allow_external,
+                gap_secs,
+            ),
+            None => Vec::new(),
+        }
+    }
+
+    /// Configures the workspace [`ConstraintSchema`] for Stage-2 (`OOD-B`) anchor-then-verify
+    /// abstention on `agent_id`.
+    pub fn set_cognitive_constraint_schema(&self, agent_id: u32, schema: ConstraintSchema) {
+        let mut cog = self.cognitive.write().unwrap();
+        cog.entry(agent_id)
+            .or_default()
+            .set_constraint_schema(schema);
+    }
+
+    /// Two-stage calibrated abstention cognitive search (`OOD-A` cosine threshold +
+    /// `OOD-B` typed anchor-then-verify constraint verification).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_cognitive_with_abstention(
+        &self,
+        agent_id: u32,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        cosine_threshold: f32,
+    ) -> CognitiveSearchOutcome {
+        let cog = self.cognitive.read().unwrap();
+        match cog.get(&agent_id) {
+            Some(idx) => idx.search_with_abstention(
+                query_text,
+                query_embedding,
+                now_t,
+                k,
+                weights,
+                cosine_threshold,
+            ),
+            None => {
+                let decision = if 0.0 < cosine_threshold {
+                    AbstentionDecision::Abstain(Reason::LowSemanticSimilarity)
+                } else {
+                    AbstentionDecision::Answer
+                };
+                CognitiveSearchOutcome {
+                    hits: Vec::new(),
+                    max_cosine: 0.0,
+                    decision,
+                    verification: None,
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -1001,13 +1134,16 @@ fn parse_agent_seq(key: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
     use super::{KibanOmega, KibanOmegaOptions};
     use crate::algebra::JoinSemilattice;
+    use crate::cognitive::HybridWeights;
     use crate::integrity::LtHash;
     use crate::manifold::MemoryId;
+    use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
     use crate::sim::SimBackend;
     use crate::wal::{CausalTokenVec, WalEngine};
 
@@ -2150,5 +2286,407 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_cognitive_kernel_feedback_improves_subsequent_recall() {
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: false,
+            arena_capacity: 256 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+        let agent = 7u32;
+
+        let normalize = |mut v: Vec<f32>| -> Vec<f32> {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if n > 0.0 {
+                for x in &mut v {
+                    *x /= n;
+                }
+            }
+            v
+        };
+
+        // Query points along axis 0; doc A leans slightly more along axis 0 + axis 1,
+        // doc B leans along axis 0 + axis 2 with slightly lower initial cosine to q.
+        let mut q = vec![0.0f32; 16];
+        q[0] = 1.0;
+
+        let mut vec_a = vec![0.0f32; 16];
+        vec_a[0] = 0.85;
+        vec_a[1] = 0.52;
+        let vec_a = normalize(vec_a);
+
+        let mut vec_b = vec![0.0f32; 16];
+        vec_b[0] = 0.80;
+        vec_b[2] = 0.60;
+        let vec_b = normalize(vec_b);
+
+        let mut vec_c = vec![0.0f32; 16];
+        vec_c[3] = 1.0;
+
+        let (id_a, _) = db
+            .put_memory_cognitive(agent, "storage engine metrics alpha", &vec_a, &[], 1e-9, 1.0, 100.0, None)
+            .unwrap();
+        let (id_b, _) = db
+            .put_memory_cognitive(agent, "storage engine metrics beta", &vec_b, &[], 1e-9, 1.0, 100.0, None)
+            .unwrap();
+        let (_id_c, _) = db
+            .put_memory_cognitive(agent, "unrelated culinary recipe", &vec_c, &[], 1e-9, 1.0, 100.0, None)
+            .unwrap();
+
+        let sem_only = HybridWeights {
+            semantic: 1.0,
+            lexical: 0.0,
+            graph: 0.0,
+            temporal: 0.0,
+            ..Default::default()
+        };
+
+        // Before feedback: doc A has higher cosine to q than doc B.
+        let before = db.search_cognitive(agent, "", &q, 100.0, 3, sem_only);
+        assert_eq!(before[0].memory_id, id_a, "expected doc A first before feedback");
+        assert_eq!(before[1].memory_id, id_b, "expected doc B second before feedback");
+
+        // Record contrastive feedback: user cited doc B and ignored doc A.
+        assert!(db.record_cognitive_feedback(agent, 1, &q, &[id_b], &[id_a]));
+
+        // After feedback: warped query shifts toward (vec_b - vec_a), promoting doc B to #1.
+        let after = db.search_cognitive(agent, "", &q, 100.0, 3, sem_only);
+        assert_eq!(
+            after[0].memory_id, id_b,
+            "expected kernel feedback to promote doc B above doc A: {after:?}"
+        );
+    }
+
+    #[test]
+    fn e2e_cognitive_session_burst_and_typed_coverage() {
+        use crate::retrieval::session_burst::DEFAULT_SESSION_GAP_SECS;
+
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: false,
+            arena_capacity: 256 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+        let agent = 11u32;
+
+        let make_typed = |people: &[&str]| -> HashMap<String, Vec<String>> {
+            let mut m = HashMap::new();
+            m.insert(
+                "person".to_string(),
+                people.iter().map(|s| s.to_string()).collect(),
+            );
+            m
+        };
+
+        let mut emb = vec![0.0f32; 16];
+        emb[0] = 1.0;
+
+        // Internal Slack burst (two messages 120s apart): msg1 matches query, msg2 is a
+        // chronological follow-up that does NOT repeat the query term "compaction".
+        let (burst_m1, _) = db
+            .put_memory_cognitive_with_context(
+                agent,
+                "Internal compaction incident triaged on primary shard",
+                &emb,
+                &[],
+                1e-9,
+                1.0,
+                1_000.0,
+                None,
+                "#eng-storage",
+                "slack",
+                false,
+                make_typed(&["alice"]),
+                vec!["alice".into()],
+            )
+            .unwrap();
+        let (burst_m2, _) = db
+            .put_memory_cognitive_with_context(
+                agent,
+                "Root cause confirmed: ring buffer watermark drifted by 4MB",
+                &[0.0f32; 16],
+                &[],
+                1e-9,
+                1.0,
+                1_120.0,
+                None,
+                "#eng-storage",
+                "slack",
+                false,
+                HashMap::new(),
+                vec!["bob".into()],
+            )
+            .unwrap();
+
+        // External decoy with strong lexical & semantic overlap to "compaction".
+        let (ext_decoy, _) = db
+            .put_memory_cognitive_with_context(
+                agent,
+                "External vendor compaction compaction compaction announcement",
+                &emb,
+                &[],
+                1e-9,
+                1.0,
+                1_050.0,
+                None,
+                "#vendor-ext",
+                "slack",
+                true,
+                make_typed(&["mallory"]),
+                vec!["mallory".into()],
+            )
+            .unwrap();
+
+        // Additional internal records covering distinct typed person entities ("carol", "dave")
+        // plus a duplicate-"alice" record to prove typed coverage prefers distinct entities.
+        let (doc_alice_dup, _) = db
+            .put_memory_cognitive_with_context(
+                agent,
+                "Compaction tuning notes and compaction benchmarks by alice",
+                &emb,
+                &[],
+                1e-9,
+                1.0,
+                1_200.0,
+                None,
+                "doc-1",
+                "doc",
+                false,
+                make_typed(&["alice"]),
+                vec!["alice".into()],
+            )
+            .unwrap();
+        let (doc_carol, _) = db
+            .put_memory_cognitive_with_context(
+                agent,
+                "Compaction verification report signed off by carol",
+                &emb,
+                &[],
+                1e-9,
+                1.0,
+                1_210.0,
+                None,
+                "doc-2",
+                "doc",
+                false,
+                make_typed(&["carol"]),
+                vec!["carol".into()],
+            )
+            .unwrap();
+        let (doc_dave, _) = db
+            .put_memory_cognitive_with_context(
+                agent,
+                "Compaction capacity projection prepared by dave",
+                &emb,
+                &[],
+                1e-9,
+                1.0,
+                1_220.0,
+                None,
+                "doc-3",
+                "doc",
+                false,
+                make_typed(&["dave"]),
+                vec!["dave".into()],
+            )
+            .unwrap();
+
+        let coverage_cfg = TypedCoverageConfig {
+            pool_size: 20,
+            prefix_k: 3,
+            target_entity_type: Some("person".to_string()),
+            ..Default::default()
+        };
+
+        let hits = db.search_cognitive_sessions(
+            agent,
+            "compaction",
+            &emb,
+            2_000.0,
+            6,
+            HybridWeights::default(),
+            &coverage_cfg,
+            false,
+            DEFAULT_SESSION_GAP_SECS,
+        );
+
+        let ids: Vec<MemoryId> = hits.iter().map(|h| h.memory_id).collect();
+        assert!(ids.len() >= 5, "expected at least 5 hits, got {ids:?}");
+
+        // 1. External decoy must be demoted behind all internal hits.
+        let ext_pos = ids.iter().position(|&id| id == ext_decoy);
+        let internal_ids = [burst_m1, burst_m2, doc_alice_dup, doc_carol, doc_dave];
+        for internal in internal_ids {
+            let pos = ids
+                .iter()
+                .position(|&id| id == internal)
+                .unwrap_or_else(|| panic!("missing internal hit {internal:?} in {ids:?}"));
+            if let Some(ep) = ext_pos {
+                assert!(
+                    pos < ep,
+                    "internal hit {internal:?} (pos {pos}) must rank before external decoy (pos {ep})"
+                );
+            }
+        }
+
+        // 2. Typed coverage prefix (top 3) must cover 3 distinct people: alice (via burst_m1 or doc_alice_dup), carol, and dave.
+        let prefix = &ids[..3];
+        assert!(prefix.contains(&doc_carol), "prefix {prefix:?} must cover carol");
+        assert!(prefix.contains(&doc_dave), "prefix {prefix:?} must cover dave");
+        assert!(
+            prefix.contains(&burst_m1) || prefix.contains(&doc_alice_dup),
+            "prefix {prefix:?} must cover alice"
+        );
+
+        // 3. Chronological burst follow-up (burst_m2) must be pulled in via session expansion!
+        assert!(
+            ids.contains(&burst_m2),
+            "chronological burst follow-up {burst_m2:?} must be retrieved: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn e2e_cognitive_anchor_verify_two_stage_abstention() {
+        use crate::retrieval::PredicateRule;
+
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: false,
+            arena_capacity: 256 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+        let agent = 19u32;
+
+        let mut schema = ConstraintSchema::with_default_stopwords();
+        schema
+            .role_directory
+            .insert("alice".to_string(), "Staff Engineer".to_string());
+        schema
+            .role_directory
+            .insert("bob".to_string(), "Engineering Lead".to_string());
+        schema
+            .role_directory
+            .insert("carol".to_string(), "QA Specialist".to_string());
+        schema
+            .excluded_role_kinds
+            .push("meeting_transcript".to_string());
+        schema.predicates.push(PredicateRule::new(
+            "reverted",
+            vec!["reverted".to_string(), "rolled back".to_string()],
+            vec![vec!["reverted".to_string(), "rollback".to_string()]],
+        ));
+        db.set_cognitive_constraint_schema(agent, schema);
+
+        let mut review_emb = vec![0.0f32; 16];
+        review_emb[0] = 1.0;
+
+        // Code review: alice (opener) + bob (Engineering Lead reviewer). Carol did NOT review!
+        db.put_memory_cognitive_with_context(
+            agent,
+            "Code review for storage compaction scheduler and WAL durability guarantees.",
+            &review_emb,
+            &[],
+            1e-9,
+            1.0,
+            1_000.0,
+            None,
+            "pr-42",
+            "code_review",
+            false,
+            HashMap::new(),
+            vec!["alice".into(), "bob".into()],
+        )
+        .unwrap();
+
+        // Meeting transcript mentioning carol — must be excluded from role verification!
+        db.put_memory_cognitive_with_context(
+            agent,
+            "Weekly sync attendees alice bob carol discussed storage compaction scheduler.",
+            &review_emb,
+            &[],
+            1e-9,
+            1.0,
+            1_050.0,
+            None,
+            "sync-1",
+            "meeting_transcript",
+            false,
+            HashMap::new(),
+            vec!["alice".into(), "bob".into(), "carol".into()],
+        )
+        .unwrap();
+
+        // 1. Supported query (Engineering Lead = bob reviewed pr-42) -> Answer!
+        let ok = db.search_cognitive_with_abstention(
+            agent,
+            "What did the Engineering Lead say about the compaction scheduler?",
+            &review_emb,
+            2_000.0,
+            5,
+            HybridWeights::default(),
+            0.5,
+        );
+        assert_eq!(ok.decision, AbstentionDecision::Answer);
+        assert!(ok.max_cosine >= 0.99, "expected high cosine, got {}", ok.max_cosine);
+        assert!(ok.verification.as_ref().is_some_and(|v| v.supported));
+
+        // 2. Role-swapped unanswerable (QA Specialist = carol only appeared in excluded meeting_transcript)
+        //    Even with max_cosine ~= 1.0, Stage-2 MUST abstain with UnsatisfiedConstraint!
+        let swapped = db.search_cognitive_with_abstention(
+            agent,
+            "What did the QA Specialist say about the compaction scheduler?",
+            &review_emb,
+            2_000.0,
+            5,
+            HybridWeights::default(),
+            0.5,
+        );
+        assert!(swapped.max_cosine >= 0.99);
+        assert_eq!(
+            swapped.decision,
+            AbstentionDecision::Abstain(Reason::UnsatisfiedConstraint)
+        );
+
+        // 3. Unsatisfied predicate ("reverted") with high cosine -> UnsatisfiedConstraint!
+        let bad_pred = db.search_cognitive_with_abstention(
+            agent,
+            "Why was the compaction scheduler reverted?",
+            &review_emb,
+            2_000.0,
+            5,
+            HybridWeights::default(),
+            0.5,
+        );
+        assert!(bad_pred.max_cosine >= 0.99);
+        assert_eq!(
+            bad_pred.decision,
+            AbstentionDecision::Abstain(Reason::UnsatisfiedConstraint)
+        );
+
+        // 4. Cross-workspace OOD-A query (orthogonal embedding) -> LowSemanticSimilarity!
+        let mut ood_emb = vec![0.0f32; 16];
+        ood_emb[15] = 1.0;
+        let ood = db.search_cognitive_with_abstention(
+            agent,
+            "What is the weather in Tokyo?",
+            &ood_emb,
+            2_000.0,
+            5,
+            HybridWeights::default(),
+            0.5,
+        );
+        assert_eq!(
+            ood.decision,
+            AbstentionDecision::Abstain(Reason::LowSemanticSimilarity)
+        );
     }
 }
