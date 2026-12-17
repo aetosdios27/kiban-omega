@@ -20,7 +20,7 @@ use crate::retrieval::{
     extract_entities, score_sessions_rrf,
     session_burst::{DEFAULT_BURST_KINDS, DEFAULT_EXTERNAL_THRESHOLD, DEFAULT_RRF_K, DEFAULT_SESSION_GAP_SECS},
 };
-use crate::vector::{TurboQuantConfig, TurboQuantIndex};
+use crate::vector::{HyperbolicConfig, HyperbolicIndex, TurboQuantConfig, TurboQuantIndex};
 
 /// Reserved ordered-key prefix used to persist cognitive metadata through the Light-Cone WAL.
 pub const COGNITIVE_WAL_PREFIX: &[u8] = b"\x00cog:";
@@ -157,6 +157,19 @@ pub struct CognitiveHit {
     pub graph_score: f32,
     pub temporal_score: f32,
     pub superseded: bool,
+}
+
+/// Ranked result returned by [`AgentCognitiveIndex::search_hyperbolic`] /
+/// [`KibanOmega::search_cognitive_hyperbolic`](crate::db::KibanOmega::search_cognitive_hyperbolic).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CognitiveHyperbolicHit {
+    pub memory_id: MemoryId,
+    /// Hyperbolic geodesic distance `d_L(q, x)`.
+    pub distance: f32,
+    /// Negative Lorentz inner product `q_0 * x_0 - <q_s, x_s>` (smaller is closer).
+    pub score: f32,
+    /// Hyperbolic abstraction radius `R(x)` of this memory.
+    pub radius: f32,
 }
 
 /// Outcome of [`AgentCognitiveIndex::search_with_abstention`] /
@@ -372,6 +385,8 @@ pub struct AgentCognitiveIndex {
     feedback_lsn: u64,
     /// Optional workspace constraint schema for Stage-2 (`OOD-B`) anchor-then-verify abstention.
     constraint_schema: Option<ConstraintSchema>,
+    /// Opt-in Lorentz-Hyperbolic (`H^d`) hierarchical memory index (lazily initialized on first use).
+    hyperbolic: Option<HyperbolicIndex>,
 }
 
 /// Re-centre (and rebuild the quantized index) when the embedding count reaches these sizes:
@@ -633,6 +648,127 @@ impl AgentCognitiveIndex {
     /// Configures the workspace [`ConstraintSchema`] used by [`Self::search_with_abstention`].
     pub fn set_constraint_schema(&mut self, schema: ConstraintSchema) {
         self.constraint_schema = Some(schema);
+    }
+
+    /// Inserts a cognitive memory (participating in Seismic, HippoRAG-2 PPR, bitemporal versioning,
+    /// and TurboQuant) and additionally indexes it in the opt-in Lorentz-Hyperbolic hierarchy index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_hyperbolic(
+        &mut self,
+        memory_id: MemoryId,
+        text: &str,
+        tangent_embedding: &[f32],
+        abstraction_radius: Option<f32>,
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        bt: Bitemporal,
+        fact_key: Option<String>,
+    ) {
+        self.insert_bitemporal(
+            memory_id,
+            text,
+            tangent_embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key.as_deref(),
+            bt,
+        );
+        self.attach_hyperbolic(memory_id, tangent_embedding, abstraction_radius);
+    }
+
+    /// Attaches Lorentz-Hyperbolic coordinates to an already-inserted cognitive memory,
+    /// lazily initializing the opt-in [`HyperbolicIndex`] on first use.
+    pub fn attach_hyperbolic(
+        &mut self,
+        memory_id: MemoryId,
+        tangent_embedding: &[f32],
+        abstraction_radius: Option<f32>,
+    ) {
+        if tangent_embedding.is_empty() {
+            return;
+        }
+        let Some(&slot) = self.id_to_slot.get(&memory_id) else {
+            return;
+        };
+        let hidx = self
+            .hyperbolic
+            .get_or_insert_with(|| HyperbolicIndex::new(HyperbolicConfig::new(tangent_embedding.len())));
+        if hidx.dim() != tangent_embedding.len() {
+            return;
+        }
+        hidx.insert_tangent(slot as u64, tangent_embedding, abstraction_radius);
+    }
+
+    /// Searches the opt-in Lorentz-Hyperbolic hierarchy index for `query_tangent`.
+    ///
+    /// - If `query_radius` is `Some(r)`, `query_tangent` is rescaled to hyperbolic radius `r`
+    ///   before applying the origin exponential map (matching [`HyperbolicIndex::insert_tangent`]).
+    /// - If `min_radius` or `max_radius` is provided, filters candidates to `[min_r, max_r]` via
+    ///   [`HyperbolicIndex::search_by_abstraction`]; otherwise calls [`HyperbolicIndex::search_lorentz`].
+    pub fn search_hyperbolic(
+        &self,
+        query_tangent: &[f32],
+        query_radius: Option<f32>,
+        min_radius: Option<f32>,
+        max_radius: Option<f32>,
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<CognitiveHyperbolicHit> {
+        let Some(hidx) = self.hyperbolic.as_ref() else {
+            return Vec::new();
+        };
+        if k == 0 || query_tangent.len() != hidx.dim() {
+            return Vec::new();
+        }
+        let cfg = hidx.config();
+        let (q0, qs) = match query_radius {
+            Some(r) => {
+                let r_clamped = r.max(0.0);
+                let norm = crate::simd::vector::dot_f32(query_tangent, query_tangent).sqrt();
+                if norm < 1e-12 || r_clamped == 0.0 {
+                    (1.0 / cfg.curvature.sqrt(), vec![0.0f32; cfg.dim])
+                } else {
+                    let scale = r_clamped / norm;
+                    let scaled: Vec<f32> = query_tangent.iter().map(|&x| x * scale).collect();
+                    crate::vector::hyperbolic::exp_map_origin_clamped(
+                        &scaled,
+                        cfg.curvature,
+                        cfg.max_scaled_radius,
+                    )
+                }
+            }
+            None => crate::vector::hyperbolic::exp_map_origin_clamped(
+                query_tangent,
+                cfg.curvature,
+                cfg.max_scaled_radius,
+            ),
+        };
+
+        let raw_hits = if min_radius.is_some() || max_radius.is_some() {
+            let min_r = min_radius.unwrap_or(0.0).max(0.0);
+            let max_r = max_radius.unwrap_or(f32::INFINITY);
+            hidx.search_by_abstraction(q0, &qs, min_r, max_r, k)
+        } else {
+            hidx.search_lorentz(q0, &qs, k, rerank_candidates)
+        };
+
+        raw_hits
+            .into_iter()
+            .filter_map(|h| {
+                let slot = h.id as usize;
+                let meta = self.slots.get(slot)?;
+                Some(CognitiveHyperbolicHit {
+                    memory_id: meta.memory_id,
+                    distance: h.distance,
+                    score: h.score,
+                    radius: h.radius,
+                })
+            })
+            .collect()
     }
 
     pub fn seal(&mut self) {

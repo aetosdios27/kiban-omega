@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
 use crate::cognitive::{
-    AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveHit, CognitiveRecord,
-    CognitiveSearchOutcome, HybridWeights, TimeTravel,
+    AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveHit, CognitiveHyperbolicHit,
+    CognitiveRecord, CognitiveSearchOutcome, HybridWeights, TimeTravel,
 };
 use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
@@ -1089,6 +1089,67 @@ impl<B: StorageBackend> KibanOmega<B> {
                     verification: None,
                 }
             }
+        }
+    }
+
+    /// Stores a cognitive memory through the Light-Cone WAL (`put_memory_bitemporal`) and
+    /// additionally indexes it in the agent's opt-in Lorentz-Hyperbolic hierarchy index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_cognitive_hyperbolic(
+        &self,
+        agent_id: u32,
+        text: &str,
+        tangent_embedding: &[f32],
+        abstraction_radius: Option<f32>,
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        let (mem_id, tok) = self.put_memory_bitemporal(
+            agent_id,
+            text,
+            tangent_embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+        )?;
+        let mut cog = self.cognitive.write().unwrap();
+        if let Some(idx) = cog.get_mut(&agent_id) {
+            idx.attach_hyperbolic(mem_id, tangent_embedding, abstraction_radius);
+        }
+        Ok((mem_id, tok))
+    }
+
+    /// Searches the agent's opt-in Lorentz-Hyperbolic hierarchy index, supporting both full
+    /// geodesic nearest-neighbor recall and abstraction-band radius zooming (`min_radius..max_radius`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_cognitive_hyperbolic(
+        &self,
+        agent_id: u32,
+        query_tangent: &[f32],
+        query_radius: Option<f32>,
+        min_radius: Option<f32>,
+        max_radius: Option<f32>,
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<CognitiveHyperbolicHit> {
+        let cog = self.cognitive.read().unwrap();
+        match cog.get(&agent_id) {
+            Some(idx) => idx.search_hyperbolic(
+                query_tangent,
+                query_radius,
+                min_radius,
+                max_radius,
+                k,
+                rerank_candidates,
+            ),
+            None => Vec::new(),
         }
     }
 }
@@ -2688,5 +2749,153 @@ mod tests {
             ood.decision,
             AbstentionDecision::Abstain(Reason::LowSemanticSimilarity)
         );
+    }
+
+    #[test]
+    fn e2e_cognitive_hyperbolic_insert_and_abstraction_zoom() {
+        use crate::cognitive::Bitemporal;
+
+        let backend = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: false,
+            arena_capacity: 256 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+        let agent = 27u32;
+
+        // Distinct unit tangent directions in R^16
+        let mut dir_security = vec![0.0f32; 16];
+        dir_security[0] = 1.0;
+        let mut dir_storage = vec![0.0f32; 16];
+        dir_storage[1] = 1.0;
+
+        // Core abstract rules near the hyperboloid origin (radius ~0.35 - 0.45)
+        let (core_sec, _) = db
+            .put_memory_cognitive_hyperbolic(
+                agent,
+                "Core Rule: Never expose raw credentials in logs or telemetry.",
+                &dir_security,
+                Some(0.35),
+                &["security", "credentials"],
+                1e-9,
+                10.0,
+                1_000.0,
+                Some("rule:security:credentials"),
+                Bitemporal::point(1_000.0),
+            )
+            .unwrap();
+        let (core_stor, _) = db
+            .put_memory_cognitive_hyperbolic(
+                agent,
+                "Core Rule: Every WAL write must pass CRC32C and parity verification.",
+                &dir_storage,
+                Some(0.45),
+                &["wal", "crc32c"],
+                1e-9,
+                10.0,
+                1_005.0,
+                Some("rule:storage:wal"),
+                Bitemporal::point(1_005.0),
+            )
+            .unwrap();
+
+        // Specific leaf episodes near the boundary (radius ~2.7 - 3.0)
+        let mut dir_sec_leaf = vec![0.0f32; 16];
+        dir_sec_leaf[0] = 0.96;
+        dir_sec_leaf[2] = 0.28;
+        let (leaf_sec, _) = db
+            .put_memory_cognitive_hyperbolic(
+                agent,
+                "Episode #412: Scrubbed leaked API token from staging ingress log on 2026-10-03.",
+                &dir_sec_leaf,
+                Some(2.8),
+                &["security", "ingress"],
+                1e-5,
+                2.0,
+                1_100.0,
+                None,
+                Bitemporal::point(1_100.0),
+            )
+            .unwrap();
+
+        let mut dir_stor_leaf = vec![0.0f32; 16];
+        dir_stor_leaf[1] = 0.96;
+        dir_stor_leaf[3] = 0.28;
+        let (leaf_stor, _) = db
+            .put_memory_cognitive_hyperbolic(
+                agent,
+                "Episode #419: Recovered torn 512B sector in lane 1 frame 7 via GF(2^8) parity.",
+                &dir_stor_leaf,
+                Some(2.9),
+                &["wal", "parity"],
+                1e-5,
+                2.0,
+                1_120.0,
+                None,
+                Bitemporal::point(1_120.0),
+            )
+            .unwrap();
+
+        // 1. Full nearest-neighbor hyperbolic recall near the security leaf
+        let nn_leaf = db.search_cognitive_hyperbolic(
+            agent,
+            &dir_sec_leaf,
+            Some(2.8),
+            None,
+            None,
+            4,
+            16,
+        );
+        assert_eq!(nn_leaf.len(), 4);
+        assert_eq!(nn_leaf[0].memory_id, leaf_sec);
+        assert!(nn_leaf[0].distance < 1e-2, "expected ~0 distance, got {}", nn_leaf[0].distance);
+        assert!((nn_leaf[0].radius - 2.8).abs() < 1e-2);
+        // Verify full 128-bit MemoryId round-trips through WAL storage
+        let payload = db.get_id(nn_leaf[0].memory_id).unwrap().unwrap();
+        assert!(std::str::from_utf8(&payload).unwrap().contains("Episode #412"));
+
+        // 2. Abstraction zoom to CORE rules (min_radius=0.0, max_radius=1.0)
+        //    Even when querying from the leaf's direction & radius, only core rules are returned
+        //    and the security core rule ranks first!
+        let core_only = db.search_cognitive_hyperbolic(
+            agent,
+            &dir_sec_leaf,
+            Some(2.8),
+            Some(0.0),
+            Some(1.0),
+            10,
+            16,
+        );
+        assert_eq!(core_only.len(), 2, "expected only 2 core rules, got {core_only:?}");
+        assert_eq!(core_only[0].memory_id, core_sec);
+        assert_eq!(core_only[1].memory_id, core_stor);
+        for h in &core_only {
+            assert!(h.radius <= 1.0, "core hit radius out of band: {}", h.radius);
+        }
+
+        // 3. Abstraction zoom to LEAF episodes (min_radius=2.0, max_radius=4.0)
+        //    Even when querying from the storage core direction & radius, only leaf episodes are
+        //    returned and the storage leaf episode ranks first!
+        let leaves_only = db.search_cognitive_hyperbolic(
+            agent,
+            &dir_storage,
+            Some(0.4),
+            Some(2.0),
+            Some(4.0),
+            10,
+            16,
+        );
+        assert_eq!(leaves_only.len(), 2, "expected only 2 leaf episodes, got {leaves_only:?}");
+        assert_eq!(leaves_only[0].memory_id, leaf_stor);
+        assert_eq!(leaves_only[1].memory_id, leaf_sec);
+        for h in &leaves_only {
+            assert!(
+                (2.0..=4.0).contains(&h.radius),
+                "leaf hit radius out of band: {}",
+                h.radius
+            );
+        }
     }
 }

@@ -1345,3 +1345,185 @@ pub unsafe extern "C" fn ko_search_cognitive_with_abstention(
         KoStatus::Ok
     })
 }
+
+/// C-ABI Lorentz-Hyperbolic cognitive search hit returned by `ko_search_cognitive_hyperbolic`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KoHyperbolicHit {
+    pub memory_id: KoMemoryId,
+    pub distance: f32,
+    pub score: f32,
+    pub radius: f32,
+}
+
+fn export_hyperbolic_hits(
+    hits: Vec<kiban_omega::cognitive::CognitiveHyperbolicHit>,
+    out_hits: *mut *mut KoHyperbolicHit,
+    out_len: *mut usize,
+) {
+    let converted: Vec<KoHyperbolicHit> = hits
+        .into_iter()
+        .map(|h| KoHyperbolicHit {
+            memory_id: h.memory_id.into(),
+            distance: h.distance,
+            score: h.score,
+            radius: h.radius,
+        })
+        .collect();
+    let len = converted.len();
+    if len == 0 {
+        unsafe {
+            *out_hits = std::ptr::null_mut();
+            *out_len = 0;
+        }
+    } else {
+        let boxed = converted.into_boxed_slice();
+        let ptr = Box::into_raw(boxed) as *mut KoHyperbolicHit;
+        unsafe {
+            *out_hits = ptr;
+            *out_len = len;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_free_hyperbolic_hits(ptr: *mut KoHyperbolicHit, len: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() && len > 0 {
+            let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+            let _ = unsafe { Box::from_raw(slice_ptr) };
+        }
+    }));
+}
+
+/// Stores a cognitive memory through the Light-Cone WAL and indexes it in the agent's opt-in
+/// Lorentz-Hyperbolic hierarchy index.
+///
+/// Pass `abstraction_radius < 0.0` (or NaN) to use the natural tangent vector norm (`None`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_put_memory_cognitive_hyperbolic(
+    db: *mut KoDb,
+    agent_id: u32,
+    text_ptr: *const u8,
+    text_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    abstraction_radius: f32,
+    entities_csv: *const c_char,
+    lambda: f64,
+    s0: f64,
+    t0: f64,
+    fact_key: *const c_char,
+    out_id: *mut KoMemoryId,
+    out_token: *mut KoDurabilityToken,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (text_len > 0 && text_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_id.is_null()
+            || out_token.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(text_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let ents_owned = match unsafe { parse_csv_cstr(entities_csv) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let ent_refs: Vec<&str> = ents_owned.iter().map(|s| s.as_str()).collect();
+        let fk_opt = match unsafe { parse_cstr_opt(fact_key) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let radius_opt = if abstraction_radius.is_finite() && abstraction_radius >= 0.0 {
+            Some(abstraction_radius)
+        } else {
+            None
+        };
+        let bt = kiban_omega::cognitive::Bitemporal::point(t0);
+
+        match db.inner.put_memory_cognitive_hyperbolic(
+            agent_id, text, emb, radius_opt, &ent_refs, lambda, s0, t0, fk_opt, bt,
+        ) {
+            Ok((id, tok)) => {
+                unsafe {
+                    *out_id = id.into();
+                    *out_token = KoDurabilityToken {
+                        lane_id: tok.lane_id,
+                        lsn: tok.lsn,
+                    };
+                }
+                KoStatus::Ok
+            }
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+/// Searches the agent's opt-in Lorentz-Hyperbolic hierarchy index.
+///
+/// Pass `< 0.0` (or NaN) for `query_radius`, `min_radius`, or `max_radius` to leave unset (`None`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ko_search_cognitive_hyperbolic(
+    db: *mut KoDb,
+    agent_id: u32,
+    query_ptr: *const f32,
+    query_len: usize,
+    query_radius: f32,
+    min_radius: f32,
+    max_radius: f32,
+    k: usize,
+    rerank_candidates: usize,
+    out_hits: *mut *mut KoHyperbolicHit,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || out_hits.is_null()
+            || out_len.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let query = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let opt_r = |v: f32| {
+            if v.is_finite() && v >= 0.0 {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        let hits = db.inner.search_cognitive_hyperbolic(
+            agent_id,
+            query,
+            opt_r(query_radius),
+            opt_r(min_radius),
+            opt_r(max_radius),
+            k,
+            rerank_candidates,
+        );
+        export_hyperbolic_hits(hits, out_hits, out_len);
+        KoStatus::Ok
+    })
+}

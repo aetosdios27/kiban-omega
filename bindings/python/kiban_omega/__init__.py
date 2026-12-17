@@ -102,6 +102,15 @@ class _KoCognitiveHit(ctypes.Structure):
     ]
 
 
+class _KoHyperbolicHit(ctypes.Structure):
+    _fields_ = [
+        ("memory_id", _KoMemoryId),
+        ("distance", ctypes.c_float),
+        ("score", ctypes.c_float),
+        ("radius", ctypes.c_float),
+    ]
+
+
 def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     candidates: List[Path] = []
     if lib_path:
@@ -350,6 +359,42 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
     )
     lib.ko_search_cognitive_with_abstention.restype = ctypes.c_int
+
+    lib.ko_put_memory_cognitive_hyperbolic.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_float,  # abstraction_radius (< 0 = None)
+        ctypes.c_char_p,  # entities_csv
+        ctypes.c_double,  # lambda
+        ctypes.c_double,  # s0
+        ctypes.c_double,  # t0
+        ctypes.c_char_p,  # fact_key
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.POINTER(_KoDurabilityToken),
+    ]
+    lib.ko_put_memory_cognitive_hyperbolic.restype = ctypes.c_int
+
+    lib.ko_search_cognitive_hyperbolic.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_float,  # query_radius (< 0 = None)
+        ctypes.c_float,  # min_radius (< 0 = None)
+        ctypes.c_float,  # max_radius (< 0 = None)
+        ctypes.c_size_t,  # k
+        ctypes.c_size_t,  # rerank_candidates
+        ctypes.POINTER(ctypes.POINTER(_KoHyperbolicHit)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_search_cognitive_hyperbolic.restype = ctypes.c_int
+
+    lib.ko_free_hyperbolic_hits.argtypes = [ctypes.POINTER(_KoHyperbolicHit), ctypes.c_size_t]
+    lib.ko_free_hyperbolic_hits.restype = None
 
 
 class KibanOmega:
@@ -924,6 +969,102 @@ class KibanOmega:
             "max_cosine": float(out_max_cosine.value),
             "hits": hits,
         }
+
+    def put_memory_cognitive_hyperbolic(
+        self,
+        agent_id: int,
+        text: str,
+        tangent_embedding: list[float],
+        abstraction_radius: Optional[float] = None,
+        entities: Optional[list[str]] = None,
+        decay_lambda: float = 1e-5,
+        importance: float = 1.0,
+        ts_secs: Optional[float] = None,
+        fact_key: Optional[str] = None,
+    ) -> Tuple[MemoryId, DurabilityToken]:
+        """Store a cognitive memory through the WAL and index it in the opt-in
+        Lorentz-Hyperbolic hierarchy index."""
+        ts = time.time() if ts_secs is None else ts_secs
+        text_b = text.encode("utf-8")
+        emb_arr = (
+            (ctypes.c_float * len(tangent_embedding))(*tangent_embedding)
+            if tangent_embedding
+            else None
+        )
+        ent_csv = ",".join(entities).encode("utf-8") if entities else None
+        fk_b = fact_key.encode("utf-8") if fact_key else None
+        radius_val = -1.0 if abstraction_radius is None else float(abstraction_radius)
+        out_id = _KoMemoryId()
+        out_tok = _KoDurabilityToken()
+        rc = self._lib.ko_put_memory_cognitive_hyperbolic(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            text_b,
+            len(text_b),
+            emb_arr,
+            len(tangent_embedding),
+            ctypes.c_float(radius_val),
+            ent_csv,
+            ctypes.c_double(decay_lambda),
+            ctypes.c_double(importance),
+            ctypes.c_double(ts),
+            fk_b,
+            ctypes.byref(out_id),
+            ctypes.byref(out_tok),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_put_memory_cognitive_hyperbolic failed: {rc}")
+        return MemoryId(out_id.lo, out_id.hi), DurabilityToken(out_tok.lane_id, out_tok.lsn)
+
+    def search_cognitive_hyperbolic(
+        self,
+        agent_id: int,
+        query_tangent: list[float],
+        query_radius: Optional[float] = None,
+        min_radius: Optional[float] = None,
+        max_radius: Optional[float] = None,
+        k: int = 10,
+        rerank_candidates: int = 64,
+    ) -> list[dict]:
+        """Search the agent's opt-in Lorentz-Hyperbolic hierarchy index.
+
+        Supports both full geodesic nearest-neighbor recall and abstraction-band
+        radius zooming via ``min_radius`` / ``max_radius``.
+        """
+        q_arr = (
+            (ctypes.c_float * len(query_tangent))(*query_tangent)
+            if query_tangent
+            else None
+        )
+        out_ptr = ctypes.POINTER(_KoHyperbolicHit)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_search_cognitive_hyperbolic(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            q_arr,
+            len(query_tangent),
+            ctypes.c_float(-1.0 if query_radius is None else float(query_radius)),
+            ctypes.c_float(-1.0 if min_radius is None else float(min_radius)),
+            ctypes.c_float(-1.0 if max_radius is None else float(max_radius)),
+            k,
+            rerank_candidates,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_search_cognitive_hyperbolic failed: {rc}")
+        try:
+            return [
+                {
+                    "memory_id": MemoryId(out_ptr[i].memory_id.lo, out_ptr[i].memory_id.hi),
+                    "distance": float(out_ptr[i].distance),
+                    "score": float(out_ptr[i].score),
+                    "radius": float(out_ptr[i].radius),
+                }
+                for i in range(out_len.value)
+            ]
+        finally:
+            self._lib.ko_free_hyperbolic_hits(out_ptr, out_len.value)
 
 
 __all__ = [

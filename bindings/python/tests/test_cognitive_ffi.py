@@ -258,6 +258,100 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                 self.assertTrue(ood_a["should_abstain"])
                 self.assertLess(ood_a["max_cosine"], 0.5)
 
+    def test_put_and_search_cognitive_hyperbolic_abstraction_zoom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                agent = 44
+                dir_sec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                dir_stor = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                dir_sec_leaf = _norm([0.96, 0.0, 0.28, 0.0, 0.0, 0.0, 0.0, 0.0])
+                dir_stor_leaf = _norm([0.0, 0.96, 0.0, 0.28, 0.0, 0.0, 0.0, 0.0])
+
+                # Core abstract rules near the hyperboloid origin
+                m_core_sec, _ = db.put_memory_cognitive_hyperbolic(
+                    agent,
+                    "Core Rule: Never expose raw credentials in logs or telemetry.",
+                    tangent_embedding=dir_sec,
+                    abstraction_radius=0.35,
+                    entities=["security", "credentials"],
+                    ts_secs=1000.0,
+                    fact_key="rule:security:credentials",
+                )
+                m_core_stor, _ = db.put_memory_cognitive_hyperbolic(
+                    agent,
+                    "Core Rule: Every WAL write must pass CRC32C and parity verification.",
+                    tangent_embedding=dir_stor,
+                    abstraction_radius=0.45,
+                    entities=["wal", "crc32c"],
+                    ts_secs=1005.0,
+                    fact_key="rule:storage:wal",
+                )
+
+                # Specific leaf episodes near the boundary
+                m_leaf_sec, _ = db.put_memory_cognitive_hyperbolic(
+                    agent,
+                    "Episode #412: Scrubbed leaked API token from staging ingress log.",
+                    tangent_embedding=dir_sec_leaf,
+                    abstraction_radius=2.8,
+                    entities=["security", "ingress"],
+                    ts_secs=1100.0,
+                )
+                m_leaf_stor, _ = db.put_memory_cognitive_hyperbolic(
+                    agent,
+                    "Episode #419: Recovered torn 512B sector via GF(2^8) parity.",
+                    tangent_embedding=dir_stor_leaf,
+                    abstraction_radius=2.9,
+                    entities=["wal", "parity"],
+                    ts_secs=1120.0,
+                )
+
+                # 1. Full geodesic nearest-neighbor recall near security leaf
+                nn_hits = db.search_cognitive_hyperbolic(
+                    agent,
+                    query_tangent=dir_sec_leaf,
+                    query_radius=2.8,
+                    k=4,
+                    rerank_candidates=16,
+                )
+                self.assertEqual(len(nn_hits), 4)
+                self.assertEqual(nn_hits[0]["memory_id"], m_leaf_sec)
+                self.assertLess(nn_hits[0]["distance"], 1e-2)
+                self.assertAlmostEqual(nn_hits[0]["radius"], 2.8, places=2)
+                raw = db.get_id(nn_hits[0]["memory_id"])
+                self.assertIsNotNone(raw)
+                self.assertIn(b"Episode #412", raw)
+
+                # 2. Abstraction zoom to CORE rules [0.0, 1.0]
+                core_hits = db.search_cognitive_hyperbolic(
+                    agent,
+                    query_tangent=dir_sec_leaf,
+                    query_radius=2.8,
+                    min_radius=0.0,
+                    max_radius=1.0,
+                    k=10,
+                )
+                self.assertEqual(len(core_hits), 2)
+                self.assertEqual(core_hits[0]["memory_id"], m_core_sec)
+                self.assertEqual(core_hits[1]["memory_id"], m_core_stor)
+                for h in core_hits:
+                    self.assertLessEqual(h["radius"], 1.0)
+
+                # 3. Abstraction zoom to LEAF episodes [2.0, 4.0]
+                leaf_hits = db.search_cognitive_hyperbolic(
+                    agent,
+                    query_tangent=dir_stor,
+                    query_radius=0.4,
+                    min_radius=2.0,
+                    max_radius=4.0,
+                    k=10,
+                )
+                self.assertEqual(len(leaf_hits), 2)
+                self.assertEqual(leaf_hits[0]["memory_id"], m_leaf_stor)
+                self.assertEqual(leaf_hits[1]["memory_id"], m_leaf_sec)
+                for h in leaf_hits:
+                    self.assertGreaterEqual(h["radius"], 2.0)
+                    self.assertLessEqual(h["radius"], 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()
