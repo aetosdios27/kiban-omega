@@ -1,0 +1,22 @@
+config dir=/home/aetos/Projects/kiban-omega/target/tmp4yt5_pt9/db lanes=4 keys=4096 value_size=256 rate=5000.00 ops=4000 offered_secs=0.800 write_pct=20 seed=42 compactions=2 sync_mode=batch sync_every=64 bg_flusher=false bg_flush_ms=2 parity=true dedup=false arena_mib=8
+load keys=4096 value_size=256 elapsed_secs=0.0115
+compaction idx=0 sched_ms=266.67 start_ms=266.73 duration_ms=30.71 indexed=4096 cold_compressed=4084 dedup_rebased=0 lthash=true crc=true
+compaction idx=1 sched_ms=533.33 start_ms=533.39 duration_ms=18.50 indexed=4096 cold_compressed=255 dedup_rebased=0 lthash=true crc=true
+throughput ops=4000 reads=3181 writes=819 offered_ops_s=5000.00 dispatch_ops_s=5001.24 achieved_ops_s=4999.59 achieved_with_sync_ops_s=4964.18 read_ops_s=3975.92 write_ops_s=1023.67
+timing dispatch_secs=0.7998 drain_secs=0.0003 total_secs=0.8001 final_sync_ms=5.71 total_with_sync_secs=0.8058
+backlog max_pending_dispatch_or_queued=20 max_single_lane_depth=19 final_pending=0
+durability sync_mode=batch sync_every=64 bg_flusher=false buffered_only_writes=808 data_only_synced_writes=0 data_and_parity_synced_writes=11 batch_sync_calls=11 final_sync_ms=5.71
+latency.gen_lag n=4000 mean_us=0.22 p50_us=0.13 p90_us=0.16 p95_us=0.19 p99_us=0.39 p999_us=0.95 max_us=200.46
+latency.all_queue_wait n=4000 mean_us=69.90 p50_us=4.52 p90_us=8.09 p95_us=8.66 p99_us=1487.45 p999_us=12775.65 max_us=16969.03
+latency.all_service n=4000 mean_us=15.55 p50_us=0.73 p90_us=3.42 p95_us=6.01 p99_us=9.78 p999_us=3144.25 max_us=17161.69
+latency.all_arrival n=4000 mean_us=85.45 p50_us=5.32 p90_us=10.51 p95_us=15.60 p99_us=2429.38 p999_us=15175.61 max_us=17168.83
+latency.read_queue_wait n=3181 mean_us=59.34 p50_us=4.53 p90_us=8.06 p95_us=8.63 p99_us=1487.45 p999_us=10778.23 max_us=16772.47
+latency.read_service n=3181 mean_us=0.79 p50_us=0.60 p90_us=1.30 p95_us=1.55 p99_us=2.10 p999_us=3.67 max_us=133.61
+latency.read_arrival n=3181 mean_us=60.13 p50_us=4.99 p90_us=9.30 p95_us=10.27 p99_us=1487.82 p999_us=10778.74 max_us=16773.26
+latency.write_queue_wait n=819 mean_us=110.91 p50_us=4.51 p90_us=8.19 p95_us=8.89 p99_us=2446.03 p999_us=16969.03 max_us=16969.03
+latency.write_put_service n=819 mean_us=15.87 p50_us=3.23 p90_us=7.70 p95_us=8.64 p99_us=16.67 p999_us=5038.63 max_us=5038.63
+latency.write_sync_wait n=819 mean_us=56.89 p50_us=0.00 p90_us=0.00 p95_us=0.00 p99_us=2438.05 p999_us=17157.88 max_us=17157.88
+latency.write_service n=819 mean_us=72.90 p50_us=3.37 p90_us=8.14 p95_us=9.53 p99_us=2641.01 p999_us=17161.69 max_us=17161.69
+latency.write_arrival n=819 mean_us=183.81 p50_us=7.74 p90_us=16.19 p95_us=24.26 p99_us=5031.79 p999_us=17168.83 max_us=17168.83
+latency.sync_batch n=11 mean_us=4235.36 p50_us=2819.94 p90_us=5016.13 p95_us=17157.88 p99_us=17157.88 p999_us=17157.88 max_us=17157.88
+reopen reopen_ms=17.90 verify_ms=0.32 verified_keys=4096 frames_healed=0 VmHWM:	   24772 kB

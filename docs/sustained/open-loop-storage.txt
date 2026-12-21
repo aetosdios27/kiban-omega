@@ -1,0 +1,66 @@
+config dir=target/open-review-WDwCGf/db1 lanes=4 keys=4096 value_size=256 rate=5000.00 ops=4000 offered_secs=0.800 write_pct=20 seed=42 compactions=2 sync_mode=batch sync_every=64 bg_flusher=false bg_flush_ms=2 parity=true dedup=false arena_mib=8
+load keys=4096 value_size=256 elapsed_secs=0.0101
+compaction idx=0 sched_ms=266.67 start_ms=266.72 duration_ms=28.19 indexed=4096 cold_compressed=4091 dedup_rebased=0 lthash=true crc=true
+compaction idx=1 sched_ms=533.33 start_ms=533.39 duration_ms=18.56 indexed=4096 cold_compressed=255 dedup_rebased=0 lthash=true crc=true
+throughput ops=4000 reads=3181 writes=819 offered_ops_s=5000.00 dispatch_ops_s=5001.24 achieved_ops_s=4997.61 achieved_with_sync_ops_s=4964.96 read_ops_s=3974.35 write_ops_s=1023.26
+timing dispatch_secs=0.7998 drain_secs=0.0006 total_secs=0.8004 final_sync_ms=5.26 total_with_sync_secs=0.8056
+backlog max_pending_dispatch_or_queued=40 max_single_lane_depth=13 final_pending=0
+durability sync_mode=batch sync_every=64 bg_flusher=false buffered_only_writes=808 data_only_synced_writes=0 data_and_parity_synced_writes=11 batch_sync_calls=11 final_sync_ms=5.26
+latency.gen_lag n=4000 mean_us=0.15 p50_us=0.13 p90_us=0.17 p95_us=0.19 p99_us=0.37 p999_us=0.47 max_us=62.76
+latency.all_queue_wait n=4000 mean_us=102.39 p50_us=4.46 p90_us=8.83 p95_us=11.55 p99_us=3706.82 p999_us=8504.07 max_us=9899.06
+latency.all_service n=4000 mean_us=25.58 p50_us=0.85 p90_us=4.05 p95_us=6.99 p99_us=10.75 p999_us=7929.68 max_us=9927.81
+latency.all_arrival n=4000 mean_us=127.96 p50_us=5.56 p90_us=14.06 p95_us=57.31 p99_us=4558.61 p999_us=8970.13 max_us=10498.95
+latency.read_queue_wait n=3181 mean_us=102.11 p50_us=4.47 p90_us=8.83 p95_us=11.57 p99_us=3706.82 p999_us=8333.42 max_us=9899.06
+latency.read_service n=3181 mean_us=5.49 p50_us=0.70 p90_us=1.46 p95_us=1.69 p99_us=2.07 p999_us=5.66 max_us=8556.21
+latency.read_arrival n=3181 mean_us=107.60 p50_us=5.00 p90_us=10.25 p95_us=13.42 p99_us=3874.46 p999_us=8371.69 max_us=9899.39
+latency.write_queue_wait n=819 mean_us=103.45 p50_us=4.46 p90_us=8.84 p95_us=10.64 p99_us=3758.78 p999_us=8899.48 max_us=8899.48
+latency.write_put_service n=819 mean_us=60.43 p50_us=3.82 p90_us=8.14 p95_us=9.32 p99_us=15.72 p999_us=9927.53 max_us=9927.53
+latency.write_sync_wait n=819 mean_us=43.00 p50_us=0.00 p90_us=0.00 p95_us=0.00 p99_us=2185.83 p999_us=5658.60 max_us=5658.60
+latency.write_service n=819 mean_us=103.58 p50_us=3.95 p90_us=8.60 p95_us=10.12 p99_us=3852.19 p999_us=9927.81 max_us=9927.81
+latency.write_arrival n=819 mean_us=207.04 p50_us=8.18 p90_us=17.87 p95_us=99.84 p99_us=6380.48 p999_us=10498.95 max_us=10498.95
+latency.sync_batch n=11 mean_us=3201.42 p50_us=3071.31 p90_us=4318.29 p95_us=5658.60 p99_us=5658.60 p999_us=5658.60 max_us=5658.60
+reopen reopen_ms=19.62 verify_ms=0.38 verified_keys=4096 frames_healed=0 VmHWM:	   27704 kB
+config dir=target/open-review-WDwCGf/db2 lanes=4 keys=4096 value_size=256 rate=5000.00 ops=4000 offered_secs=0.800 write_pct=20 seed=42 compactions=2 sync_mode=batch sync_every=64 bg_flusher=false bg_flush_ms=2 parity=true dedup=false arena_mib=8
+load keys=4096 value_size=256 elapsed_secs=0.0104
+compaction idx=0 sched_ms=266.67 start_ms=266.73 duration_ms=30.75 indexed=4096 cold_compressed=4088 dedup_rebased=0 lthash=true crc=true
+compaction idx=1 sched_ms=533.33 start_ms=533.40 duration_ms=18.93 indexed=4096 cold_compressed=254 dedup_rebased=0 lthash=true crc=true
+throughput ops=4000 reads=3181 writes=819 offered_ops_s=5000.00 dispatch_ops_s=5001.24 achieved_ops_s=4997.34 achieved_with_sync_ops_s=4964.39 read_ops_s=3974.13 write_ops_s=1023.20
+timing dispatch_secs=0.7998 drain_secs=0.0006 total_secs=0.8004 final_sync_ms=5.31 total_with_sync_secs=0.8057
+backlog max_pending_dispatch_or_queued=48 max_single_lane_depth=19 final_pending=0
+durability sync_mode=batch sync_every=64 bg_flusher=false buffered_only_writes=808 data_only_synced_writes=0 data_and_parity_synced_writes=11 batch_sync_calls=11 final_sync_ms=5.31
+latency.gen_lag n=4000 mean_us=0.20 p50_us=0.14 p90_us=0.21 p95_us=0.35 p99_us=0.41 p999_us=4.93 max_us=82.85
+latency.all_queue_wait n=4000 mean_us=123.56 p50_us=6.11 p90_us=8.91 p95_us=12.15 p99_us=4930.47 p999_us=9087.17 max_us=10289.73
+latency.all_service n=4000 mean_us=28.25 p50_us=1.19 p90_us=6.68 p95_us=8.59 p99_us=15.06 p999_us=8929.09 max_us=10484.45
+latency.all_arrival n=4000 mean_us=151.81 p50_us=7.82 p90_us=16.28 p95_us=30.81 p99_us=5733.69 p999_us=9728.15 max_us=10489.53
+latency.read_queue_wait n=3181 mean_us=129.38 p50_us=6.09 p90_us=8.96 p95_us=16.33 p99_us=5134.41 p999_us=9087.17 max_us=10289.73
+latency.read_service n=3181 mean_us=6.66 p50_us=1.02 p90_us=1.72 p95_us=1.91 p99_us=2.34 p999_us=3.32 max_us=8929.09
+latency.read_arrival n=3181 mean_us=136.04 p50_us=7.28 p90_us=10.46 p95_us=19.60 p99_us=5500.70 p999_us=9087.85 max_us=10290.29
+latency.write_queue_wait n=819 mean_us=100.93 p50_us=6.23 p90_us=8.79 p95_us=9.70 p99_us=4301.96 p999_us=9489.99 max_us=9489.99
+latency.write_put_service n=819 mean_us=73.55 p50_us=6.20 p90_us=9.99 p95_us=12.63 p99_us=22.05 p999_us=10484.28 max_us=10484.28
+latency.write_sync_wait n=819 mean_us=38.37 p50_us=0.00 p90_us=0.00 p95_us=0.00 p99_us=2648.77 p999_us=3978.80 max_us=3978.80
+latency.write_service n=819 mean_us=112.12 p50_us=6.57 p90_us=10.48 p95_us=14.67 p99_us=3027.34 p999_us=10484.45 max_us=10484.45
+latency.write_arrival n=819 mean_us=213.05 p50_us=13.98 p90_us=19.93 p95_us=59.29 p99_us=6732.72 p999_us=10489.53 max_us=10489.53
+latency.sync_batch n=11 mean_us=2856.79 p50_us=2820.51 p90_us=3427.18 p95_us=3978.80 p99_us=3978.80 p999_us=3978.80 max_us=3978.80
+reopen reopen_ms=19.88 verify_ms=0.31 verified_keys=4096 frames_healed=0 VmHWM:	   27712 kB
+config dir=target/open-review-WDwCGf/db3 lanes=4 keys=4096 value_size=256 rate=5000.00 ops=4000 offered_secs=0.800 write_pct=20 seed=42 compactions=2 sync_mode=batch sync_every=64 bg_flusher=false bg_flush_ms=2 parity=true dedup=false arena_mib=8
+load keys=4096 value_size=256 elapsed_secs=0.0100
+compaction idx=0 sched_ms=266.67 start_ms=266.73 duration_ms=27.94 indexed=4096 cold_compressed=4093 dedup_rebased=0 lthash=true crc=true
+compaction idx=1 sched_ms=533.33 start_ms=533.40 duration_ms=16.44 indexed=4096 cold_compressed=254 dedup_rebased=0 lthash=true crc=true
+throughput ops=4000 reads=3181 writes=819 offered_ops_s=5000.00 dispatch_ops_s=5001.25 achieved_ops_s=4997.94 achieved_with_sync_ops_s=4966.20 read_ops_s=3974.61 write_ops_s=1023.33
+timing dispatch_secs=0.7998 drain_secs=0.0005 total_secs=0.8003 final_sync_ms=5.11 total_with_sync_secs=0.8054
+backlog max_pending_dispatch_or_queued=48 max_single_lane_depth=18 final_pending=0
+durability sync_mode=batch sync_every=64 bg_flusher=false buffered_only_writes=808 data_only_synced_writes=0 data_and_parity_synced_writes=11 batch_sync_calls=11 final_sync_ms=5.11
+latency.gen_lag n=4000 mean_us=0.25 p50_us=0.12 p90_us=0.16 p95_us=0.25 p99_us=0.40 p999_us=3.71 max_us=283.18
+latency.all_queue_wait n=4000 mean_us=105.16 p50_us=4.22 p90_us=7.66 p95_us=8.36 p99_us=4229.19 p999_us=9256.61 max_us=10853.15
+latency.all_service n=4000 mean_us=24.52 p50_us=0.68 p90_us=3.56 p95_us=4.50 p99_us=8.86 p999_us=7645.81 max_us=11648.63
+latency.all_arrival n=4000 mean_us=129.68 p50_us=5.17 p90_us=9.80 p95_us=14.08 p99_us=4864.88 p999_us=10057.51 max_us=11652.89
+latency.read_queue_wait n=3181 mean_us=99.94 p50_us=4.23 p90_us=7.63 p95_us=8.36 p99_us=3666.25 p999_us=9061.15 max_us=10853.15
+latency.read_service n=3181 mean_us=2.69 p50_us=0.59 p90_us=1.05 p95_us=1.34 p99_us=2.42 p999_us=6.27 max_us=6429.14
+latency.read_arrival n=3181 mean_us=102.64 p50_us=4.88 p90_us=8.43 p95_us=9.84 p99_us=4037.07 p999_us=9061.53 max_us=10856.93
+latency.write_queue_wait n=819 mean_us=125.44 p50_us=4.15 p90_us=7.78 p95_us=8.42 p99_us=5069.70 p999_us=10653.16 max_us=10653.16
+latency.write_put_service n=819 mean_us=74.80 p50_us=3.33 p90_us=5.71 p95_us=7.21 p99_us=18.68 p999_us=11648.45 max_us=11648.45
+latency.write_sync_wait n=819 mean_us=34.37 p50_us=0.00 p90_us=0.00 p95_us=0.00 p99_us=1698.21 p999_us=3502.77 max_us=3502.77
+latency.write_service n=819 mean_us=109.29 p50_us=3.49 p90_us=6.13 p95_us=8.61 p99_us=3418.79 p999_us=11648.63 max_us=11648.63
+latency.write_arrival n=819 mean_us=234.72 p50_us=7.79 p90_us=13.50 p95_us=89.63 p99_us=7868.61 p999_us=11652.89 max_us=11652.89
+latency.sync_batch n=11 mean_us=2558.74 p50_us=2775.09 p90_us=3414.69 p95_us=3502.77 p99_us=3502.77 p999_us=3502.77 max_us=3502.77
+reopen reopen_ms=18.74 verify_ms=0.36 verified_keys=4096 frames_healed=0 VmHWM:	   27424 kB

@@ -1,0 +1,22 @@
+config dir=target/open-review-L8Hun5/db lanes=4 keys=4096 value_size=256 rate=5000.00 ops=4000 offered_secs=0.800 write_pct=20 seed=42 compactions=2 sync_mode=batch sync_every=64 bg_flusher=false bg_flush_ms=2 parity=true dedup=false arena_mib=8
+load keys=4096 value_size=256 elapsed_secs=0.0152
+compaction idx=0 sched_ms=266.67 start_ms=266.72 duration_ms=54.81 indexed=4096 cold_compressed=4096 dedup_rebased=0 lthash=true crc=true
+compaction idx=1 sched_ms=533.33 start_ms=533.39 duration_ms=179.65 indexed=4096 cold_compressed=255 dedup_rebased=0 lthash=true crc=true
+throughput ops=4000 reads=3181 writes=819 offered_ops_s=5000.00 dispatch_ops_s=5001.24 achieved_ops_s=4998.43 achieved_with_sync_ops_s=4942.92 read_ops_s=3975.00 write_ops_s=1023.43
+timing dispatch_secs=0.7998 drain_secs=0.0004 total_secs=0.8003 final_sync_ms=8.99 total_with_sync_secs=0.8092
+backlog max_pending_dispatch_or_queued=895 max_single_lane_depth=237 final_pending=0
+durability sync_mode=batch sync_every=64 bg_flusher=false buffered_only_writes=808 data_only_synced_writes=0 data_and_parity_synced_writes=11 batch_sync_calls=11 final_sync_ms=8.99
+latency.gen_lag n=4000 mean_us=0.20 p50_us=0.15 p90_us=0.27 p95_us=0.34 p99_us=0.41 p999_us=0.47 max_us=117.58
+latency.all_queue_wait n=4000 mean_us=22164.10 p50_us=5.84 p90_us=99056.23 p95_us=139205.41 p99_us=171071.17 p999_us=178491.26 max_us=179466.10
+latency.all_service n=4000 mean_us=249.77 p50_us=1.02 p90_us=5.35 p95_us=8.14 p99_us=18.29 p999_us=54738.03 max_us=179656.10
+latency.all_arrival n=4000 mean_us=22413.87 p50_us=9.06 p90_us=99858.31 p95_us=139985.34 p99_us=171921.29 p999_us=179124.77 max_us=179689.75
+latency.read_queue_wait n=3181 mean_us=23042.75 p50_us=5.92 p90_us=103649.39 p95_us=140966.12 p99_us=171280.45 p999_us=178491.26 max_us=179466.10
+latency.read_service n=3181 mean_us=234.77 p50_us=0.84 p90_us=1.81 p95_us=2.22 p99_us=3.50 p999_us=54738.03 max_us=179656.10
+latency.read_arrival n=3181 mean_us=23277.53 p50_us=7.27 p90_us=104561.09 p95_us=142004.05 p99_us=171921.29 p999_us=178891.00 max_us=179664.77
+latency.write_queue_wait n=819 mean_us=18751.41 p50_us=5.59 p90_us=82504.71 p95_us=127005.65 p99_us=171071.17 p999_us=178925.20 max_us=178925.20
+latency.write_put_service n=819 mean_us=224.82 p50_us=4.94 p90_us=9.91 p95_us=11.82 p99_us=23.01 p999_us=179253.68 max_us=179253.68
+latency.write_sync_wait n=819 mean_us=83.04 p50_us=0.00 p90_us=0.00 p95_us=0.00 p99_us=1455.15 p999_us=19296.93 max_us=19296.93
+latency.write_service n=819 mean_us=308.01 p50_us=5.13 p90_us=10.45 p95_us=14.08 p99_us=1546.01 p999_us=179253.92 max_us=179253.92
+latency.write_arrival n=819 mean_us=19059.41 p50_us=13.47 p90_us=82902.67 p95_us=128204.59 p99_us=172071.13 p999_us=179689.75 max_us=179689.75
+latency.sync_batch n=11 mean_us=6182.57 p50_us=6094.02 p90_us=12277.85 p95_us=19296.93 p99_us=19296.93 p999_us=19296.93 max_us=19296.93
+reopen reopen_ms=17.86 verify_ms=0.58 verified_keys=4096 frames_healed=0 VmHWM:	   27160 kB

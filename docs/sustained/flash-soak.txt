@@ -1,0 +1,34 @@
+soak [2000000, 64, 2097152, 10, 24]
+loaded 2000000 keys 64B in 1.580s
+epoch=0 elapsed=4.346s compact=3.931s compressed=1946968 ops/s=482570
+epoch=1 elapsed=3.570s compact=2.029s compressed=198072 ops/s=587506
+epoch=2 elapsed=3.469s compact=2.065s compressed=201174 ops/s=604576
+epoch=3 elapsed=2.478s compact=1.564s compressed=202231 ops/s=846299
+epoch=4 elapsed=2.195s compact=1.580s compressed=196985 ops/s=955409
+epoch=5 elapsed=2.318s compact=1.725s compressed=197323 ops/s=904647
+epoch=6 elapsed=2.825s compact=2.150s compressed=197297 ops/s=742445
+epoch=7 elapsed=2.293s compact=1.704s compressed=208888 ops/s=914781
+epoch=8 elapsed=2.302s compact=1.752s compressed=192674 ops/s=910869
+epoch=9 elapsed=2.464s compact=1.836s compressed=188593 ops/s=851044
+epoch=10 elapsed=2.471s compact=1.921s compressed=207546 ops/s=848705
+epoch=11 elapsed=2.447s compact=1.811s compressed=195449 ops/s=856910
+epoch=12 elapsed=2.497s compact=1.882s compressed=192133 ops/s=839929
+epoch=13 elapsed=2.629s compact=1.992s compressed=203189 ops/s=797844
+epoch=14 elapsed=2.572s compact=1.962s compressed=201029 ops/s=815332
+epoch=15 elapsed=2.358s compact=1.790s compressed=187963 ops/s=889251
+epoch=16 elapsed=2.456s compact=1.862s compressed=206990 ops/s=853972
+epoch=17 elapsed=2.875s compact=1.722s compressed=203813 ops/s=729452
+epoch=18 elapsed=2.585s compact=1.591s compressed=160538 ops/s=811256
+epoch=19 elapsed=2.426s compact=1.819s compressed=226814 ops/s=864318
+epoch=20 elapsed=2.391s compact=1.826s compressed=206949 ops/s=877130
+epoch=21 elapsed=2.458s compact=1.870s compressed=196636 ops/s=853038
+epoch=22 elapsed=2.375s compact=1.824s compressed=199302 ops/s=882892
+epoch=23 elapsed=2.381s compact=1.783s compressed=195486 ops/s=880667
+mixed ops/s=796620 elapsed=63.182s
+read n=45296752 p50=1211 p99=9335 p999=28656 max=691731227 ns
+put n=5034896 p50=4325 p99=16221 p999=49912 max=691703182 ns
+sync256 n=19581 p50=1865791 p99=28159701 p999=212565035 max=420868701 ns
+batch32 n=8192 p50=19542 p99=34864 p999=48968 max=86015 ns
+batch256 n=1024 p50=167495 p99=174578 p999=189547 max=286077 ns
+reopen=14.268s
+verified=2000000 VmHWM:	 4087388 kB

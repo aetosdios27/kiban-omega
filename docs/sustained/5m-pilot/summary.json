@@ -1,0 +1,47 @@
+{
+  "profile": "small",
+  "runs": {
+    "before": [
+      {
+        "ops_s": 675806.0,
+        "read_p99_ns": 12476.0,
+        "put_p99_ns": 20592.0,
+        "read_max_ns": 93615193.0,
+        "put_max_ns": 93676925.0,
+        "peak_kib": 1051140.0,
+        "reopen_s": 1.736
+      }
+    ],
+    "after": [
+      {
+        "ops_s": 894664.0,
+        "read_p99_ns": 11445.0,
+        "put_p99_ns": 19247.0,
+        "read_max_ns": 83665425.0,
+        "put_max_ns": 87193892.0,
+        "peak_kib": 1092224.0,
+        "reopen_s": 1.681
+      }
+    ]
+  },
+  "medians": {
+    "before": {
+      "ops_s": 675806.0,
+      "read_p99_ns": 12476.0,
+      "put_p99_ns": 20592.0,
+      "read_max_ns": 93615193.0,
+      "put_max_ns": 93676925.0,
+      "peak_kib": 1051140.0,
+      "reopen_s": 1.736
+    },
+    "after": {
+      "ops_s": 894664.0,
+      "read_p99_ns": 11445.0,
+      "put_p99_ns": 19247.0,
+      "read_max_ns": 83665425.0,
+      "put_max_ns": 87193892.0,
+      "peak_kib": 1092224.0,
+      "reopen_s": 1.681
+    }
+  }
+}

@@ -657,3 +657,97 @@ Real Salesforce HERB benchmark (`arXiv:2506.23139`): **30 enterprise products**,
 *Honest Block Showdown takeaways:*
 - Against real local agent vector stores, `KibanOmega` (Python `ctypes`) is **`703×` faster on ingest** and **`97×` faster on ID recall** than `ChromaDB 1.5.9`, **`176×` faster on ingest** and **`21.8×` faster on 768-dim semantic search** than `Qdrant Local 1.20`, and **`14.1×` faster (`545×` lower write p999)** than `SQLite WAL` under 8-thread Python concurrency — while `ChromaDB` (`94.0%`) and `Qdrant Local` (`100.0%`) trade `3.8×–6.9×` more disk and `3.8×–21.8×` higher query latency for higher raw vector-only Recall@5 than un-reranked `TurboQuant 2b+QJL` (`73.4%`).
 - `Mem0 OSS 2.2.1` runs synchronous LLM fact-extraction inside `add()` (`29.2 s/write` on local `qwen2.5:3b`) and `15.3 ms` `search()`, illustrating why separating the storage engine (`KibanOmega`, `9.3 µs` write / `167 µs` search) from asynchronous LLM extraction is essential for real-time agent fleets.
+
+### Ordered put_key lock scope (Core Ultra 9 185H)
+
+Run `python3 tools/lock-scope.py > docs/lock-scope.csv` from the repo root.
+The control moves the aux lock after WAL insertion in a temporary build.
+Both paths refresh existing transport slots. Only use the control for timing.
+Each thread owns disjoint keys on one lane. Eight lanes configured, simulated
+backend, buffered writes, no concurrent compaction or disk sync. Each trial
+times 32,768 writes of 64 bytes and verifies all final live values afterward.
+Overwrites cycle through 2,048 pre-indexed keys. Round 0 warms up. Rounds 1–6
+alternate order. Columns report medians across rounds, including the median
+of per-round p99s. Change is the ratio of median throughputs minus one.
+
+| Work | Writers | Narrow ops/s | Current ops/s | Change | Narrow p99 µs | Current p99 µs |
+|---|---:|---:|---:|---:|---:|---:|
+| insert | 1 | 120791 | 123079 | 1.9% | 12.3 | 11.6 |
+| insert | 2 | 113046 | 106548 | -5.7% | 253.2 | 109.7 |
+| insert | 4 | 94202 | 95999 | 1.9% | 656.2 | 778.2 |
+| insert | 8 | 76244 | 86922 | 14.0% | 1386.2 | 1957.5 |
+| overwrite | 1 | 124008 | 122192 | -1.5% | 11.4 | 11.5 |
+| overwrite | 2 | 111571 | 113188 | 1.4% | 361.3 | 227.1 |
+| overwrite | 4 | 89834 | 95303 | 6.1% | 782.4 | 790.9 |
+| overwrite | 8 | 76650 | 86218 | 12.5% | 1620.8 | 2148.2 |
+
+At eight writers the current scope won throughput in every pair while
+median p99 rose for both workloads. Both versions scaled down as writers
+increased. These data do not measure durable commits or same-key races.
+
+### Sharded ordered writes and PCLMUL power sums
+
+The control is the preceding wide-lock implementation with transport slot
+refresh. Both binaries ran the same release example on a Core Ultra 9 185H.
+Eight lanes, one lane per writer, disjoint keys, 64-byte values, 32,768
+operations per trial. One warmup round, six measured rounds alternating
+order (3,932,160 measured puts). Median ops/s and median of per-run p99s.
+Other local work including builds overlapped some trials. See
+[all samples](docs/ordered-scaling.csv) for variability.
+
+| Work | Threads | Control/s | Sharded/s | Ratio | Control p99 µs | Sharded p99 µs |
+|---|---:|---:|---:|---:|---:|---:|
+| insert | 1 | 103033 | 694018 | 6.74× | 14.43 | 4.22 |
+| insert | 2 | 92373 | 1081294 | 11.71× | 18.51 | 4.94 |
+| insert | 4 | 88270 | 1557087 | 17.64× | 22.51 | 8.37 |
+| insert | 8 | 80715 | 2135454 | 26.46× | 29.18 | 14.22 |
+| overwrite | 1 | 110388 | 1051627 | 9.53× | 12.30 | 2.68 |
+| overwrite | 2 | 105954 | 1477293 | 13.94× | 22.54 | 3.58 |
+| overwrite | 4 | 100765 | 2069578 | 20.54× | 129.06 | 4.83 |
+| overwrite | 8 | 93517 | 3054473 | 32.66× | 1678.08 | 9.14 |
+| file256 | 1 | 62575 | 128762 | 2.06× | 22.65 | 6.53 |
+| file256 | 8 | 73038 | 439403 | 6.02× | 1715.75 | 12.64 |
+
+Insert and overwrite use the simulated backend without a sync in the timed
+loop. Overwrite cycles over 2,048 indexed keys. File256 uses the real file
+backend on Btrfs with parity enabled, no background flusher and an explicit
+lane flush and sync every 256 puts. Every final live value was verified,
+including a full reopen check for each file trial. Timing excludes verification
+and reopening. Fewer than 1% of file operations perform the sync, so their
+p99 cannot describe durable acknowledgement latency. The eight-writer
+file runs ranged from 303,190 to 706,682 writes/s.
+
+The table measures the combined changes. Snapshot membership now tracks
+distinct keys, so overwrites skip the redundant toggle. A subsequent
+replay-only prefix count fix was checked separately with file256 and the
+test suite. No concurrent compaction or same-key contention in this table.
+
+Build with `cargo build --release --example ordered_scaling`. Run
+`python3 tools/ordered_scaling.py > samples.csv` or pass the path to
+the previous build of the same example as the first argument for A/B.
+The older lock-scope runner now compares lock placements within each shard.
+
+### Sustained file-backed mixed workloads with concurrent compaction
+
+Eight lanes on Btrfs, parity and compression enabled, dedup off, explicit
+lane sync every 256 writes and a final barrier per epoch. Throughput includes
+the full compaction pauses. Each row is a single paired trial with deterministic
+per-worker operations on disjoint keys and compressible synthetic values.
+
+| Resident keys | Value | Read/write | Previous ops/s | Optimized ops/s | Ratio | 32-key batch p50 before → after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2,000,000 | 64 B | 90/10 | 339,615 | 774,555 | 2.28× | 14.46 → 7.02 µs |
+| 131,072 | 512 B | 80/20 | 375,056 | 796,253 | 2.12× | 10.13 → 7.89 µs |
+| 32,768 | 4 KiB | 70/30 | 101,796 | 215,699 | 2.12× | 19.28 → 16.84 µs |
+
+At 512 B the 256-key batch median regressed from 53.17 to 64.66 µs,
+even with the original grouped path retained above 64 requests. Peak process
+RSS in the two-million-key short trial rose from 3.01 to 3.45 GiB.
+The separate 24-epoch soak sustained 755,279 ops/s for 66.640 s
+(45,296,752 reads and 5,034,896 writes). Read p99 was 9.546 µs,
+buffered put p99 16.909 µs, and explicit lane sync p99 23.671 ms.
+The slowest read and put each waited 2.264 s. Compaction still holds
+all ordered locks. The earlier soak with concurrent build activity recorded
+a 6.11 s worst read and 552,870 ops/s. Both recovered all two million keys.
+
+[Reproduction, limitations and raw results](docs/sustained/README.md)

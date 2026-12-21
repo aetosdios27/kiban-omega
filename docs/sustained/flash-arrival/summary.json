@@ -1,0 +1,43 @@
+{
+  "profile": "arrival",
+  "runs": {
+    "before": [
+      {
+        "arrival_p99_us": 4835.1,
+        "arrival_max_us": 11424.18
+      },
+      {
+        "arrival_p99_us": 8065.09,
+        "arrival_max_us": 15062.37
+      },
+      {
+        "arrival_p99_us": 4205.81,
+        "arrival_max_us": 10793.89
+      }
+    ],
+    "after": [
+      {
+        "arrival_p99_us": 2429.38,
+        "arrival_max_us": 17168.83
+      },
+      {
+        "arrival_p99_us": 2293.77,
+        "arrival_max_us": 17506.12
+      },
+      {
+        "arrival_p99_us": 8222.08,
+        "arrival_max_us": 23069.84
+      }
+    ]
+  },
+  "medians": {
+    "before": {
+      "arrival_p99_us": 4835.1,
+      "arrival_max_us": 11424.18
+    },
+    "after": {
+      "arrival_p99_us": 2429.38,
+      "arrival_max_us": 17506.12
+    }
+  }
+}

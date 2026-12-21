@@ -1,0 +1,13 @@
+small [131072, 512, 524288, 20, 3]
+loaded 131072 keys 512B in 0.336s
+epoch=0 elapsed=0.918s compact=0.510s compressed=93398 ops/s=571176
+epoch=1 elapsed=0.455s compact=0.268s compressed=57442 ops/s=1153232
+epoch=2 elapsed=0.480s compact=0.287s compressed=57518 ops/s=1091790
+mixed ops/s=848937 elapsed=1.853s
+read n=1258018 p50=537 p99=8604 p999=27535 max=149498757 ns
+put n=314846 p50=3896 p99=14978 p999=58123 max=149493815 ns
+sync256 n=1219 p50=2080810 p99=103580286 p999=215920234 max=215947124 ns
+batch32 n=8192 p50=6728 p99=8756 p999=13170 max=17796 ns
+batch256 n=1024 p50=53391 p99=59341 p999=65079 max=222359 ns
+reopen=1.067s
+verified=131072 VmHWM:	 1091720 kB
