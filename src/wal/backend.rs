@@ -11,9 +11,119 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::manifold::fast_crc32;
-use crate::wal::frame::FRAME_SIZE;
+use crate::wal::frame::{FRAME_SIZE, PARITY_STRIPE_K};
 
 const META_MAGIC: &[u8; 8] = b"KOMEGA01";
+const EXT_MAGIC: &[u8; 8] = b"KOSEG001";
+const EXT_FLAG_TAIL_PARITY: u8 = 1;
+const EXT_HEADER_LEN: usize = 52;
+
+/// Durable commit metadata for a lane's immutable cold-extent file (`wal_lane_XX.ext`).
+///
+/// Cold extents store compacted, CRC32C- and hash-chained, `GF(2^8)` parity-protected
+/// records separately from the active hot WAL (`wal_lane_XX.log`), allowing subsequent
+/// compactions to append only newly-dirty delta frames instead of rewriting unchanged
+/// cold records every epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdExtentMeta {
+    /// Monotonic generation counter; `generation & 1` selects the active ping-pong slot.
+    pub generation: u64,
+    /// Authoritative committed frame count in the active cold data file.
+    pub data_frames: u64,
+    /// Authoritative committed parity frame count in the active cold parity file.
+    pub parity_frames: u64,
+    /// Upper-bound HLC tick (`stamp.hlc_ns()`) covered by this cold extent (`0` if unset).
+    pub cut_stamp_ns: u64,
+    /// Total records written into this cold extent (used for staggered dead-ratio GC).
+    pub total_records: u64,
+    /// Durable copy of the trailing partial stripe's parity frame when
+    /// `data_frames % PARITY_STRIPE_K != 0`. Protects the committed prefix if a
+    /// subsequent delta append crashes while updating that stripe in `.par`.
+    pub tail_parity: Option<[u8; FRAME_SIZE]>,
+}
+
+impl ColdExtentMeta {
+    fn encode(&self) -> Vec<u8> {
+        let has_tail = self.tail_parity.is_some();
+        let mut buf = Vec::with_capacity(EXT_HEADER_LEN + if has_tail { FRAME_SIZE } else { 0 } + 4);
+        buf.extend_from_slice(EXT_MAGIC);
+        buf.extend_from_slice(&self.generation.to_le_bytes());
+        buf.extend_from_slice(&self.data_frames.to_le_bytes());
+        buf.extend_from_slice(&self.parity_frames.to_le_bytes());
+        buf.extend_from_slice(&self.cut_stamp_ns.to_le_bytes());
+        buf.extend_from_slice(&self.total_records.to_le_bytes());
+        buf.push(if has_tail { EXT_FLAG_TAIL_PARITY } else { 0 });
+        buf.extend_from_slice(&[0u8; 3]);
+        if let Some(tp) = &self.tail_parity {
+            buf.extend_from_slice(tp);
+        }
+        let crc = fast_crc32(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    fn decode(buf: &[u8]) -> io::Result<Self> {
+        if buf.len() < EXT_HEADER_LEN + 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt cold extent superblock: truncated",
+            ));
+        }
+        if &buf[0..8] != EXT_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt cold extent superblock magic",
+            ));
+        }
+        let payload_len = buf.len() - 4;
+        let stored_crc = u32::from_le_bytes(buf[payload_len..].try_into().unwrap());
+        if fast_crc32(&buf[..payload_len]) != stored_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt cold extent superblock checksum",
+            ));
+        }
+        let generation = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let data_frames = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let parity_frames = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+        let cut_stamp_ns = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+        let total_records = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+        let flags = buf[48];
+        if flags & !EXT_FLAG_TAIL_PARITY != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown cold extent superblock flags",
+            ));
+        }
+        let tail_parity = if (flags & EXT_FLAG_TAIL_PARITY) != 0 {
+            if buf.len() != EXT_HEADER_LEN + FRAME_SIZE + 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt cold extent superblock tail parity length",
+                ));
+            }
+            let mut tp = [0u8; FRAME_SIZE];
+            tp.copy_from_slice(&buf[EXT_HEADER_LEN..EXT_HEADER_LEN + FRAME_SIZE]);
+            Some(tp)
+        } else {
+            if buf.len() != EXT_HEADER_LEN + 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt cold extent superblock length",
+                ));
+            }
+            None
+        };
+        Ok(Self {
+            generation,
+            data_frames,
+            parity_frames,
+            cut_stamp_ns,
+            total_records,
+            tail_parity,
+        })
+    }
+}
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
     let d = File::open(dir)?;
@@ -93,14 +203,156 @@ pub trait StorageBackend: Send + Sync + 'static {
             parity_frames.len() as u64,
         )
     }
+
+    /// Reads `count` contiguous 4 KiB hot WAL frames starting at `start_idx`.
+    /// Default implementation falls back to per-frame `read_frame` calls.
+    fn read_frames_batch(
+        &self,
+        lane_id: u16,
+        start_idx: u64,
+        count: usize,
+    ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut frame = [0u8; FRAME_SIZE];
+            if !self.read_frame(lane_id, start_idx + i as u64, &mut frame)? {
+                break;
+            }
+            out.push(frame);
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` if this backend supports immutable append-only cold extents
+    /// (separate from the active hot WAL) with atomic superblock commits.
+    ///
+    /// Backends returning `false` (the default) continue to use `replace_lane_atomic`.
+    fn supports_cold_extents(&self) -> bool {
+        false
+    }
+
+    /// Reads the durable commit metadata for `lane_id`'s cold extent, if any exists.
+    fn read_cold_extent_meta(&self, _lane_id: u16) -> io::Result<Option<ColdExtentMeta>> {
+        Ok(None)
+    }
+
+    /// Reads a single 4 KiB frame from `lane_id`'s active cold extent.
+    fn read_cold_frame(
+        &self,
+        _lane_id: u16,
+        _frame_idx: u64,
+        _out: &mut [u8; FRAME_SIZE],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Reads `count` contiguous 4 KiB frames from `lane_id`'s active cold extent.
+    fn read_cold_frames_batch(
+        &self,
+        lane_id: u16,
+        start_idx: u64,
+        count: usize,
+    ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut frame = [0u8; FRAME_SIZE];
+            if !self.read_cold_frame(lane_id, start_idx + i as u64, &mut frame)? {
+                break;
+            }
+            out.push(frame);
+        }
+        Ok(out)
+    }
+
+    /// Reads the 4 KiB `GF(2^8)` parity frame for stripe `stripe_id` in `lane_id`'s
+    /// active cold extent. For an unaligned trailing partial stripe, backends must
+    /// return the durable `tail_parity` copy stored in the committed extent superblock.
+    fn read_cold_parity_frame(
+        &self,
+        _lane_id: u16,
+        _stripe_id: u64,
+        _out: &mut [u8; FRAME_SIZE],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Persists a parity-repaired 4 KiB frame back into `lane_id`'s active cold extent.
+    fn write_cold_frame(
+        &self,
+        _lane_id: u16,
+        _frame_idx: u64,
+        _frame: &[u8; FRAME_SIZE],
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Flushes `lane_id`'s active cold extent data file (`fdatasync`).
+    fn fdatasync_cold_extent(&self, _lane_id: u16) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Truncates any uncommitted tail frames past the committed prefix in `lane_id`'s
+    /// active cold extent (called during recovery after parity-healing).
+    fn truncate_cold_extent(
+        &self,
+        _lane_id: u16,
+        _data_frames: u64,
+        _parity_frames: u64,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Appends verified cold delta frames + parity frames to `lane_id`'s active cold
+    /// extent, syncs both, atomically flips the extent superblock to `new_meta`, and
+    /// truncates the active hot WAL files (since all live hot records are now durable
+    /// inside the cold extent).
+    fn commit_cold_delta(
+        &self,
+        _lane_id: u16,
+        _base_data_frames: u64,
+        _delta_data_frames: &[[u8; FRAME_SIZE]],
+        _delta_parity_start_stripe: u64,
+        _delta_parity_frames: &[[u8; FRAME_SIZE]],
+        _new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cold extents not supported by backend",
+        ))
+    }
+
+    /// Writes a full new cold-extent generation (base build or major GC) into the
+    /// inactive ping-pong slot, syncs both files, atomically flips the extent superblock
+    /// to `new_meta`, truncates the active hot WAL, and clears the superseded slot.
+    fn replace_cold_extent_atomic(
+        &self,
+        _lane_id: u16,
+        _data_frames: &[[u8; FRAME_SIZE]],
+        _parity_frames: &[[u8; FRAME_SIZE]],
+        _new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cold extents not supported by backend",
+        ))
+    }
+}
+
+struct ColdLaneSlot {
+    meta: Option<ColdExtentMeta>,
+    data_file: Option<File>,
+    parity_file: Option<File>,
 }
 
 /// Real Linux filesystem backend: one WAL file + one parity file per lane,
-/// using `pwrite`/`pread` and per-lane `fdatasync` (`File::sync_data`).
+/// using `pwrite`/`pread` and per-lane `fdatasync` (`File::sync_data`), plus
+/// ping-pong immutable cold extents (`wal_lane_XX.seg{0,1}.{log,par}`) committed
+/// via atomic superblock (`wal_lane_XX.ext`).
 pub struct FileBackend {
     dir: PathBuf,
     lanes: Vec<Mutex<File>>,
     parities: Vec<Mutex<File>>,
+    cold: Vec<Mutex<ColdLaneSlot>>,
 }
 
 impl FileBackend {
@@ -156,6 +408,7 @@ impl FileBackend {
 
         let mut lanes = Vec::with_capacity(num_lanes);
         let mut parities = Vec::with_capacity(num_lanes);
+        let mut cold = Vec::with_capacity(num_lanes);
         for id in 0..num_lanes {
             let wal_path = dir.join(format!("wal_lane_{id:02}.log"));
             let f = OpenOptions::new()
@@ -174,17 +427,94 @@ impl FileBackend {
                 .truncate(false)
                 .open(par_path)?;
             parities.push(Mutex::new(pf));
+
+            let ext_path = dir.join(format!("wal_lane_{id:02}.ext"));
+            let slot = if ext_path.exists() {
+                let mut raw = Vec::new();
+                File::open(&ext_path)?.read_to_end(&mut raw)?;
+                let meta = ColdExtentMeta::decode(&raw)?;
+                let active = (meta.generation & 1) as u8;
+                let data_path = dir.join(format!("wal_lane_{id:02}.seg{active}.log"));
+                let par_path = dir.join(format!("wal_lane_{id:02}.seg{active}.par"));
+                let data_file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(data_path)?;
+                let parity_file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(par_path)?;
+                ColdLaneSlot {
+                    meta: Some(meta),
+                    data_file: Some(data_file),
+                    parity_file: Some(parity_file),
+                }
+            } else {
+                ColdLaneSlot {
+                    meta: None,
+                    data_file: None,
+                    parity_file: None,
+                }
+            };
+            cold.push(Mutex::new(slot));
         }
         sync_dir(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             lanes,
             parities,
+            cold,
         })
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    fn write_ext_meta_atomic(&self, lane_id: u16, meta: &ColdExtentMeta) -> io::Result<()> {
+        let tmp_path = self.dir.join(format!("wal_lane_{lane_id:02}.ext.tmp"));
+        let final_path = self.dir.join(format!("wal_lane_{lane_id:02}.ext"));
+        let encoded = meta.encode();
+        {
+            let mut tf = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            tf.write_all(&encoded)?;
+            tf.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &final_path)?;
+        sync_dir(&self.dir)
+    }
+
+    fn truncate_hot_lane_zero(&self, lane_id: u16) -> io::Result<()> {
+        // Called only AFTER the cold-extent superblock `.ext` is durably renamed
+        // and dir-synced. Reclaiming the superseded hot WAL does not require an
+        // extra flush barrier on the compaction critical path: if power fails
+        // before truncation persists, recovery replays hot first then cold so
+        // compressed cold records win equal-stamp ties and newer hot writes win.
+        {
+            let f = self.lanes[lane_id as usize].lock().unwrap();
+            f.set_len(0)?;
+        }
+        {
+            let pf = self.parities[lane_id as usize].lock().unwrap();
+            pf.set_len(0)?;
+        }
+        Ok(())
+    }
+
+    fn seg_data_path(&self, lane_id: u16, slot: u8) -> PathBuf {
+        self.dir.join(format!("wal_lane_{lane_id:02}.seg{slot}.log"))
+    }
+
+    fn seg_parity_path(&self, lane_id: u16, slot: u8) -> PathBuf {
+        self.dir.join(format!("wal_lane_{lane_id:02}.seg{slot}.par"))
     }
 }
 
@@ -307,6 +637,277 @@ impl StorageBackend for FileBackend {
         *par_guard = parity;
         Ok(())
     }
+
+    fn read_frames_batch(
+        &self,
+        lane_id: u16,
+        start_idx: u64,
+        count: usize,
+    ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let f = self.lanes[lane_id as usize].lock().unwrap();
+        let len = f.metadata()?.len();
+        let off = start_idx * FRAME_SIZE as u64;
+        if off >= len {
+            return Ok(Vec::new());
+        }
+        let avail = ((len - off) / FRAME_SIZE as u64) as usize;
+        let to_read = count.min(avail);
+        let mut frames = vec![[0u8; FRAME_SIZE]; to_read];
+        f.read_exact_at(frames.as_flattened_mut(), off)?;
+        Ok(frames)
+    }
+
+    fn supports_cold_extents(&self) -> bool {
+        true
+    }
+
+    fn read_cold_extent_meta(&self, lane_id: u16) -> io::Result<Option<ColdExtentMeta>> {
+        let g = self.cold[lane_id as usize].lock().unwrap();
+        Ok(g.meta)
+    }
+
+    fn read_cold_frame(
+        &self,
+        lane_id: u16,
+        frame_idx: u64,
+        out: &mut [u8; FRAME_SIZE],
+    ) -> io::Result<bool> {
+        let g = self.cold[lane_id as usize].lock().unwrap();
+        let (Some(meta), Some(f)) = (g.meta, g.data_file.as_ref()) else {
+            return Ok(false);
+        };
+        if frame_idx >= meta.data_frames {
+            return Ok(false);
+        }
+        let off = frame_idx * FRAME_SIZE as u64;
+        let len = f.metadata()?.len();
+        if off + FRAME_SIZE as u64 > len {
+            return Ok(false);
+        }
+        f.read_exact_at(out, off)?;
+        Ok(true)
+    }
+
+    fn read_cold_frames_batch(
+        &self,
+        lane_id: u16,
+        start_idx: u64,
+        count: usize,
+    ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let g = self.cold[lane_id as usize].lock().unwrap();
+        let (Some(meta), Some(f)) = (g.meta, g.data_file.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        if start_idx >= meta.data_frames {
+            return Ok(Vec::new());
+        }
+        let file_frames = f.metadata()?.len() / FRAME_SIZE as u64;
+        let limit = meta.data_frames.min(file_frames);
+        if start_idx >= limit {
+            return Ok(Vec::new());
+        }
+        let to_read = count.min((limit - start_idx) as usize);
+        let mut frames = vec![[0u8; FRAME_SIZE]; to_read];
+        f.read_exact_at(frames.as_flattened_mut(), start_idx * FRAME_SIZE as u64)?;
+        Ok(frames)
+    }
+
+    fn read_cold_parity_frame(
+        &self,
+        lane_id: u16,
+        stripe_id: u64,
+        out: &mut [u8; FRAME_SIZE],
+    ) -> io::Result<bool> {
+        let g = self.cold[lane_id as usize].lock().unwrap();
+        let (Some(meta), Some(pf)) = (g.meta, g.parity_file.as_ref()) else {
+            return Ok(false);
+        };
+        // If the committed prefix ends mid-stripe, serve its parity from the atomic
+        // superblock rather than `.par` (which an interrupted delta append may have overwritten).
+        if !meta.data_frames.is_multiple_of(PARITY_STRIPE_K as u64)
+            && stripe_id == meta.data_frames / PARITY_STRIPE_K as u64
+            && let Some(tp) = meta.tail_parity
+        {
+            *out = tp;
+            return Ok(true);
+        }
+        if stripe_id >= meta.parity_frames {
+            return Ok(false);
+        }
+        let off = stripe_id * FRAME_SIZE as u64;
+        let len = pf.metadata()?.len();
+        if off + FRAME_SIZE as u64 > len {
+            return Ok(false);
+        }
+        pf.read_exact_at(out, off)?;
+        Ok(true)
+    }
+
+    fn write_cold_frame(
+        &self,
+        lane_id: u16,
+        frame_idx: u64,
+        frame: &[u8; FRAME_SIZE],
+    ) -> io::Result<()> {
+        let g = self.cold[lane_id as usize].lock().unwrap();
+        let f = g.data_file.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cold extent data file not open")
+        })?;
+        f.write_all_at(frame, frame_idx * FRAME_SIZE as u64)
+    }
+
+    fn fdatasync_cold_extent(&self, lane_id: u16) -> io::Result<()> {
+        let g = self.cold[lane_id as usize].lock().unwrap();
+        if let Some(f) = g.data_file.as_ref() {
+            f.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn truncate_cold_extent(
+        &self,
+        lane_id: u16,
+        data_frames: u64,
+        parity_frames: u64,
+    ) -> io::Result<()> {
+        let g = self.cold[lane_id as usize].lock().unwrap();
+        if g.meta.is_none() {
+            return Ok(());
+        }
+        if let Some(f) = g.data_file.as_ref() {
+            let target = data_frames * FRAME_SIZE as u64;
+            if f.metadata()?.len() > target {
+                f.set_len(target)?;
+                f.sync_data()?;
+            }
+        }
+        if let Some(pf) = g.parity_file.as_ref() {
+            let target = parity_frames * FRAME_SIZE as u64;
+            if pf.metadata()?.len() > target {
+                pf.set_len(target)?;
+                pf.sync_data()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_cold_delta(
+        &self,
+        lane_id: u16,
+        base_data_frames: u64,
+        delta_data_frames: &[[u8; FRAME_SIZE]],
+        delta_parity_start_stripe: u64,
+        delta_parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        let mut g = self.cold[lane_id as usize].lock().unwrap();
+        let old_meta = g.meta.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "commit_cold_delta requires an existing cold extent",
+            )
+        })?;
+        if old_meta.generation != new_meta.generation || old_meta.data_frames != base_data_frames {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "commit_cold_delta metadata mismatch",
+            ));
+        }
+        let data_file = g.data_file.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cold extent data file not open")
+        })?;
+        let parity_file = g.parity_file.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cold extent parity file not open")
+        })?;
+
+        if !delta_data_frames.is_empty() {
+            data_file.write_all_at(
+                delta_data_frames.as_flattened(),
+                base_data_frames * FRAME_SIZE as u64,
+            )?;
+            data_file.sync_data()?;
+        }
+        if !delta_parity_frames.is_empty() {
+            parity_file.write_all_at(
+                delta_parity_frames.as_flattened(),
+                delta_parity_start_stripe * FRAME_SIZE as u64,
+            )?;
+            parity_file.sync_data()?;
+        }
+        // Atomic commit point: flips committed length, watermark, and boundary tail parity.
+        self.write_ext_meta_atomic(lane_id, new_meta)?;
+        g.meta = Some(*new_meta);
+        drop(g);
+
+        // Hot WAL records are now durable inside the cold extent; reclaim hot space.
+        self.truncate_hot_lane_zero(lane_id)
+    }
+
+    fn replace_cold_extent_atomic(
+        &self,
+        lane_id: u16,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        let mut g = self.cold[lane_id as usize].lock().unwrap();
+        if let Some(old) = g.meta
+            && new_meta.generation != old.generation.wrapping_add(1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replace_cold_extent_atomic requires generation + 1",
+            ));
+        }
+        let new_slot = (new_meta.generation & 1) as u8;
+        let old_slot = new_slot ^ 1;
+        let data_path = self.seg_data_path(lane_id, new_slot);
+        let par_path = self.seg_parity_path(lane_id, new_slot);
+
+        let stage = |path: &Path, frames: &[[u8; FRAME_SIZE]]| -> io::Result<File> {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?;
+            if !frames.is_empty() {
+                file.write_all(frames.as_flattened())?;
+            }
+            file.sync_data()?;
+            Ok(file)
+        };
+        let new_data_file = stage(&data_path, data_frames)?;
+        let new_parity_file = stage(&par_path, parity_frames)?;
+
+        // Single atomic superblock rename switches from old_slot to new_slot.
+        self.write_ext_meta_atomic(lane_id, new_meta)?;
+        g.meta = Some(*new_meta);
+        g.data_file = Some(new_data_file);
+        g.parity_file = Some(new_parity_file);
+        drop(g);
+
+        self.truncate_hot_lane_zero(lane_id)?;
+
+        // Reclaim obsolete ping-pong slot data blocks without unlinking inodes.
+        for obsolete in [
+            self.seg_data_path(lane_id, old_slot),
+            self.seg_parity_path(lane_id, old_slot),
+        ] {
+            if obsolete.exists()
+                && let Ok(f) = OpenOptions::new().write(true).open(&obsolete)
+            {
+                let _ = f.set_len(0);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +950,132 @@ mod tests {
         db.replace_lane_atomic(1, &[], &[])?;
         assert_eq!(db.lane_frame_count(1)?, 0);
         assert!(!db.read_parity_frame(1, 0, &mut frame)?);
+        drop(db);
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn cold_extent_meta_roundtrip_and_corruption_detection() {
+        let m_aligned = ColdExtentMeta {
+            generation: 3,
+            data_frames: 16,
+            parity_frames: 4,
+            cut_stamp_ns: 99_999,
+            total_records: 500,
+            tail_parity: None,
+        };
+        let enc = m_aligned.encode();
+        assert_eq!(enc.len(), EXT_HEADER_LEN + 4);
+        assert_eq!(ColdExtentMeta::decode(&enc).unwrap(), m_aligned);
+
+        let mut bad = enc.clone();
+        bad[10] ^= 1;
+        assert!(ColdExtentMeta::decode(&bad).is_err());
+
+        let m_partial = ColdExtentMeta {
+            generation: 4,
+            data_frames: 17,
+            parity_frames: 5,
+            cut_stamp_ns: 123_456,
+            total_records: 550,
+            tail_parity: Some([0xA7; FRAME_SIZE]),
+        };
+        let enc_p = m_partial.encode();
+        assert_eq!(enc_p.len(), EXT_HEADER_LEN + FRAME_SIZE + 4);
+        assert_eq!(ColdExtentMeta::decode(&enc_p).unwrap(), m_partial);
+
+        let mut bad_p = enc_p.clone();
+        bad_p[EXT_HEADER_LEN + 77] ^= 0x55;
+        assert!(ColdExtentMeta::decode(&bad_p).is_err());
+    }
+
+    #[test]
+    fn file_backend_cold_extent_ping_pong_delta_and_boundary_parity_isolation() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "ko-ext-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let db = FileBackend::open(&dir, 2)?;
+        assert!(db.supports_cold_extents());
+        assert_eq!(db.read_cold_extent_meta(0)?, None);
+
+        // Seed hot WAL frame so we can confirm cold commit truncates hot WAL to zero.
+        db.write_frame(0, 0, &[0x11; FRAME_SIZE])?;
+        db.fdatasync_lane(0)?;
+
+        // Generation 1: 5 data frames (unaligned: stripe 1 holds only frame 4).
+        let base_data: Vec<[u8; FRAME_SIZE]> = (0..5).map(|i| [10 + i; FRAME_SIZE]).collect();
+        let base_par: Vec<[u8; FRAME_SIZE]> = vec![[0xC0; FRAME_SIZE], [0xC1; FRAME_SIZE]];
+        let meta1 = ColdExtentMeta {
+            generation: 1,
+            data_frames: 5,
+            parity_frames: 2,
+            cut_stamp_ns: 42,
+            total_records: 50,
+            tail_parity: Some(base_par[1]),
+        };
+        db.replace_cold_extent_atomic(0, &base_data, &base_par, &meta1)?;
+        assert_eq!(db.lane_frame_count(0)?, 0);
+
+        // Simulate a crashed delta append that overwrote stripe 1 in `.seg1.par`
+        // BEFORE `.ext` flipped: durable `read_cold_parity_frame` MUST still serve
+        // the committed `tail_parity` from `.ext`, NOT the torn/overwritten `.par`.
+        {
+            let par_path = dir.join("wal_lane_00.seg1.par");
+            let pf = OpenOptions::new().write(true).open(&par_path)?;
+            pf.write_all_at(&[0xEE; FRAME_SIZE], FRAME_SIZE as u64)?;
+            pf.sync_data()?;
+        }
+        let mut p_out = [0u8; FRAME_SIZE];
+        assert!(db.read_cold_parity_frame(0, 1, &mut p_out)?);
+        assert_eq!(p_out, base_par[1]);
+
+        // Commit a valid 3-frame delta (aligns total frames to 8, clearing tail_parity).
+        let delta_data: Vec<[u8; FRAME_SIZE]> = (5..8).map(|i| [10 + i; FRAME_SIZE]).collect();
+        let delta_par: Vec<[u8; FRAME_SIZE]> = vec![[0xD1; FRAME_SIZE]];
+        let meta2 = ColdExtentMeta {
+            generation: 1,
+            data_frames: 8,
+            parity_frames: 2,
+            cut_stamp_ns: 84,
+            total_records: 80,
+            tail_parity: None,
+        };
+        db.commit_cold_delta(0, 5, &delta_data, 1, &delta_par, &meta2)?;
+
+        // Reopen and verify batch read + updated parity.
+        drop(db);
+        let db = FileBackend::open(&dir, 2)?;
+        assert_eq!(db.read_cold_extent_meta(0)?, Some(meta2));
+        let all = db.read_cold_frames_batch(0, 0, 16)?;
+        assert_eq!(all.len(), 8);
+        for (i, frame) in all.iter().enumerate() {
+            assert_eq!(*frame, [10 + i as u8; FRAME_SIZE]);
+        }
+        assert!(db.read_cold_parity_frame(0, 1, &mut p_out)?);
+        assert_eq!(p_out, [0xD1; FRAME_SIZE]);
+
+        // Generation 2 ping-pong GC replaces slot 1 -> slot 0 and truncates slot 1.
+        let gc_data: Vec<[u8; FRAME_SIZE]> = (0..4).map(|i| [90 + i; FRAME_SIZE]).collect();
+        let gc_par: Vec<[u8; FRAME_SIZE]> = vec![[0xE0; FRAME_SIZE]];
+        let meta3 = ColdExtentMeta {
+            generation: 2,
+            data_frames: 4,
+            parity_frames: 1,
+            cut_stamp_ns: 120,
+            total_records: 40,
+            tail_parity: None,
+        };
+        db.replace_cold_extent_atomic(0, &gc_data, &gc_par, &meta3)?;
+        assert_eq!(std::fs::metadata(dir.join("wal_lane_00.seg1.log"))?.len(), 0);
+        let gc_read = db.read_cold_frames_batch(0, 0, 8)?;
+        assert_eq!(gc_read, gc_data);
+
         drop(db);
         std::fs::remove_dir_all(dir)
     }
