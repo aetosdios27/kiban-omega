@@ -69,6 +69,12 @@ pub trait StorageBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Returns the filesystem directory backing this storage engine, if any.
+    /// Backends returning `Some(dir)` opt into crash-safe binary checkpoints.
+    fn checkpoint_dir(&self) -> Option<&Path> {
+        None
+    }
+
     /// Atomically replaces a lane's entire WAL + parity files (write temp -> fdatasync ->
     /// atomic rename -> dir fsync) so a crash mid-compaction never corrupts the live WAL.
     fn replace_lane_atomic(
@@ -268,6 +274,10 @@ impl StorageBackend for FileBackend {
             pf.sync_data()?;
         }
         Ok(())
+    }
+
+    fn checkpoint_dir(&self) -> Option<&Path> {
+        Some(&self.dir)
     }
 
     fn replace_lane_atomic(

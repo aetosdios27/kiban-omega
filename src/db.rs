@@ -37,8 +37,9 @@ use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCovera
 use crate::sched::PkIoScheduler;
 use crate::transport::TransportIndex;
 use crate::wal::{
-    CausalTokenVec, ColdCompactStats, DurabilityToken, DurableFrontier, FileBackend, GateWaitStats,
-    MAX_RECORD_BYTES, StorageBackend, WalConfig, WalEngine, WalRecord,
+    CausalTokenVec, CheckpointMeta, ColdCompactStats, DurabilityToken, DurableFrontier,
+    FileBackend, GateWaitStats, MAX_RECORD_BYTES, SectionBlob, SectionKind, StorageBackend,
+    WalConfig, WalEngine, WalOp, WalRecord,
 };
 
 /// Controls when A5 `LangCodec` (Order-1 rANS) and A6 `DedupManifold` run.
@@ -339,6 +340,68 @@ struct OrderedShard {
     merge_in_flight: bool,
     syndrome: SyndromeSketch<64>,
     live_ordered_lthash: LtHash,
+}
+
+impl OrderedShard {
+    /// Removes a key during incremental post-checkpoint WAL tail delete replay.
+    fn remove_key_for_recovery(&mut self, key: &[u8], hash: u64) {
+        let mut removed_val: Option<SharedBytes> = None;
+        if let Some(v) = self.active.remove(key) {
+            removed_val = Some(v);
+        }
+        // Check sealed deltas and base; rebuild `base` lazily only if a deleted key lived there.
+        let in_sealed = self
+            .sealed
+            .iter()
+            .any(|d| d.entries.contains_key(key));
+        let in_base = self.base.get_index(key);
+        if in_sealed {
+            for delta in &mut self.sealed {
+                if delta.entries.contains_key(key) {
+                    let mut map = delta.entries.clone();
+                    if let Some(v) = map.remove(key)
+                        && removed_val.is_none()
+                    {
+                        removed_val = Some(v);
+                    }
+                    *delta = Arc::new(SealedDelta {
+                        entries: map,
+                        gate: delta.gate.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(idx) = in_base {
+            let base_val = Arc::clone(&self.base.entries[idx].1);
+            if removed_val.is_none() {
+                removed_val = Some(base_val);
+            }
+            let mut entries = Vec::with_capacity(self.base.entries.len().saturating_sub(1));
+            for (i, pair) in self.base.entries.iter().enumerate() {
+                if i != idx {
+                    entries.push((Arc::clone(&pair.0), Arc::clone(&pair.1)));
+                }
+            }
+            let boxed = entries.into_boxed_slice();
+            let items: Vec<_> = boxed
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| (k.as_ref(), i as u32))
+                .collect();
+            let transport = TransportIndex::build(&items, 1);
+            self.next_gen_id = self.next_gen_id.wrapping_add(1);
+            self.base = Arc::new(OrderedGeneration {
+                entries: boxed,
+                transport,
+                gen_id: self.next_gen_id,
+            });
+        }
+        if let Some(old_val) = removed_val {
+            self.live_count = self.live_count.saturating_sub(1);
+            self.syndrome.toggle(hash);
+            self.live_ordered_lthash.remove_kv(key, &old_val);
+        }
+    }
 }
 
 impl OrderedShard {
@@ -852,6 +915,7 @@ pub struct KibanOmega<B: StorageBackend> {
     aux: Mutex<ColdAuxiliaryState>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
+    loaded_from_checkpoint: bool,
 }
 
 impl KibanOmega<FileBackend> {
@@ -868,6 +932,11 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// Opens (and recovers if existing WAL frames are present) a `KibanOmega` engine
     /// over any `StorageBackend` (`FileBackend` or `SimBackend`).
     pub fn open_with_backend(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
+        if let Some(dir) = backend.checkpoint_dir()
+            && let Some(db) = Self::try_open_from_checkpoint(&backend, &opts, dir)?
+        {
+            return Ok(db);
+        }
         let wal_cfg = WalConfig {
             num_lanes: opts.num_lanes,
             enable_parity: opts.enable_parity,
@@ -1013,20 +1082,68 @@ impl<B: StorageBackend> KibanOmega<B> {
             aux: Mutex::new(aux),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
+            loaded_from_checkpoint: false,
         };
 
         // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
+        Self::rebuild_cognitive_indexes(&db, &owners)?;
+
+        Ok(db)
+    }
+
+    fn rebuild_cognitive_indexes(
+        db: &Self,
+        owners: &HashMap<u128, Option<u32>>,
+    ) -> io::Result<()> {
         let mut cog_records: Vec<CognitiveRecord> = Vec::new();
         for shard in &db.ordered {
             let aux_guard = shard.lock().unwrap();
-            debug_assert!(!aux_guard.has_deltas());
             for (k, v) in aux_guard.base.entries.iter() {
                 if k.starts_with(COGNITIVE_WAL_PREFIX) {
-                    let rec = CognitiveRecord::decode(v).ok_or_else(||
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record"))?;
+                    let rec = CognitiveRecord::decode(v).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record")
+                    })?;
                     if k.as_ref() != CognitiveRecord::wal_key(rec.agent_id, rec.memory_id)
-                        || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id)) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "cognitive memory ownership mismatch"));
+                        || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "cognitive memory ownership mismatch",
+                        ));
+                    }
+                    cog_records.push(rec);
+                }
+            }
+            for delta in &aux_guard.sealed {
+                for (k, v) in &delta.entries {
+                    if k.starts_with(COGNITIVE_WAL_PREFIX) {
+                        let rec = CognitiveRecord::decode(v).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record")
+                        })?;
+                        if k.as_ref() != CognitiveRecord::wal_key(rec.agent_id, rec.memory_id)
+                            || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id))
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "cognitive memory ownership mismatch",
+                            ));
+                        }
+                        cog_records.push(rec);
+                    }
+                }
+            }
+            for (k, v) in &aux_guard.active {
+                if k.starts_with(COGNITIVE_WAL_PREFIX) {
+                    let rec = CognitiveRecord::decode(v).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record")
+                    })?;
+                    if k.as_ref() != CognitiveRecord::wal_key(rec.agent_id, rec.memory_id)
+                        || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "cognitive memory ownership mismatch",
+                        ));
                     }
                     cog_records.push(rec);
                 }
@@ -1040,12 +1157,31 @@ impl<B: StorageBackend> KibanOmega<B> {
                     .total_cmp(&b.bitemporal.tx_time)
                     .then(a.t0.total_cmp(&b.t0))
             });
-            let mut cog_map = db.cognitive.write().unwrap();
+            // Deduplicate by memory_id keeping the latest entry if present in base and delta.
+            let mut latest: HashMap<u128, CognitiveRecord> = HashMap::new();
             for rec in cog_records {
+                latest.insert(rec.memory_id.0, rec);
+            }
+            let mut unique: Vec<CognitiveRecord> = latest.into_values().collect();
+            unique.sort_by(|a, b| {
+                a.bitemporal
+                    .tx_time
+                    .total_cmp(&b.bitemporal.tx_time)
+                    .then(a.t0.total_cmp(&b.t0))
+            });
+            let mut cog_map = db.cognitive.write().unwrap();
+            for rec in unique {
                 let text = db
                     .get_id(rec.memory_id)
-                    .ok().flatten().and_then(|b| String::from_utf8(b).ok())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid cognitive text"))?;
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "missing or invalid cognitive text",
+                        )
+                    })?;
                 let ent_refs: Vec<&str> = rec.entities.iter().map(|s| s.as_str()).collect();
                 cog_map
                     .entry(rec.agent_id)
@@ -1066,8 +1202,527 @@ impl<B: StorageBackend> KibanOmega<B> {
                 idx.seal();
             }
         }
+        Ok(())
+    }
 
-        Ok(db)
+    fn try_open_from_checkpoint(
+        backend: &Arc<B>,
+        opts: &KibanOmegaOptions,
+        dir: &Path,
+    ) -> io::Result<Option<Self>> {
+        let num_lanes = opts.num_lanes;
+        let shard_count = (num_lanes * 4).min(64);
+        let loaded = match crate::wal::checkpoint::load_checkpoint_verified(
+            dir,
+            num_lanes as u32,
+            shard_count as u32,
+            opts.decay_half_life_secs.to_bits(),
+            |lanes| {
+                lanes
+                    .iter()
+                    .all(|meta| crate::wal::checkpoint::verify_lane_anchor(backend.as_ref(), meta))
+            },
+        ) {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+
+        let decay_ns = DecayNamespace::from_half_life(opts.decay_half_life_secs, 0.0);
+
+        // Partition section blobs by kind while keeping ids explicit.
+        let mut wal_blobs: Vec<Option<Vec<u8>>> = (0..num_lanes).map(|_| None).collect();
+        let mut ord_blobs: Vec<Option<Vec<u8>>> = (0..shard_count).map(|_| None).collect();
+        let mut hot_blobs: Vec<Option<Vec<u8>>> = (0..num_lanes).map(|_| None).collect();
+        let mut aux_blob: Option<Vec<u8>> = None;
+        for blob in loaded.sections {
+            match blob.kind {
+                SectionKind::WalShard => {
+                    let id = blob.id as usize;
+                    if id >= num_lanes || wal_blobs[id].is_some() {
+                        return Ok(None);
+                    }
+                    wal_blobs[id] = Some(blob.data);
+                }
+                SectionKind::OrderedShard => {
+                    let id = blob.id as usize;
+                    if id >= shard_count || ord_blobs[id].is_some() {
+                        return Ok(None);
+                    }
+                    ord_blobs[id] = Some(blob.data);
+                }
+                SectionKind::HotShard => {
+                    let id = blob.id as usize;
+                    if id >= num_lanes || hot_blobs[id].is_some() {
+                        return Ok(None);
+                    }
+                    hot_blobs[id] = Some(blob.data);
+                }
+                SectionKind::AuxMeta => {
+                    if blob.id != 0 || aux_blob.is_some() {
+                        return Ok(None);
+                    }
+                    aux_blob = Some(blob.data);
+                }
+                SectionKind::LaneMeta => return Ok(None),
+            }
+        }
+        let Some(aux_data) = aux_blob else {
+            return Ok(None);
+        };
+        let Some(last_verified_lthash) = decode_lthash_exact(&aux_data) else {
+            return Ok(None);
+        };
+        let wal_data: Vec<Vec<u8>> = match wal_blobs.into_iter().collect() {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let ord_data: Vec<Vec<u8>> = match ord_blobs.into_iter().collect() {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let hot_data: Vec<Vec<u8>> = match hot_blobs.into_iter().collect() {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+
+        // Decode all WAL shards, Ordered shards, and Hot shards in parallel!
+        let (wal_shards_opt, ord_shards_opt, hot_shards_opt, tail_res) =
+            std::thread::scope(|scope| {
+                let wal_handle = scope.spawn(|| {
+                    let workers = num_lanes.min(8);
+                    let chunk = num_lanes.div_ceil(workers);
+                    std::thread::scope(|s| {
+                        let hs: Vec<_> = wal_data
+                            .chunks(chunk)
+                            .map(|tile| {
+                                s.spawn(move || {
+                                    tile.iter()
+                                        .map(|b| WalEngine::<B>::decode_shard_snapshot(b))
+                                        .collect::<Option<Vec<_>>>()
+                                })
+                            })
+                            .collect();
+                        hs.into_iter()
+                            .map(|h| h.join().unwrap())
+                            .collect::<Option<Vec<_>>>()
+                            .map(|v| v.into_iter().flatten().collect::<Vec<_>>())
+                    })
+                });
+                let ord_handle = scope.spawn(|| {
+                    let workers = shard_count.min(8);
+                    let chunk = shard_count.div_ceil(workers);
+                    std::thread::scope(|s| {
+                        let hs: Vec<_> = ord_data
+                            .chunks(chunk)
+                            .map(|tile| {
+                                s.spawn(move || {
+                                    tile.iter()
+                                        .map(|b| decode_ordered_shard_snapshot(b, shard_count))
+                                        .collect::<Option<Vec<_>>>()
+                                })
+                            })
+                            .collect();
+                        hs.into_iter()
+                            .map(|h| h.join().unwrap())
+                            .collect::<Option<Vec<_>>>()
+                            .map(|v| v.into_iter().flatten().collect::<Vec<_>>())
+                    })
+                });
+                let hot_handle = scope.spawn(|| {
+                    hot_data
+                        .iter()
+                        .map(|b| decode_hot_shard_snapshot(b, decay_ns))
+                        .collect::<Option<Vec<_>>>()
+                });
+                let tail_handle = scope.spawn(|| {
+                    WalEngine::recover_tail_from_checkpoint(
+                        backend.as_ref(),
+                        num_lanes,
+                        opts.enable_parity,
+                        &loaded.lanes,
+                    )
+                });
+                (
+                    wal_handle.join().unwrap(),
+                    ord_handle.join().unwrap(),
+                    hot_handle.join().unwrap(),
+                    tail_handle.join().unwrap(),
+                )
+            });
+
+        let (Some(wal_shards), Some(mut ordered), Some(mut shard_states)) =
+            (wal_shards_opt, ord_shards_opt, hot_shards_opt)
+        else {
+            return Ok(None);
+        };
+        let tail = match tail_res {
+            Ok(t) => t,
+            Err(_) => return Ok(None),
+        };
+        let frames_healed_on_open = tail.frames_healed_by_parity;
+
+        let wal_cfg = WalConfig {
+            num_lanes: opts.num_lanes,
+            enable_parity: opts.enable_parity,
+            bg_flush_interval: opts.bg_flush_interval,
+            arena_capacity: opts.arena_capacity,
+        };
+        let (wal, applied_tail) = WalEngine::try_from_checkpoint(
+            Arc::clone(backend),
+            wal_cfg,
+            loaded.header.meta.last_tick_ns,
+            &loaded.lanes,
+            wal_shards,
+            tail,
+        )?;
+        let wal = Arc::new(wal);
+
+        // Reconcile any delete tombstones recorded before the checkpoint (e.g. via `wal().delete()`)
+        // unless a newer `Put` superseded the tombstone.
+        for lane_meta in &loaded.lanes {
+            for (k, tomb_rec) in &lane_meta.tombstones {
+                let is_still_deleted = (0..num_lanes).all(|lane_idx| {
+                    wal.with_shard(lane_idx, |st| {
+                        st.live_keys
+                            .get(k)
+                            .is_none_or(|e| e.is_delete || e.stamp <= tomb_rec.stamp)
+                    })
+                });
+                if is_still_deleted {
+                    let kh = hash_key_64(k).max(1);
+                    ordered[kh as usize % shard_count].remove_key_for_recovery(k, kh);
+                }
+            }
+        }
+
+        // Apply post-checkpoint tail records to `ordered` and `hot_shards`.
+        for rec in &applied_tail {
+            let kh = hash_key_64(&rec.key).max(1);
+            match rec.op {
+                WalOp::Put => {
+                    if let Some(rank_raw) = rec.rank_metric
+                        && let Some(agent_id) = parse_agent_id(&rec.key)
+                    {
+                        let shard = &mut shard_states[agent_id as usize % num_lanes];
+                        shard.syndrome.toggle(kh);
+                        if let Some(parsed_seq) = parse_agent_seq(&rec.key) {
+                            let local_seq = parsed_seq / (num_lanes as u64);
+                            shard.seq = shard.seq.max(local_seq);
+                        } else {
+                            shard.seq += 1;
+                        }
+                        let (s0, t0) = rec
+                            .decay_meta
+                            .map(|(sb, tb)| (f64::from_bits(sb), f64::from_bits(tb)))
+                            .unwrap_or((1.0, 0.0));
+                        let dt = shard
+                            .decay_crystals
+                            .entry(agent_id)
+                            .or_insert_with(|| DecayTopK::<10>::new(decay_ns));
+                        dt.insert_ranked(
+                            crate::crystal::RankKey(rank_raw),
+                            s0,
+                            t0,
+                            rec.stamp,
+                            ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset()),
+                        );
+                    } else {
+                        let shard = &mut ordered[kh as usize % shard_count];
+                        let val_bytes = if rec.compressed {
+                            opts.lang_codec
+                                .as_ref()
+                                .and_then(|c| c.decode(&rec.value))
+                                .unwrap_or_else(|| rec.value.clone())
+                        } else {
+                            rec.value.clone()
+                        };
+                        let val_arc: SharedBytes = Arc::from(val_bytes.as_slice());
+                        if let Some(old_val) = shard.upsert_active_hashed(&rec.key, kh, val_arc) {
+                            shard.live_ordered_lthash.remove_kv(&rec.key, &old_val);
+                        } else {
+                            shard.syndrome.toggle(kh);
+                        }
+                        shard.live_ordered_lthash.insert_kv(&rec.key, &val_bytes);
+                    }
+                }
+                WalOp::Delete => {
+                    let shard = &mut ordered[kh as usize % shard_count];
+                    shard.remove_key_for_recovery(&rec.key, kh);
+                }
+            }
+        }
+
+        // Rebuild `decay_fast_slots` from `hot_shards`.
+        let decay_fast_slots: Box<[AtomicSeqlock<DecaySlot10, 52>]> = (0..FAST_AGENT_SLOTS)
+            .map(|_| AtomicSeqlock::new(DecaySlot10::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        for shard in &shard_states {
+            for (&agent_id, dt) in &shard.decay_crystals {
+                if (agent_id as usize) < FAST_AGENT_SLOTS {
+                    let mut snap = DecaySlot10::default();
+                    let top = dt.top_k();
+                    let n = top.len().min(10);
+                    snap.entries[..n].copy_from_slice(&top[..n]);
+                    snap.len = n as u64;
+                    decay_fast_slots[agent_id as usize].store(snap);
+                }
+            }
+        }
+
+        // Only collect cognitive owners if at least one `\x00cog:` key exists in `ordered`.
+        let mut owners: HashMap<u128, Option<u32>> = HashMap::new();
+        for shard in &ordered {
+            for (k, _) in shard.base.entries.iter() {
+                if k.starts_with(COGNITIVE_WAL_PREFIX) {
+                    let Some(bytes) = k.get(9..).and_then(|b| b.try_into().ok()) else {
+                        return Ok(None);
+                    };
+                    owners.insert(u128::from_be_bytes(bytes), None);
+                }
+            }
+            for delta in &shard.sealed {
+                for k in delta.entries.keys() {
+                    if k.starts_with(COGNITIVE_WAL_PREFIX) {
+                        let Some(bytes) = k.get(9..).and_then(|b| b.try_into().ok()) else {
+                            return Ok(None);
+                        };
+                        owners.insert(u128::from_be_bytes(bytes), None);
+                    }
+                }
+            }
+            for k in shard.active.keys() {
+                if k.starts_with(COGNITIVE_WAL_PREFIX) {
+                    let Some(bytes) = k.get(9..).and_then(|b| b.try_into().ok()) else {
+                        return Ok(None);
+                    };
+                    owners.insert(u128::from_be_bytes(bytes), None);
+                }
+            }
+        }
+        if !owners.is_empty() {
+            for lane in 0..num_lanes {
+                wal.with_shard(lane, |st| {
+                    for (k, entry) in &st.live_keys {
+                        if entry.is_delete {
+                            continue;
+                        }
+                        if let Some(agent_id) = parse_agent_id(k)
+                            && let Some((id, _, _)) = st
+                                .manifold
+                                .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                            && let Some(owner) = owners.get_mut(&id.0)
+                        {
+                            *owner = Some(agent_id);
+                        }
+                    }
+                    for m in &st.minted_log {
+                        if let Some(owner) = owners.get_mut(&m.memory_id.0) {
+                            *owner = Some(m.agent_id);
+                        }
+                    }
+                });
+            }
+        }
+
+        let hot_shards = shard_states.into_iter().map(RwLock::new).collect();
+        let aux = ColdAuxiliaryState {
+            dedup: DedupManifold::new(),
+            prefetcher: MarkovPrefetcher::new(4096, 0.4),
+            governor: MirrorDescentGovernor::new(0.25, 0.05),
+            last_verified_lthash,
+        };
+        let db = Self {
+            wal,
+            opts: opts.clone(),
+            decay_ns,
+            hot_shards,
+            decay_fast_slots,
+            cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
+            cognitive: RwLock::new(HashMap::new()),
+            ordered: ordered.into_iter().map(Mutex::new).collect(),
+            aux: Mutex::new(aux),
+            pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
+            frames_healed_on_open,
+            loaded_from_checkpoint: true,
+        };
+        if !owners.is_empty() && Self::rebuild_cognitive_indexes(&db, &owners).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(db))
+    }
+
+    /// Persists a crash-safe, BLAKE3 + CRC32C-verified binary checkpoint snapshot to disk.
+    ///
+    /// Returns `Ok(None)` when the backing storage backend has no directory (e.g., `SimBackend`).
+    /// Otherwise returns `Ok(Some(bytes_written))`.
+    pub fn flush_checkpoint(&self) -> io::Result<Option<u64>> {
+        let last_verified_lthash = self.aux.lock().unwrap().last_verified_lthash.clone();
+        self.save_checkpoint_with_lthash(last_verified_lthash)
+    }
+
+    fn save_checkpoint_with_lthash(&self, last_verified_lthash: LtHash) -> io::Result<Option<u64>> {
+        let Some(dir) = self.wal.backend().checkpoint_dir().map(Path::to_path_buf) else {
+            return Ok(None);
+        };
+        let num_lanes = self.opts.num_lanes;
+        let shard_count = self.ordered.len();
+
+        // Pre-flush buffered frames outside all foreground locks so the critical cut
+        // only has to seal/flush the tiny delta written since `sync_all()`.
+        let _ = self.wal.sync_all()?;
+
+        // Linearizable cut in strict DAG lock order:
+        // `ordered[0..M]` -> `wal.lane_compaction_locks[0..N]` -> `hot_shards[0..N]`.
+        let ord_snaps: Vec<OrderedShardSnapshot>;
+        let hot_snaps: Vec<HotShardSnapshot>;
+        let lane_blobs: Vec<io::Result<Vec<u8>>>;
+        let wal_blobs: Vec<Vec<u8>>;
+        let last_tick_ns: u64;
+        let total_live_keys: u64;
+        {
+            let ord_guards: Vec<_> = self.ordered.iter().map(|m| m.lock().unwrap()).collect();
+            let _wal_write_guards = self.wal.lock_all_compaction_write();
+            let hot_guards: Vec<_> = self.hot_shards.iter().map(|m| m.read().unwrap()).collect();
+
+            // Seal open frames and encode LaneMeta + WalShard snapshots in parallel.
+            let (lb, wb) = std::thread::scope(|scope| {
+                let lh = scope.spawn(|| {
+                    (0..num_lanes)
+                        .map(|i| self.wal.encode_lane_meta_and_seal(i))
+                        .collect::<Vec<_>>()
+                });
+                let wh = scope.spawn(|| {
+                    let workers = num_lanes.min(8);
+                    let chunk = num_lanes.div_ceil(workers);
+                    std::thread::scope(|s| {
+                        let hs: Vec<_> = (0..num_lanes)
+                            .collect::<Vec<_>>()
+                            .chunks(chunk)
+                            .map(|tile| {
+                                let tile_vec = tile.to_vec();
+                                s.spawn(move || {
+                                    tile_vec
+                                        .into_iter()
+                                        .map(|i| self.wal.encode_shard_snapshot(i))
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        hs.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>()
+                    })
+                });
+                (lh.join().unwrap(), wh.join().unwrap())
+            });
+            lane_blobs = lb;
+            wal_blobs = wb;
+            last_tick_ns = self.wal.last_tick_ns();
+            total_live_keys = self.wal.total_live_count() as u64;
+
+            // Instant Arc/metadata captures for ordered & hot shards before dropping locks!
+            ord_snaps = ord_guards
+                .iter()
+                .map(|s| OrderedShardSnapshot {
+                    base: Arc::clone(&s.base),
+                    sealed: s.sealed.iter().map(Arc::clone).collect(),
+                    active: if s.active.is_empty() {
+                        None
+                    } else {
+                        Some(s.active.clone())
+                    },
+                    next_gen_id: s.next_gen_id,
+                    live_count: s.live_count,
+                    syndrome: s.syndrome.clone(),
+                    live_ordered_lthash: s.live_ordered_lthash.clone(),
+                })
+                .collect();
+            hot_snaps = hot_guards
+                .iter()
+                .map(|s| HotShardSnapshot {
+                    core_id: s.hlc.core_id(),
+                    last_ns: s.hlc.last_ns(),
+                    seq: s.seq,
+                    syndrome: s.syndrome.clone(),
+                    crystals: s
+                        .decay_crystals
+                        .iter()
+                        .map(|(&aid, dt)| (aid, *dt.raw_entries()))
+                        .collect(),
+                })
+                .collect();
+        }
+
+        // All locks released! Encode ordered, hot, and aux sections in parallel and write atomically.
+        let mut sections = Vec::with_capacity(num_lanes * 3 + shard_count + 1);
+        for (i, res) in lane_blobs.into_iter().enumerate() {
+            sections.push(SectionBlob {
+                kind: SectionKind::LaneMeta,
+                id: i as u32,
+                data: res?,
+            });
+        }
+        for (i, data) in wal_blobs.into_iter().enumerate() {
+            sections.push(SectionBlob {
+                kind: SectionKind::WalShard,
+                id: i as u32,
+                data,
+            });
+        }
+        let ord_blobs: Vec<Vec<u8>> = if ord_snaps.len() > 1 {
+            let workers = ord_snaps.len().min(8);
+            let chunk = ord_snaps.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let hs: Vec<_> = ord_snaps
+                    .chunks(chunk)
+                    .map(|tile| {
+                        scope.spawn(move || {
+                            tile.iter()
+                                .map(encode_ordered_shard_snapshot)
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        } else {
+            ord_snaps.iter().map(encode_ordered_shard_snapshot).collect()
+        };
+        for (i, data) in ord_blobs.into_iter().enumerate() {
+            sections.push(SectionBlob {
+                kind: SectionKind::OrderedShard,
+                id: i as u32,
+                data,
+            });
+        }
+        for (i, hs) in hot_snaps.iter().enumerate() {
+            sections.push(SectionBlob {
+                kind: SectionKind::HotShard,
+                id: i as u32,
+                data: encode_hot_shard_snapshot(hs),
+            });
+        }
+        sections.push(SectionBlob {
+            kind: SectionKind::AuxMeta,
+            id: 0,
+            data: encode_lthash(&last_verified_lthash),
+        });
+
+        let meta = CheckpointMeta {
+            num_lanes: num_lanes as u32,
+            shard_count: shard_count as u32,
+            decay_half_life_bits: self.opts.decay_half_life_secs.to_bits(),
+            last_tick_ns,
+            total_live_keys,
+        };
+        let bytes = crate::wal::checkpoint::save_checkpoint_atomic(&dir, meta, &sections)?;
+        Ok(Some(bytes))
+    }
+
+    /// Returns `true` if this engine was restored from a verified binary checkpoint
+    /// (plus any post-checkpoint WAL tail) rather than full WAL replay.
+    #[inline]
+    pub const fn loaded_from_checkpoint(&self) -> bool {
+        self.loaded_from_checkpoint
     }
 
     #[inline]
@@ -1638,8 +2293,10 @@ impl<B: StorageBackend> KibanOmega<B> {
                     (true, false)
                 }
             };
-            aux.last_verified_lthash = total_out_lt;
+            aux.last_verified_lthash = total_out_lt.clone();
             aux.governor.step([-0.2, -0.3, -0.5]);
+            drop(aux);
+            let _ = self.save_checkpoint_with_lthash(total_out_lt)?;
 
             Ok(CompactReport {
                 transport_keys_indexed,
@@ -2067,6 +2724,277 @@ fn parse_agent_seq(key: &[u8]) -> Option<u64> {
     let colon = rest.find(':')?;
     let tail = rest[colon + 1..].strip_prefix('m')?;
     tail.parse::<u64>().ok()
+}
+
+struct OrderedShardSnapshot {
+    base: Arc<OrderedGeneration>,
+    sealed: Vec<Arc<SealedDelta>>,
+    active: Option<OrderedDelta>,
+    next_gen_id: u64,
+    live_count: usize,
+    syndrome: SyndromeSketch<64>,
+    live_ordered_lthash: LtHash,
+}
+
+struct HotShardSnapshot {
+    core_id: u16,
+    last_ns: u64,
+    seq: u64,
+    syndrome: SyndromeSketch<64>,
+    crystals: Vec<(u32, [DecayTopKEntry; 10])>,
+}
+
+fn encode_lthash(lt: &LtHash) -> Vec<u8> {
+    let mut out = Vec::with_capacity(lt.lanes.len() * 2);
+    for &w in &lt.lanes {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn decode_lthash_exact(buf: &[u8]) -> Option<LtHash> {
+    let mut lt = LtHash::zero();
+    if buf.len() != lt.lanes.len() * 2 {
+        return None;
+    }
+    for (dst, chunk) in lt.lanes.iter_mut().zip(buf.as_chunks::<2>().0) {
+        *dst = u16::from_le_bytes(*chunk);
+    }
+    Some(lt)
+}
+
+fn encode_ordered_shard_snapshot(snap: &OrderedShardSnapshot) -> Vec<u8> {
+    let has_deltas = !snap.sealed.is_empty() || snap.active.is_some();
+    let merged_opt = if has_deltas {
+        let mut combined: BTreeMap<&[u8], (&SharedBytes, &SharedBytes)> = BTreeMap::new();
+        for delta in &snap.sealed {
+            for (k, v) in &delta.entries {
+                combined.insert(k.as_ref(), (k, v));
+            }
+        }
+        if let Some(ref active) = snap.active {
+            for (k, v) in active {
+                combined.insert(k.as_ref(), (k, v));
+            }
+        }
+        let len = combined.len();
+        Some(merge_base_with_sorted(&snap.base.entries, combined.into_values(), len))
+    } else {
+        None
+    };
+    let entries: &[(SharedBytes, SharedBytes)] = merged_opt
+        .as_deref()
+        .unwrap_or(&snap.base.entries);
+    let data_hint: usize = entries.iter().map(|(k, v)| 6 + k.len() + v.len()).sum();
+    let mut out = Vec::with_capacity(16 + 2048 + 1024 + 8 + data_hint + if has_deltas { 1 } else { snap.base.transport.total_memory_bytes() + 64 });
+    out.extend_from_slice(&snap.next_gen_id.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for &w in &snap.live_ordered_lthash.lanes {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for &w in snap.syndrome.words() {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for (k, v) in entries {
+        out.extend_from_slice(&(k.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(v);
+    }
+    if has_deltas {
+        out.push(0);
+    } else {
+        out.push(1);
+        snap.base.transport.encode_into(&mut out);
+    }
+    let _ = snap.live_count;
+    out
+}
+
+fn decode_ordered_shard_snapshot(buf: &[u8], shard_count: usize) -> Option<OrderedShard> {
+    let mut c = 0usize;
+    let read_u8 = |c: &mut usize| -> Option<u8> {
+        let v = *buf.get(*c)?;
+        *c += 1;
+        Some(v)
+    };
+    let read_u16 = |c: &mut usize| -> Option<u16> {
+        let s = buf.get(*c..*c + 2)?;
+        *c += 2;
+        Some(u16::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_u32 = |c: &mut usize| -> Option<u32> {
+        let s = buf.get(*c..*c + 4)?;
+        *c += 4;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_u64 = |c: &mut usize| -> Option<u64> {
+        let s = buf.get(*c..*c + 8)?;
+        *c += 8;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    };
+
+    let next_gen_id = read_u64(&mut c)?;
+    let live_count = read_u64(&mut c)? as usize;
+
+    let mut live_ordered_lthash = LtHash::zero();
+    let lt_bytes = live_ordered_lthash.lanes.len() * 2;
+    let lt_slice = buf.get(c..c.checked_add(lt_bytes)?)?;
+    for (dst, ch) in live_ordered_lthash.lanes.iter_mut().zip(lt_slice.as_chunks::<2>().0) {
+        *dst = u16::from_le_bytes(*ch);
+    }
+    c += lt_bytes;
+
+    let syn_bytes = 128 * 8;
+    let syn_slice = buf.get(c..c.checked_add(syn_bytes)?)?;
+    let mut syn_words = [0u64; 128];
+    for (dst, ch) in syn_words.iter_mut().zip(syn_slice.as_chunks::<8>().0) {
+        *dst = u64::from_le_bytes(*ch);
+    }
+    let syndrome = SyndromeSketch::<64>::from_words(&syn_words)?;
+    c += syn_bytes;
+
+    let entry_count = read_u64(&mut c)? as usize;
+    if entry_count != live_count {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let klen = read_u16(&mut c)? as usize;
+        let vlen = read_u32(&mut c)? as usize;
+        let kend = c.checked_add(klen)?;
+        let vend = kend.checked_add(vlen)?;
+        let kslice = buf.get(c..kend)?;
+        let vslice = buf.get(kend..vend)?;
+        entries.push((Arc::from(kslice), Arc::from(vslice)));
+        c = vend;
+    }
+    let entries: Box<[(SharedBytes, SharedBytes)]> = entries.into_boxed_slice();
+
+    let has_transport = read_u8(&mut c)?;
+    let transport = match has_transport {
+        0 => {
+            let items: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| (k.as_ref(), i as u32))
+                .collect();
+            TransportIndex::build(&items, 1)
+        }
+        1 => {
+            let (t, used) = TransportIndex::decode_from(&buf[c..])?;
+            c += used;
+            if t.num_keys() != entries.len() {
+                return None;
+            }
+            t
+        }
+        _ => return None,
+    };
+    if c != buf.len() {
+        return None;
+    }
+    let gate_words = delta_gate_words_for_shards(shard_count);
+    let gate_shift = shard_hash_shift(shard_count);
+    Some(OrderedShard {
+        base: Arc::new(OrderedGeneration {
+            entries,
+            transport,
+            gen_id: next_gen_id.max(1),
+        }),
+        sealed: Vec::new(),
+        active: OrderedDelta::new(),
+        active_gate: DeltaGate::empty(gate_words, gate_shift),
+        sealed_gate: DeltaGate::empty(gate_words, gate_shift),
+        live_count,
+        next_gen_id: next_gen_id.max(1),
+        merge_in_flight: false,
+        syndrome,
+        live_ordered_lthash,
+    })
+}
+
+fn encode_hot_shard_snapshot(snap: &HotShardSnapshot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + 1024 + snap.crystals.len() * (4 + 10 * 40));
+    out.extend_from_slice(&snap.core_id.to_le_bytes());
+    out.extend_from_slice(&snap.last_ns.to_le_bytes());
+    out.extend_from_slice(&snap.seq.to_le_bytes());
+    for &w in snap.syndrome.words() {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(&(snap.crystals.len() as u32).to_le_bytes());
+    for (agent_id, entries) in &snap.crystals {
+        out.extend_from_slice(&agent_id.to_le_bytes());
+        for e in entries {
+            out.extend_from_slice(&e.rank.0.to_le_bytes());
+            out.extend_from_slice(&e.s0.to_bits().to_le_bytes());
+            out.extend_from_slice(&e.t0.to_bits().to_le_bytes());
+            out.extend_from_slice(&e.stamp.as_u64().to_le_bytes());
+            out.extend_from_slice(&e.locator.0.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_hot_shard_snapshot(buf: &[u8], decay_ns: DecayNamespace) -> Option<HotAgentShard> {
+    let mut c = 0usize;
+    let read_u16 = |c: &mut usize| -> Option<u16> {
+        let s = buf.get(*c..*c + 2)?;
+        *c += 2;
+        Some(u16::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_u32 = |c: &mut usize| -> Option<u32> {
+        let s = buf.get(*c..*c + 4)?;
+        *c += 4;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_u64 = |c: &mut usize| -> Option<u64> {
+        let s = buf.get(*c..*c + 8)?;
+        *c += 8;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    };
+    let core_id = read_u16(&mut c)?;
+    let last_ns = read_u64(&mut c)?;
+    let seq = read_u64(&mut c)?;
+    let syn_bytes = 128 * 8;
+    let syn_slice = buf.get(c..c.checked_add(syn_bytes)?)?;
+    let mut syn_words = [0u64; 128];
+    for (dst, ch) in syn_words.iter_mut().zip(syn_slice.as_chunks::<8>().0) {
+        *dst = u64::from_le_bytes(*ch);
+    }
+    let syndrome = SyndromeSketch::<64>::from_words(&syn_words)?;
+    c += syn_bytes;
+    let count = read_u32(&mut c)? as usize;
+    let mut decay_crystals = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let agent_id = read_u32(&mut c)?;
+        let mut entries = [DecayTopKEntry::EMPTY; 10];
+        for e in &mut entries {
+            let rank = crate::crystal::RankKey(read_u64(&mut c)?);
+            let s0 = f64::from_bits(read_u64(&mut c)?);
+            let t0 = f64::from_bits(read_u64(&mut c)?);
+            let stamp = HlcStamp::from_u64(read_u64(&mut c)?);
+            let locator = ValueLocator(read_u64(&mut c)?);
+            *e = DecayTopKEntry {
+                rank,
+                s0,
+                t0,
+                stamp,
+                locator,
+            };
+        }
+        decay_crystals.insert(agent_id, DecayTopK::<10>::from_raw_entries(decay_ns, entries));
+    }
+    if c != buf.len() {
+        return None;
+    }
+    Some(HotAgentShard {
+        decay_crystals,
+        syndrome,
+        hlc: CoreHlc::from_parts(core_id, last_ns),
+        seq,
+    })
 }
 
 #[cfg(test)]

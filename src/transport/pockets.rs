@@ -669,4 +669,143 @@ impl TransportIndex {
     pub fn pockets(&self) -> &[TransportPocket] {
         &self.pockets
     }
+
+    /// Serializes this `TransportIndex` into `out` in a compact, versioned little-endian
+    /// binary representation so checkpoint reload skips spline fitting and fingerprint hashing.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.common_prefix.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.common_prefix);
+        out.extend_from_slice(&self.min_coord.to_le_bytes());
+        out.extend_from_slice(&self.max_coord.to_le_bytes());
+        out.extend_from_slice(&self.shift.to_le_bytes());
+        out.extend_from_slice(&(self.radix_size as u32).to_le_bytes());
+        out.extend_from_slice(&(self.max_err as u32).to_le_bytes());
+        out.extend_from_slice(&(self.num_keys as u64).to_le_bytes());
+        out.extend_from_slice(&(self.radix_table.len() as u32).to_le_bytes());
+        for &r in &self.radix_table {
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.knots.len() as u32).to_le_bytes());
+        for k in &self.knots {
+            out.extend_from_slice(&k.x.to_le_bytes());
+            out.extend_from_slice(&k.y.to_le_bytes());
+            out.extend_from_slice(&k.slope.to_bits().to_le_bytes());
+        }
+        out.extend_from_slice(&(self.pockets.len() as u32).to_le_bytes());
+        for p in &self.pockets {
+            out.extend_from_slice(&p.fingerprints);
+            for &loc in &p.locators {
+                out.extend_from_slice(&loc.to_le_bytes());
+            }
+            for &vm in &p.version_mask {
+                out.extend_from_slice(&vm.to_le_bytes());
+            }
+            out.extend_from_slice(&p.min_coord.to_le_bytes());
+        }
+    }
+
+    /// Decodes a `TransportIndex` previously written by [`Self::encode_into`], returning
+    /// `(index, bytes_consumed)`. Returns `None` on truncation or structural inconsistency.
+    pub fn decode_from(buf: &[u8]) -> Option<(Self, usize)> {
+        let mut c = 0usize;
+        let read_u32 = |c: &mut usize| -> Option<u32> {
+            let s = buf.get(*c..*c + 4)?;
+            *c += 4;
+            Some(u32::from_le_bytes(s.try_into().ok()?))
+        };
+        let read_u64 = |c: &mut usize| -> Option<u64> {
+            let s = buf.get(*c..*c + 8)?;
+            *c += 8;
+            Some(u64::from_le_bytes(s.try_into().ok()?))
+        };
+
+        let lcp_len = read_u32(&mut c)? as usize;
+        let common_prefix = buf.get(c..c.checked_add(lcp_len)?)?.to_vec();
+        c += lcp_len;
+        let min_coord = read_u64(&mut c)?;
+        let max_coord = read_u64(&mut c)?;
+        let shift = read_u32(&mut c)?;
+        let radix_size = read_u32(&mut c)? as usize;
+        let max_err = read_u32(&mut c)? as usize;
+        let num_keys = read_u64(&mut c)? as usize;
+
+        let radix_len = read_u32(&mut c)? as usize;
+        if radix_size == 0 || !radix_size.is_power_of_two() || radix_len != radix_size + 1 {
+            return None;
+        }
+        let radix_bytes = radix_len.checked_mul(4)?;
+        let radix_slice = buf.get(c..c.checked_add(radix_bytes)?)?;
+        let mut radix_table = Vec::with_capacity(radix_len);
+        for chunk in radix_slice.as_chunks::<4>().0 {
+            radix_table.push(u32::from_le_bytes(*chunk));
+        }
+        c += radix_bytes;
+
+        let knots_len = read_u32(&mut c)? as usize;
+        let knots_bytes = knots_len.checked_mul(16)?;
+        let knots_slice = buf.get(c..c.checked_add(knots_bytes)?)?;
+        let mut knots = Vec::with_capacity(knots_len);
+        for chunk in knots_slice.as_chunks::<16>().0 {
+            let x = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
+            let y = u32::from_le_bytes(chunk[8..12].try_into().ok()?);
+            let slope = f32::from_bits(u32::from_le_bytes(chunk[12..16].try_into().ok()?));
+            knots.push(SplineKnot { x, y, slope });
+        }
+        c += knots_bytes;
+
+        let pockets_len = read_u32(&mut c)? as usize;
+        let expected_pockets = num_keys.div_ceil(POCKET_SLOTS);
+        if pockets_len != expected_pockets {
+            return None;
+        }
+        let pockets_bytes = pockets_len.checked_mul(64)?;
+        let pockets_slice = buf.get(c..c.checked_add(pockets_bytes)?)?;
+        let mut pockets = Vec::with_capacity(pockets_len);
+        for chunk in pockets_slice.as_chunks::<64>().0 {
+            let fingerprints: [u8; POCKET_SLOTS] = chunk[0..8].try_into().ok()?;
+            let mut locators = [0u32; POCKET_SLOTS];
+            for (i, slot) in locators.iter_mut().enumerate() {
+                *slot = u32::from_le_bytes(chunk[8 + i * 4..12 + i * 4].try_into().ok()?);
+            }
+            let mut version_mask = [0u16; POCKET_SLOTS];
+            for (i, slot) in version_mask.iter_mut().enumerate() {
+                *slot = u16::from_le_bytes(chunk[40 + i * 2..42 + i * 2].try_into().ok()?);
+            }
+            let min_coord = u64::from_le_bytes(chunk[56..64].try_into().ok()?);
+            pockets.push(TransportPocket {
+                fingerprints,
+                locators,
+                version_mask,
+                min_coord,
+            });
+        }
+        c += pockets_bytes;
+
+        if pockets_len > 0 && knots.len() > 1 {
+            // Sanity-check all knot y indices are in bounds.
+            let max_y = (pockets_len - 1) as u32;
+            if knots.iter().any(|k| k.y > max_y) {
+                return None;
+            }
+        }
+        if shift >= 64 {
+            return None;
+        }
+
+        Some((
+            Self {
+                common_prefix,
+                min_coord,
+                max_coord,
+                shift,
+                radix_size,
+                radix_table,
+                knots,
+                pockets,
+                max_err,
+                num_keys,
+            },
+            c,
+        ))
+    }
 }

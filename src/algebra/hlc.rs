@@ -102,6 +102,15 @@ impl CoreHlc {
         }
     }
 
+    /// Reconstructs a per-core HLC from its persisted `(core_id, last_ns)` state.
+    #[inline]
+    pub const fn from_parts(core_id: u16, last_ns: u64) -> Self {
+        Self {
+            core_id: core_id & (HlcStamp::CORE_MASK as u16),
+            last_ns: last_ns & HlcStamp::MAX_NS,
+        }
+    }
+
     /// Returns the core ID of this clock.
     #[inline]
     pub const fn core_id(&self) -> u16 {

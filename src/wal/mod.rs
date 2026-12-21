@@ -3,12 +3,17 @@
 //! Parity Self-Healing.
 
 pub mod backend;
+pub mod checkpoint;
 pub mod engine;
 pub mod frame;
 #[cfg(target_os = "linux")]
 pub mod uring_backend;
 
 pub use backend::{FileBackend, StorageBackend};
+pub use checkpoint::{
+    CHECKPOINT_FILENAME, CHECKPOINT_VERSION, CheckpointHeader, CheckpointMeta,
+    LaneCheckpointMeta, LoadedCheckpoint, SectionBlob, SectionDesc, SectionKind,
+};
 pub use engine::{
     CausalTokenVec, ColdCompactStats, DurabilityToken, DurableFrontier, GateWaitStats,
     MAX_CAUSAL_LANES, RecoveredState, WalConfig, WalEngine,

@@ -256,6 +256,28 @@ impl ValueManifold {
         self.arenas.len()
     }
 
+    #[inline]
+    pub(crate) fn shard_params(&self) -> (u32, u32, usize) {
+        (self.shard_id, self.num_shards, self.arena_capacity)
+    }
+
+    #[inline]
+    pub(crate) fn has_remaps(&self) -> bool {
+        self.remaps.iter().any(Option::is_some)
+    }
+
+    #[inline]
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    #[inline]
+    pub(crate) fn set_min_epoch(&mut self, epoch: u32) {
+        if epoch > self.epoch {
+            self.epoch = epoch;
+        }
+    }
+
     /// Total memory occupied by the remap table (the ONLY index overhead for `MemoryId`s).
     pub fn remap_table_bytes(&self) -> usize {
         let base = self.remaps.capacity() * std::mem::size_of::<Option<GranuleRankRemap>>();
@@ -332,6 +354,47 @@ impl ValueManifold {
         Self::append_raw_record_flagged(arena, id, flags, payload_crc, value);
         self.total_live_records += 1;
         id
+    }
+
+    /// Writes an explicit tombstone header for `id` during compact checkpoint restore
+    /// so `get(id)` returns `Ok(None)` instead of `Err(InvalidMagic)`.
+    pub(crate) fn replay_tombstone_with_id(&mut self, id: MemoryId) {
+        let Some(target_arena) = self.to_local_arena(id.arena_id()) else {
+            return;
+        };
+        while self.arenas.len() <= target_arena {
+            let cap = self.arena_capacity;
+            self.arenas.push(ValueArena::new(id.epoch(), cap));
+            self.remaps.push(None);
+        }
+        let arena = &mut self.arenas[target_arena];
+        let target_off = id.offset() as usize;
+        let end = target_off + align_up_granule(RECORD_HEADER_LEN);
+        if arena.data.len() < end {
+            arena.data.resize(end, 0);
+        }
+        // Never clobber a live record that happened to share an offset in a newer replay.
+        let existing_magic = u16::from_le_bytes([arena.data[target_off], arena.data[target_off + 1]]);
+        let existing_flags =
+            u16::from_le_bytes([arena.data[target_off + 2], arena.data[target_off + 3]]);
+        if existing_magic == RECORD_MAGIC && (existing_flags & FLAG_LIVE) != 0 {
+            let existing_id = MemoryId::from_le_bytes(
+                arena.data[target_off + 8..target_off + 24]
+                    .try_into()
+                    .unwrap(),
+            );
+            if existing_id == id {
+                arena.data[target_off + 2..target_off + 4]
+                    .copy_from_slice(&FLAG_TOMBSTONE.to_le_bytes());
+            }
+            return;
+        }
+        arena.data[target_off..target_off + 2].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+        arena.data[target_off + 2..target_off + 4].copy_from_slice(&FLAG_TOMBSTONE.to_le_bytes());
+        arena.data[target_off + 4..target_off + 8].copy_from_slice(&0u32.to_le_bytes());
+        arena.data[target_off + 8..target_off + 24].copy_from_slice(&id.to_le_bytes());
+        arena.data[target_off + 24..target_off + 28].copy_from_slice(&0u32.to_le_bytes());
+        arena.total_bytes = arena.total_bytes.max(end);
     }
 
     /// Replays a committed record at its exact original `(arena_id, offset, id)`
@@ -717,6 +780,157 @@ impl ValueManifold {
             .into_iter()
             .filter_map(|id| self.gc_relocate_arena(id))
             .collect()
+    }
+
+    /// Serializes the full `ValueManifold` (all arenas + rank-remap directories) into `out`
+    /// without per-record CRC32C recomputation so checkpoint reopen is a bulk memcpy.
+    pub(crate) fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&(self.arena_capacity as u64).to_le_bytes());
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.extend_from_slice(&self.num_shards.to_le_bytes());
+        out.extend_from_slice(&self.active_arena.to_le_bytes());
+        out.extend_from_slice(&(self.total_live_records as u64).to_le_bytes());
+        out.extend_from_slice(&(self.arenas.len() as u32).to_le_bytes());
+        for (arena, remap) in self.arenas.iter().zip(self.remaps.iter()) {
+            out.extend_from_slice(&arena.epoch.to_le_bytes());
+            out.extend_from_slice(&(arena.live_records as u64).to_le_bytes());
+            out.extend_from_slice(&(arena.live_bytes as u64).to_le_bytes());
+            out.extend_from_slice(&(arena.total_bytes as u64).to_le_bytes());
+            out.push(u8::from(arena.relocated));
+            out.extend_from_slice(&(arena.data.len() as u64).to_le_bytes());
+            out.extend_from_slice(&arena.data);
+            match remap {
+                None => out.push(0),
+                Some(r) => {
+                    out.push(1);
+                    out.extend_from_slice(&r.new_arena_id.to_le_bytes());
+                    out.extend_from_slice(&r.base_offset.to_le_bytes());
+                    out.extend_from_slice(&(r.num_granules as u64).to_le_bytes());
+                    out.extend_from_slice(&(r.bits.len() as u64).to_le_bytes());
+                    for &w in &r.bits {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                    out.extend_from_slice(&(r.block_ranks.len() as u64).to_le_bytes());
+                    for &b in &r.block_ranks {
+                        out.extend_from_slice(&b.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reconstructs a `ValueManifold` previously written by [`Self::encode_snapshot_into`].
+    pub(crate) fn decode_snapshot(buf: &[u8]) -> Option<(Self, usize)> {
+        let mut c = 0usize;
+        let read_u8 = |c: &mut usize| -> Option<u8> {
+            let v = *buf.get(*c)?;
+            *c += 1;
+            Some(v)
+        };
+        let read_u32 = |c: &mut usize| -> Option<u32> {
+            let s = buf.get(*c..*c + 4)?;
+            *c += 4;
+            Some(u32::from_le_bytes(s.try_into().ok()?))
+        };
+        let read_u64 = |c: &mut usize| -> Option<u64> {
+            let s = buf.get(*c..*c + 8)?;
+            *c += 8;
+            Some(u64::from_le_bytes(s.try_into().ok()?))
+        };
+
+        let epoch = read_u32(&mut c)?;
+        let arena_capacity = read_u64(&mut c)? as usize;
+        let shard_id = read_u32(&mut c)?;
+        let num_shards = read_u32(&mut c)?;
+        let active_arena = read_u32(&mut c)?;
+        let total_live_records = read_u64(&mut c)? as usize;
+        let num_arenas = read_u32(&mut c)? as usize;
+        if arena_capacity < 256 || num_shards == 0 || shard_id >= num_shards || num_arenas == 0 {
+            return None;
+        }
+        if (active_arena as usize) >= num_arenas {
+            return None;
+        }
+
+        let mut arenas = Vec::with_capacity(num_arenas);
+        let mut remaps = Vec::with_capacity(num_arenas);
+        for _ in 0..num_arenas {
+            let a_epoch = read_u32(&mut c)?;
+            let live_records = read_u64(&mut c)? as usize;
+            let live_bytes = read_u64(&mut c)? as usize;
+            let total_bytes = read_u64(&mut c)? as usize;
+            let relocated = match read_u8(&mut c)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let data_len = read_u64(&mut c)? as usize;
+            let data_end = c.checked_add(data_len)?;
+            let data = buf.get(c..data_end)?.to_vec();
+            c = data_end;
+            arenas.push(ValueArena {
+                epoch: a_epoch,
+                data,
+                live_records,
+                live_bytes,
+                total_bytes,
+                relocated,
+            });
+
+            let has_remap = match read_u8(&mut c)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            if has_remap {
+                let new_arena_id = read_u32(&mut c)?;
+                let base_offset = read_u64(&mut c)?;
+                let num_granules = read_u64(&mut c)? as usize;
+                let bits_len = read_u64(&mut c)? as usize;
+                let bits_bytes = bits_len.checked_mul(8)?;
+                let bits_slice = buf.get(c..c.checked_add(bits_bytes)?)?;
+                let mut bits = Vec::with_capacity(bits_len);
+                for ch in bits_slice.as_chunks::<8>().0 {
+                    bits.push(u64::from_le_bytes(*ch));
+                }
+                c += bits_bytes;
+                let ranks_len = read_u64(&mut c)? as usize;
+                let ranks_bytes = ranks_len.checked_mul(4)?;
+                let ranks_slice = buf.get(c..c.checked_add(ranks_bytes)?)?;
+                let mut block_ranks = Vec::with_capacity(ranks_len);
+                for ch in ranks_slice.as_chunks::<4>().0 {
+                    block_ranks.push(u32::from_le_bytes(*ch));
+                }
+                c += ranks_bytes;
+                if (new_arena_id as usize) >= num_arenas || ranks_len != bits_len.div_ceil(4) {
+                    return None;
+                }
+                remaps.push(Some(GranuleRankRemap {
+                    new_arena_id,
+                    base_offset,
+                    num_granules,
+                    bits: bits.into_boxed_slice(),
+                    block_ranks: block_ranks.into_boxed_slice(),
+                }));
+            } else {
+                remaps.push(None);
+            }
+        }
+
+        Some((
+            Self {
+                epoch,
+                arena_capacity,
+                shard_id,
+                num_shards,
+                arenas,
+                remaps,
+                active_arena,
+                total_live_records,
+            },
+            c,
+        ))
     }
 
     #[cfg(test)]

@@ -91,6 +91,16 @@ impl InlineKey {
         let n = if self.len == 255 { 31 } else { self.len as usize };
         &self.bytes[..n]
     }
+
+    #[inline]
+    pub(crate) const fn raw_parts(&self) -> (u8, &[u8; 31]) {
+        (self.len, &self.bytes)
+    }
+
+    #[inline]
+    pub(crate) const fn from_raw_parts(len: u8, bytes: [u8; 31]) -> Self {
+        Self { len, bytes }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +201,26 @@ impl<const K: usize, const CAP: usize> TopKSummary<K, CAP> {
     #[inline]
     pub fn clear_underflow(&mut self) {
         self.underflow = false;
+    }
+
+    #[inline]
+    pub(crate) const fn raw_parts(&self) -> (&[TopKItem; CAP], u8, u64, bool) {
+        (&self.items, self.len, self.evicted_watermark, self.underflow)
+    }
+
+    #[inline]
+    pub(crate) const fn from_raw_parts(
+        items: [TopKItem; CAP],
+        len: u8,
+        evicted_watermark: u64,
+        underflow: bool,
+    ) -> Self {
+        Self {
+            items,
+            len,
+            evicted_watermark,
+            underflow,
+        }
     }
 
     /// Sets the exact `evicted_watermark` after a full base recompute.
