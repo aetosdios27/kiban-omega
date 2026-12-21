@@ -316,6 +316,22 @@ impl<const MAX_DIFF: usize> SyndromeSketch<MAX_DIFF> {
         }
     }
 
+    /// Raw power-sum syndrome words (`2 * MAX_DIFF` elements).
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        &self.syndromes
+    }
+
+    /// Reconstructs a sketch from `2 * MAX_DIFF` raw syndrome words.
+    pub fn from_words(words: &[u64]) -> Option<Self> {
+        if words.len() != 2 * MAX_DIFF {
+            return None;
+        }
+        Some(Self {
+            syndromes: words.to_vec(),
+        })
+    }
+
     /// Computes the difference sketch `S(A) ⊕ S(B) = S(A Δ B)` in `O(MAX_DIFF)`.
     pub fn diff_sketch(&self, other: &Self) -> Self {
         let syndromes = self

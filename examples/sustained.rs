@@ -203,7 +203,9 @@ fn main() {
         }
         stats(&format!("batch{batch}"), times);
     }
-    drop(db);
+    let t = Instant::now();
+    drop(db); // clean close: syncs and, by default, writes a checkpoint
+    println!("close={:.3}s", t.elapsed().as_secs_f64());
     let t = Instant::now();
     let recovered = open();
     println!("reopen={:.3}s", t.elapsed().as_secs_f64());

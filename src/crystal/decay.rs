@@ -308,6 +308,18 @@ impl<const K: usize> DecayTopK<K> {
         out[..n].copy_from_slice(src);
         n
     }
+
+    /// Raw entry array for checkpoint serialization.
+    #[inline]
+    pub(crate) const fn raw_entries(&self) -> &[DecayTopKEntry; K] {
+        &self.entries
+    }
+
+    /// Reconstructs a `DecayTopK` directly from checkpointed raw entries.
+    #[inline]
+    pub(crate) const fn from_raw_entries(ns: DecayNamespace, entries: [DecayTopKEntry; K]) -> Self {
+        Self { ns, entries }
+    }
 }
 
 /// Scalar baseline: rescore all `N` memories at `now` using `s0 * exp(-λ*(now - t0))`

@@ -4,7 +4,7 @@
 //! - Cold view payloads (`TopKSummary`, `MaxBy`, `LatestPerField`, `SeenSet`)
 //!   are lazily allocated ONLY for views explicitly registered for that prefix.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::algebra::{BloomSummary, HlcStamp, JoinSemilattice, ValueLocator};
 use crate::crystal::views::{
@@ -363,5 +363,216 @@ impl CrystalRegistry {
         }
         Self::recompute_retractable(&mut c, &live_entries);
         c
+    }
+
+    /// Serializes this `CrystalRegistry` into `out` for checkpoint persistence.
+    pub(crate) fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        fn write_inline_key(out: &mut Vec<u8>, k: &InlineKey) {
+            let (len, bytes) = k.raw_parts();
+            out.push(len);
+            out.extend_from_slice(bytes);
+        }
+        fn write_topk<const K: usize, const CAP: usize>(out: &mut Vec<u8>, s: &TopKSummary<K, CAP>) {
+            let (items, len, watermark, underflow) = s.raw_parts();
+            out.push(len);
+            out.extend_from_slice(&watermark.to_le_bytes());
+            out.push(u8::from(underflow));
+            let n = (len as usize).min(CAP);
+            for item in &items[..n] {
+                out.extend_from_slice(&item.score.to_le_bytes());
+                out.extend_from_slice(&item.stamp.as_u64().to_le_bytes());
+                out.extend_from_slice(&item.locator.0.to_le_bytes());
+                write_inline_key(out, &item.key);
+            }
+        }
+
+        out.push(self.default_mask.0);
+        out.extend_from_slice(&(self.prefixes.len() as u32).to_le_bytes());
+        for (pk, pc) in &self.prefixes {
+            write_inline_key(out, pk);
+            out.extend_from_slice(&pc.count.inserts.to_le_bytes());
+            out.extend_from_slice(&pc.count.deletes.to_le_bytes());
+            out.extend_from_slice(&pc.recompute_count.to_le_bytes());
+            out.push(pc.mask.0);
+            let mut present = 0u8;
+            if pc.top_recent.is_some() {
+                present |= 1 << 0;
+            }
+            if pc.top_ranked.is_some() {
+                present |= 1 << 1;
+            }
+            if pc.max_by.is_some() {
+                present |= 1 << 2;
+            }
+            if pc.latest_per_field.is_some() {
+                present |= 1 << 3;
+            }
+            if pc.seen_set.is_some() {
+                present |= 1 << 4;
+            }
+            out.push(present);
+            if let Some(ref tr) = pc.top_recent {
+                write_topk(out, tr);
+            }
+            if let Some(ref tk) = pc.top_ranked {
+                write_topk(out, tk);
+            }
+            if let Some(ref mb) = pc.max_by {
+                write_topk(out, mb);
+            }
+            if let Some(ref lpf) = pc.latest_per_field {
+                out.extend_from_slice(&(lpf.fields.len() as u32).to_le_bytes());
+                for (fk, fv) in &lpf.fields {
+                    write_inline_key(out, fk);
+                    out.extend_from_slice(&fv.stamp.as_u64().to_le_bytes());
+                    out.extend_from_slice(&fv.locator.0.to_le_bytes());
+                    out.push(u8::from(fv.is_delete));
+                }
+            }
+            if let Some(ref seen) = pc.seen_set {
+                for &w in &seen.bits {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// Reconstructs a `CrystalRegistry` written by [`Self::encode_snapshot_into`].
+    pub(crate) fn decode_snapshot(buf: &[u8]) -> Option<(Self, usize)> {
+        fn read_u8(buf: &[u8], c: &mut usize) -> Option<u8> {
+            let v = *buf.get(*c)?;
+            *c += 1;
+            Some(v)
+        }
+        fn read_u32(buf: &[u8], c: &mut usize) -> Option<u32> {
+            let s = buf.get(*c..*c + 4)?;
+            *c += 4;
+            Some(u32::from_le_bytes(s.try_into().ok()?))
+        }
+        fn read_u64(buf: &[u8], c: &mut usize) -> Option<u64> {
+            let s = buf.get(*c..*c + 8)?;
+            *c += 8;
+            Some(u64::from_le_bytes(s.try_into().ok()?))
+        }
+        fn read_inline_key(buf: &[u8], c: &mut usize) -> Option<InlineKey> {
+            let len = read_u8(buf, c)?;
+            if len > 31 && len != 255 {
+                return None;
+            }
+            let bytes: [u8; 31] = buf.get(*c..*c + 31)?.try_into().ok()?;
+            *c += 31;
+            Some(InlineKey::from_raw_parts(len, bytes))
+        }
+        fn read_topk<const K: usize, const CAP: usize>(
+            buf: &[u8],
+            c: &mut usize,
+        ) -> Option<TopKSummary<K, CAP>> {
+            let len = read_u8(buf, c)?;
+            if (len as usize) > CAP {
+                return None;
+            }
+            let watermark = read_u64(buf, c)?;
+            let underflow = match read_u8(buf, c)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let mut items = [TopKItem::EMPTY; CAP];
+            for item in &mut items[..len as usize] {
+                let score = read_u64(buf, c)?;
+                let stamp = HlcStamp::from_u64(read_u64(buf, c)?);
+                let locator = ValueLocator(read_u64(buf, c)?);
+                let key = read_inline_key(buf, c)?;
+                *item = TopKItem {
+                    score,
+                    stamp,
+                    locator,
+                    key,
+                };
+            }
+            Some(TopKSummary::from_raw_parts(items, len, watermark, underflow))
+        }
+
+        let mut c = 0usize;
+        let default_mask = CrystalMask(read_u8(buf, &mut c)?);
+        let count = read_u32(buf, &mut c)? as usize;
+        let mut prefixes = HashMap::with_capacity(count);
+        for _ in 0..count {
+            let pk = read_inline_key(buf, &mut c)?;
+            let inserts = read_u64(buf, &mut c)?;
+            let deletes = read_u64(buf, &mut c)?;
+            let recompute_count = read_u64(buf, &mut c)?;
+            let mask = CrystalMask(read_u8(buf, &mut c)?);
+            let present = read_u8(buf, &mut c)?;
+            let top_recent = if (present & (1 << 0)) != 0 {
+                Some(Box::new(read_topk(buf, &mut c)?))
+            } else {
+                None
+            };
+            let top_ranked = if (present & (1 << 1)) != 0 {
+                Some(Box::new(read_topk(buf, &mut c)?))
+            } else {
+                None
+            };
+            let max_by = if (present & (1 << 2)) != 0 {
+                Some(Box::new(read_topk(buf, &mut c)?))
+            } else {
+                None
+            };
+            let latest_per_field = if (present & (1 << 3)) != 0 {
+                let flen = read_u32(buf, &mut c)? as usize;
+                let mut fields = BTreeMap::new();
+                for _ in 0..flen {
+                    let fk = read_inline_key(buf, &mut c)?;
+                    let stamp = HlcStamp::from_u64(read_u64(buf, &mut c)?);
+                    let locator = ValueLocator(read_u64(buf, &mut c)?);
+                    let is_delete = match read_u8(buf, &mut c)? {
+                        0 => false,
+                        1 => true,
+                        _ => return None,
+                    };
+                    fields.insert(
+                        fk,
+                        crate::crystal::views::FieldVersion {
+                            stamp,
+                            locator,
+                            is_delete,
+                        },
+                    );
+                }
+                Some(Box::new(LatestPerFieldSummary { fields }))
+            } else {
+                None
+            };
+            let seen_set = if (present & (1 << 4)) != 0 {
+                let mut bits = [0u64; 8];
+                for w in &mut bits {
+                    *w = read_u64(buf, &mut c)?;
+                }
+                Some(Box::new(BloomSummary { bits }))
+            } else {
+                None
+            };
+            prefixes.insert(
+                pk,
+                PrefixCrystals {
+                    count: CountSummary { inserts, deletes },
+                    recompute_count,
+                    mask,
+                    top_recent,
+                    top_ranked,
+                    max_by,
+                    latest_per_field,
+                    seen_set,
+                },
+            );
+        }
+        Some((
+            Self {
+                prefixes,
+                default_mask,
+            },
+            c,
+        ))
     }
 }
