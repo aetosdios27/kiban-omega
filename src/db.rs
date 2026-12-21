@@ -28,7 +28,7 @@ use crate::cognitive::{
 };
 use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
-use crate::exec::{MarkovPrefetcher, batch_transport_pipelined};
+use crate::exec::MarkovPrefetcher;
 use crate::filter::monkey::hash_key_64;
 use crate::governor::MirrorDescentGovernor;
 use crate::integrity::{CompactionProof, LtHash, SyndromeSketch};
@@ -37,8 +37,8 @@ use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCovera
 use crate::sched::PkIoScheduler;
 use crate::transport::TransportIndex;
 use crate::wal::{
-    CausalTokenVec, DurabilityToken, DurableFrontier, FileBackend, GateWaitStats, MAX_RECORD_BYTES,
-    StorageBackend, WalConfig, WalEngine, WalRecord,
+    CausalTokenVec, ColdCompactStats, DurabilityToken, DurableFrontier, FileBackend, GateWaitStats,
+    MAX_RECORD_BYTES, StorageBackend, WalConfig, WalEngine, WalRecord,
 };
 
 /// Controls when A5 `LangCodec` (Order-1 rANS) and A6 `DedupManifold` run.
@@ -116,20 +116,702 @@ struct HotAgentShard {
     seq: u64,
 }
 
-/// Cold/background auxiliary state (only touched by ordered-key ops, `compact()`,
-/// `snapshot()`, `on_llm_wait_hint()`, or `InlineRans` dedup — NEVER on the hot
-/// `HotRawColdRans` `put_new`/`get_id`/`top_important`/`recent_for_agent` path!).
-struct ColdAuxiliaryState {
-    ordered_keys: Vec<(Vec<u8>, Vec<u8>)>,
-    ordered_map: BTreeMap<Vec<u8>, Vec<u8>>,
+/// Shared immutable byte payload used for ordered keys and values so immutable
+/// generations share payload allocations without copying bytes across merges.
+type SharedBytes = Arc<[u8]>;
+
+/// Sparse immutable delta produced by sealing a shard's `active` map.
+type OrderedDelta = BTreeMap<SharedBytes, SharedBytes>;
+
+/// Target total word-local delta-gate memory across all ordered shards (256 KiB,
+/// matching the sweet spot in `examples/delta_gate.rs` and `docs/sustained/delta-gate.txt`).
+const DELTA_GATE_TOTAL_BYTES: usize = 256 * 1024;
+const DELTA_GATE_MIN_WORDS: usize = 512;
+const DELTA_GATE_MAX_WORDS: usize = 1024;
+
+#[inline]
+const fn delta_gate_words_for_shards(shard_count: usize) -> usize {
+    let total_words = DELTA_GATE_TOTAL_BYTES / std::mem::size_of::<u64>();
+    let denom = (if shard_count == 0 { 1 } else { shard_count }).next_power_of_two();
+    let words = total_words / denom;
+    if words < DELTA_GATE_MIN_WORDS {
+        DELTA_GATE_MIN_WORDS
+    } else if words > DELTA_GATE_MAX_WORDS {
+        DELTA_GATE_MAX_WORDS
+    } else {
+        words
+    }
+}
+
+/// Low `ceil(log2(shard_count))` bits correlate with shard routing (`hash % shard_count`).
+/// Shifting past them keeps every `DeltaGate` word-index bit independent within a shard.
+#[inline]
+const fn shard_hash_shift(shard_count: usize) -> u32 {
+    (if shard_count == 0 { 1 } else { shard_count }).next_power_of_two().trailing_zeros()
+}
+
+/// Three 6-bit word-local probes matching `examples/delta_gate.rs`.
+#[inline]
+const fn delta_gate_mask(hash: u64) -> u64 {
+    (1u64 << ((hash >> 32) & 63))
+        | (1u64 << ((hash >> 38) & 63))
+        | (1u64 << ((hash >> 44) & 63))
+}
+
+/// Safe, word-local membership filter for a shard's sparse delta map(s),
+/// modeled after `examples/delta_gate.rs`.
+///
+/// Allocates lazily on the first write into a delta and drops back to 0 bytes
+/// at steady state. An empty backing slice represents the exact-fallback
+/// wildcard ("may contain any key"), so false negatives are impossible.
+#[derive(Clone, Debug)]
+struct DeltaGate {
+    words: Box<[u64]>,
+    target_words: usize,
+    shift: u32,
+}
+
+impl DeltaGate {
+    #[inline]
+    fn empty(target_words: usize, shift: u32) -> Self {
+        debug_assert!(target_words.is_power_of_two());
+        Self {
+            words: Box::new([]),
+            target_words,
+            shift,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.words = Box::new([]);
+    }
+
+    #[inline]
+    fn reserve(&mut self) {
+        if self.words.is_empty() {
+            self.words = vec![0u64; self.target_words].into_boxed_slice();
+        }
+    }
+
+    #[inline]
+    fn take(&mut self) -> Self {
+        Self {
+            words: std::mem::take(&mut self.words),
+            target_words: self.target_words,
+            shift: self.shift,
+        }
+    }
+
+    #[inline]
+    fn copy_from(&mut self, other: &Self) {
+        debug_assert_eq!(self.target_words, other.target_words);
+        debug_assert_eq!(self.shift, other.shift);
+        if other.words.is_empty() {
+            self.words = Box::new([]);
+            return;
+        }
+        if self.words.len() != other.words.len() {
+            self.words = other.words.clone();
+        } else {
+            self.words.copy_from_slice(&other.words);
+        }
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: &Self) {
+        debug_assert_eq!(self.target_words, other.target_words);
+        debug_assert_eq!(self.shift, other.shift);
+        // Empty backing slice represents the exact-fallback wildcard.
+        if self.words.is_empty() {
+            return;
+        }
+        if other.words.is_empty() {
+            self.words = Box::new([]);
+            return;
+        }
+        debug_assert_eq!(self.words.len(), other.words.len());
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst |= src;
+        }
+    }
+
+    #[inline]
+    fn insert_hash(&mut self, hash: u64) {
+        if self.words.is_empty() {
+            self.words = vec![0u64; self.target_words].into_boxed_slice();
+        }
+        let idx = ((hash >> self.shift) as usize) & (self.words.len() - 1);
+        self.words[idx] |= delta_gate_mask(hash);
+    }
+
+    #[inline]
+    fn may_contain_hash(&self, hash: u64) -> bool {
+        let len = self.words.len();
+        if len == 0 {
+            return true;
+        }
+        let idx = ((hash >> self.shift) as usize) & (len - 1);
+        let mask = delta_gate_mask(hash);
+        (self.words[idx] & mask) == mask
+    }
+}
+
+/// Immutable sealed sparse delta paired with its exact word-local membership gate.
+#[derive(Debug)]
+struct SealedDelta {
+    entries: OrderedDelta,
+    gate: DeltaGate,
+}
+
+/// Immutable, sorted, deduplicated generation for a single `OrderedShard`.
+///
+/// Every committed key and value lives in a single `Arc<[u8]>` allocation inside
+/// `entries`, indexed by a matching immutable `TransportIndex`.
+#[derive(Clone, Debug)]
+struct OrderedGeneration {
+    entries: Box<[(SharedBytes, SharedBytes)]>,
     transport: TransportIndex,
+    gen_id: u64,
+}
+
+impl OrderedGeneration {
+    fn empty() -> Self {
+        Self {
+            entries: Box::new([]),
+            transport: TransportIndex::build::<&[u8]>(&[], 1),
+            gen_id: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn get_index(&self, key: &[u8]) -> Option<usize> {
+        self.transport
+            .get(key, |i| self.entries[i as usize].0.as_ref() == key)
+            .map(|i| i as usize)
+    }
+
+    #[inline]
+    fn get_entry(&self, key: &[u8]) -> Option<(&SharedBytes, &SharedBytes)> {
+        self.get_index(key)
+            .map(|idx| (&self.entries[idx].0, &self.entries[idx].1))
+    }
+
+    #[inline]
+    fn get_value(&self, key: &[u8]) -> Option<&SharedBytes> {
+        self.get_index(key).map(|idx| &self.entries[idx].1)
+    }
+}
+
+// Route by key, independently of the caller's WAL lane. Multi-shard operations
+// always acquire guards in increasing order before entering the WAL.
+//
+// Read precedence is strictly newest -> oldest: `active` -> `sealed` (rev) -> `base`.
+// Steady state after recovery or merge keeps `active` and `sealed` empty and stores
+// every committed ordered key and value once inside `base`.
+#[repr(align(64))]
+struct OrderedShard {
+    base: Arc<OrderedGeneration>,
+    /// Sealed immutable sparse deltas awaiting merge (oldest -> newest).
+    sealed: Vec<Arc<SealedDelta>>,
+    /// Sparse mutable delta containing only writes since the latest seal.
+    active: OrderedDelta,
+    /// Word-local membership gate covering `active` (empty when `active` is empty).
+    active_gate: DeltaGate,
+    /// Word-local union gate covering `sealed` when `sealed.len() >= 2`.
+    /// When `sealed.len() == 1`, readers probe `sealed[0].gate` directly with zero copy.
+    sealed_gate: DeltaGate,
+    /// Exact unique live key count across `base`, `sealed`, and `active`.
+    live_count: usize,
+    /// Monotonic per-shard generation counter (advances on seal and base publish).
+    next_gen_id: u64,
+    /// Prevents overlapping merges on the same shard; cleared on publish or unwind.
+    merge_in_flight: bool,
+    syndrome: SyndromeSketch<64>,
+    live_ordered_lthash: LtHash,
+}
+
+impl OrderedShard {
+    fn empty(shard_count: usize) -> Self {
+        let gate_words = delta_gate_words_for_shards(shard_count);
+        let gate_shift = shard_hash_shift(shard_count);
+        Self {
+            base: Arc::new(OrderedGeneration::empty()),
+            sealed: Vec::new(),
+            active: OrderedDelta::new(),
+            active_gate: DeltaGate::empty(gate_words, gate_shift),
+            sealed_gate: DeltaGate::empty(gate_words, gate_shift),
+            live_count: 0,
+            next_gen_id: 0,
+            merge_in_flight: false,
+            syndrome: SyndromeSketch::new(),
+            live_ordered_lthash: LtHash::zero(),
+        }
+    }
+
+    /// Consumes `active` during recovery to build the initial immutable `base`
+    /// generation with zero byte copies and empty deltas/gates.
+    fn rebuild_initial_base(&mut self) {
+        debug_assert!(self.base.len() == 0 && self.sealed.is_empty());
+        debug_assert!(self.active_gate.is_empty() && self.sealed_gate.is_empty());
+        let entries: Box<[(SharedBytes, SharedBytes)]> = std::mem::take(&mut self.active)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let items: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| (k.as_ref(), i as u32))
+            .collect();
+        let transport = TransportIndex::build(&items, 1);
+        self.active_gate.clear();
+        self.sealed_gate.clear();
+        self.next_gen_id = self.next_gen_id.wrapping_add(1);
+        self.live_count = entries.len();
+        self.base = Arc::new(OrderedGeneration {
+            entries,
+            transport,
+            gen_id: self.next_gen_id,
+        });
+    }
+
+    #[inline]
+    fn has_deltas(&self) -> bool {
+        !self.active.is_empty() || !self.sealed.is_empty()
+    }
+
+    #[inline]
+    fn get_sealed_entry_hashed(
+        &self,
+        key: &[u8],
+        hash: u64,
+    ) -> Option<(&SharedBytes, &SharedBytes)> {
+        let sealed_len = self.sealed.len();
+        if sealed_len == 0 {
+            return None;
+        }
+        if sealed_len == 1 {
+            let delta = &self.sealed[0];
+            if delta.gate.may_contain_hash(hash) {
+                return delta.entries.get_key_value(key);
+            }
+            return None;
+        }
+        if !self.sealed_gate.may_contain_hash(hash) {
+            return None;
+        }
+        for delta in self.sealed.iter().rev() {
+            if delta.gate.may_contain_hash(hash)
+                && let Some(entry) = delta.entries.get_key_value(key)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get_delta_shared_hashed(&self, key: &[u8], hash: u64) -> Option<&SharedBytes> {
+        if !self.active.is_empty()
+            && self.active_gate.may_contain_hash(hash)
+            && let Some(v) = self.active.get(key)
+        {
+            return Some(v);
+        }
+        let sealed_len = self.sealed.len();
+        if sealed_len == 1 {
+            let delta = &self.sealed[0];
+            if delta.gate.may_contain_hash(hash) {
+                return delta.entries.get(key);
+            }
+        } else if sealed_len > 1 && self.sealed_gate.may_contain_hash(hash) {
+            for delta in self.sealed.iter().rev() {
+                if delta.gate.may_contain_hash(hash)
+                    && let Some(v) = delta.entries.get(key)
+                {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get_shared_hashed(&self, key: &[u8], hash: u64) -> Option<&SharedBytes> {
+        if self.has_deltas()
+            && let Some(v) = self.get_delta_shared_hashed(key, hash)
+        {
+            return Some(v);
+        }
+        self.base.get_value(key)
+    }
+
+    fn rebuild_sealed_gate(&mut self) {
+        if self.sealed.len() <= 1 {
+            self.sealed_gate.clear();
+            return;
+        }
+        self.sealed_gate.copy_from(&self.sealed[0].gate);
+        for delta in &self.sealed[1..] {
+            self.sealed_gate.union_with(&delta.gate);
+        }
+    }
+
+    /// Cheap O(1) seal: moves `(active, active_gate)` into an immutable
+    /// `Arc<SealedDelta>` on `sealed` without cloning any keys or values.
+    /// Zero extra gate copy on the 0 -> 1 transition; updates the union gate
+    /// only when 2+ sealed deltas coexist. Returns `true` if a non-empty delta
+    /// was sealed.
+    fn seal_active(&mut self) -> bool {
+        if self.active.is_empty() {
+            return false;
+        }
+        let old_len = self.sealed.len();
+        // Perform fallible reservations before taking `active` / `active_gate`.
+        self.sealed.reserve(1);
+        if old_len >= 1 {
+            self.sealed_gate.reserve();
+        }
+        let entries = std::mem::take(&mut self.active);
+        let gate = self.active_gate.take();
+        self.sealed.push(Arc::new(SealedDelta { entries, gate }));
+        if old_len == 1 {
+            self.sealed_gate.copy_from(&self.sealed[0].gate);
+            self.sealed_gate.union_with(&self.sealed[1].gate);
+        } else if old_len >= 2 {
+            self.sealed_gate.union_with(&self.sealed[old_len].gate);
+        }
+        self.next_gen_id = self.next_gen_id.wrapping_add(1);
+        true
+    }
+
+    /// Upserts `(key, value)` into the sparse `active` delta.
+    ///
+    /// Reuses existing key `Arc<[u8]>` allocations whenever overwriting a key
+    /// already present in `active`, `sealed`, or `base`, returning the shadowed
+    /// previous value (if any) so `live_ordered_lthash` stays exact.
+    /// Uses `active_gate` / `sealed_gate` to skip unnecessary `BTreeMap` searches.
+    fn upsert_active_hashed(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        value: SharedBytes,
+    ) -> Option<SharedBytes> {
+        if !self.active.is_empty()
+            && self.active_gate.may_contain_hash(hash)
+            && let Some(slot) = self.active.get_mut(key)
+        {
+            return Some(std::mem::replace(slot, value));
+        }
+        if let Some((existing_key, existing_val)) = self
+            .get_sealed_entry_hashed(key, hash)
+            .or_else(|| self.base.get_entry(key))
+        {
+            let shared_key = Arc::clone(existing_key);
+            let old_val = Arc::clone(existing_val);
+            // Set gate bit before inserting into `active` so allocation happens first.
+            self.active_gate.insert_hash(hash);
+            self.active.insert(shared_key, value);
+            return Some(old_val);
+        }
+        self.active_gate.insert_hash(hash);
+        self.live_count += 1;
+        self.active.insert(Arc::from(key), value);
+        None
+    }
+}
+
+struct MergeGuard<'a> {
+    shard: &'a Mutex<OrderedShard>,
+    active: bool,
+}
+
+impl Drop for MergeGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut shard) = self.shard.lock()
+        {
+            shard.merge_in_flight = false;
+        }
+    }
+}
+
+struct MergeInput {
+    base: Arc<OrderedGeneration>,
+    /// Exact number of oldest `sealed` deltas captured from the shard.
+    sealed_count: usize,
+    deltas: Vec<Arc<SealedDelta>>,
+    in_lt: LtHash,
+    next_base_gen_id: u64,
+}
+
+struct MergeOutput {
+    /// `None` when `deltas` was empty and the immutable `base` was only verified.
+    new_base: Option<Arc<OrderedGeneration>>,
+    out_lt: LtHash,
+    before_crc: u32,
+    after_crc: u32,
+    bytes: usize,
+    indexed_len: usize,
+}
+
+fn merge_base_with_sorted<'a>(
+    base: &'a [(SharedBytes, SharedBytes)],
+    delta: impl Iterator<Item = (&'a SharedBytes, &'a SharedBytes)>,
+    delta_len_hint: usize,
+) -> Box<[(SharedBytes, SharedBytes)]> {
+    let mut out = Vec::with_capacity(base.len() + delta_len_hint);
+    let mut bi = base.iter().peekable();
+    let mut di = delta.peekable();
+    loop {
+        match (bi.peek(), di.peek()) {
+            (Some((bk, bv)), Some((dk, dv))) => match bk.as_ref().cmp(dk.as_ref()) {
+                std::cmp::Ordering::Less => {
+                    out.push((Arc::clone(bk), Arc::clone(bv)));
+                    bi.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push((Arc::clone(dk), Arc::clone(dv)));
+                    di.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    // Newer delta shadows base.
+                    out.push((Arc::clone(dk), Arc::clone(dv)));
+                    bi.next();
+                    di.next();
+                }
+            },
+            (Some((bk, bv)), None) => {
+                out.push((Arc::clone(bk), Arc::clone(bv)));
+                bi.next();
+            }
+            (None, Some((dk, dv))) => {
+                out.push((Arc::clone(dk), Arc::clone(dv)));
+                di.next();
+            }
+            (None, None) => break,
+        }
+    }
+    out.into_boxed_slice()
+}
+
+/// Merges `base` with immutable `deltas` (ordered oldest -> newest) without
+/// copying any key or value bytes.
+fn merge_generations(
+    base: &OrderedGeneration,
+    deltas: &[Arc<SealedDelta>],
+) -> Box<[(SharedBytes, SharedBytes)]> {
+    debug_assert!(!deltas.is_empty());
+    if deltas.len() == 1 {
+        return merge_base_with_sorted(
+            &base.entries,
+            deltas[0].entries.iter(),
+            deltas[0].entries.len(),
+        );
+    }
+    let mut combined: BTreeMap<&[u8], (&SharedBytes, &SharedBytes)> = BTreeMap::new();
+    for delta in deltas {
+        for (k, v) in delta.entries.iter() {
+            combined.insert(k.as_ref(), (k, v));
+        }
+    }
+    let len = combined.len();
+    merge_base_with_sorted(&base.entries, combined.into_values(), len)
+}
+
+/// Phase 1 (under `shard_mutex`): cheap O(1) seal of `active` onto `sealed` and
+/// capture of immutable `Arc` references + point-in-time `live_ordered_lthash`.
+fn begin_ordered_merge<'a>(shard_mutex: &'a Mutex<OrderedShard>) -> (MergeGuard<'a>, MergeInput) {
+    let mut shard = shard_mutex.lock().unwrap();
+    assert!(
+        !shard.merge_in_flight,
+        "concurrent merge started on the same ordered shard"
+    );
+    shard.merge_in_flight = true;
+    shard.seal_active();
+    let base = Arc::clone(&shard.base);
+    let sealed_count = shard.sealed.len();
+    let deltas: Vec<Arc<SealedDelta>> = shard.sealed.iter().map(Arc::clone).collect();
+    let in_lt = shard.live_ordered_lthash.clone();
+    let next_base_gen_id = shard.next_gen_id.wrapping_add(1);
+    if !deltas.is_empty() {
+        shard.next_gen_id = next_base_gen_id;
+    }
+    drop(shard);
+    let guard = MergeGuard {
+        shard: shard_mutex,
+        active: true,
+    };
+    let input = MergeInput {
+        base,
+        sealed_count,
+        deltas,
+        in_lt,
+        next_base_gen_id,
+    };
+    (guard, input)
+}
+
+/// Phase 2 (zero locks held): merges immutable `base` + `sealed` deltas (or verifies
+/// `base` directly when no deltas exist), builds the new `TransportIndex`, and
+/// computes chunked CRC32C and `LtHash`.
+fn build_ordered_merge(input: &MergeInput) -> MergeOutput {
+    use crate::integrity::crc32c_combine;
+    let mut scratch = Vec::with_capacity(65536);
+
+    if input.deltas.is_empty() {
+        let mut out_lt = LtHash::zero();
+        let (mut crc_acc, mut bytes) = (0u32, 0usize);
+        for (k, v) in input.base.entries.iter() {
+            bytes += k.len() + v.len();
+            out_lt.insert_kv(k, v);
+            scratch.extend_from_slice(k);
+            scratch.extend_from_slice(v);
+            if scratch.len() >= 65536 {
+                crc_acc = crc32c_combine(crc_acc, fast_crc32(&scratch), scratch.len());
+                scratch.clear();
+            }
+        }
+        crc_acc = crc32c_combine(crc_acc, fast_crc32(&scratch), scratch.len());
+        return MergeOutput {
+            new_base: None,
+            out_lt,
+            before_crc: crc_acc,
+            after_crc: crc_acc,
+            bytes,
+            indexed_len: input.base.len(),
+        };
+    }
+
+    let merged = merge_generations(&input.base, &input.deltas);
+    let (mut before_crc, mut after_crc, mut bytes) = (0u32, 0u32, 0usize);
+    for (k, v) in merged.iter() {
+        bytes += k.len() + v.len();
+        scratch.extend_from_slice(k);
+        scratch.extend_from_slice(v);
+        if scratch.len() >= 65536 {
+            before_crc = crc32c_combine(before_crc, fast_crc32(&scratch), scratch.len());
+            scratch.clear();
+        }
+    }
+    before_crc = crc32c_combine(before_crc, fast_crc32(&scratch), scratch.len());
+
+    let items: Vec<_> = merged
+        .iter()
+        .enumerate()
+        .map(|(i, (k, _))| (k.as_ref(), i as u32))
+        .collect();
+    let transport = TransportIndex::build(&items, 1);
+
+    let mut out_lt = LtHash::zero();
+    scratch.clear();
+    for (k, v) in merged.iter() {
+        out_lt.insert_kv(k, v);
+        scratch.extend_from_slice(k);
+        scratch.extend_from_slice(v);
+        if scratch.len() >= 65536 {
+            after_crc = crc32c_combine(after_crc, fast_crc32(&scratch), scratch.len());
+            scratch.clear();
+        }
+    }
+    after_crc = crc32c_combine(after_crc, fast_crc32(&scratch), scratch.len());
+    let indexed_len = merged.len();
+    let new_base = Arc::new(OrderedGeneration {
+        entries: merged,
+        transport,
+        gen_id: input.next_base_gen_id,
+    });
+    MergeOutput {
+        new_base: Some(new_base),
+        out_lt,
+        before_crc,
+        after_crc,
+        bytes,
+        indexed_len,
+    }
+}
+
+/// Phase 3 (under `shard_mutex`): atomically installs `new_base` and drains only
+/// the merged prefix of `sealed`. Any delta sealed after Phase 1 and all writes
+/// in `active` remain intact and continue to shadow `new_base`.
+fn publish_ordered_merge(
+    shard_mutex: &Mutex<OrderedShard>,
+    mut guard: MergeGuard<'_>,
+    input: MergeInput,
+    output: MergeOutput,
+) -> (LtHash, LtHash, u32, u32, usize, usize) {
+    {
+        let mut shard = shard_mutex.lock().unwrap();
+        guard.active = false;
+        shard.merge_in_flight = false;
+        assert!(
+            Arc::ptr_eq(&shard.base, &input.base),
+            "ordered shard base changed during merge"
+        );
+        assert!(
+            shard.sealed.len() >= input.sealed_count
+                && shard.sealed[..input.sealed_count]
+                    .iter()
+                    .zip(&input.deltas)
+                    .all(|(a, b)| Arc::ptr_eq(a, b)),
+            "ordered shard sealed deltas changed during merge"
+        );
+        if let Some(new_base) = output.new_base {
+            debug_assert_ne!(new_base.gen_id, shard.base.gen_id);
+            shard.base = new_base;
+            shard.sealed.drain(..input.sealed_count);
+            shard.rebuild_sealed_gate();
+        } else {
+            debug_assert_eq!(input.sealed_count, 0);
+        }
+    }
+    (
+        input.in_lt,
+        output.out_lt,
+        output.before_crc,
+        output.after_crc,
+        output.bytes,
+        output.indexed_len,
+    )
+}
+
+/// Rebuilds a single `OrderedShard`'s immutable generation without holding the
+/// shard lock across merge, `TransportIndex::build`, CRC32C, or `LtHash`.
+///
+/// Correctness proof:
+/// 1. Phase 1 (`begin_ordered_merge`) seals `active` into an immutable `Arc<OrderedDelta>`
+///    in O(1), captures immutable `Arc` references to `base` and `sealed`, and snapshots
+///    `live_ordered_lthash` (`in_lt`). `merge_in_flight` guarantees a single merge per shard.
+/// 2. Phase 2 (`build_ordered_merge`) runs outside ALL locks over immutable payloads,
+///    so `before_crc`, `after_crc`, and `out_lt` describe the exact same point-in-time
+///    shard state as `in_lt`. If no deltas exist, `base` is verified in place with zero
+///    allocation or `TransportIndex` rebuild.
+/// 3. Phase 3 (`publish_ordered_merge`) re-acquires `shard_mutex`, verifies `base` and
+///    the `sealed[..sealed_count]` pointers are unchanged, atomically swaps `shard.base`,
+///    and drains only `sealed[..sealed_count]`. Any later writes in `active` or deltas
+///    sealed after Phase 1 continue to shadow `new_base`. (There are no deletes on `OrderedShard`.)
+fn rebuild_shard_unlocked(
+    shard_mutex: &Mutex<OrderedShard>,
+) -> (LtHash, LtHash, u32, u32, usize, usize) {
+    let (guard, input) = begin_ordered_merge(shard_mutex);
+    let output = build_ordered_merge(&input);
+    publish_ordered_merge(shard_mutex, guard, input, output)
+}
+
+struct ColdAuxiliaryState {
     dedup: DedupManifold,
     prefetcher: MarkovPrefetcher,
     governor: MirrorDescentGovernor,
-    syndrome: SyndromeSketch<64>,
-    /// Running pre-compaction `LtHash` maintained on `open_with_backend` + `put_key`
-    /// so `CompactionProof::verify` compares true pre-compaction input vs post-compaction output.
-    live_ordered_lthash: LtHash,
     last_verified_lthash: LtHash,
 }
 
@@ -166,6 +848,7 @@ pub struct KibanOmega<B: StorageBackend> {
     cold_sieve_cache: RwLock<SieveCache<MemoryId, Vec<u8>>>,
     /// Phase V3 per-agent cognitive retrieval indexes (lazily populated on `put_memory_cognitive`).
     cognitive: RwLock<HashMap<u32, AgentCognitiveIndex>>,
+    ordered: Vec<Mutex<OrderedShard>>,
     aux: Mutex<ColdAuxiliaryState>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
@@ -209,10 +892,20 @@ impl<B: StorageBackend> KibanOmega<B> {
                 seq: 0,
             })
             .collect();
-        let mut ordered_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut cold_syndrome = SyndromeSketch::<64>::new();
-        let mut live_ordered_lthash = LtHash::zero();
+        let shard_count = (num_lanes * 4).min(64);
+        let mut ordered: Vec<_> = (0..shard_count)
+            .map(|_| OrderedShard::empty(shard_count))
+            .collect();
 
+        // Track only IDs referenced by sidecars during recovery.
+        let mut owners = HashMap::new();
+        for (key, entry) in &recovered.state.live_keys {
+            if !entry.is_delete && key.starts_with(COGNITIVE_WAL_PREFIX) {
+                let bytes = key.get(9..).and_then(|b| b.try_into().ok()).ok_or_else(||
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive key"))?;
+                owners.insert(u128::from_be_bytes(bytes), None);
+            }
+        }
         // Rebuild sharded crystals, ordered map, syndrome sketch, and LtHash from recovered WAL state.
         for (k, entry) in &recovered.state.live_keys {
             if entry.is_delete {
@@ -223,6 +916,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             if let Some(rank_raw) = entry.rank_metric
                 && let Some(agent_id) = parse_agent_id(k)
             {
+                if !owners.is_empty() && let Some((id, _, _)) = recovered.state.manifold.get_at_locator(loc.arena_id(), loc.offset()) && let Some(owner) = owners.get_mut(&id.0) {
+                    *owner = Some(agent_id);
+                }
                 let shard = &mut shard_states[agent_id as usize % num_lanes];
                 shard.syndrome.toggle(kh);
                 // Strictly monotonic sequence floor parsed from key so crash/delete never reuses a seq.
@@ -248,7 +944,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                     loc,
                 );
             } else {
-                cold_syndrome.toggle(kh);
+                let shard = &mut ordered[kh as usize % shard_count];
                 // Restore the exact value bytes from the recovered ValueManifold for `put_key` entries.
                 if let Some((_, raw_bytes, is_comp)) = recovered
                     .state
@@ -263,22 +959,21 @@ impl<B: StorageBackend> KibanOmega<B> {
                     } else {
                         raw_bytes.to_vec()
                     };
-                    live_ordered_lthash.insert_kv(k, &val_bytes);
-                    ordered_map.insert(k.clone(), val_bytes);
+                    shard.syndrome.toggle(kh);
+                    shard.live_ordered_lthash.insert_kv(k, &val_bytes);
+                    shard
+                        .active
+                        .insert(Arc::from(k.as_slice()), Arc::from(val_bytes));
+                    shard.live_count += 1;
                 }
             }
         }
 
-        let ordered_keys: Vec<(Vec<u8>, Vec<u8>)> = ordered_map
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let t_items: Vec<(&[u8], u32)> = ordered_keys
-            .iter()
-            .enumerate()
-            .map(|(i, (k, _))| (k.as_slice(), i as u32))
-            .collect();
-        let transport = TransportIndex::build(&t_items, 1);
+        let mut live_ordered_lthash = LtHash::zero();
+        for shard in &mut ordered {
+            shard.rebuild_initial_base();
+            live_ordered_lthash.add_assign(&shard.live_ordered_lthash);
+        }
 
         let decay_fast_slots: Box<[AtomicSeqlock<DecaySlot10, 52>]> = (0..FAST_AGENT_SLOTS)
             .map(|_| AtomicSeqlock::new(DecaySlot10::default()))
@@ -297,17 +992,12 @@ impl<B: StorageBackend> KibanOmega<B> {
             }
         }
 
-        let wal = Arc::new(WalEngine::from_recovered(backend, wal_cfg, recovered));
+        let wal = Arc::new(WalEngine::try_from_recovered(backend, wal_cfg, recovered)?);
         let hot_shards = shard_states.into_iter().map(RwLock::new).collect();
         let aux = ColdAuxiliaryState {
-            ordered_keys,
-            ordered_map,
-            transport,
             dedup: DedupManifold::new(),
             prefetcher: MarkovPrefetcher::new(4096, 0.4),
             governor: MirrorDescentGovernor::new(0.25, 0.05),
-            syndrome: cold_syndrome,
-            live_ordered_lthash: live_ordered_lthash.clone(),
             last_verified_lthash: live_ordered_lthash,
         };
 
@@ -319,6 +1009,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
             cognitive: RwLock::new(HashMap::new()),
+            ordered: ordered.into_iter().map(Mutex::new).collect(),
             aux: Mutex::new(aux),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
@@ -326,12 +1017,17 @@ impl<B: StorageBackend> KibanOmega<B> {
 
         // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
         let mut cog_records: Vec<CognitiveRecord> = Vec::new();
-        {
-            let aux_guard = db.aux.lock().unwrap();
-            for (k, v) in &aux_guard.ordered_map {
-                if k.starts_with(COGNITIVE_WAL_PREFIX)
-                    && let Some(rec) = CognitiveRecord::decode(v)
-                {
+        for shard in &db.ordered {
+            let aux_guard = shard.lock().unwrap();
+            debug_assert!(!aux_guard.has_deltas());
+            for (k, v) in aux_guard.base.entries.iter() {
+                if k.starts_with(COGNITIVE_WAL_PREFIX) {
+                    let rec = CognitiveRecord::decode(v).ok_or_else(||
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record"))?;
+                    if k.as_ref() != CognitiveRecord::wal_key(rec.agent_id, rec.memory_id)
+                        || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id)) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "cognitive memory ownership mismatch"));
+                    }
                     cog_records.push(rec);
                 }
             }
@@ -348,10 +1044,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             for rec in cog_records {
                 let text = db
                     .get_id(rec.memory_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_default();
+                    .ok().flatten().and_then(|b| String::from_utf8(b).ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid cognitive text"))?;
                 let ent_refs: Vec<&str> = rec.entities.iter().map(|s| s.as_str()).collect();
                 cog_map
                     .entry(rec.agent_id)
@@ -480,13 +1174,26 @@ impl<B: StorageBackend> KibanOmega<B> {
 
     /// Inserts an ordered user-chosen key via Light-Cone WAL.
     pub fn put_key(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
-        let (_, tok) = self.wal.put(lane_id, b"kv:", key, value, None, None)?;
-        let mut aux = self.aux.lock().unwrap();
-        if let Some(old_val) = aux.ordered_map.insert(key.to_vec(), value.to_vec()) {
-            aux.live_ordered_lthash.remove_kv(key, &old_val);
+        if key.starts_with(COGNITIVE_WAL_PREFIX) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved cognitive key"));
         }
-        aux.live_ordered_lthash.insert_kv(key, value);
-        aux.syndrome.toggle(hash_key_64(key).max(1));
+        self.put_ordered(lane_id, key, value)
+    }
+
+    fn put_ordered(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
+        let hash = hash_key_64(key).max(1);
+        let mut shard = self.ordered[hash as usize % self.ordered.len()]
+            .lock()
+            .unwrap();
+        let (_, tok) = self.wal.put(lane_id, b"kv:", key, value, None, None)?;
+        let val_arc: SharedBytes = Arc::from(value);
+        if let Some(old_val) = shard.upsert_active_hashed(key, hash, val_arc) {
+            shard.live_ordered_lthash.remove_kv(key, &old_val);
+        } else {
+            // Membership is unchanged by overwrites, just as on WAL replay.
+            shard.syndrome.toggle(hash);
+        }
+        shard.live_ordered_lthash.insert_kv(key, value);
         Ok(tok)
     }
 
@@ -556,32 +1263,159 @@ impl<B: StorageBackend> KibanOmega<B> {
         }
     }
 
-    /// Ordered key point lookup (checks 1D Optimal Transport index first, then live map).
+    /// Ordered key point lookup (checks word-local delta gates before sparse
+    /// `active` / `sealed` deltas, then the immutable `base` generation's
+    /// 1D Optimal Transport index).
     pub fn get_key(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let aux = self.aux.lock().unwrap();
-        if let Some(loc) = aux
-            .transport
-            .get(key, |i| aux.ordered_keys[i as usize].0.as_slice() == key)
-        {
-            return Some(aux.ordered_keys[loc as usize].1.clone());
-        }
-        aux.ordered_map.get(key).cloned()
+        let hash = hash_key_64(key).max(1);
+        let val = {
+            let shard = self.ordered[hash as usize % self.ordered.len()]
+                .lock()
+                .unwrap();
+            shard.get_shared_hashed(key, hash).map(Arc::clone)
+        };
+        val.map(|v| v.to_vec())
     }
 
-    /// 16-way pipelined batch lookup over the 1D Optimal Transport index.
+    /// 16-way pipelined batch lookup over per-shard word-local delta gates,
+    /// sparse deltas, and immutable 1D Optimal Transport base generations.
+    ///
+    /// Acquires all touched shard locks once in ascending order for the entire
+    /// batch (preserving atomic duplicate reads), runs a single continuous
+    /// 16-way sliding-window prefetch pipeline without per-shard grouping
+    /// allocations, and materializes owned `Vec<u8>` outputs after releasing
+    /// all shard locks.
     pub fn get_batch_pipelined(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
-        let aux = self.aux.lock().unwrap();
-        let mut locs = vec![None; keys.len()];
-        batch_transport_pipelined(&aux.transport, keys, &mut locs, |qi, loc| {
-            aux.ordered_keys[loc as usize].0.as_slice() == keys[qi]
-        });
-        locs.into_iter()
-            .enumerate()
-            .map(|(qi, loc)| match loc {
-                Some(idx) => Some(aux.ordered_keys[idx as usize].1.clone()),
-                None => aux.ordered_map.get(keys[qi]).cloned(),
-            })
+        let n = keys.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![self.get_key(keys[0])];
+        }
+        let shard_count = self.ordered.len();
+        if n <= 64 {
+            let mut touched = 0u64;
+            let mut routes = [0u8; 64];
+            let mut hashes = [0u64; 64];
+            for i in 0..n {
+                let hash = hash_key_64(keys[i]).max(1);
+                let idx = hash as usize % shard_count;
+                touched |= 1u64 << idx;
+                routes[i] = idx as u8;
+                hashes[i] = hash;
+            }
+            let mut out_shared: [Option<SharedBytes>; 64] = [const { None }; 64];
+            self.lookup_batch_locked(
+                keys,
+                &routes[..n],
+                &hashes[..n],
+                touched,
+                &mut out_shared[..n],
+            );
+            let mut out = Vec::with_capacity(n);
+            for slot in &out_shared[..n] {
+                out.push(slot.as_deref().map(<[u8]>::to_vec));
+            }
+            return out;
+        }
+        if n <= 256 {
+            let mut touched = 0u64;
+            let mut routes = [0u8; 256];
+            let mut hashes = [0u64; 256];
+            for i in 0..n {
+                let hash = hash_key_64(keys[i]).max(1);
+                let idx = hash as usize % shard_count;
+                touched |= 1u64 << idx;
+                routes[i] = idx as u8;
+                hashes[i] = hash;
+            }
+            let mut out_shared: Vec<Option<SharedBytes>> = vec![None; n];
+            self.lookup_batch_locked(keys, &routes[..n], &hashes[..n], touched, &mut out_shared);
+            return out_shared
+                .into_iter()
+                .map(|v| v.map(|b| b.to_vec()))
+                .collect();
+        }
+        let mut touched = 0u64;
+        let mut routes = Vec::with_capacity(n);
+        let mut hashes = Vec::with_capacity(n);
+        for &key in keys {
+            let hash = hash_key_64(key).max(1);
+            let idx = hash as usize % shard_count;
+            touched |= 1u64 << idx;
+            routes.push(idx as u8);
+            hashes.push(hash);
+        }
+        let mut out_shared: Vec<Option<SharedBytes>> = vec![None; n];
+        self.lookup_batch_locked(keys, &routes, &hashes, touched, &mut out_shared);
+        out_shared
+            .into_iter()
+            .map(|v| v.map(|b| b.to_vec()))
             .collect()
+    }
+
+    fn lookup_batch_locked(
+        &self,
+        keys: &[&[u8]],
+        routes: &[u8],
+        hashes: &[u64],
+        mut touched: u64,
+        out_shared: &mut [Option<SharedBytes>],
+    ) {
+        let mut guards: [Option<std::sync::MutexGuard<'_, OrderedShard>>; 64] =
+            [const { None }; 64];
+        while touched != 0 {
+            let idx = touched.trailing_zeros() as usize;
+            guards[idx] = Some(self.ordered[idx].lock().unwrap());
+            touched &= touched - 1;
+        }
+
+        const WIDTH: usize = 16;
+        let n = keys.len();
+        let mut ring: [Option<(usize, u64, u8)>; WIDTH] = [None; WIDTH];
+
+        let launch = |i: usize,
+                      guards: &[Option<std::sync::MutexGuard<'_, OrderedShard>>; 64],
+                      out_shared: &mut [Option<SharedBytes>]|
+         -> Option<(usize, u64, u8)> {
+            let shard = guards[routes[i] as usize].as_ref().unwrap();
+            let key = keys[i];
+            if shard.has_deltas()
+                && let Some(v) = shard.get_delta_shared_hashed(key, hashes[i])
+            {
+                out_shared[i] = Some(Arc::clone(v));
+                None
+            } else {
+                shard.base.transport.prefetch_key(key)
+            }
+        };
+
+        let prime = n.min(WIDTH);
+        for (i, slot) in ring.iter_mut().enumerate().take(prime) {
+            *slot = launch(i, &guards, out_shared);
+        }
+        for i in 0..n {
+            let slot = i & (WIDTH - 1);
+            if let Some((pred, coord, fp)) = ring[slot] {
+                let shard = guards[routes[i] as usize].as_ref().unwrap();
+                let key = keys[i];
+                if let Some(loc) =
+                    shard
+                        .base
+                        .transport
+                        .probe_prefetched(pred, coord, fp, |loc| {
+                            shard.base.entries[loc as usize].0.as_ref() == key
+                        })
+                {
+                    out_shared[i] = Some(Arc::clone(&shard.base.entries[loc as usize].1));
+                }
+            }
+            let next = i + WIDTH;
+            if next < n {
+                ring[slot] = launch(next, &guards, out_shared);
+            }
+        }
     }
 
     /// A3: Zero-allocation, lock-free `AtomicSeqlock` read of the top-10 decaying
@@ -665,18 +1499,22 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// A7 idle / LLM-wait hint: warms predicted next reads via Markov model.
     pub fn on_llm_wait_hint(&self, agent_id: u32) -> Option<usize> {
         let aux = self.aux.lock().unwrap();
-        aux.prefetcher
-            .on_llm_wait_hint(agent_id, aux.transport.pockets())
+        self.ordered.iter().find_map(|shard| {
+            let shard = shard.lock().unwrap();
+            aux.prefetcher
+                .on_llm_wait_hint(agent_id, shard.base.transport.pockets())
+        })
     }
 
     /// Captures a lightweight snapshot descriptor (`LtHash` + `GF(2^64)` syndrome sketch).
     pub fn snapshot(&self) -> EngineSnapshot {
-        let aux = self.aux.lock().unwrap();
+        let shards: Vec<_> = self.ordered.iter().map(|s| s.lock().unwrap()).collect();
         let mut lt = LtHash::zero();
-        for (k, v) in &aux.ordered_map {
-            lt.insert_kv(k, v);
+        let mut combined_syn = SyndromeSketch::new();
+        for shard in &shards {
+            lt.add_assign(&shard.live_ordered_lthash);
+            combined_syn = combined_syn.diff_sketch(&shard.syndrome);
         }
-        let mut combined_syn = aux.syndrome.clone();
         let mut total_seq = 0u64;
         for s in &self.hot_shards {
             let guard = s.read().unwrap();
@@ -702,26 +1540,58 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// - Compacts & rebases A6 `DedupManifold` chains (`depth <= 2`).
     /// - Runs B11 `CRC32C-combine` + `LtHash` verification (`CompactionProof`).
     /// - Steps the Entropic Mirror-Descent RUM governor.
+    ///
+    /// Panics if cold-tier WAL compaction fails. Prefer [`Self::try_compact`] to handle
+    /// storage I/O errors explicitly.
     pub fn compact(&self) -> CompactReport {
-        let (report, _) = self.pk_sched.run_background_slice(|| {
+        self.try_compact().expect("KibanOmega::compact failed")
+    }
+
+    /// Fallible variant of [`Self::compact`].
+    ///
+    /// Propagates any error from cold-tier WAL compaction (sync or atomic lane replacement)
+    /// instead of swallowing it. Ordered shards are rebuilt independently using a
+    /// snapshot → unlock → build/hash → dirty-replay → install protocol so no ordered shard
+    /// lock is held across `TransportIndex::build`, cold WAL compaction, or proof verification.
+    pub fn try_compact(&self) -> io::Result<CompactReport> {
+        let (report, _) = self.pk_sched.run_background_slice(|| -> io::Result<CompactReport> {
             let mut aux = self.aux.lock().unwrap();
 
-            // 1. Snapshot TRUE pre-compaction input state BEFORE compaction mutates anything:
-            //    - `in_ordered_lt`: incrementally maintained running LtHash of ordered keys
-            //    - `in_cold_lt`: logical LtHash of live ValueManifold records before cold rANS
-            //    - `pre_block_crcs`: per-record CRC32C of pre-compaction ordered_map records
-            let in_ordered_lt = aux.live_ordered_lthash.clone();
-            let in_cold_lt = self.wal.compute_logical_lthash(self.opts.lang_codec.as_ref());
-            let mut pre_block_crcs = Vec::with_capacity(aux.ordered_map.len());
-            for (k, v) in &aux.ordered_map {
-                let mut rec = Vec::with_capacity(k.len() + v.len());
-                rec.extend_from_slice(k);
-                rec.extend_from_slice(v);
-                pre_block_crcs.push((fast_crc32(&rec), rec.len()));
-            }
+            // 1. Rebuild each ordered shard independently without holding all shard locks
+            //    or holding any shard lock across index construction / cold compaction.
+            let total_keys: usize = self
+                .ordered
+                .iter()
+                .map(|s| s.lock().unwrap().live_count)
+                .sum();
+            let shard_results: Vec<_> = if total_keys >= 8192 {
+                let width = self.ordered.len().div_ceil(8);
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = self
+                        .ordered
+                        .chunks(width)
+                        .map(|tile| {
+                            scope.spawn(move || {
+                                tile.iter()
+                                    .map(rebuild_shard_unlocked)
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .flat_map(|w| w.join().unwrap())
+                        .collect()
+                })
+            } else {
+                self.ordered.iter().map(rebuild_shard_unlocked).collect()
+            };
 
-            // 2. Run cold-tier rANS + dedup compaction and rebuild 1D Optimal Transport.
-            let cold_compressed = if self.opts.compression_policy
+            // 2. Run verified cold-tier rANS and dedup compaction with ZERO ordered locks held.
+            //    The returned `LtHash` delta covers every record modified in place from the exact
+            //    same snapshot under the WAL compaction barrier, avoiding false positives under
+            //    concurrent `put_key` / `put_new` writes.
+            let cold_stats = if self.opts.compression_policy
                 == CompressionPolicy::HotRawColdRans
                 && (self.opts.lang_codec.is_some() || self.opts.enable_dedup)
             {
@@ -731,44 +1601,31 @@ impl<B: StorageBackend> KibanOmega<B> {
                     None
                 };
                 self.wal
-                    .compact_cold_records(self.opts.lang_codec.as_ref(), dedup_opt)
-                    .unwrap_or(0)
+                    .compact_cold_records_verified(self.opts.lang_codec.as_ref(), dedup_opt)?
             } else {
-                0
+                ColdCompactStats::empty()
             };
             let rebased = aux.dedup.compact_and_rebase();
 
-            aux.ordered_keys = aux
-                .ordered_map
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let t_items: Vec<(&[u8], u32)> = aux
-                .ordered_keys
-                .iter()
-                .enumerate()
-                .map(|(i, (k, _))| (k.as_slice(), i as u32))
-                .collect();
-            aux.transport = TransportIndex::build(&t_items, 1);
-
-            // 3. Independently compute post-compaction output LtHash & combined CRC32C,
-            //    and verify `in_ordered_lt + in_cold_lt == out_ordered_lt + out_cold_lt`
-            //    plus `CRC32C-combine(pre_block_crcs) == CRC32C(post_compaction_output)`.
+            // 3. Reduce shard results in canonical shard order even when workers finish out of order.
+            let mut in_ordered_lt = LtHash::zero();
             let mut out_ordered_lt = LtHash::zero();
-            let mut concat_bytes = Vec::new();
-            for (k, v) in &aux.ordered_keys {
-                out_ordered_lt.insert_kv(k, v);
-                concat_bytes.extend_from_slice(k);
-                concat_bytes.extend_from_slice(v);
+            let mut actual_out_crc = 0u32;
+            let mut pre_block_crcs = Vec::with_capacity(shard_results.len());
+            let mut transport_keys_indexed = 0usize;
+            for (in_lt, out_lt, before, after, len, indexed_len) in shard_results {
+                in_ordered_lt.add_assign(&in_lt);
+                out_ordered_lt.add_assign(&out_lt);
+                pre_block_crcs.push((before, len));
+                actual_out_crc = crate::integrity::crc32c_combine(actual_out_crc, after, len);
+                transport_keys_indexed += indexed_len;
             }
-            let out_cold_lt = self.wal.compute_logical_lthash(self.opts.lang_codec.as_ref());
-            let total_out_lt = out_ordered_lt.add(&out_cold_lt);
-            let actual_out_crc = fast_crc32(&concat_bytes);
+            let total_out_lt = out_ordered_lt.add(&cold_stats.out_lthash);
             let zero = LtHash::zero();
 
             let proof_res = CompactionProof::verify(
                 &in_ordered_lt,
-                &in_cold_lt,
+                &cold_stats.in_lthash,
                 &zero,
                 &total_out_lt,
                 &pre_block_crcs,
@@ -784,13 +1641,13 @@ impl<B: StorageBackend> KibanOmega<B> {
             aux.last_verified_lthash = total_out_lt;
             aux.governor.step([-0.2, -0.3, -0.5]);
 
-            CompactReport {
-                transport_keys_indexed: aux.ordered_keys.len(),
-                cold_compressed_records: cold_compressed,
+            Ok(CompactReport {
+                transport_keys_indexed,
+                cold_compressed_records: cold_stats.compressed_records,
                 dedup_rebased_records: rebased,
                 lthash_verified,
                 crc_combine_verified,
-            }
+            })
         });
         report
     }
@@ -903,7 +1760,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         };
         let wal_key = CognitiveRecord::wal_key(agent_id, mem_id);
         let payload = rec.encode();
-        let tok2 = self.put_key(lane as u16, &wal_key, &payload)?;
+        let tok2 = self.put_ordered(lane as u16, &wal_key, &payload)?;
 
         let mut cog = self.cognitive.write().unwrap();
         cog.entry(agent_id).or_default().insert_bitemporal(
@@ -1155,9 +2012,18 @@ impl<B: StorageBackend> KibanOmega<B> {
 }
 
 #[inline]
-fn format_agent_prefix(agent_id: u32) -> [u8; 10] {
+pub(crate) fn format_agent_prefix(agent_id: u32) -> [u8; 10] {
     let mut buf = *b"ag:000000:";
-    let mut n = agent_id % 1_000_000;
+    // Legacy decimal prefixes remain byte-identical. For larger IDs the
+    // first of six base64 digits is A..D, disjoint from decimal prefixes.
+    let mut n = agent_id;
+    if n >= 1_000_000 {
+        for digit in buf[3..9].iter_mut().rev() {
+            *digit = AGENT_DIGITS[(n & 63) as usize];
+            n >>= 6;
+        }
+        return buf;
+    }
     for i in (3..9).rev() {
         buf[i] = b'0' + (n % 10) as u8;
         n /= 10;
@@ -1178,10 +2044,20 @@ fn format_agent_key(prefix: &[u8; 10], seq: u64) -> [u8; 21] {
     buf
 }
 
+const AGENT_DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 fn parse_agent_id(key: &[u8]) -> Option<u32> {
     let s = std::str::from_utf8(key).ok()?;
     let rest = s.strip_prefix("ag:")?;
     let colon = rest.find(':')?;
+    let digits = &rest.as_bytes()[..colon];
+    if digits.len() == 6 && matches!(digits[0], b'A'..=b'D') {
+        let mut id = 0u32;
+        for digit in digits {
+            id = (id << 6) | AGENT_DIGITS.iter().position(|d| d == digit)? as u32;
+        }
+        return (id >= 1_000_000).then_some(id);
+    }
     rest[..colon].parse::<u32>().ok()
 }
 
@@ -1608,16 +2484,21 @@ mod tests {
         let clean = db.compact();
         assert!(clean.lthash_verified && clean.crc_combine_verified);
 
-        // Inject a 1-bit silent corruption into `ordered_map` without updating `live_ordered_lthash`.
+        // Inject a 1-bit silent corruption into the published immutable generation
+        // without updating `live_ordered_lthash`.
         {
-            let mut aux = db.aux.lock().unwrap();
-            let v = aux.ordered_map.get_mut(b"k1".as_slice()).unwrap();
-            v[0] ^= 0x01;
+            let idx = crate::filter::monkey::hash_key_64(b"k1").max(1) as usize % db.ordered.len();
+            let mut shard = db.ordered[idx].lock().unwrap();
+            let pos = shard.base.get_index(b"k1").unwrap();
+            let base = std::sync::Arc::make_mut(&mut shard.base);
+            let mut flipped = base.entries[pos].1.to_vec();
+            flipped[0] ^= 0x01;
+            base.entries[pos].1 = std::sync::Arc::from(flipped);
         }
         let corrupted = db.compact();
         assert!(
             !corrupted.lthash_verified,
-            "CompactionProof MUST reject single-bit corruption in ordered_map"
+            "CompactionProof MUST reject single-bit corruption in published ordered generation"
         );
     }
 
@@ -2896,6 +3777,1306 @@ mod tests {
                 "leaf hit radius out of band: {}",
                 h.radius
             );
+        }
+    }
+
+    struct DbFaultBackend {
+        inner: Arc<SimBackend>,
+        fail_sync: std::sync::atomic::AtomicBool,
+        fail_truncate: std::sync::atomic::AtomicBool,
+        fail_replace: std::sync::atomic::AtomicBool,
+        pause_replace: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+
+    impl DbFaultBackend {
+        fn new(inner: Arc<SimBackend>) -> Self {
+            Self {
+                inner,
+                fail_sync: std::sync::atomic::AtomicBool::new(false),
+                fail_truncate: std::sync::atomic::AtomicBool::new(false),
+                fail_replace: std::sync::atomic::AtomicBool::new(false),
+                pause_replace: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl crate::wal::StorageBackend for DbFaultBackend {
+        fn write_frame(
+            &self,
+            lane_id: u16,
+            frame_idx: u64,
+            frame: &[u8; crate::wal::FRAME_SIZE],
+        ) -> std::io::Result<()> {
+            self.inner.write_frame(lane_id, frame_idx, frame)
+        }
+
+        fn fdatasync_lane(&self, lane_id: u16) -> std::io::Result<()> {
+            if self.fail_sync.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other(
+                    "injected db fdatasync error",
+                ));
+            }
+            self.inner.fdatasync_lane(lane_id)
+        }
+
+        fn read_frame(
+            &self,
+            lane_id: u16,
+            frame_idx: u64,
+            out: &mut [u8; crate::wal::FRAME_SIZE],
+        ) -> std::io::Result<bool> {
+            self.inner.read_frame(lane_id, frame_idx, out)
+        }
+
+        fn lane_frame_count(&self, lane_id: u16) -> std::io::Result<u64> {
+            self.inner.lane_frame_count(lane_id)
+        }
+
+        fn write_parity_frame(
+            &self,
+            lane_id: u16,
+            stripe_id: u64,
+            frame: &[u8; crate::wal::FRAME_SIZE],
+        ) -> std::io::Result<()> {
+            self.inner.write_parity_frame(lane_id, stripe_id, frame)
+        }
+
+        fn fdatasync_parity(&self, lane_id: u16) -> std::io::Result<()> {
+            self.inner.fdatasync_parity(lane_id)
+        }
+
+        fn read_parity_frame(
+            &self,
+            lane_id: u16,
+            stripe_id: u64,
+            out: &mut [u8; crate::wal::FRAME_SIZE],
+        ) -> std::io::Result<bool> {
+            self.inner.read_parity_frame(lane_id, stripe_id, out)
+        }
+
+        fn truncate_lane(
+            &self,
+            lane_id: u16,
+            data_frames: u64,
+            parity_frames: u64,
+        ) -> std::io::Result<()> {
+            if self.fail_truncate.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other(
+                    "injected db truncate error",
+                ));
+            }
+            self.inner.truncate_lane(lane_id, data_frames, parity_frames)
+        }
+
+        fn replace_lane_atomic(
+            &self,
+            lane_id: u16,
+            data_frames: &[[u8; crate::wal::FRAME_SIZE]],
+            parity_frames: &[[u8; crate::wal::FRAME_SIZE]],
+        ) -> std::io::Result<()> {
+            if let Some((entered_tx, release_rx)) = self.pause_replace.lock().unwrap().take() {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            if self.fail_replace.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other(
+                    "injected replace_lane_atomic error",
+                ));
+            }
+            self.inner
+                .replace_lane_atomic(lane_id, data_frames, parity_frames)
+        }
+    }
+
+    #[test]
+    fn open_with_backend_propagates_repair_sync_and_truncate_errors() {
+        use std::sync::atomic::Ordering;
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: true,
+            arena_capacity: 64 * 1024,
+            ..KibanOmegaOptions::default()
+        };
+        let sim = Arc::new(SimBackend::new(2));
+        {
+            let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+            for i in 0..4u32 {
+                db.put_new(0, 1.0 + i as f64, 100.0 + i as f64, &[42u8; 128])
+                    .unwrap();
+            }
+            db.sync_all().unwrap();
+        }
+        let crashed = Arc::new(sim.crash_and_reboot(0xBEEF));
+        assert!(crashed.inject_durable_sector_tear(0, 0, 0, false));
+        let pre = WalEngine::recover(crashed.as_ref(), 2, 64 * 1024, true).unwrap();
+        assert_eq!(pre.repaired_frames.len(), 1);
+
+        // 1. Repair fdatasync error must fail open_with_backend.
+        let faulty_sync = Arc::new(DbFaultBackend::new(Arc::clone(&crashed)));
+        faulty_sync.fail_sync.store(true, Ordering::SeqCst);
+        let err = match KibanOmega::open_with_backend(faulty_sync, opts.clone()) {
+            Ok(_) => panic!("expected repair fdatasync error on open_with_backend"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("fdatasync"), "unexpected error: {err}");
+
+        // 2. Tail truncate error must fail open_with_backend.
+        let faulty_trunc = Arc::new(DbFaultBackend::new(crashed));
+        faulty_trunc.fail_truncate.store(true, Ordering::SeqCst);
+        let err = match KibanOmega::open_with_backend(faulty_trunc, opts) {
+            Ok(_) => panic!("expected tail truncate error on open_with_backend"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("truncate"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn try_compact_propagates_sync_and_replace_errors() {
+        use std::sync::atomic::Ordering;
+        use super::CompressionPolicy;
+        use crate::compress::LangCodec;
+
+        let corpus: Vec<Vec<u8>> = (0..16)
+            .map(|i| {
+                format!(
+                    "Compaction failure test payload #{i}: highly compressible repeated text repeated text repeated text."
+                )
+                .into_bytes()
+            })
+            .collect();
+        let codec = LangCodec::train(corpus.iter().map(Vec::as_slice));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: true,
+            arena_capacity: 64 * 1024,
+            lang_codec: Some(codec),
+            compression_policy: CompressionPolicy::HotRawColdRans,
+            ..KibanOmegaOptions::default()
+        };
+
+        let sim = Arc::new(SimBackend::new(2));
+        let faulty = Arc::new(DbFaultBackend::new(Arc::clone(&sim)));
+        let db = KibanOmega::open_with_backend(Arc::clone(&faulty), opts.clone()).unwrap();
+        let mut minted = Vec::new();
+        for (i, payload) in corpus.iter().enumerate() {
+            let (id, _) = db
+                .put_new((i % 2) as u32, 1.0 + i as f64, 100.0 + i as f64, payload)
+                .unwrap();
+            minted.push((id, payload.clone()));
+        }
+
+        // 1. Sync failure on dirty buffered frames in compact Phase 0 must return Err.
+        faulty.fail_sync.store(true, Ordering::SeqCst);
+        let err = db.try_compact().unwrap_err();
+        assert!(err.to_string().contains("fdatasync"), "unexpected error: {err}");
+        faulty.fail_sync.store(false, Ordering::SeqCst);
+        db.sync_all().unwrap();
+
+        // 2. replace_lane_atomic failure must return Err instead of swallowing to Ok(0).
+        faulty.fail_replace.store(true, Ordering::SeqCst);
+        let err = db.try_compact().unwrap_err();
+        assert!(err.to_string().contains("replace_lane_atomic"), "unexpected error: {err}");
+        faulty.fail_replace.store(false, Ordering::SeqCst);
+
+        // Live reads stay intact, and reopening from the untouched on-disk WAL recovers every value.
+        for (id, expected) in &minted {
+            assert_eq!(db.get_id(*id).unwrap().as_deref(), Some(expected.as_slice()));
+        }
+        let reopened = KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xFA11)), opts).unwrap();
+        for (id, expected) in &minted {
+            assert_eq!(
+                reopened.get_id(*id).unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_and_id_reads_proceed_while_cold_compaction_blocks_in_wal_replace() {
+        use std::sync::mpsc;
+        use super::CompressionPolicy;
+        use crate::compress::LangCodec;
+
+        let corpus: Vec<Vec<u8>> = (0..16)
+            .map(|i| {
+                format!(
+                    "Foreground read stall regression #{i}: repeated compressible payload repeated compressible payload."
+                )
+                .into_bytes()
+            })
+            .collect();
+        let codec = LangCodec::train(corpus.iter().map(Vec::as_slice));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: true,
+            arena_capacity: 64 * 1024,
+            lang_codec: Some(codec),
+            compression_policy: CompressionPolicy::HotRawColdRans,
+            ..KibanOmegaOptions::default()
+        };
+
+        let sim = Arc::new(SimBackend::new(2));
+        let faulty = Arc::new(DbFaultBackend::new(sim));
+        let db = Arc::new(KibanOmega::open_with_backend(Arc::clone(&faulty), opts).unwrap());
+
+        let mut ids = Vec::new();
+        for (i, payload) in corpus.iter().enumerate() {
+            let (id, _) = db
+                .put_new((i % 2) as u32, 1.0 + i as f64, 100.0 + i as f64, payload)
+                .unwrap();
+            db.put_key((i % 2) as u16, format!("ord:{i:02}").as_bytes(), payload)
+                .unwrap();
+            ids.push((id, payload.clone()));
+        }
+        db.sync_all().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *faulty.pause_replace.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let db_compact = Arc::clone(&db);
+        let compact_handle = std::thread::spawn(move || db_compact.try_compact());
+
+        // Wait until try_compact() is paused inside replace_lane_atomic.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("compaction never entered replace_lane_atomic");
+
+        // All ordered reads, batch reads, ID reads, and crystal reads must complete
+        // immediately without blocking on compaction!
+        let db_reader = Arc::clone(&db);
+        let ids_copy = ids.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_handle = std::thread::spawn(move || {
+            for (i, (_, expected)) in ids_copy.iter().enumerate() {
+                let k = format!("ord:{i:02}");
+                assert_eq!(
+                    db_reader.get_key(k.as_bytes()).as_deref(),
+                    Some(expected.as_slice())
+                );
+            }
+            let batch_keys: Vec<Vec<u8>> =
+                (0..corpus.len()).map(|i| format!("ord:{i:02}").into_bytes()).collect();
+            let batch_refs: Vec<&[u8]> = batch_keys.iter().map(Vec::as_slice).collect();
+            let got_batch = db_reader.get_batch_pipelined(&batch_refs);
+            for (i, got) in got_batch.iter().enumerate() {
+                assert_eq!(got.as_deref(), Some(ids_copy[i].1.as_slice()));
+            }
+            for (id, expected) in &ids_copy {
+                assert_eq!(
+                    db_reader.get_id(*id).unwrap().as_deref(),
+                    Some(expected.as_slice())
+                );
+            }
+            assert!(!db_reader.top_important(0, 5).is_empty());
+            assert!(!db_reader.recent_for_agent(0, 5).is_empty());
+            done_tx.send(()).unwrap();
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("foreground reads stalled behind replace_lane_atomic");
+        reader_handle.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        let rep = compact_handle.join().unwrap().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        assert!(rep.cold_compressed_records > 0);
+    }
+
+    #[test]
+    fn concurrent_put_key_during_unlocked_ordered_rebuild_preserves_latest_values() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use super::CompressionPolicy;
+        use crate::compress::LangCodec;
+
+        let corpus: Vec<Vec<u8>> = (0..16)
+            .map(|i| {
+                format!("Concurrent ordered rebuild payload #{i}: repeated compressible text.")
+                    .into_bytes()
+            })
+            .collect();
+        let codec = LangCodec::train(corpus.iter().map(Vec::as_slice));
+        let opts = KibanOmegaOptions {
+            num_lanes: 4,
+            enable_parity: true,
+            arena_capacity: 256 * 1024,
+            lang_codec: Some(codec),
+            compression_policy: CompressionPolicy::HotRawColdRans,
+            ..KibanOmegaOptions::default()
+        };
+
+        let sim = Arc::new(SimBackend::new(4));
+        let db = Arc::new(KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap());
+
+        // Seed keys that will be repeatedly overwritten during concurrent rebuilds.
+        let base_keys = 256usize;
+        for i in 0..base_keys {
+            db.put_key(
+                (i % 4) as u16,
+                format!("hot:{i:04}").as_bytes(),
+                b"v0000_compressible_baseline_text",
+            )
+            .unwrap();
+        }
+        db.sync_all().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for tid in 0..4usize {
+            let db_w = Arc::clone(&db);
+            let stop_w = Arc::clone(&stop);
+            writers.push(std::thread::spawn(move || {
+                let mut final_kv = Vec::new();
+                for round in 1..=200usize {
+                    let k = format!("hot:{:04}", (tid + round * 4) % base_keys);
+                    let v = format!("t{tid}_r{round:04}_compressible_updated_text").into_bytes();
+                    db_w.put_key(tid as u16, k.as_bytes(), &v).unwrap();
+                    let new_k = format!("new:{tid}:{round:04}");
+                    db_w.put_key(tid as u16, new_k.as_bytes(), &v).unwrap();
+                    final_kv.push((new_k, v));
+                }
+                // Write a deterministic final value for every key owned by this thread.
+                let mut owned_final = Vec::new();
+                for i in (tid..base_keys).step_by(4) {
+                    let k = format!("hot:{i:04}");
+                    let v = format!("final_t{tid}_k{i:04}_compressible_value").into_bytes();
+                    db_w.put_key(tid as u16, k.as_bytes(), &v).unwrap();
+                    owned_final.push((k, v));
+                }
+                let _ = stop_w.load(Ordering::Relaxed);
+                (owned_final, final_kv)
+            }));
+        }
+
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        let compactor = std::thread::spawn(move || {
+            let mut runs = 0usize;
+            while !stop_c.load(Ordering::Acquire) || runs < 3 {
+                let rep = db_c.try_compact().unwrap();
+                assert!(
+                    rep.lthash_verified && rep.crc_combine_verified,
+                    "compaction proof failed under concurrent put_key: {rep:?}"
+                );
+                runs += 1;
+                if stop_c.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            runs
+        });
+
+        let mut expected_all = Vec::new();
+        for w in writers {
+            let (owned_final, final_kv) = w.join().unwrap();
+            expected_all.extend(owned_final);
+            expected_all.extend(final_kv);
+        }
+        stop.store(true, Ordering::Release);
+        assert!(compactor.join().unwrap() >= 1);
+
+        // Final rebuild & verify every live lookup path matches exact latest values.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        let key_refs: Vec<&[u8]> = expected_all.iter().map(|(k, _)| k.as_bytes()).collect();
+        let batch_vals = db.get_batch_pipelined(&key_refs);
+        for ((k, expected), batch_v) in expected_all.iter().zip(batch_vals) {
+            assert_eq!(
+                db.get_key(k.as_bytes()).as_deref(),
+                Some(expected.as_slice()),
+                "stale get_key for {k}"
+            );
+            assert_eq!(
+                batch_v.as_deref(),
+                Some(expected.as_slice()),
+                "stale get_batch_pipelined for {k}"
+            );
+        }
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xC04C)), opts).unwrap();
+        for (k, expected) in &expected_all {
+            assert_eq!(
+                reopened.get_key(k.as_bytes()).as_deref(),
+                Some(expected.as_slice()),
+                "reopen mismatch for {k}"
+            );
+        }
+    }
+
+    fn keys_on_shard(num_shards: usize, target_shard: usize, count: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        let mut i = 0usize;
+        while out.len() < count {
+            let k = format!("genk:{i:05}").into_bytes();
+            if crate::filter::monkey::hash_key_64(&k).max(1) as usize % num_shards == target_shard {
+                out.push(k);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn ordered_generations_single_copy_shared_payloads_and_sparse_delta() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 3);
+        let (k_stay, k_ow, k_new) = (&keys[0], &keys[1], &keys[2]);
+
+        db.put_key(0, k_stay, b"stay_payload_v0").unwrap();
+        db.put_key(0, k_ow, b"overwrite_payload_v0").unwrap();
+
+        let rep1 = db.try_compact().unwrap();
+        assert!(rep1.lthash_verified && rep1.crc_combine_verified);
+
+        let (base_v1, gen_v1, stay_k_ptr, stay_v_ptr, ow_k_arc) = {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty());
+            assert!(shard.sealed.is_empty());
+            assert_eq!(shard.base.len(), 2);
+            assert_eq!(shard.live_count, 2);
+            for (k, v) in shard.base.entries.iter() {
+                assert_eq!(Arc::strong_count(k), 1, "committed key must be single-copy");
+                assert_eq!(Arc::strong_count(v), 1, "committed value must be single-copy");
+            }
+            let (sk, sv) = shard.base.get_entry(k_stay).unwrap();
+            let (ok, _) = shard.base.get_entry(k_ow).unwrap();
+            (
+                Arc::clone(&shard.base),
+                shard.base.gen_id,
+                sk.as_ptr(),
+                sv.as_ptr(),
+                Arc::clone(ok),
+            )
+        };
+
+        // Overwrite an existing base key: sparse active delta reuses the base key Arc.
+        db.put_key(1, k_ow, b"overwrite_payload_v1").unwrap();
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(Arc::ptr_eq(&shard.base, &base_v1));
+            assert_eq!(shard.active.len(), 1);
+            assert!(shard.sealed.is_empty());
+            assert_eq!(shard.live_count, 2);
+            let (active_k, _) = shard.active.get_key_value(k_ow.as_slice()).unwrap();
+            assert!(Arc::ptr_eq(active_k, &ow_k_arc));
+            assert_eq!(
+                shard.base.get_value(k_ow).unwrap().as_ref(),
+                b"overwrite_payload_v0"
+            );
+        }
+        assert_eq!(
+            db.get_key(k_ow).as_deref(),
+            Some(b"overwrite_payload_v1".as_slice())
+        );
+        assert_eq!(
+            db.get_batch_pipelined(&[k_stay, k_ow]),
+            vec![
+                Some(b"stay_payload_v0".to_vec()),
+                Some(b"overwrite_payload_v1".to_vec()),
+            ]
+        );
+
+        // Second overwrite in active reuses active's key Arc as well; brand-new key grows active to 2.
+        db.put_key(0, k_ow, b"overwrite_payload_v2").unwrap();
+        db.put_key(1, k_new, b"brand_new_payload_v1").unwrap();
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.active.len(), 2);
+            assert_eq!(shard.live_count, 3);
+            let (active_k, _) = shard.active.get_key_value(k_ow.as_slice()).unwrap();
+            assert!(Arc::ptr_eq(active_k, &ow_k_arc));
+        }
+        drop(ow_k_arc);
+
+        // Merge publishes a new immutable generation sharing unmodified key/value allocations.
+        let rep2 = db.try_compact().unwrap();
+        assert!(rep2.lthash_verified && rep2.crc_combine_verified);
+        let (base_v2, gen_v2) = {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty());
+            assert!(shard.sealed.is_empty());
+            assert_eq!(shard.base.len(), 3);
+            assert_eq!(shard.live_count, 3);
+            assert!(!Arc::ptr_eq(&shard.base, &base_v1));
+            assert!(shard.base.gen_id > gen_v1);
+            let (sk, sv) = shard.base.get_entry(k_stay).unwrap();
+            assert_eq!(sk.as_ptr(), stay_k_ptr, "unmodified key bytes were copied");
+            assert_eq!(sv.as_ptr(), stay_v_ptr, "unmodified value bytes were copied");
+            (Arc::clone(&shard.base), shard.base.gen_id)
+        };
+        drop(base_v1);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            for (k, v) in shard.base.entries.iter() {
+                assert_eq!(Arc::strong_count(k), 1, "merged key must remain single-copy");
+                assert_eq!(Arc::strong_count(v), 1, "merged value must remain single-copy");
+            }
+        }
+        assert_eq!(
+            db.get_key(k_ow).as_deref(),
+            Some(b"overwrite_payload_v2".as_slice())
+        );
+        assert_eq!(
+            db.get_key(k_new).as_deref(),
+            Some(b"brand_new_payload_v1".as_slice())
+        );
+
+        // Clean compaction with no deltas skips rebuilding base while still verifying proofs.
+        let rep3 = db.try_compact().unwrap();
+        assert!(rep3.lthash_verified && rep3.crc_combine_verified);
+        let shard = db.ordered[0].lock().unwrap();
+        assert!(Arc::ptr_eq(&shard.base, &base_v2));
+        assert_eq!(shard.base.gen_id, gen_v2);
+    }
+
+    #[test]
+    fn ordered_generations_multiple_sealed_deltas_and_shadowing() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let mut expected = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+
+        // Base generation: 80 keys (triggers both <=64 tiled and >64 grouped batch paths).
+        for i in 0..80usize {
+            let k = format!("mkey:{i:03}").into_bytes();
+            let v = format!("base_val_{i:03}").into_bytes();
+            db.put_key((i % 2) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+
+        // Sealed delta 0: overwrite 0..30 + insert 80..90.
+        for i in 0..30usize {
+            let k = format!("mkey:{i:03}").into_bytes();
+            let v = format!("sealed0_val_{i:03}").into_bytes();
+            db.put_key((i % 2) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for i in 80..90usize {
+            let k = format!("mkey:{i:03}").into_bytes();
+            let v = format!("sealed0_new_{i:03}").into_bytes();
+            db.put_key((i % 2) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for s in &db.ordered {
+            s.lock().unwrap().seal_active();
+        }
+
+        // Sealed delta 1: overwrite some base keys (30..45), some sealed0 keys (10..20, 80..85), insert 90..100.
+        for i in (10..20).chain(30..45).chain(80..85) {
+            let k = format!("mkey:{i:03}").into_bytes();
+            let v = format!("sealed1_val_{i:03}").into_bytes();
+            db.put_key(((i + 1) % 2) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for i in 90..100usize {
+            let k = format!("mkey:{i:03}").into_bytes();
+            let v = format!("sealed1_new_{i:03}").into_bytes();
+            db.put_key((i % 2) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for s in &db.ordered {
+            s.lock().unwrap().seal_active();
+        }
+
+        // Active delta: overwrite across base (45..55), sealed0 (0..5), sealed1 (15..20, 90..95), insert 100..110.
+        for i in (0..5).chain(15..20).chain(45..55).chain(90..95) {
+            let k = format!("mkey:{i:03}").into_bytes();
+            let v = format!("active_val_{i:03}").into_bytes();
+            db.put_key((i % 2) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for i in 100..110usize {
+            let k = format!("mkey:{i:03}").into_bytes();
+            let v = format!("active_new_{i:03}").into_bytes();
+            db.put_key((i % 2) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+
+        // Verify live_count, point reads, <=64 batch reads (with dup + missing), and >64 grouped batch reads.
+        let total_live: usize = db.ordered.iter().map(|s| s.lock().unwrap().live_count).sum();
+        assert_eq!(total_live, expected.len());
+        for (k, v) in &expected {
+            assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()));
+        }
+        let small_batch: Vec<&[u8]> = vec![
+            b"mkey:000",
+            b"mkey:012",
+            b"mkey:017",
+            b"mkey:040",
+            b"mkey:050",
+            b"mkey:070",
+            b"mkey:082",
+            b"mkey:092",
+            b"mkey:105",
+            b"mkey:017", // duplicate
+            b"mkey:missing",
+        ];
+        let small_got = db.get_batch_pipelined(&small_batch);
+        for (k, got) in small_batch.iter().zip(small_got) {
+            assert_eq!(got.as_deref(), expected.get(*k).map(Vec::as_slice));
+        }
+
+        let mut large_batch: Vec<&[u8]> = expected.keys().map(Vec::as_slice).collect();
+        large_batch.push(b"mkey:000");
+        large_batch.push(b"mkey:082");
+        large_batch.push(b"mkey:missing");
+        let large_got = db.get_batch_pipelined(&large_batch);
+        assert!(large_batch.len() > 64);
+        for (k, got) in large_batch.iter().zip(large_got) {
+            assert_eq!(got.as_deref(), expected.get(*k).map(Vec::as_slice));
+        }
+
+        // Compact merges base + sealed[0] + sealed[1] + active cleanly.
+        let rep2 = db.try_compact().unwrap();
+        assert!(rep2.lthash_verified && rep2.crc_combine_verified);
+        for s in &db.ordered {
+            let g = s.lock().unwrap();
+            assert!(g.active.is_empty());
+            assert!(g.sealed.is_empty());
+        }
+        let large_got_after = db.get_batch_pipelined(&large_batch);
+        for (k, got) in large_batch.iter().zip(large_got_after) {
+            assert_eq!(got.as_deref(), expected.get(*k).map(Vec::as_slice));
+        }
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0x6E4E)), opts).unwrap();
+        for (k, v) in &expected {
+            assert_eq!(reopened.get_key(k).as_deref(), Some(v.as_slice()));
+        }
+    }
+
+    #[test]
+    fn ordered_generations_delta_sealed_during_merge_survives_publish() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 4);
+        let (k_base, k_s0, k_s1, k_new) = (&keys[0], &keys[1], &keys[2], &keys[3]);
+
+        // Initial base with k_base.
+        db.put_key(0, k_base, b"base_v0").unwrap();
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Write k_s0 and k_s1 into active, then begin Phase 1 (seals them as sealed[0]).
+        db.put_key(0, k_s0, b"sealed0_v0").unwrap();
+        db.put_key(0, k_s1, b"sealed0_v0").unwrap();
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0]);
+        assert_eq!(input.sealed_count, 1);
+
+        // While Phase 2 runs off-lock: overwrite k_base, overwrite k_s0, insert k_new, seal as sealed[1],
+        // and write one more overwrite into active!
+        db.put_key(0, k_base, b"sealed1_base_v1").unwrap();
+        db.put_key(0, k_s0, b"sealed1_s0_v1").unwrap();
+        db.put_key(0, k_new, b"sealed1_new_v1").unwrap();
+        assert!(db.ordered[0].lock().unwrap().seal_active());
+        db.put_key(0, k_s0, b"active_s0_v2").unwrap();
+
+        assert_eq!(db.get_key(k_base).as_deref(), Some(b"sealed1_base_v1".as_slice()));
+        assert_eq!(db.get_key(k_s0).as_deref(), Some(b"active_s0_v2".as_slice()));
+        assert_eq!(db.get_key(k_s1).as_deref(), Some(b"sealed0_v0".as_slice()));
+        assert_eq!(db.get_key(k_new).as_deref(), Some(b"sealed1_new_v1".as_slice()));
+
+        // Complete Phase 2 + Phase 3.
+        let output = super::build_ordered_merge(&input);
+        let (in_lt, out_lt, _, _, _, indexed_len) =
+            super::publish_ordered_merge(&db.ordered[0], guard, input, output);
+        assert_eq!(in_lt, out_lt);
+        assert_eq!(indexed_len, 3);
+
+        // Post-Phase-1 sealed[1] and active must BOTH survive publication!
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(!shard.merge_in_flight);
+            assert_eq!(shard.sealed.len(), 1, "delta sealed during merge must survive publish");
+            assert_eq!(shard.active.len(), 1, "active delta during merge must survive publish");
+            assert_eq!(shard.base.len(), 3);
+            assert_eq!(shard.live_count, 4);
+        }
+        assert_eq!(db.get_key(k_base).as_deref(), Some(b"sealed1_base_v1".as_slice()));
+        assert_eq!(db.get_key(k_s0).as_deref(), Some(b"active_s0_v2".as_slice()));
+        assert_eq!(db.get_key(k_s1).as_deref(), Some(b"sealed0_v0".as_slice()));
+        assert_eq!(db.get_key(k_new).as_deref(), Some(b"sealed1_new_v1".as_slice()));
+        assert_eq!(
+            db.get_batch_pipelined(&[k_base, k_s0, k_s1, k_new]),
+            vec![
+                Some(b"sealed1_base_v1".to_vec()),
+                Some(b"active_s0_v2".to_vec()),
+                Some(b"sealed0_v0".to_vec()),
+                Some(b"sealed1_new_v1".to_vec()),
+            ]
+        );
+
+        // Subsequent compaction merges remaining sealed + active cleanly.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.sealed.is_empty());
+            assert!(shard.active.is_empty());
+            assert_eq!(shard.base.len(), 4);
+            assert_eq!(shard.live_count, 4);
+        }
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0x5EA1)), opts).unwrap();
+        assert_eq!(reopened.get_key(k_base).as_deref(), Some(b"sealed1_base_v1".as_slice()));
+        assert_eq!(reopened.get_key(k_s0).as_deref(), Some(b"active_s0_v2".as_slice()));
+        assert_eq!(reopened.get_key(k_s1).as_deref(), Some(b"sealed0_v0".as_slice()));
+        assert_eq!(reopened.get_key(k_new).as_deref(), Some(b"sealed1_new_v1".as_slice()));
+    }
+
+    #[test]
+    fn ordered_generations_corruption_in_delta_detected_by_compaction_proof() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 2);
+        db.put_key(0, &keys[0], b"baseline_value").unwrap();
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        db.put_key(0, &keys[1], b"delta_value_clean").unwrap();
+        {
+            let mut shard = db.ordered[0].lock().unwrap();
+            let slot = shard.active.get_mut(keys[1].as_slice()).unwrap();
+            let mut flipped = slot.to_vec();
+            flipped[0] ^= 0x01;
+            *slot = Arc::from(flipped);
+        }
+        let rep = db.try_compact().unwrap();
+        assert!(
+            !rep.lthash_verified,
+            "CompactionProof MUST reject single-bit corruption in sparse delta"
+        );
+    }
+
+    #[test]
+    fn ordered_generations_panic_during_merge_preserves_sealed_data_and_recovers() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 2);
+        db.put_key(0, &keys[0], b"val_zero").unwrap();
+        db.put_key(0, &keys[1], b"val_one").unwrap();
+
+        // Begin merge (seals active -> sealed) and drop MergeGuard without publishing.
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0]);
+        assert_eq!(input.sealed_count, 1);
+        drop(input);
+        drop(guard);
+
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(!shard.merge_in_flight, "MergeGuard must clear merge_in_flight on drop");
+            assert_eq!(shard.sealed.len(), 1);
+            assert!(shard.active.is_empty());
+        }
+        assert_eq!(db.get_key(&keys[0]).as_deref(), Some(b"val_zero".as_slice()));
+        assert_eq!(db.get_key(&keys[1]).as_deref(), Some(b"val_one".as_slice()));
+
+        // Next compaction cleanly merges the retained sealed delta into base.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        let shard = db.ordered[0].lock().unwrap();
+        assert!(shard.sealed.is_empty());
+        assert_eq!(shard.base.len(), 2);
+        assert_eq!(shard.live_count, 2);
+    }
+
+    #[test]
+    fn delta_gate_bit_independence_and_no_false_negatives_across_shard_counts() {
+        use crate::filter::monkey::hash_key_64;
+
+        for shard_count in [4usize, 8, 12, 16, 32, 64] {
+            let words = super::delta_gate_words_for_shards(shard_count);
+            let shift = super::shard_hash_shift(shard_count);
+            let mut gate = super::DeltaGate::empty(words, shift);
+            let target_shard = 1 % shard_count;
+
+            let mut in_hashes = Vec::with_capacity(500);
+            let mut out_hashes = Vec::with_capacity(10_000);
+            let mut i = 0u64;
+            while in_hashes.len() < 500 || out_hashes.len() < 10_000 {
+                let k = format!("dg:{shard_count}:{i:06}");
+                let h = hash_key_64(k.as_bytes()).max(1);
+                if h as usize % shard_count == target_shard {
+                    if in_hashes.len() < 500 {
+                        gate.insert_hash(h);
+                        in_hashes.push(h);
+                    } else if out_hashes.len() < 10_000 {
+                        out_hashes.push(h);
+                    }
+                }
+                i += 1;
+            }
+            for &h in &in_hashes {
+                assert!(
+                    gate.may_contain_hash(h),
+                    "false negative for shard_count={shard_count}"
+                );
+            }
+            let skipped = out_hashes.iter().filter(|&&h| !gate.may_contain_hash(h)).count();
+            let skip_pct = 100.0 * skipped as f64 / out_hashes.len() as f64;
+            assert!(
+                skip_pct > 95.0,
+                "shard_count={shard_count} skip_pct={skip_pct:.2}% unexpectedly low (words={words}, shift={shift})"
+            );
+        }
+    }
+
+    #[test]
+    fn delta_gate_exact_fallback_on_forced_collision_and_wildcard() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 5);
+        let (k_base, k_s0, k_s1, k_act, k_miss) = (&keys[0], &keys[1], &keys[2], &keys[3], &keys[4]);
+
+        db.put_key(0, k_base, b"base_v0").unwrap();
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        db.put_key(0, k_s0, b"sealed0_v0").unwrap();
+        assert!(db.ordered[0].lock().unwrap().seal_active());
+        db.put_key(0, k_s1, b"sealed1_v0").unwrap();
+        assert!(db.ordered[0].lock().unwrap().seal_active());
+        db.put_key(0, k_act, b"active_v0").unwrap();
+
+        // 1. Force all bits set (100% false-positive collision) across active, sealed, and union gates.
+        {
+            let mut shard = db.ordered[0].lock().unwrap();
+            shard.active_gate.words.fill(u64::MAX);
+            shard.sealed_gate.words.fill(u64::MAX);
+            for d in &mut shard.sealed {
+                let d_mut = Arc::get_mut(d).unwrap();
+                d_mut.gate.words.fill(u64::MAX);
+            }
+        }
+        assert_eq!(db.get_key(k_base).as_deref(), Some(b"base_v0".as_slice()));
+        assert_eq!(db.get_key(k_s0).as_deref(), Some(b"sealed0_v0".as_slice()));
+        assert_eq!(db.get_key(k_s1).as_deref(), Some(b"sealed1_v0".as_slice()));
+        assert_eq!(db.get_key(k_act).as_deref(), Some(b"active_v0".as_slice()));
+        assert_eq!(db.get_key(k_miss), None);
+
+        // Overwrite existing sealed key under full collision and verify LtHash stays exact.
+        db.put_key(0, k_s0, b"sealed0_v1").unwrap();
+        assert_eq!(db.get_key(k_s0).as_deref(), Some(b"sealed0_v1".as_slice()));
+
+        // 2. Clear gates to empty wildcard sentinel ("may contain any key") and verify union_with
+        //    preserves wildcard semantics without dropping any sealed entry.
+        let mut wildcard_union = {
+            let mut shard = db.ordered[0].lock().unwrap();
+            shard.active_gate.clear();
+            let d0 = Arc::get_mut(&mut shard.sealed[0]).unwrap();
+            d0.gate.clear();
+            shard.rebuild_sealed_gate();
+            assert!(
+                shard.sealed_gate.is_empty(),
+                "union containing a wildcard gate must remain wildcard"
+            );
+            shard.sealed_gate.clone()
+        };
+        let populated = {
+            let shard = db.ordered[0].lock().unwrap();
+            shard.sealed[1].gate.clone()
+        };
+        wildcard_union.union_with(&populated);
+        assert!(wildcard_union.is_empty());
+
+        let mut rev_union = populated;
+        rev_union.union_with(&wildcard_union);
+        assert!(rev_union.is_empty());
+
+        let query: Vec<&[u8]> = vec![k_base, k_s0, k_s1, k_act, k_miss, k_s0, k_base];
+        assert_eq!(
+            db.get_batch_pipelined(&query),
+            vec![
+                Some(b"base_v0".to_vec()),
+                Some(b"sealed0_v1".to_vec()),
+                Some(b"sealed1_v0".to_vec()),
+                Some(b"active_v0".to_vec()),
+                None,
+                Some(b"sealed0_v1".to_vec()),
+                Some(b"base_v0".to_vec()),
+            ]
+        );
+
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        let shard = db.ordered[0].lock().unwrap();
+        assert!(shard.active_gate.is_empty() && shard.sealed_gate.is_empty());
+    }
+
+    #[test]
+    fn delta_gate_lifecycle_active_sealed_concurrent_panic_and_recovery() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 6);
+        let (k0, k1, k2, k3, k4, k_oversized) =
+            (&keys[0], &keys[1], &keys[2], &keys[3], &keys[4], &keys[5]);
+
+        // Initial state after open has empty gates.
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active_gate.is_empty());
+            assert!(shard.sealed_gate.is_empty());
+        }
+
+        // Rejected oversized WAL write must not allocate or mutate active_gate / active.
+        let oversized = vec![0xCDu8; super::MAX_RECORD_BYTES + 1024];
+        assert_eq!(
+            db.put_key(0, k_oversized, &oversized).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty());
+            assert!(shard.active_gate.is_empty());
+            assert_eq!(shard.live_count, 0);
+        }
+
+        // 0 -> 1 seal: sealed_gate stays empty (readers probe sealed[0].gate directly).
+        db.put_key(0, k0, b"v0").unwrap();
+        assert!(!db.ordered[0].lock().unwrap().active_gate.is_empty());
+        assert!(db.ordered[0].lock().unwrap().seal_active());
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active_gate.is_empty());
+            assert_eq!(shard.sealed.len(), 1);
+            assert!(!shard.sealed[0].gate.is_empty());
+            assert!(shard.sealed_gate.is_empty());
+        }
+
+        // 1 -> 2 -> 3 seals: sealed_gate materializes exact union.
+        db.put_key(0, k1, b"v1").unwrap();
+        assert!(db.ordered[0].lock().unwrap().seal_active());
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.sealed.len(), 2);
+            assert!(!shard.sealed_gate.is_empty());
+            let h0 = crate::filter::monkey::hash_key_64(k0).max(1);
+            let h1 = crate::filter::monkey::hash_key_64(k1).max(1);
+            assert!(shard.sealed_gate.may_contain_hash(h0));
+            assert!(shard.sealed_gate.may_contain_hash(h1));
+        }
+        db.put_key(0, k2, b"v2").unwrap();
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0]);
+        assert_eq!(input.sealed_count, 3);
+
+        // Concurrent post-Phase-1 sealed delta (k3) + active write (k4) + overwrite of k0.
+        db.put_key(0, k3, b"v3_post_seal").unwrap();
+        db.put_key(0, k0, b"v0_post_seal").unwrap();
+        assert!(db.ordered[0].lock().unwrap().seal_active());
+        db.put_key(0, k4, b"v4_active").unwrap();
+
+        // Simulate panic/unwind by dropping MergeGuard without publishing.
+        drop(input);
+        drop(guard);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(!shard.merge_in_flight);
+            assert_eq!(shard.sealed.len(), 4);
+            assert!(!shard.sealed_gate.is_empty());
+            assert!(!shard.active_gate.is_empty());
+        }
+        assert_eq!(db.get_key(k0).as_deref(), Some(b"v0_post_seal".as_slice()));
+        assert_eq!(db.get_key(k1).as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(db.get_key(k2).as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(db.get_key(k3).as_deref(), Some(b"v3_post_seal".as_slice()));
+        assert_eq!(db.get_key(k4).as_deref(), Some(b"v4_active".as_slice()));
+
+        // Partial publish: capture first 4 sealed deltas, add 1 more sealed delta after Phase 1,
+        // publish prefix, and confirm sealed_gate clears cleanly for the 1 remaining sealed delta.
+        let (guard2, input2) = super::begin_ordered_merge(&db.ordered[0]);
+        assert_eq!(input2.sealed_count, 5); // previous 4 sealed + newly sealed active (k4)
+        db.put_key(0, k1, b"v1_after_p1").unwrap();
+        assert!(db.ordered[0].lock().unwrap().seal_active());
+        let output2 = super::build_ordered_merge(&input2);
+        let (in_lt, out_lt, _, _, _, _) =
+            super::publish_ordered_merge(&db.ordered[0], guard2, input2, output2);
+        assert_eq!(in_lt, out_lt);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.sealed.len(), 1);
+            assert!(shard.sealed_gate.is_empty(), "single remaining sealed delta needs no union gate");
+            assert!(!shard.sealed[0].gate.is_empty());
+            assert!(shard.active_gate.is_empty());
+        }
+        assert_eq!(db.get_key(k1).as_deref(), Some(b"v1_after_p1".as_slice()));
+
+        // Final compact drains everything and drops both gates to 0 bytes.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty() && shard.sealed.is_empty());
+            assert!(shard.active_gate.is_empty() && shard.sealed_gate.is_empty());
+        }
+
+        // Recovery leaves both gates empty while preserving every value.
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xDA7A)), opts).unwrap();
+        for shard in &reopened.ordered {
+            let g = shard.lock().unwrap();
+            assert!(g.active.is_empty() && g.sealed.is_empty());
+            assert!(g.active_gate.is_empty() && g.sealed_gate.is_empty());
+        }
+        assert_eq!(reopened.get_key(k0).as_deref(), Some(b"v0_post_seal".as_slice()));
+        assert_eq!(reopened.get_key(k1).as_deref(), Some(b"v1_after_p1".as_slice()));
+        assert_eq!(reopened.get_key(k2).as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(reopened.get_key(k3).as_deref(), Some(b"v3_post_seal".as_slice()));
+        assert_eq!(reopened.get_key(k4).as_deref(), Some(b"v4_active".as_slice()));
+    }
+
+    #[test]
+    fn get_batch_pipelined_edge_sizes_and_atomic_duplicates_with_deltas() {
+        let sim = Arc::new(SimBackend::new(4));
+        let opts = KibanOmegaOptions {
+            num_lanes: 4,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let mut expected = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+
+        for i in 0..300usize {
+            let k = format!("edge:{i:04}").into_bytes();
+            let v = format!("base_{i:04}").into_bytes();
+            db.put_key((i % 4) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Sealed delta 0: overwrite 0..60 + insert 300..320.
+        for i in 0..60usize {
+            let k = format!("edge:{i:04}").into_bytes();
+            let v = format!("s0_{i:04}").into_bytes();
+            db.put_key((i % 4) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for i in 300..320usize {
+            let k = format!("edge:{i:04}").into_bytes();
+            let v = format!("s0_new_{i:04}").into_bytes();
+            db.put_key((i % 4) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for s in &db.ordered {
+            s.lock().unwrap().seal_active();
+        }
+
+        // Sealed delta 1: overwrite 30..90 + insert 320..340.
+        for i in 30..90usize {
+            let k = format!("edge:{i:04}").into_bytes();
+            let v = format!("s1_{i:04}").into_bytes();
+            db.put_key(((i + 1) % 4) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for i in 320..340usize {
+            let k = format!("edge:{i:04}").into_bytes();
+            let v = format!("s1_new_{i:04}").into_bytes();
+            db.put_key((i % 4) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for s in &db.ordered {
+            s.lock().unwrap().seal_active();
+        }
+
+        // Active delta: overwrite 45..110 + insert 340..360.
+        for i in 45..110usize {
+            let k = format!("edge:{i:04}").into_bytes();
+            let v = format!("act_{i:04}").into_bytes();
+            db.put_key((i % 4) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+        for i in 340..360usize {
+            let k = format!("edge:{i:04}").into_bytes();
+            let v = format!("act_new_{i:04}").into_bytes();
+            db.put_key((i % 4) as u16, &k, &v).unwrap();
+            expected.insert(k, v);
+        }
+
+        let pool: Vec<Vec<u8>> = (0..360usize)
+            .map(|i| format!("edge:{i:04}").into_bytes())
+            .chain((0..20usize).map(|i| format!("miss:{i:04}").into_bytes()))
+            .collect();
+
+        for len in [0usize, 1, 2, 15, 16, 17, 32, 63, 64, 65, 128, 256, 257, 513] {
+            let query: Vec<&[u8]> = (0..len)
+                .map(|i| {
+                    // Force duplicate hot keys spanning base, sealed0, sealed1, active, and miss.
+                    let idx = match i % 11 {
+                        0 => 0,   // sealed0
+                        3 => 35,  // sealed1
+                        5 => 55,  // active
+                        7 => 200, // base
+                        9 => 365, // miss
+                        _ => (i * 17) % pool.len(),
+                    };
+                    pool[idx].as_slice()
+                })
+                .collect();
+            let got = db.get_batch_pipelined(&query);
+            assert_eq!(got.len(), len, "len mismatch for batch size {len}");
+            for (pos, (&k, v)) in query.iter().zip(got.iter()).enumerate() {
+                assert_eq!(
+                    v.as_deref(),
+                    expected.get(k).map(Vec::as_slice),
+                    "mismatch at batch size {len}, pos {pos}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delta_gate_concurrent_writes_reads_and_compaction_preserve_exactness() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sim = Arc::new(SimBackend::new(4));
+        let opts = KibanOmegaOptions {
+            num_lanes: 4,
+            ..KibanOmegaOptions::default()
+        };
+        let db = Arc::new(KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap());
+        let seeded: Vec<Vec<u8>> = (0..128usize)
+            .map(|i| format!("conc:{i:04}").into_bytes())
+            .collect();
+        for (i, k) in seeded.iter().enumerate() {
+            db.put_key((i % 4) as u16, k, b"v0000").unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for tid in 0..4usize {
+            let db_w = Arc::clone(&db);
+            writers.push(std::thread::spawn(move || {
+                let mut owned = Vec::new();
+                for round in 1..=200usize {
+                    let i = (round * 4 + tid) % 128;
+                    let k = format!("conc:{i:04}").into_bytes();
+                    let v = format!("w{tid}r{round:03}").into_bytes();
+                    db_w.put_key(tid as u16, &k, &v).unwrap();
+                    if round % 25 == 0 {
+                        let idx = crate::filter::monkey::hash_key_64(&k).max(1) as usize
+                            % db_w.ordered.len();
+                        db_w.ordered[idx].lock().unwrap().seal_active();
+                    }
+                }
+                for i in (tid..128).step_by(4) {
+                    let k = format!("conc:{i:04}").into_bytes();
+                    let v = format!("fin{tid}_{i:03}").into_bytes();
+                    db_w.put_key(tid as u16, &k, &v).unwrap();
+                    owned.push((k, v));
+                }
+                owned
+            }));
+        }
+
+        let mut readers = Vec::new();
+        for rid in 0..2usize {
+            let db_r = Arc::clone(&db);
+            let stop_r = Arc::clone(&stop);
+            let keys_r = seeded.clone();
+            readers.push(std::thread::spawn(move || {
+                let miss = b"conc:missing".to_vec();
+                let sizes = [32usize, 65, 256, 300];
+                let mut step = 0usize;
+                while !stop_r.load(Ordering::Acquire) || step < 4 {
+                    let len = sizes[(step + rid) % sizes.len()];
+                    let q: Vec<&[u8]> = (0..len)
+                        .map(|i| {
+                            if i % 13 == 0 {
+                                miss.as_slice()
+                            } else if i % 4 == 0 {
+                                keys_r[0].as_slice()
+                            } else {
+                                keys_r[(i * 7 + step) % keys_r.len()].as_slice()
+                            }
+                        })
+                        .collect();
+                    let res = db_r.get_batch_pipelined(&q);
+                    assert_eq!(res.len(), len);
+                    let mut first_seen = std::collections::HashMap::<&[u8], &Option<Vec<u8>>>::new();
+                    for (&k, v) in q.iter().zip(res.iter()) {
+                        if k == miss.as_slice() {
+                            assert!(v.is_none());
+                        } else {
+                            assert!(v.is_some(), "seeded key vanished during race");
+                        }
+                        if let Some(prev) = first_seen.insert(k, v) {
+                            assert_eq!(prev, v, "duplicate key diverged inside batch");
+                        }
+                    }
+                    step += 1;
+                }
+            }));
+        }
+
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        let compactor = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                let rep = db_c.try_compact().unwrap();
+                assert!(rep.lthash_verified && rep.crc_combine_verified);
+                std::thread::yield_now();
+            }
+        });
+
+        let mut expected = Vec::new();
+        for w in writers {
+            expected.extend(w.join().unwrap());
+        }
+        stop.store(true, Ordering::Release);
+        compactor.join().unwrap();
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        for s in &db.ordered {
+            let g = s.lock().unwrap();
+            assert!(g.active.is_empty() && g.sealed.is_empty());
+            assert!(g.active_gate.is_empty() && g.sealed_gate.is_empty());
+        }
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xBEEF_6A7E)), opts)
+                .unwrap();
+        for (k, v) in &expected {
+            assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()));
+            assert_eq!(reopened.get_key(k).as_deref(), Some(v.as_slice()));
         }
     }
 }

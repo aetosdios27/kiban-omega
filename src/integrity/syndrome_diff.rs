@@ -26,6 +26,31 @@ pub fn gf64_mul(mut a: u64, mut b: u64) -> u64 {
     acc
 }
 
+// Four interleaved power streams avoid a single 128-multiply dependency chain.
+// The high half is folded twice because the reduction polynomial has degree four.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+unsafe fn toggle_pclmul(words: &mut [u64], x: u64) {
+    use std::arch::x86_64::*;
+    let poly = _mm_cvtsi64_si128(GF64_POLY as i64);
+    let mul = |a, b| {
+        let product = _mm_clmulepi64_si128::<0>(a, b);
+        let fold = _mm_clmulepi64_si128::<1>(product, poly);
+        let carry = _mm_clmulepi64_si128::<1>(fold, poly);
+        _mm_xor_si128(product, _mm_xor_si128(fold, carry))
+    };
+    let first = _mm_cvtsi64_si128(x as i64);
+    let second = mul(first, first);
+    let stride = mul(second, second);
+    let mut powers = [first, second, mul(first, second), stride];
+    for chunk in words.chunks_mut(4) {
+        for (word, power) in chunk.iter_mut().zip(&mut powers) {
+            *word ^= _mm_cvtsi128_si64(*power) as u64;
+            *power = mul(*power, stride);
+        }
+    }
+}
+
 /// Squaring in `GF(2^64)`.
 #[inline]
 pub fn gf64_sq(a: u64) -> u64 {
@@ -278,6 +303,12 @@ impl<const MAX_DIFF: usize> SyndromeSketch<MAX_DIFF> {
         if x == 0 {
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("pclmulqdq") {
+            // SAFETY: the CPU feature is checked above. Only low halves feed each product.
+            unsafe { toggle_pclmul(&mut self.syndromes, x) };
+            return;
+        }
         let mut pow = x;
         for s in &mut self.syndromes {
             *s ^= pow;
@@ -341,6 +372,28 @@ impl<const MAX_DIFF: usize> SyndromeSketch<MAX_DIFF> {
 #[cfg(test)]
 mod tests {
     use super::SyndromeSketch;
+
+    #[test]
+    fn powers_match_scalar_including_partial_chunks() {
+        fn check<const N: usize>() {
+            let mut sketch = SyndromeSketch::<N>::new();
+            let mut expected = vec![0; 2 * N];
+            for x in [0, 1, u64::MAX, 1 << 63]
+                .into_iter()
+                .chain((1..=256u64).map(|i| i.wrapping_mul(0x9E3779B97F4A7C15)))
+            {
+                sketch.toggle(x);
+                let mut power = x;
+                for word in &mut expected {
+                    *word ^= power;
+                    power = super::gf64_mul(power, x);
+                }
+                assert_eq!(sketch.syndromes, expected);
+            }
+        }
+        check::<3>();
+        check::<64>();
+    }
 
     #[test]
     fn property_gf64_syndrome_diff_exact_recovery() {

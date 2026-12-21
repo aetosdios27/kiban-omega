@@ -790,7 +790,7 @@ impl AgentCognitiveIndex {
             return false;
         }
         if let Some((a, b)) = tt.valid_between
-            && !(bt.valid_from <= b && bt.valid_to >= a)
+            && !(a <= b && bt.valid_from < bt.valid_to && bt.valid_from <= b && bt.valid_to > a)
         {
             return false;
         }

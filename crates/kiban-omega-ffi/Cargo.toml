@@ -9,4 +9,4 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-kiban-omega = { path = "../.." }
+kiban-omega = { path = "../..", version = "0.1.0" }

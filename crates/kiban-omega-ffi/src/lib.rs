@@ -405,7 +405,9 @@ pub unsafe extern "C" fn ko_compact(db: *mut KoDb, out_proof_ok: *mut c_int) -> 
             return KoStatus::ErrInvalidArg;
         }
         let db = unsafe { &*db };
-        let rep = db.inner.compact();
+        let Ok(rep) = db.inner.try_compact() else {
+            return KoStatus::ErrIo;
+        };
         if !out_proof_ok.is_null() {
             unsafe {
                 *out_proof_ok = c_int::from(rep.lthash_verified && rep.crc_combine_verified);

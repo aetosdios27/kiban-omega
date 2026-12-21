@@ -10,3 +10,6 @@ requires-python = ">=3.10"
 
 [project.scripts]
 kiban-omega-mcp = "kiban_omega_mcp.server:main"
+
+[tool.setuptools.packages.find]
+include = ["kiban_omega", "kiban_omega_mcp"]

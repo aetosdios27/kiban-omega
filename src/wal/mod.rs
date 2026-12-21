@@ -10,8 +10,8 @@ pub mod uring_backend;
 
 pub use backend::{FileBackend, StorageBackend};
 pub use engine::{
-    CausalTokenVec, DurabilityToken, DurableFrontier, GateWaitStats, MAX_CAUSAL_LANES,
-    RecoveredState, WalConfig, WalEngine,
+    CausalTokenVec, ColdCompactStats, DurabilityToken, DurableFrontier, GateWaitStats,
+    MAX_CAUSAL_LANES, RecoveredState, WalConfig, WalEngine,
 };
 pub use frame::{FRAME_SIZE, MAX_RECORD_BYTES, PARITY_STRIPE_K, WalOp, WalRecord};
 #[cfg(target_os = "linux")]

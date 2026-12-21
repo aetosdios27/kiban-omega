@@ -157,7 +157,7 @@ impl HopeEncoder {
             }
         }
         // Remaining bits are EOF (0) + zero padding -> left-shift into MSB!
-        if filled < 64 {
+        if filled > 0 && filled < 64 {
             bit_buf <<= 64 - filled;
         }
         bit_buf

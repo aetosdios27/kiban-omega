@@ -203,6 +203,134 @@ KoStatus ko_search_cognitive_tt(
 
 void ko_free_cognitive_hits(KoCognitiveHit *ptr, size_t len);
 
+typedef struct KoHyperbolicHit {
+    KoMemoryId memory_id;
+    float distance;
+    float score;
+    float radius;
+} KoHyperbolicHit;
+
+int ko_record_cognitive_feedback(
+    KoDb *db,
+    uint32_t agent_id,
+    uint64_t receipt_id,
+    const float *query_ptr,
+    size_t query_len,
+    const KoMemoryId *cited_ptr,
+    size_t cited_len,
+    const KoMemoryId *ignored_ptr,
+    size_t ignored_len
+);
+
+KoStatus ko_set_cognitive_static_offset(
+    KoDb *db,
+    uint32_t agent_id,
+    const float *offset_ptr,
+    size_t offset_len
+);
+
+KoStatus ko_put_memory_cognitive_with_context(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    const char *channel,
+    const char *kind,
+    int is_external,
+    const char *typed_entities_lines,
+    const char *speakers_csv,
+    KoMemoryId *out_id,
+    KoDurabilityToken *out_token
+);
+
+KoStatus ko_search_cognitive_sessions(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    float abstention_threshold,
+    size_t prefix_k,
+    size_t pool_size,
+    const char *target_entity_type,
+    int allow_external,
+    double gap_secs,
+    KoCognitiveHit **out_hits,
+    size_t *out_len
+);
+
+KoStatus ko_set_cognitive_constraint_schema(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *predicates_lines,
+    const char *roles_lines,
+    const char *excluded_kinds_csv,
+    int use_default_stopwords
+);
+
+KoStatus ko_search_cognitive_with_abstention(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    float abstention_threshold,
+    float cosine_threshold,
+    int *out_decision,
+    float *out_max_cosine,
+    KoCognitiveHit **out_hits,
+    size_t *out_len
+);
+
+void ko_free_hyperbolic_hits(
+    KoHyperbolicHit *ptr,
+    size_t len
+);
+
+KoStatus ko_put_memory_cognitive_hyperbolic(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    float abstraction_radius,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    KoMemoryId *out_id,
+    KoDurabilityToken *out_token
+);
+
+KoStatus ko_search_cognitive_hyperbolic(
+    KoDb *db,
+    uint32_t agent_id,
+    const float *query_ptr,
+    size_t query_len,
+    float query_radius,
+    float min_radius,
+    float max_radius,
+    size_t k,
+    size_t rerank_candidates,
+    KoHyperbolicHit **out_hits,
+    size_t *out_len
+);
+
 #ifdef __cplusplus
 }
 #endif

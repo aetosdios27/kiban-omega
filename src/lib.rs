@@ -12,6 +12,7 @@ pub mod filter;
 pub mod governor;
 pub mod index;
 pub mod integrity;
+pub mod maintenance;
 pub mod manifold;
 pub mod retrieval;
 pub mod sched;

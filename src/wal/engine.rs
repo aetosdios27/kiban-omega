@@ -4,14 +4,14 @@
 //! `ValueManifold` and `CrystalRegistry`, with `GF(2^8)` torn-sector parity
 //! self-healing on recovery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::algebra::{CoreHlc, HlcStamp, JoinSemilattice, ValueLocator};
+use crate::algebra::{HlcStamp, JoinSemilattice, ValueLocator};
 use crate::compress::LangCodec;
 use crate::crystal::{BaseEntry, CrystalRegistry, CrystalWrite};
 use crate::integrity::LtHash;
@@ -19,10 +19,24 @@ use crate::manifold::{DedupManifold, MemoryId, ValueManifold};
 use crate::simd::gf256::{ldc_encode_parity, ldc_reconstruct_stripe};
 use crate::wal::backend::StorageBackend;
 use crate::wal::frame::{
-    DecodedFramePayload, FLAG_DATA, FLAG_LARGE_CONT, FLAG_LARGE_START, FRAME_MAX_PAYLOAD,
-    FRAME_SIZE, LARGE_CHUNK_HEADER_LEN, LARGE_CHUNK_MAX_DATA, PARITY_STRIPE_K, WalOp, WalRecord,
-    chain_hash, decode_frame, encode_frame_with_flags,
+    DecodedFramePayload, FLAG_DATA, FLAG_LARGE_CONT, FLAG_LARGE_START, FRAME_HEADER_LEN,
+    FRAME_MAX_PAYLOAD, FRAME_SIZE, LARGE_CHUNK_HEADER_LEN, LARGE_CHUNK_MAX_DATA, MAX_RECORD_BYTES,
+    PARITY_STRIPE_K, WalOp, WalRecord, chain_hash, compute_frame_crc, decode_frame,
+    encode_frame_with_flags,
 };
+
+/// Wire magic matching `src/wal/frame.rs` (`"KWAL"`).
+const WAL_FRAME_MAGIC: u32 = 0x4B57_414C;
+/// Threshold above which intra-lane parity/verification/LtHash work uses bounded threads.
+const PARALLEL_COMPACT_ITEMS: usize = 2048;
+/// Maximum worker threads spawned for intra-lane parallel compaction stages.
+const MAX_LANE_WORKERS: usize = 8;
+/// Minimum stripe count to fan out parity encode/verify across workers.
+const PARALLEL_PARITY_STRIPES: usize = 64;
+/// Minimum frame count to fan out frame verification across workers.
+const PARALLEL_VERIFY_FRAMES: usize = 128;
+/// Minimum live record count on a lane to fan out compacted frame building across workers.
+const PARALLEL_BUILD_KEYS: usize = 8192;
 
 /// Maximum lanes tracked in a fixed-size stack `CausalTokenVec`.
 pub const MAX_CAUSAL_LANES: usize = 16;
@@ -204,7 +218,8 @@ struct ReadyBatch {
 /// performs all framing, `pwrite`, parity encoding, and `fdatasync` under `LaneIoState`.
 struct LaneFront {
     lane_id: u16,
-    hlc: CoreHlc,
+    scan_debt: u64,
+    tombstones: BTreeMap<Vec<u8>, WalRecord>,
     next_lsn: u64,
     pending_payload: Vec<u8>,
     spare_payload: Vec<u8>,
@@ -218,7 +233,8 @@ impl LaneFront {
     fn new(lane_id: u16) -> Self {
         Self {
             lane_id,
-            hlc: CoreHlc::new(lane_id),
+            scan_debt: 0,
+            tombstones: BTreeMap::new(),
             next_lsn: 1,
             pending_payload: Vec::with_capacity(FRAME_MAX_PAYLOAD),
             spare_payload: Vec::with_capacity(FRAME_MAX_PAYLOAD),
@@ -233,9 +249,14 @@ impl LaneFront {
         if self.pending_records == 0 {
             return;
         }
-        let mut payload = Vec::with_capacity(FRAME_MAX_PAYLOAD);
-        std::mem::swap(&mut payload, &mut self.spare_payload);
-        payload.clear();
+        let mut payload = if self.spare_payload.capacity() >= FRAME_MAX_PAYLOAD {
+            let mut buf = Vec::new();
+            std::mem::swap(&mut buf, &mut self.spare_payload);
+            buf.clear();
+            buf
+        } else {
+            Vec::with_capacity(FRAME_MAX_PAYLOAD)
+        };
         std::mem::swap(&mut payload, &mut self.pending_payload);
 
         let lsn = self.next_lsn;
@@ -373,6 +394,7 @@ pub struct RecoveredState {
     pub lane_partial_stripes: Vec<Vec<[u8; FRAME_SIZE]>>,
     pub frames_replayed: usize,
     pub records_replayed: usize,
+    pub tombstones: BTreeMap<Vec<u8>, WalRecord>,
     pub frames_healed_by_parity: usize,
     /// Chain frames that exist only because parity rebuilt them: `(lane, position, frame)`.
     /// `from_recovered` writes them back durably before appending, so the recovered chain never
@@ -380,21 +402,48 @@ pub struct RecoveredState {
     pub repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
 }
 
+/// Result of verified cold-tier compaction over live `ValueManifold` records.
+#[derive(Clone, Debug)]
+pub struct ColdCompactStats {
+    pub compressed_records: usize,
+    pub in_lthash: LtHash,
+    pub out_lthash: LtHash,
+}
+
+impl ColdCompactStats {
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            compressed_records: 0,
+            in_lthash: LtHash::zero(),
+            out_lthash: LtHash::zero(),
+        }
+    }
+}
+
 /// Multi-lane WAL engine implementing Light-Cone Commit (A1a) + `GF(2^8)` parity (A1c).
 pub struct WalEngine<B: StorageBackend> {
     backend: Arc<B>,
     config: WalConfig,
     epoch_start: Instant,
+    last_tick: AtomicU64,
     fronts: Vec<Mutex<LaneFront>>,
     io_states: Vec<Mutex<LaneIoState>>,
     durability: Arc<Vec<LaneDurability>>,
     /// Per-lane sharded `ValueManifold` + `CrystalRegistry` + `live_keys` under `RwLock`
     /// so concurrent threads across lanes never contend on a global lock.
     shards: Vec<RwLock<WiredState>>,
-    /// Reader-writer barrier between concurrent foreground writes (`read()`) and
-    /// cold-tier WAL compaction (`write()`), preventing any write from being dropped
-    /// between snapshot and atomic WAL replacement.
-    compaction_lock: RwLock<()>,
+    /// Serializes concurrent cold compactions so only one compactor coordinates
+    /// per-lane barriers and verification at a time (never taken by foreground ops).
+    compaction_mu: Mutex<Option<crate::maintenance::MaintenanceScheduler>>,
+    /// Per-lane reader-writer barriers between foreground writes (`read()`) and
+    /// cold-tier WAL compaction (`write()`). Holding one lane's write barrier lets
+    /// writers on independent lanes keep progressing during slow WAL replacement.
+    ///
+    /// Global lock order (strict DAG):
+    /// `compaction_mu` -> `lane_compaction_locks[0..N]` (ascending) -> `shards[i]`
+    /// -> `io_states[i]` -> `fronts[i]` -> `durability[i].wait_lock`.
+    lane_compaction_locks: Vec<RwLock<()>>,
     stop_flag: Arc<AtomicBool>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -432,11 +481,13 @@ impl<B: StorageBackend> WalEngine<B> {
             backend,
             config,
             epoch_start: Instant::now(),
+            last_tick: AtomicU64::new(0),
             fronts,
             io_states,
             durability,
             shards,
-            compaction_lock: RwLock::new(()),
+            compaction_mu: Mutex::new(None),
+            lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
@@ -444,19 +495,38 @@ impl<B: StorageBackend> WalEngine<B> {
 
     /// Constructs a live sharded `WalEngine` seeded with previously recovered durable state
     /// so reopened databases serve all prior records and continue appending seamlessly.
+    ///
+    /// Panics if persisting parity-repaired frames, syncing them, or truncating corrupt tails
+    /// fails. Prefer [`Self::try_from_recovered`] to handle I/O errors explicitly.
     pub fn from_recovered(backend: Arc<B>, config: WalConfig, recovered: RecoveredState) -> Self {
+        Self::try_from_recovered(backend, config, recovered)
+            .expect("WalEngine::from_recovered failed to persist repaired frames or truncate tail")
+    }
+
+    /// Fallible variant of [`Self::from_recovered`].
+    ///
+    /// Propagates any backend error encountered while persisting parity-healed chain frames,
+    /// syncing repaired lanes, or truncating corrupt/torn tails beyond the recovered prefix.
+    pub fn try_from_recovered(
+        backend: Arc<B>,
+        config: WalConfig,
+        recovered: RecoveredState,
+    ) -> io::Result<Self> {
         assert!(config.num_lanes > 0 && config.num_lanes <= MAX_CAUSAL_LANES);
         // Persist parity-healed chain frames before any append can overwrite a neighbouring slot.
         let mut repaired_lanes: Vec<u16> = Vec::new();
         for (lane, pos, frame) in &recovered.repaired_frames {
-            let _ = backend.write_frame(*lane, *pos, frame);
+            backend.write_frame(*lane, *pos, frame)?;
             if !repaired_lanes.contains(lane) {
                 repaired_lanes.push(*lane);
             }
         }
         for lane in repaired_lanes {
-            let _ = backend.fdatasync_lane(lane);
+            backend.fdatasync_lane(lane)?;
         }
+        // Every lane must advance past the newest recovered event, including deletes.
+        let floor = recovered.state.live_keys.values()
+            .map(|e| e.stamp.hlc_ns()).max().unwrap_or(0);
         let fronts = (0..config.num_lanes)
             .map(|i| {
                 let mut f = LaneFront::new(i as u16);
@@ -466,28 +536,34 @@ impl<B: StorageBackend> WalEngine<B> {
                 Mutex::new(f)
             })
             .collect();
-        let io_states = (0..config.num_lanes)
-            .map(|i| {
-                let mut io_st = LaneIoState::new(i as u16);
-                let fc = recovered.lane_frame_counts.get(i).copied().unwrap_or(0);
-                io_st.next_frame_idx = fc;
-                if let Some(&ch) = recovered.lane_chain_hashes.get(i) {
-                    io_st.chain_hash = ch;
-                }
-                if let Some(partial) = recovered.lane_partial_stripes.get(i) {
-                    io_st.stripes.seed(fc - partial.len() as u64, partial);
-                }
-                // Truncate any corrupt/torn tail frames beyond the last valid frame so
-                // future appends maintain strict LSN monotonicity across multi-crash cycles.
-                let parity_frames = if config.enable_parity {
-                    fc.div_ceil(PARITY_STRIPE_K as u64)
-                } else {
-                    0
-                };
-                let _ = backend.truncate_lane(i as u16, fc, parity_frames);
-                Mutex::new(io_st)
-            })
-            .collect();
+        let mut fronts: Vec<Mutex<LaneFront>> = fronts;
+        for (key, rec) in recovered.tombstones {
+            let lane = rec.stamp.core_id() as usize;
+            let front = fronts.get_mut(lane).ok_or_else(|| io::Error::new(
+                io::ErrorKind::InvalidData, "invalid tombstone lane"))?;
+            front.get_mut().unwrap().tombstones.insert(key, rec);
+        }
+        let mut io_states = Vec::with_capacity(config.num_lanes);
+        for i in 0..config.num_lanes {
+            let mut io_st = LaneIoState::new(i as u16);
+            let fc = recovered.lane_frame_counts.get(i).copied().unwrap_or(0);
+            io_st.next_frame_idx = fc;
+            if let Some(&ch) = recovered.lane_chain_hashes.get(i) {
+                io_st.chain_hash = ch;
+            }
+            if let Some(partial) = recovered.lane_partial_stripes.get(i) {
+                io_st.stripes.seed(fc - partial.len() as u64, partial);
+            }
+            // Truncate any corrupt/torn tail frames beyond the last valid frame so
+            // future appends maintain strict LSN monotonicity across multi-crash cycles.
+            let parity_frames = if config.enable_parity {
+                fc.div_ceil(PARITY_STRIPE_K as u64)
+            } else {
+                0
+            };
+            backend.truncate_lane(i as u16, fc, parity_frames)?;
+            io_states.push(Mutex::new(io_st));
+        }
         let durability = Arc::new(
             (0..config.num_lanes)
                 .map(|i| {
@@ -534,7 +610,12 @@ impl<B: StorageBackend> WalEngine<B> {
                 let prefix = infer_prefix_bytes(&entry.key).to_vec();
                 st.live_keys.insert(entry.key.clone(), entry.clone());
                 st.live_count += 1;
-                let live_after = st.live_count;
+                // Replay inserts unique live keys. Using the entire shard count here
+                // forces a full scan for every newly encountered small prefix.
+                let live_after = st
+                    .crystals
+                    .get(&prefix)
+                    .map_or(1, |c| c.count.live() as usize + 1);
                 let cw = CrystalWrite {
                     key: &entry.key,
                     prefix: &prefix,
@@ -569,18 +650,20 @@ impl<B: StorageBackend> WalEngine<B> {
         }
 
         let shards = shard_states.into_iter().map(RwLock::new).collect();
-        Self {
+        Ok(Self {
             backend,
             config,
             epoch_start: Instant::now(),
+            last_tick: AtomicU64::new(floor),
             fronts,
             io_states,
             durability,
             shards,
-            compaction_lock: RwLock::new(()),
+            compaction_mu: Mutex::new(None),
+            lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
-        }
+        })
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -606,16 +689,51 @@ impl<B: StorageBackend> WalEngine<B> {
         f(&guard)
     }
 
-    /// Sums live key counts across all shards.
+    fn next_stamp(&self, lane: u16) -> io::Result<HlcStamp> {
+        // Leave half the tick range for logical advancement on long-lived processes.
+        let now = (self.epoch_start.elapsed().as_nanos() as u64).min(HlcStamp::MAX_NS / 2);
+        let mut old = self.last_tick.load(Ordering::Relaxed);
+        loop {
+            if old == HlcStamp::MAX_NS {
+                return Err(io::Error::other("WAL timestamp exhausted"));
+            }
+            let next = (old + 1).max(now);
+            match self.last_tick.compare_exchange_weak(
+                old, next, Ordering::Relaxed, Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(HlcStamp::new(next, lane)),
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
+    /// Count each logical key once, resolving competing lanes just like recovery.
     pub fn total_live_count(&self) -> usize {
+        let guards: Vec<_> = self.shards.iter().map(|s| s.read().unwrap()).collect();
+        let mut latest = HashMap::<&[u8], &BaseEntry>::new();
+        let mut minted = 0;
+        for st in &guards {
+            minted += st.minted_log.len();
+            for (key, entry) in &st.live_keys {
+                let winner = latest.entry(key).or_insert(entry);
+                if entry.stamp > winner.stamp {
+                    *winner = entry;
+                }
+            }
+        }
+        minted + latest.values().filter(|e| !e.is_delete).count()
+    }
+
+    // Work estimates include stale physical copies on different lanes.
+    fn physical_record_count(&self) -> usize {
         self.shards.iter().map(|s| s.read().unwrap().live_count).sum()
     }
 
     /// Computes the exact logical `LtHash` over all live `(MemoryId, logical_value)`
     /// records across all shards (decoding compressed cold records when `codec` is present).
     pub fn compute_logical_lthash(&self, codec: Option<&LangCodec>) -> LtHash {
-        let mut lt = LtHash::zero();
-        for shard in &self.shards {
+        let digest = |shard: &RwLock<WiredState>| {
+            let mut lt = LtHash::zero();
             let st = shard.read().unwrap();
             for entry in st.live_keys.values() {
                 if entry.is_delete {
@@ -651,6 +769,24 @@ impl<B: StorageBackend> WalEngine<B> {
                         lt.insert_kv(&mem_id.to_le_bytes(), bytes);
                     }
                 }
+            }
+            lt
+        };
+        let mut lt = LtHash::zero();
+        if self.shards.len() > 1 && self.physical_record_count() >= 8192 {
+            thread::scope(|scope| {
+                let workers: Vec<_> = self
+                    .shards
+                    .iter()
+                    .map(|shard| scope.spawn(move || digest(shard)))
+                    .collect();
+                for worker in workers {
+                    lt.add_assign(&worker.join().unwrap());
+                }
+            });
+        } else {
+            for shard in &self.shards {
+                lt.add_assign(&digest(shard));
             }
         }
         lt
@@ -721,13 +857,8 @@ impl<B: StorageBackend> WalEngine<B> {
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         // Validate record size BEFORE acquiring locks or mutating any shard/index state.
-        WalRecord::validate_slices(decay_meta, prefix, key, field, value)?;
-        let _compact_guard = self.compaction_lock.read().unwrap();
-        let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
-        let stamp = {
-            let mut front = self.fronts[lane_id as usize].lock().unwrap();
-            front.hlc.next(now_ns.max(1))
-        };
+        let enc_len = WalRecord::validate_slices(decay_meta, prefix, key, field, value)?;
+        let _compact_guard = self.lane_compaction_locks[lane_id as usize].read().unwrap();
 
         // 1+2. Apply to shard-local ValueManifold + CrystalRegistry AND append WAL record
         // while holding `shards[lane_id]` write lock (lock order: shards -> fronts;
@@ -735,19 +866,38 @@ impl<B: StorageBackend> WalEngine<B> {
         // where a reader can observe a write before it enters the WAL!).
         let (memory_id, token) = {
             let mut st = self.shards[lane_id as usize].write().unwrap();
+            let stamp = self.next_stamp(lane_id)?;
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
-            let existed = st.live_keys.get(key).is_some_and(|e| !e.is_delete);
-            let entry = BaseEntry {
-                key: key.to_vec(),
-                stamp,
-                locator: loc,
-                is_delete: false,
-                rank_metric,
-                field: field.map(|f| f.to_vec()),
-                decay_meta,
+            let existed = if let Some(slot) = st.live_keys.get_mut(key) {
+                let was_live = !slot.is_delete;
+                slot.stamp = stamp;
+                slot.locator = loc;
+                slot.is_delete = false;
+                slot.rank_metric = rank_metric;
+                match (&mut slot.field, field) {
+                    (Some(dst), Some(src)) => {
+                        dst.clear();
+                        dst.extend_from_slice(src);
+                    }
+                    (dst, src) => *dst = src.map(|f| f.to_vec()),
+                }
+                slot.decay_meta = decay_meta;
+                was_live
+            } else {
+                let key_vec = key.to_vec();
+                let entry = BaseEntry {
+                    key: key_vec.clone(),
+                    stamp,
+                    locator: loc,
+                    is_delete: false,
+                    rank_metric,
+                    field: field.map(|f| f.to_vec()),
+                    decay_meta,
+                };
+                st.live_keys.insert(key_vec, entry);
+                false
             };
-            st.live_keys.insert(key.to_vec(), entry);
             if !existed {
                 st.live_count += 1;
             }
@@ -777,8 +927,9 @@ impl<B: StorageBackend> WalEngine<B> {
             });
 
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
-            let tok = Self::append_slices_front(
+            let tok = Self::append_slices_front_with_len(
                 &mut front,
+                enc_len,
                 WalOp::Put,
                 stamp,
                 id,
@@ -816,13 +967,12 @@ impl<B: StorageBackend> WalEngine<B> {
         decay_meta: (u64, u64),
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         // Validate record size BEFORE acquiring locks or mutating any shard/index state.
-        WalRecord::validate_slices(Some(decay_meta), prefix, key, Some(b"mem"), value)?;
-        let _compact_guard = self.compaction_lock.read().unwrap();
-        let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
+        let enc_len = WalRecord::validate_slices(Some(decay_meta), prefix, key, Some(b"mem"), value)?;
+        let _compact_guard = self.lane_compaction_locks[lane_id as usize].read().unwrap();
         let (memory_id, token) = {
             let mut st = self.shards[lane_id as usize].write().unwrap();
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
-            let stamp = front.hlc.next(now_ns.max(1));
+            let stamp = self.next_stamp(lane_id)?;
 
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
@@ -850,8 +1000,9 @@ impl<B: StorageBackend> WalEngine<B> {
             // Append-only minted insert never retracts keys, so pass 0 for underflow check.
             st.crystals.apply_write(&cw, false, 0, Vec::new);
 
-            let tok = Self::append_slices_front(
+            let tok = Self::append_slices_front_with_len(
                 &mut front,
+                enc_len,
                 WalOp::Put,
                 stamp,
                 id,
@@ -890,29 +1041,55 @@ impl<B: StorageBackend> WalEngine<B> {
         memory_id: MemoryId,
         field: Option<&[u8]>,
     ) -> io::Result<DurabilityToken> {
-        WalRecord::validate_slices(None, prefix, key, field, &[])?;
-        let _compact_guard = self.compaction_lock.read().unwrap();
-        let now_ns = self.epoch_start.elapsed().as_nanos() as u64;
-        let stamp = {
-            let mut front = self.fronts[lane_id as usize].lock().unwrap();
-            front.hlc.next(now_ns.max(1))
+        let enc_len = WalRecord::validate_slices(None, prefix, key, field, &[])?;
+        let lane = lane_id as usize;
+        let shard = (memory_id.arena_id() as usize) % self.config.num_lanes;
+        let (first_lock, second_lock) = if lane <= shard {
+            (lane, shard)
+        } else {
+            (shard, lane)
+        };
+        let _compact_guard_a = self.lane_compaction_locks[first_lock].read().unwrap();
+        let _compact_guard_b = if second_lock != first_lock {
+            Some(self.lane_compaction_locks[second_lock].read().unwrap())
+        } else {
+            None
         };
 
+        let stamp;
         {
-            let shard = (memory_id.arena_id() as usize) % self.config.num_lanes;
             let mut st = self.shards[shard].write().unwrap();
+            stamp = self.next_stamp(lane_id)?;
             let _ = st.manifold.delete(memory_id);
-            let existed = st.live_keys.get(key).is_some_and(|e| !e.is_delete);
-            let entry = BaseEntry {
-                key: key.to_vec(),
-                stamp,
-                locator: ValueLocator::NONE,
-                is_delete: true,
-                rank_metric: None,
-                field: field.map(|f| f.to_vec()),
-                decay_meta: None,
+            let existed = if let Some(slot) = st.live_keys.get_mut(key) {
+                let was_live = !slot.is_delete;
+                slot.stamp = stamp;
+                slot.locator = ValueLocator::NONE;
+                slot.is_delete = true;
+                slot.rank_metric = None;
+                match (&mut slot.field, field) {
+                    (Some(dst), Some(src)) => {
+                        dst.clear();
+                        dst.extend_from_slice(src);
+                    }
+                    (dst, src) => *dst = src.map(|f| f.to_vec()),
+                }
+                slot.decay_meta = None;
+                was_live
+            } else {
+                let key_vec = key.to_vec();
+                let entry = BaseEntry {
+                    key: key_vec.clone(),
+                    stamp,
+                    locator: ValueLocator::NONE,
+                    is_delete: true,
+                    rank_metric: None,
+                    field: field.map(|f| f.to_vec()),
+                    decay_meta: None,
+                };
+                st.live_keys.insert(key_vec, entry);
+                false
             };
-            st.live_keys.insert(key.to_vec(), entry);
             if existed {
                 st.live_count = st.live_count.saturating_sub(1);
             }
@@ -942,6 +1119,7 @@ impl<B: StorageBackend> WalEngine<B> {
             });
         }
 
+        let key_vec = key.to_vec();
         let rec = WalRecord {
             op: WalOp::Delete,
             stamp,
@@ -949,15 +1127,32 @@ impl<B: StorageBackend> WalEngine<B> {
             rank_metric: None,
             decay_meta: None,
             prefix: prefix.to_vec(),
-            key: key.to_vec(),
+            key: key_vec.clone(),
             field: field.map(|f| f.to_vec()),
             value: Vec::new(),
             compressed: false,
         };
         let mut front = self.fronts[lane_id as usize].lock().unwrap();
-        Ok(Self::append_record_front(&mut front, &rec))
+        let token = Self::append_slices_front_with_len(
+            &mut front,
+            enc_len,
+            WalOp::Delete,
+            stamp,
+            memory_id,
+            None,
+            None,
+            prefix,
+            key,
+            field,
+            &[],
+            false,
+        );
+        // Retain deletes until a generation-wide cut can retire older lane copies.
+        front.tombstones.insert(key_vec, rec);
+        Ok(token)
     }
 
+    #[cfg(test)]
     #[inline]
     fn append_record_front(front: &mut LaneFront, rec: &WalRecord) -> DurabilityToken {
         Self::append_slices_front(
@@ -975,6 +1170,7 @@ impl<B: StorageBackend> WalEngine<B> {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn append_slices_front(
@@ -991,6 +1187,39 @@ impl<B: StorageBackend> WalEngine<B> {
         compressed: bool,
     ) -> DurabilityToken {
         let enc_len = WalRecord::encoded_len_slices(decay_meta, prefix, key, field, value);
+        Self::append_slices_front_with_len(
+            front,
+            enc_len,
+            op,
+            stamp,
+            memory_id,
+            rank_metric,
+            decay_meta,
+            prefix,
+            key,
+            field,
+            value,
+            compressed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn append_slices_front_with_len(
+        front: &mut LaneFront,
+        enc_len: usize,
+        op: WalOp,
+        stamp: HlcStamp,
+        memory_id: MemoryId,
+        rank_metric: Option<u64>,
+        decay_meta: Option<(u64, u64)>,
+        prefix: &[u8],
+        key: &[u8],
+        field: Option<&[u8]>,
+        value: &[u8],
+        compressed: bool,
+    ) -> DurabilityToken {
+        front.scan_debt = front.scan_debt.saturating_add(enc_len as u64);
         if enc_len <= FRAME_MAX_PAYLOAD {
             if !front.pending_payload.is_empty()
                 && front.pending_payload.len() + enc_len > FRAME_MAX_PAYLOAD
@@ -1125,7 +1354,8 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut next_idx = io_st.next_frame_idx;
         let mut chain = io_st.chain_hash;
         let mut open = io_st.open;
-        let mut touched: Vec<u64> = Vec::with_capacity(2);
+        let mut touched = [0u64; 2];
+        let mut touched_len = 0usize;
         let result: io::Result<()> = (|| {
             for batch in &batches {
                 if let Some(o) = open
@@ -1165,20 +1395,23 @@ impl<B: StorageBackend> WalEngine<B> {
                     let new_id = pos / PARITY_STRIPE_K as u64;
                     // Flush any completed stripe that would be evicted by inserting `new_id`
                     // (StripeCache retains the last 2 stripes).
-                    let mut still_touched = Vec::with_capacity(touched.len());
-                    for &old_id in &touched {
+                    let mut keep = 0usize;
+                    for i in 0..touched_len {
+                        let old_id = touched[i];
                         if old_id + 1 < new_id {
                             if let Some(parity) = io_st.stripes.parity(old_id) {
                                 self.backend.write_parity_frame(lane_id, old_id, &parity)?;
                             }
                         } else {
-                            still_touched.push(old_id);
+                            touched[keep] = old_id;
+                            keep += 1;
                         }
                     }
-                    touched = still_touched;
+                    touched_len = keep;
                     let id = io_st.stripes.put(pos, &frame);
-                    if !touched.contains(&id) {
-                        touched.push(id);
+                    if !touched[..touched_len].contains(&id) {
+                        touched[touched_len] = id;
+                        touched_len += 1;
                     }
                 }
                 if batch.sealed {
@@ -1197,7 +1430,7 @@ impl<B: StorageBackend> WalEngine<B> {
                     });
                 }
             }
-            for &id in &touched {
+            for &id in &touched[..touched_len] {
                 if let Some(parity) = io_st.stripes.parity(id) {
                     self.backend.write_parity_frame(lane_id, id, &parity)?;
                 }
@@ -1213,10 +1446,24 @@ impl<B: StorageBackend> WalEngine<B> {
             front.ready_batches = remaining;
             return Err(e);
         }
+        if let Some(spare) = batches
+            .into_iter()
+            .rev()
+            .find(|b| b.sealed && b.payload.capacity() >= FRAME_MAX_PAYLOAD)
+            .map(|mut b| {
+                b.payload.clear();
+                b.payload
+            })
+        {
+            let mut front = self.fronts[lane_id as usize].lock().unwrap();
+            if front.spare_payload.capacity() < FRAME_MAX_PAYLOAD {
+                front.spare_payload = spare;
+            }
+        }
         io_st.next_frame_idx = next_idx;
         io_st.chain_hash = chain;
         io_st.open = open;
-        if !touched.is_empty() {
+        if touched_len > 0 {
             io_st.parity_dirty = true;
         }
         if sync_parity && io_st.parity_dirty {
@@ -1347,6 +1594,31 @@ impl<B: StorageBackend> WalEngine<B> {
         (result, stats)
     }
 
+    fn feed_dedup_read_only(&self, dedup: &mut DedupManifold) {
+        for shard in &self.shards {
+            let st = shard.read().unwrap();
+            for entry in st.live_keys.values() {
+                if entry.is_delete {
+                    continue;
+                }
+                if let Some((_, bytes, _)) = st
+                    .manifold
+                    .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                {
+                    let _ = dedup.put(bytes);
+                }
+            }
+            for meta in &st.minted_log {
+                if let Some((_, bytes, _)) = st
+                    .manifold
+                    .get_at_locator(meta.memory_id.arena_id(), meta.memory_id.offset())
+                {
+                    let _ = dedup.put(bytes);
+                }
+            }
+        }
+    }
+
     /// Cold-tier compaction for `CompressionPolicy::HotRawColdRans`:
     /// compresses hot-raw live records with A5 `LangCodec` (Order-1 rANS) in-place
     /// in `ValueManifold` (preserving all 128-bit `MemoryId`s), feeds them into A6
@@ -1357,237 +1629,1095 @@ impl<B: StorageBackend> WalEngine<B> {
         codec: Option<&LangCodec>,
         dedup: Option<&mut DedupManifold>,
     ) -> io::Result<usize> {
-        // Exclusive compaction barrier: foreground writers take a shared `read()` guard
-        // (zero contention among foreground writers), while compaction holds `write()`
-        // across sync -> snapshot -> atomic WAL swap -> state update so zero concurrent
-        // writes can ever slip in and be dropped.
-        let _compact_guard = self.compaction_lock.write().unwrap();
+        Ok(self
+            .compact_cold_records_verified(codec, dedup)?
+            .compressed_records)
+    }
+
+    /// Same as [`Self::compact_cold_records`], additionally returning the paired
+    /// pre-/post-compaction `LtHash` delta over all records modified in place so
+    /// callers can verify cold-tier compaction without re-decoding unchanged records
+    /// or racing concurrent foreground writers.
+    ///
+    /// Per-lane barrier and verify-before-publication flow:
+    /// - Serializes concurrent compactors on `compaction_mu` (never acquired by foreground ops).
+    /// - Phase 0 (`sync_all`) runs outside all lane barriers and shard locks.
+    /// - Phase 1 snapshots uncompressed candidate bytes under brief `shards[i].read()`
+    ///   locks and runs rANS `encode()` + round-trip `decode()` outside ALL locks.
+    /// - Phase 2 compacts one lane at a time under `lane_compaction_locks[i].write()`,
+    ///   keeping writers on all other lanes progressing during slow WAL replacement.
+    ///   Each lane's compacted WAL + parity image is built and verified *before*
+    ///   `replace_lane_atomic`, and `ValueManifold` / `LaneIoState` / `LaneFront` /
+    ///   `durable_lsn` are mutated *only after* `replace_lane_atomic` succeeds so a
+    ///   failed replacement leaves memory uncompressed and immediately retryable.
+    ///   Shard and front locks are released across `replace_lane_atomic` so readers
+    ///   on the compacting lane also proceed unblocked.
+    /// - Phase 3 updates `dedup` after releasing `compaction_mu` and all lane barriers,
+    ///   and only after all lane swaps succeed.
+    pub fn compact_cold_records_verified(
+        &self,
+        codec: Option<&LangCodec>,
+        dedup: Option<&mut DedupManifold>,
+    ) -> io::Result<ColdCompactStats> {
+        // Serialize concurrent compactors without blocking foreground reads or writes.
+        let compactor_guard = self.compaction_mu.lock().unwrap();
+
+        // Phase 0: flush buffered frames outside all lane compaction write barriers.
         let _ = self.sync_all()?;
 
+        let Some(c) = codec else {
+            drop(compactor_guard);
+            if let Some(d) = dedup {
+                self.feed_dedup_read_only(d);
+            }
+            return Ok(ColdCompactStats::empty());
+        };
+
         let num_lanes = self.config.num_lanes;
-        let mut per_lane: Vec<Vec<WalRecord>> = (0..num_lanes).map(|_| Vec::new()).collect();
-        let mut compressed_count = 0usize;
+        let parallel = num_lanes > 1 && self.physical_record_count() >= 8192;
 
-        {
-            let mut dedup_opt = dedup;
-            for shard_idx in 0..num_lanes {
-                let mut st = self.shards[shard_idx].write().unwrap();
-                let live_entries: Vec<BaseEntry> = st
-                    .live_keys
-                    .values()
-                    .filter(|e| !e.is_delete)
-                    .cloned()
+        // Phase 1: snapshot uncompressed live values under brief shared read locks,
+        // then run rANS encode + round-trip verification completely outside all locks.
+        let encode_shard = |lane| self.encode_cold_lane(lane, c);
+
+        let mut phase1: Vec<(PackedEnc, LtHash)> = if parallel {
+            thread::scope(|scope| {
+                let workers: Vec<_> = (0..num_lanes)
+                    .map(|lane| scope.spawn(move || encode_shard(lane)))
                     .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).collect()
+            })
+        } else {
+            (0..num_lanes).map(encode_shard).collect()
+        };
 
-                for entry in live_entries {
+        let mut failed_in_lt = LtHash::zero();
+        let mut any_candidate = false;
+        for (enc_map, f_lt) in &mut phase1 {
+            if !enc_map.is_empty() {
+                any_candidate = true;
+            }
+            failed_in_lt.add_assign(f_lt);
+        }
+        if !any_candidate && failed_in_lt == LtHash::zero() {
+            drop(compactor_guard);
+            if let Some(d) = dedup {
+                self.feed_dedup_read_only(d);
+            }
+            return Ok(ColdCompactStats::empty());
+        }
+
+        // Phase 2: compact one lane at a time under its own barrier, verifying the
+        // compacted WAL + parity image before replacement and mutating in-memory
+        // state only after `replace_lane_atomic` succeeds.
+        let mut compressed_count = 0usize;
+        let mut in_lthash = failed_in_lt;
+        let mut out_lthash = LtHash::zero();
+
+        for (lane_idx, (mut enc_map, _)) in phase1.into_iter().enumerate() {
+            if enc_map.is_empty() {
+                continue;
+            }
+            let (lane_compressed, lane_in, lane_out) =
+                self.compact_single_lane(lane_idx, &mut enc_map)?;
+            compressed_count += lane_compressed;
+            in_lthash.add_assign(&lane_in);
+            out_lthash.add_assign(&lane_out);
+        }
+
+        drop(compactor_guard);
+
+        // Phase 3: feed dedup deterministically outside all compaction locks,
+        // and only after all lane swaps succeeded.
+        if let Some(d) = dedup {
+            self.feed_dedup_read_only(d);
+        }
+
+        Ok(ColdCompactStats {
+            compressed_records: compressed_count,
+            in_lthash,
+            out_lthash,
+        })
+    }
+
+    fn encode_cold_lane(&self, shard_idx: usize, c: &LangCodec) -> (PackedEnc, LtHash) {
+        let (raw_buf, candidates): (Vec<u8>, Vec<(MemoryId, usize, u32)>) = {
+            let st = self.shards[shard_idx].read().unwrap();
+            let mut raw_buf = Vec::new();
+            let mut out = Vec::new();
+            for entry in st.live_keys.values() {
+                if entry.is_delete {
+                    continue;
+                }
+                if let Some((mem_id, cur_bytes, false)) = st
+                    .manifold
+                    .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                {
+                    let off = raw_buf.len();
+                    raw_buf.extend_from_slice(cur_bytes);
+                    out.push((mem_id, off, cur_bytes.len() as u32));
+                }
+            }
+            for meta in &st.minted_log {
+                if let Some((mem_id, cur_bytes, false)) = st
+                    .manifold
+                    .get_at_locator(meta.memory_id.arena_id(), meta.memory_id.offset())
+                {
+                    let off = raw_buf.len();
+                    raw_buf.extend_from_slice(cur_bytes);
+                    out.push((mem_id, off, cur_bytes.len() as u32));
+                }
+            }
+            (raw_buf, out)
+        };
+        let mut encoded = PackedEnc::with_capacity(candidates.len(), raw_buf.len() / 2 + 64);
+        let mut failed_in_lt = LtHash::zero();
+        for (mem_id, off, len) in candidates {
+            let raw = &raw_buf[off..off + len as usize];
+            let enc = c.encode(raw);
+            if enc.len() < raw.len() {
+                if c.decode(&enc).is_some_and(|dec| dec == raw) {
+                    if fits_in_place_slack(raw.len(), enc.len()) {
+                        encoded.insert(mem_id, &enc);
+                    }
+                } else {
+                    // Do not overwrite live data with a non-round-tripping encoding;
+                    // surface the mismatch via the returned LtHash delta.
+                    failed_in_lt.insert_kv(&mem_id.to_le_bytes(), raw);
+                }
+            }
+        }
+        (encoded, failed_in_lt)
+    }
+
+    /// Opt-in maintenance for writes since opening. One tick scans at most one
+    /// lane. Debt measures newly appended bytes, not physical rewrite bytes.
+    /// A full lane is indivisible, so this is not a wall-clock or I/O bound.
+    pub fn compact_next_dirty_lane(&self, codec: &LangCodec) -> io::Result<Option<(usize, ColdCompactStats)>> {
+        use crate::maintenance::{FailureKind, MaintenanceConfig, MaintenanceScheduler};
+        let mut guard = self.compaction_mu.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(MaintenanceScheduler::new(MaintenanceConfig::new_uniform(self.num_lanes()))
+                .map_err(|_| io::Error::other("invalid maintenance configuration"))?);
+        }
+        let scheduler = guard.as_mut().unwrap();
+        let tick = scheduler.current_tick().saturating_add(1);
+        let invalid = |_| io::Error::other("maintenance accounting failure");
+        for (lane, front) in self.fronts.iter().enumerate() {
+            let mut front = front.lock().unwrap();
+            if front.scan_debt > 0 {
+                scheduler.record_dirty_unbounded(lane, front.scan_debt, tick).map_err(invalid)?;
+                front.scan_debt = 0;
+            }
+        }
+        let Some(ticket) = scheduler.schedule_next(tick) else { return Ok(None) };
+        let lane = ticket.lane_id();
+        let result = (|| {
+            self.flush_and_sync_lane(lane as u16)?;
+            let (mut enc, failed) = self.encode_cold_lane(lane, codec);
+            if failed != LtHash::zero() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "cold codec round-trip mismatch"));
+            }
+            if enc.is_empty() { return Ok(ColdCompactStats::empty()); }
+            let (compressed_records, in_lthash, out_lthash) = self.compact_single_lane(lane, &mut enc)?;
+            if in_lthash != out_lthash {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "cold install mismatch"));
+            }
+            Ok(ColdCompactStats { compressed_records, in_lthash, out_lthash })
+        })();
+        match result {
+            Ok(stats) => {
+                let claimed = ticket.accounted_bytes();
+                scheduler.complete_success(ticket, claimed, tick).map_err(invalid)?;
+                // The scan covered all work observed before selection. Concurrent
+                // appends stay on the front until the next tick.
+                let rest = scheduler.lane_snapshot(lane).map_err(invalid)?.unclaimed_bytes;
+                scheduler.retire_unclaimed(lane, rest, tick).map_err(invalid)?;
+                Ok(Some((lane, stats)))
+            }
+            Err(err) => {
+                scheduler.complete_failure(ticket, FailureKind::IoError, tick).map_err(invalid)?;
+                Err(err)
+            }
+        }
+    }
+
+    fn compact_single_lane(
+        &self,
+        lane_idx: usize,
+        enc_map: &mut PackedEnc,
+    ) -> io::Result<(usize, LtHash, LtHash)> {
+        #[derive(Clone, Copy)]
+        struct PlannedInstall {
+            memory_id: MemoryId,
+            arena_id: u32,
+            offset: u64,
+            enc_off: usize,
+            enc_len: u32,
+            raw_off: usize,
+            raw_len: u32,
+        }
+
+        struct BuiltChunk {
+            frames: Vec<[u8; FRAME_SIZE]>,
+            metas: Vec<CompactedFrameMeta>,
+            records: usize,
+            planned: Vec<PlannedInstall>,
+            raw_buf: Vec<u8>,
+        }
+
+        let encode_live_slice = |manifold: &ValueManifold,
+                                 entries: &[&BaseEntry],
+                                 enc_ro: &PackedEnc|
+         -> BuiltChunk {
+            let mut builder = CompactedFrameBuilder::new();
+            let mut planned = Vec::new();
+            let mut raw_buf = Vec::new();
+            for &entry in entries {
+                let Some((mem_id, cur_bytes, was_compressed)) = manifold
+                    .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                else {
+                    continue;
+                };
+                let (final_bytes, is_compressed) = if !was_compressed
+                    && let Some((enc_off, enc_len)) = enc_ro.get(&mem_id)
+                {
+                    let enc = enc_ro.slice(enc_off, enc_len);
+                    if enc.len() < cur_bytes.len() && fits_in_place_slack(cur_bytes.len(), enc.len())
+                    {
+                        let raw_off = raw_buf.len();
+                        raw_buf.extend_from_slice(cur_bytes);
+                        planned.push(PlannedInstall {
+                            memory_id: mem_id,
+                            arena_id: entry.locator.arena_id(),
+                            offset: entry.locator.offset(),
+                            enc_off,
+                            enc_len,
+                            raw_off,
+                            raw_len: cur_bytes.len() as u32,
+                        });
+                        (enc, true)
+                    } else {
+                        (cur_bytes, false)
+                    }
+                } else {
+                    (cur_bytes, was_compressed)
+                };
+
+                let prefix = infer_prefix_bytes(&entry.key);
+                builder.push_slices(
+                    WalOp::Put,
+                    entry.stamp,
+                    mem_id,
+                    entry.rank_metric,
+                    entry.decay_meta,
+                    prefix,
+                    &entry.key,
+                    entry.field.as_deref(),
+                    final_bytes,
+                    is_compressed,
+                );
+            }
+            let (frames, metas, records) = builder.finish();
+            BuiltChunk {
+                frames,
+                metas,
+                records,
+                planned,
+                raw_buf,
+            }
+        };
+
+        let encode_minted_slice = |manifold: &ValueManifold,
+                                   minted: &[MintedMeta],
+                                   enc_ro: &PackedEnc|
+         -> BuiltChunk {
+            let mut builder = CompactedFrameBuilder::new();
+            let mut planned = Vec::new();
+            let mut raw_buf = Vec::new();
+            for meta in minted {
+                let Some((mem_id, cur_bytes, was_compressed)) = manifold
+                    .get_at_locator(meta.memory_id.arena_id(), meta.memory_id.offset())
+                else {
+                    continue;
+                };
+                let (final_bytes, is_compressed) = if !was_compressed
+                    && let Some((enc_off, enc_len)) = enc_ro.get(&mem_id)
+                {
+                    let enc = enc_ro.slice(enc_off, enc_len);
+                    if enc.len() < cur_bytes.len() && fits_in_place_slack(cur_bytes.len(), enc.len())
+                    {
+                        let raw_off = raw_buf.len();
+                        raw_buf.extend_from_slice(cur_bytes);
+                        planned.push(PlannedInstall {
+                            memory_id: mem_id,
+                            arena_id: meta.memory_id.arena_id(),
+                            offset: meta.memory_id.offset(),
+                            enc_off,
+                            enc_len,
+                            raw_off,
+                            raw_len: cur_bytes.len() as u32,
+                        });
+                        (enc, true)
+                    } else {
+                        (cur_bytes, false)
+                    }
+                } else {
+                    (cur_bytes, was_compressed)
+                };
+
+                let prefix = format_minted_prefix(meta.agent_id);
+                let key = format_minted_key(&prefix, meta.global_seq);
+                builder.push_slices(
+                    WalOp::Put,
+                    meta.stamp,
+                    mem_id,
+                    Some(meta.rank_metric),
+                    Some((meta.s0_bits, meta.t0_bits)),
+                    &prefix,
+                    &key,
+                    Some(b"mem"),
+                    final_bytes,
+                    is_compressed,
+                );
+            }
+            let (frames, metas, records) = builder.finish();
+            BuiltChunk {
+                frames,
+                metas,
+                records,
+                planned,
+                raw_buf,
+            }
+        };
+
+        let lane_id = lane_idx as u16;
+        // Exclusive barrier on this lane only; independent lanes continue writing.
+        let _lane_guard = self.lane_compaction_locks[lane_idx].write().unwrap();
+
+        // Stream live records directly into frame payloads under a brief shard read
+        // lock without allocating `WalRecord`s or mutating `ValueManifold` yet.
+        // For large lanes, fan out across bounded worker threads for memory-level
+        // parallelism over `entry.key`, `ValueManifold`, and read-only `PackedEnc`.
+        let (mut compacted_data, mut metas, mut expected_record_count, chunks) = {
+            let st = self.shards[lane_idx].read().unwrap();
+            let enc_ro: &PackedEnc = enc_map;
+            let total_entries = st.live_keys.len() + st.minted_log.len();
+            let mut chunks: Vec<BuiltChunk> = if total_entries >= PARALLEL_BUILD_KEYS {
+                let live_refs: Vec<&BaseEntry> =
+                    st.live_keys.values().filter(|e| !e.is_delete).collect();
+                let manifold = &st.manifold;
+                let minted = &st.minted_log;
+                thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    if !live_refs.is_empty() {
+                        let chunk_len = live_refs.len().div_ceil(MAX_LANE_WORKERS).max(1);
+                        for slice in live_refs.chunks(chunk_len) {
+                            handles.push(
+                                scope.spawn(move || encode_live_slice(manifold, slice, enc_ro)),
+                            );
+                        }
+                    }
+                    if !minted.is_empty() {
+                        let chunk_len = minted.len().div_ceil(MAX_LANE_WORKERS).max(1);
+                        for slice in minted.chunks(chunk_len) {
+                            handles.push(
+                                scope.spawn(move || encode_minted_slice(manifold, slice, enc_ro)),
+                            );
+                        }
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                })
+            } else {
+                let mut builder = CompactedFrameBuilder::new();
+                let mut planned: Vec<PlannedInstall> = Vec::with_capacity(enc_ro.len());
+                let mut raw_buf = Vec::new();
+                for entry in st.live_keys.values() {
+                    if entry.is_delete {
+                        continue;
+                    }
                     let Some((mem_id, cur_bytes, was_compressed)) = st
                         .manifold
                         .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
                     else {
                         continue;
                     };
-                    let cur_owned = cur_bytes.to_vec();
                     let (final_bytes, is_compressed) = if !was_compressed
-                        && let Some(c) = codec
+                        && let Some((enc_off, enc_len)) = enc_ro.get(&mem_id)
                     {
-                        let enc = c.encode(&cur_owned);
-                        if enc.len() < cur_owned.len()
-                            && st.manifold.overwrite_compressed_in_place(mem_id, &enc)
+                        let enc = enc_ro.slice(enc_off, enc_len);
+                        if enc.len() < cur_bytes.len()
+                            && fits_in_place_slack(cur_bytes.len(), enc.len())
                         {
-                            compressed_count += 1;
+                            let raw_off = raw_buf.len();
+                            raw_buf.extend_from_slice(cur_bytes);
+                            planned.push(PlannedInstall {
+                                memory_id: mem_id,
+                                arena_id: entry.locator.arena_id(),
+                                offset: entry.locator.offset(),
+                                enc_off,
+                                enc_len,
+                                raw_off,
+                                raw_len: cur_bytes.len() as u32,
+                            });
                             (enc, true)
                         } else {
-                            (cur_owned, false)
+                            (cur_bytes, false)
                         }
                     } else {
-                        (cur_owned, was_compressed)
+                        (cur_bytes, was_compressed)
                     };
-
-                    if let Some(ref mut d) = dedup_opt {
-                        let _ = d.put(&final_bytes);
-                    }
-
-                    if codec.is_some() {
-                        let prefix = infer_prefix_bytes(&entry.key).to_vec();
-                        per_lane[shard_idx].push(WalRecord {
-                            op: WalOp::Put,
-                            stamp: entry.stamp,
-                            memory_id: mem_id,
-                            rank_metric: entry.rank_metric,
-                            decay_meta: entry.decay_meta,
-                            prefix,
-                            key: entry.key,
-                            field: entry.field,
-                            value: final_bytes,
-                            compressed: is_compressed,
-                        });
-                    }
+                    let prefix = infer_prefix_bytes(&entry.key);
+                    builder.push_slices(
+                        WalOp::Put,
+                        entry.stamp,
+                        mem_id,
+                        entry.rank_metric,
+                        entry.decay_meta,
+                        prefix,
+                        &entry.key,
+                        entry.field.as_deref(),
+                        final_bytes,
+                        is_compressed,
+                    );
                 }
-
-                // Also compact all zero-alloc minted records in `st.minted_log`!
-                let minted_entries = st.minted_log.clone();
-                for meta in minted_entries {
+                for meta in &st.minted_log {
                     let Some((mem_id, cur_bytes, was_compressed)) = st
                         .manifold
                         .get_at_locator(meta.memory_id.arena_id(), meta.memory_id.offset())
                     else {
                         continue;
                     };
-                    let cur_owned = cur_bytes.to_vec();
                     let (final_bytes, is_compressed) = if !was_compressed
-                        && let Some(c) = codec
+                        && let Some((enc_off, enc_len)) = enc_ro.get(&mem_id)
                     {
-                        let enc = c.encode(&cur_owned);
-                        if enc.len() < cur_owned.len()
-                            && st.manifold.overwrite_compressed_in_place(mem_id, &enc)
+                        let enc = enc_ro.slice(enc_off, enc_len);
+                        if enc.len() < cur_bytes.len()
+                            && fits_in_place_slack(cur_bytes.len(), enc.len())
                         {
-                            compressed_count += 1;
+                            let raw_off = raw_buf.len();
+                            raw_buf.extend_from_slice(cur_bytes);
+                            planned.push(PlannedInstall {
+                                memory_id: mem_id,
+                                arena_id: meta.memory_id.arena_id(),
+                                offset: meta.memory_id.offset(),
+                                enc_off,
+                                enc_len,
+                                raw_off,
+                                raw_len: cur_bytes.len() as u32,
+                            });
                             (enc, true)
                         } else {
-                            (cur_owned, false)
+                            (cur_bytes, false)
                         }
                     } else {
-                        (cur_owned, was_compressed)
+                        (cur_bytes, was_compressed)
                     };
-
-                    if let Some(ref mut d) = dedup_opt {
-                        let _ = d.put(&final_bytes);
-                    }
-
-                    if codec.is_some() {
-                        let prefix = format_minted_prefix(meta.agent_id);
-                        let key = format_minted_key(&prefix, meta.global_seq);
-                        per_lane[shard_idx].push(WalRecord {
-                            op: WalOp::Put,
-                            stamp: meta.stamp,
-                            memory_id: mem_id,
-                            rank_metric: Some(meta.rank_metric),
-                            decay_meta: Some((meta.s0_bits, meta.t0_bits)),
-                            prefix: prefix.to_vec(),
-                            key: key.to_vec(),
-                            field: Some(b"mem".to_vec()),
-                            value: final_bytes,
-                            compressed: is_compressed,
-                        });
-                    }
+                    let prefix = format_minted_prefix(meta.agent_id);
+                    let key = format_minted_key(&prefix, meta.global_seq);
+                    builder.push_slices(
+                        WalOp::Put,
+                        meta.stamp,
+                        mem_id,
+                        Some(meta.rank_metric),
+                        Some((meta.s0_bits, meta.t0_bits)),
+                        &prefix,
+                        &key,
+                        Some(b"mem"),
+                        final_bytes,
+                        is_compressed,
+                    );
                 }
-            }
-        }
-
-        if compressed_count == 0 {
-            return Ok(0);
-        }
-
-        // Atomically replace each lane's WAL + GF(2^8) parity files (temp -> fdatasync ->
-        // rename -> dir fsync) so a power loss mid-compaction never corrupts the live WAL.
-        for (lane_idx, records) in per_lane.into_iter().enumerate() {
-            let lane_id = lane_idx as u16;
-            let mut io_st = self.io_states[lane_idx].lock().unwrap();
-            let mut front = self.fronts[lane_idx].lock().unwrap();
-            let dur = &self.durability[lane_idx];
-
-            // Preserve strict LSN / durability-position monotonicity across compaction:
-            // compacted frames start strictly after the highest prior frame LSN so
-            // `durable_lsn` NEVER resets backward and outstanding tokens remain valid!
-            let old_durable = dur.durable_lsn.load(Ordering::Acquire);
-            let old_frame_lsn = (old_durable >> REC_SHIFT).max(front.next_lsn.saturating_sub(1));
-
-            let mut new_chain_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
-            let mut new_stripe_frames: Vec<[u8; FRAME_SIZE]> =
-                Vec::with_capacity(PARITY_STRIPE_K);
-            let mut new_next_stripe_id = 0u64;
-            let mut last_count = 0u32;
-
-            let mut staging_front = LaneFront::new(lane_id);
-            staging_front.next_lsn = old_frame_lsn + 1;
-            for rec in &records {
-                Self::append_record_front(&mut staging_front, rec);
-            }
-            if staging_front.pending_records > 0 {
-                staging_front.seal_pending();
-            }
-
-            let batches = std::mem::take(&mut staging_front.ready_batches);
-            let mut compacted_data: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(batches.len());
-            let mut compacted_parity: Vec<[u8; FRAME_SIZE]> = Vec::new();
-            let mut last_lsn = old_frame_lsn;
-
-            for batch in batches {
-                let (frame, next_hash) = encode_frame_with_flags(
-                    lane_id,
-                    batch.flags,
-                    batch.lsn,
-                    batch.max_stamp,
-                    new_chain_hash,
-                    batch.record_count,
-                    new_next_stripe_id as u32,
-                    &batch.payload,
-                );
-                compacted_data.push(frame);
-                new_chain_hash = next_hash;
-                last_lsn = batch.lsn;
-                last_count = batch.record_count;
-
-                if self.config.enable_parity {
-                    new_stripe_frames.push(frame);
-                    if new_stripe_frames.len() == PARITY_STRIPE_K {
-                        let mut parity = [0u8; FRAME_SIZE];
-                        let refs: [&[u8]; PARITY_STRIPE_K] = [
-                            new_stripe_frames[0].as_slice(),
-                            new_stripe_frames[1].as_slice(),
-                            new_stripe_frames[2].as_slice(),
-                            new_stripe_frames[3].as_slice(),
-                        ];
-                        ldc_encode_parity(&refs, &mut parity);
-                        compacted_parity.push(parity);
-                        new_stripe_frames.clear();
-                        new_next_stripe_id += 1;
-                    }
-                }
-            }
-            if self.config.enable_parity && !new_stripe_frames.is_empty() {
-                let zero_frame = [0u8; FRAME_SIZE];
-                let mut refs: [&[u8]; PARITY_STRIPE_K] = [&zero_frame; PARITY_STRIPE_K];
-                for (i, f) in new_stripe_frames.iter().enumerate() {
-                    refs[i] = f.as_slice();
-                }
-                let mut parity = [0u8; FRAME_SIZE];
-                ldc_encode_parity(&refs, &mut parity);
-                compacted_parity.push(parity);
-            }
-
-            // Atomic on-disk swap: if this fails, live in-memory & on-disk WAL remain untouched!
-            self.backend
-                .replace_lane_atomic(lane_id, &compacted_data, &compacted_parity)?;
-
-            io_st.next_frame_idx = compacted_data.len() as u64;
-            io_st.chain_hash = new_chain_hash;
-            io_st.open = None;
-            io_st.parity_dirty = false;
-            io_st.stripes.seed(
-                new_next_stripe_id * PARITY_STRIPE_K as u64,
-                &new_stripe_frames,
-            );
-
-            let new_durable = if compacted_data.is_empty() {
-                old_durable
-            } else {
-                token_pos(last_lsn, last_count).max(old_durable)
+                let (frames, metas, records) = builder.finish();
+                vec![BuiltChunk {
+                    frames,
+                    metas,
+                    records,
+                    planned,
+                    raw_buf,
+                }]
             };
 
+            let total_frames: usize = chunks.iter().map(|c| c.frames.len()).sum();
+            let mut frames = Vec::with_capacity(total_frames);
+            let mut metas = Vec::with_capacity(total_frames);
+            let mut total_recs = 0usize;
+            for c in &mut chunks {
+                frames.append(&mut c.frames);
+                metas.append(&mut c.metas);
+                total_recs += c.records;
+            }
+            (frames, metas, total_recs, chunks)
+        };
+
+        let total_planned: usize = chunks.iter().map(|c| c.planned.len()).sum();
+        if total_planned == 0 {
+            return Ok((0, LtHash::zero(), LtHash::zero()));
+        }
+
+        // Hold `io_states[lane_idx]` to serialize with `flush_lane(lane_idx)`.
+        // `shards[lane_idx]` and `fronts[lane_idx]` are NOT held across disk replacement.
+        let mut io_st = self.io_states[lane_idx].lock().unwrap();
+        let dur = &self.durability[lane_idx];
+        let (old_durable, old_frame_lsn, old_buffered_lsn): (u64, u64, u64) = {
+            let front = self.fronts[lane_idx].lock().unwrap();
+            let old_durable = dur.durable_lsn.load(Ordering::Acquire);
+            // Preserve strict LSN / durability-position monotonicity across compaction:
+            // start strictly after the highest prior durable OR buffered frame LSN so
+            // `durable_lsn` never regresses and un-flushed concurrent tokens remain valid.
+            let old_frame_lsn = (old_durable >> REC_SHIFT)
+                .max(front.buffered_lsn >> REC_SHIFT)
+                .max(front.next_lsn.saturating_sub(1));
+            if !front.tombstones.is_empty() {
+                let mut tb = CompactedFrameBuilder::new();
+                for rec in front.tombstones.values() {
+                    tb.push_slices(
+                        rec.op,
+                        rec.stamp,
+                        rec.memory_id,
+                        rec.rank_metric,
+                        rec.decay_meta,
+                        &rec.prefix,
+                        &rec.key,
+                        rec.field.as_deref(),
+                        &rec.value,
+                        rec.compressed,
+                    );
+                }
+                let (mut t_frames, mut t_metas, t_recs) = tb.finish();
+                compacted_data.append(&mut t_frames);
+                metas.append(&mut t_metas);
+                expected_record_count += t_recs;
+            }
+            (old_durable, old_frame_lsn, front.buffered_lsn)
+        };
+
+        let (new_chain_hash, last_lsn, last_count) =
+            Self::finalize_compacted_lane_frames(lane_id, old_frame_lsn, &mut compacted_data, &metas)?;
+        let compacted_parity = if self.config.enable_parity {
+            Self::encode_parity_frames(&compacted_data)
+        } else {
+            Vec::new()
+        };
+
+        // Verify the entire compacted WAL + parity image before replacing on disk or
+        // publishing any in-memory/durability state.
+        Self::verify_compacted_lane_image(
+            lane_id,
+            old_frame_lsn,
+            expected_record_count,
+            &compacted_data,
+            &compacted_parity,
+            new_chain_hash,
+            self.config.enable_parity,
+        )?;
+
+        // Atomic on-disk swap: if this fails, disk, `ValueManifold`, `LaneIoState`,
+        // `LaneFront`, and `durable_lsn` remain untouched so retry converges cleanly.
+        self.backend
+            .replace_lane_atomic(lane_id, &compacted_data, &compacted_parity)?;
+
+        // Publish compressed payloads into `ValueManifold` only after durable replacement.
+        // Uses the raw bytes already captured during build (no extra pre-overwrite read/copy),
+        // hashes each installed item once, and reduces LtHash in parallel outside the shard lock.
+        let mut compressed_count = 0usize;
+        let (in_lt, out_lt) = if total_planned >= PARALLEL_COMPACT_ITEMS {
+            type VerifiedChunk = (Vec<(MemoryId, usize, u32, bool)>, Vec<u8>);
+            let mut verified_chunks: Vec<VerifiedChunk> =
+                Vec::with_capacity(chunks.len());
+            {
+                let mut st = self.shards[lane_idx].write().unwrap();
+                for chunk in chunks {
+                    if chunk.planned.is_empty() {
+                        continue;
+                    }
+                    let mut verified = Vec::with_capacity(chunk.planned.len());
+                    for item in chunk.planned {
+                        let enc_slice = enc_map.slice(item.enc_off, item.enc_len);
+                        if st
+                            .manifold
+                            .overwrite_compressed_in_place(item.memory_id, enc_slice)
+                        {
+                            compressed_count += 1;
+                            let ok = st
+                                .manifold
+                                .get_at_locator(item.arena_id, item.offset)
+                                .is_some_and(|(sid, b, comp)| {
+                                    sid == item.memory_id && comp && b == enc_slice
+                                });
+                            verified.push((item.memory_id, item.raw_off, item.raw_len, ok));
+                        }
+                    }
+                    verified_chunks.push((verified, chunk.raw_buf));
+                }
+            }
+            let mut total_in = LtHash::zero();
+            let mut total_out = LtHash::zero();
+            thread::scope(|scope| {
+                let handles: Vec<_> = verified_chunks
+                    .iter()
+                    .map(|(v, rb)| scope.spawn(move || Self::reduce_verified_lthash(v, rb)))
+                    .collect();
+                for h in handles {
+                    let (ci, co) = h.join().unwrap();
+                    total_in.add_assign(&ci);
+                    total_out.add_assign(&co);
+                }
+            });
+            (total_in, total_out)
+        } else {
+            let mut in_lt = LtHash::zero();
+            let mut out_lt = LtHash::zero();
+            let mut st = self.shards[lane_idx].write().unwrap();
+            for chunk in chunks {
+                for item in chunk.planned {
+                    let enc_slice = enc_map.slice(item.enc_off, item.enc_len);
+                    if st
+                        .manifold
+                        .overwrite_compressed_in_place(item.memory_id, enc_slice)
+                    {
+                        compressed_count += 1;
+                        let raw = &chunk.raw_buf[item.raw_off..item.raw_off + item.raw_len as usize];
+                        let elem = LtHash::from_kv(&item.memory_id.to_le_bytes(), raw);
+                        in_lt.add_assign(&elem);
+                        if st
+                            .manifold
+                            .get_at_locator(item.arena_id, item.offset)
+                            .is_some_and(|(sid, b, comp)| {
+                                sid == item.memory_id && comp && b == enc_slice
+                            })
+                        {
+                            out_lt.add_assign(&elem);
+                        }
+                    }
+                }
+            }
+            (in_lt, out_lt)
+        };
+
+        let new_next_stripe_id = (compacted_data.len() / PARITY_STRIPE_K) as u64;
+        let partial_rem = compacted_data.len() % PARITY_STRIPE_K;
+        let partial_start = compacted_data.len() - partial_rem;
+        io_st.next_frame_idx = compacted_data.len() as u64;
+        io_st.chain_hash = new_chain_hash;
+        io_st.open = None;
+        io_st.parity_dirty = false;
+        io_st.stripes.seed(
+            new_next_stripe_id * PARITY_STRIPE_K as u64,
+            &compacted_data[partial_start..],
+        );
+
+        let new_durable = if compacted_data.is_empty() {
+            old_durable.max(old_buffered_lsn)
+        } else {
+            token_pos(last_lsn, last_count).max(old_durable)
+        };
+
+        {
+            let mut front = self.fronts[lane_idx].lock().unwrap();
             front.pending_payload.clear();
             front.pending_records = 0;
             front.pending_max_stamp = HlcStamp::ZERO;
             front.ready_batches.clear();
             front.next_lsn = last_lsn + 1;
             front.buffered_lsn = new_durable;
-
-            dur.durable_lsn.fetch_max(new_durable, Ordering::Release);
-            let _g = dur.wait_lock.lock().unwrap();
-            dur.wait_cv.notify_all();
         }
 
-        Ok(compressed_count)
+        dur.durable_lsn.fetch_max(new_durable, Ordering::Release);
+        let _g = dur.wait_lock.lock().unwrap();
+        dur.wait_cv.notify_all();
+
+        Ok((compressed_count, in_lt, out_lt))
+    }
+
+    fn finalize_compacted_lane_frames(
+        lane_id: u16,
+        old_frame_lsn: u64,
+        frames: &mut [[u8; FRAME_SIZE]],
+        metas: &[CompactedFrameMeta],
+    ) -> io::Result<(u64, u64, u32)> {
+        let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+        let mut chain = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
+        let mut last_lsn = old_frame_lsn;
+        let mut last_count = 0u32;
+        for (idx, (frame, meta)) in frames.iter_mut().zip(metas.iter()).enumerate() {
+            let lsn = last_lsn
+                .checked_add(1)
+                .ok_or_else(|| invalid("compacted lane LSN overflow"))?;
+            let stripe_id = (idx / PARITY_STRIPE_K) as u32;
+            frame[0..4].copy_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
+            frame[4..6].copy_from_slice(&lane_id.to_le_bytes());
+            frame[6..8].copy_from_slice(&meta.flags.to_le_bytes());
+            frame[8..16].copy_from_slice(&lsn.to_le_bytes());
+            frame[16..24].copy_from_slice(&meta.max_stamp.as_u64().to_le_bytes());
+            frame[24..32].copy_from_slice(&chain.to_le_bytes());
+            frame[32..36].copy_from_slice(&meta.record_count.to_le_bytes());
+            frame[36..40].copy_from_slice(&meta.used_bytes.to_le_bytes());
+            frame[40..44].copy_from_slice(&stripe_id.to_le_bytes());
+            frame[44..48].fill(0);
+            let crc = compute_frame_crc(frame);
+            frame[44..48].copy_from_slice(&crc.to_le_bytes());
+            chain = chain_hash(chain, lane_id, lsn, crc);
+            last_lsn = lsn;
+            last_count = meta.record_count;
+        }
+        Ok((chain, last_lsn, last_count))
+    }
+
+    fn encode_parity_frames(data_frames: &[[u8; FRAME_SIZE]]) -> Vec<[u8; FRAME_SIZE]> {
+        let num_stripes = data_frames.len().div_ceil(PARITY_STRIPE_K);
+        if num_stripes == 0 {
+            return Vec::new();
+        }
+        let mut parity_frames = vec![[0u8; FRAME_SIZE]; num_stripes];
+        let zero_frame = [0u8; FRAME_SIZE];
+        let encode_chunk = |base_stripe: usize, out: &mut [[u8; FRAME_SIZE]]| {
+            for (local_s, dst) in out.iter_mut().enumerate() {
+                let start = (base_stripe + local_s) * PARITY_STRIPE_K;
+                let refs: [&[u8]; PARITY_STRIPE_K] = std::array::from_fn(|local| {
+                    data_frames
+                        .get(start + local)
+                        .unwrap_or(&zero_frame)
+                        .as_slice()
+                });
+                ldc_encode_parity(&refs, dst);
+            }
+        };
+        if num_stripes >= PARALLEL_PARITY_STRIPES {
+            let chunk_stripes = num_stripes.div_ceil(MAX_LANE_WORKERS);
+            thread::scope(|scope| {
+                for (ci, chunk) in parity_frames.chunks_mut(chunk_stripes).enumerate() {
+                    let base = ci * chunk_stripes;
+                    scope.spawn(move || encode_chunk(base, chunk));
+                }
+            });
+        } else {
+            encode_chunk(0, &mut parity_frames);
+        }
+        parity_frames
+    }
+
+    fn reduce_verified_lthash(
+        verified: &[(MemoryId, usize, u32, bool)],
+        raw_buf: &[u8],
+    ) -> (LtHash, LtHash) {
+        // The caller already runs one worker per chunk. Nested fan-out here
+        // oversubscribes the foreground workers while the lane is blocked.
+        let mut in_lt = LtHash::zero();
+        let mut out_lt = LtHash::zero();
+        for &(mem_id, raw_off, raw_len, ok) in verified {
+            let raw = &raw_buf[raw_off..raw_off + raw_len as usize];
+            let elem = LtHash::from_kv(&mem_id.to_le_bytes(), raw);
+            in_lt.add_assign(&elem);
+            if ok {
+                out_lt.add_assign(&elem);
+            }
+        }
+        (in_lt, out_lt)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    fn build_compacted_lane_frames(
+        lane_id: u16,
+        old_frame_lsn: u64,
+        records: &[WalRecord],
+        tombstones: &[WalRecord],
+        enable_parity: bool,
+    ) -> (
+        Vec<[u8; FRAME_SIZE]>,
+        Vec<[u8; FRAME_SIZE]>,
+        u64,
+        Vec<[u8; FRAME_SIZE]>,
+        u64,
+        u64,
+        u32,
+    ) {
+        let mut new_chain_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
+        let mut new_stripe_frames: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(PARITY_STRIPE_K);
+        let mut new_next_stripe_id = 0u64;
+        let mut last_count = 0u32;
+
+        let mut staging_front = LaneFront::new(lane_id);
+        staging_front.next_lsn = old_frame_lsn + 1;
+        for rec in records.iter().chain(tombstones.iter()) {
+            Self::append_record_front(&mut staging_front, rec);
+        }
+        if staging_front.pending_records > 0 {
+            staging_front.seal_pending();
+        }
+
+        let batches = std::mem::take(&mut staging_front.ready_batches);
+        let mut compacted_data: Vec<[u8; FRAME_SIZE]> = Vec::with_capacity(batches.len());
+        let mut compacted_parity: Vec<[u8; FRAME_SIZE]> = Vec::new();
+        let mut last_lsn = old_frame_lsn;
+
+        for batch in batches {
+            let (frame, next_hash) = encode_frame_with_flags(
+                lane_id,
+                batch.flags,
+                batch.lsn,
+                batch.max_stamp,
+                new_chain_hash,
+                batch.record_count,
+                (compacted_data.len() / PARITY_STRIPE_K) as u32,
+                &batch.payload,
+            );
+            compacted_data.push(frame);
+            new_chain_hash = next_hash;
+            last_lsn = batch.lsn;
+            last_count = batch.record_count;
+
+            if enable_parity {
+                new_stripe_frames.push(frame);
+                if new_stripe_frames.len() == PARITY_STRIPE_K {
+                    let mut parity = [0u8; FRAME_SIZE];
+                    let refs: [&[u8]; PARITY_STRIPE_K] =
+                        std::array::from_fn(|i| new_stripe_frames[i].as_slice());
+                    ldc_encode_parity(&refs, &mut parity);
+                    compacted_parity.push(parity);
+                    new_stripe_frames.clear();
+                    new_next_stripe_id += 1;
+                }
+            }
+        }
+        if enable_parity && !new_stripe_frames.is_empty() {
+            let zero_frame = [0u8; FRAME_SIZE];
+            let mut refs: [&[u8]; PARITY_STRIPE_K] = [&zero_frame; PARITY_STRIPE_K];
+            for (i, f) in new_stripe_frames.iter().enumerate() {
+                refs[i] = f.as_slice();
+            }
+            let mut parity = [0u8; FRAME_SIZE];
+            ldc_encode_parity(&refs, &mut parity);
+            compacted_parity.push(parity);
+        }
+
+        (
+            compacted_data,
+            compacted_parity,
+            new_chain_hash,
+            new_stripe_frames,
+            new_next_stripe_id,
+            last_lsn,
+            last_count,
+        )
+    }
+
+    fn verify_compacted_lane_image(
+        lane_id: u16,
+        old_frame_lsn: u64,
+        expected_record_count: usize,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+        expected_chain_hash: u64,
+        enable_parity: bool,
+    ) -> io::Result<()> {
+        let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+        let initial_hash = 0x517C_C1B7_2722_0A95 ^ (lane_id as u64);
+        let start_lsn = old_frame_lsn
+            .checked_add(1)
+            .ok_or_else(|| invalid("compacted lane LSN overflow"))?;
+
+        if enable_parity {
+            let expected_stripes = data_frames.len().div_ceil(PARITY_STRIPE_K);
+            if parity_frames.len() != expected_stripes {
+                return Err(invalid("compacted lane parity stripe count mismatch"));
+            }
+        } else if !parity_frames.is_empty() {
+            return Err(invalid(
+                "compacted lane produced unexpected parity frames when disabled",
+            ));
+        }
+
+        let verify_chunk = |base_idx: usize, chunk_frames: &[[u8; FRAME_SIZE]]| -> io::Result<(u64, u64, usize, bool)> {
+            let mut first_prev_hash = 0u64;
+            let mut expected_hash = 0u64;
+            let mut decoded_records = 0usize;
+            let mut any_large = false;
+            let zero_frame = [0u8; FRAME_SIZE];
+
+            for (local_idx, frame) in chunk_frames.iter().enumerate() {
+                let idx = base_idx + local_idx;
+                let expected_lsn = start_lsn
+                    .checked_add(idx as u64)
+                    .ok_or_else(|| invalid("compacted lane LSN overflow"))?;
+                let (prev_hash, flags, record_count, frame_crc) =
+                    verify_frame_in_place(frame, lane_id, expected_lsn, (idx / PARITY_STRIPE_K) as u32)?;
+                if local_idx == 0 {
+                    first_prev_hash = prev_hash;
+                    expected_hash = prev_hash;
+                } else if prev_hash != expected_hash {
+                    return Err(invalid("compacted lane frame chain hash mismatch"));
+                }
+                expected_hash = chain_hash(expected_hash, lane_id, expected_lsn, frame_crc);
+                if flags == FLAG_DATA {
+                    decoded_records += record_count as usize;
+                } else {
+                    any_large = true;
+                }
+            }
+
+            if enable_parity && !chunk_frames.is_empty() {
+                debug_assert_eq!(base_idx % PARITY_STRIPE_K, 0);
+                let base_stripe = base_idx / PARITY_STRIPE_K;
+                let num_stripes = chunk_frames.len().div_ceil(PARITY_STRIPE_K);
+                for local_s in 0..num_stripes {
+                    let stripe_id = base_stripe + local_s;
+                    let start = stripe_id * PARITY_STRIPE_K;
+                    let refs: [&[u8]; PARITY_STRIPE_K] = std::array::from_fn(|local| {
+                        data_frames
+                            .get(start + local)
+                            .unwrap_or(&zero_frame)
+                            .as_slice()
+                    });
+                    let mut actual_parity = [0u8; FRAME_SIZE];
+                    ldc_encode_parity(&refs, &mut actual_parity);
+                    if actual_parity != parity_frames[stripe_id] {
+                        return Err(invalid("compacted lane parity verification failed"));
+                    }
+                }
+            }
+
+            Ok((first_prev_hash, expected_hash, decoded_records, any_large))
+        };
+
+        let (end_hash, mut decoded_records, any_large) = if data_frames.is_empty() {
+            (initial_hash, 0usize, false)
+        } else if data_frames.len() >= PARALLEL_VERIFY_FRAMES {
+            // Stripe-aligned chunks so each worker verifies data frames and their parity together.
+            let total_stripes = data_frames.len().div_ceil(PARITY_STRIPE_K);
+            let chunk_stripes = total_stripes.div_ceil(MAX_LANE_WORKERS).max(1);
+            let chunk_frames = chunk_stripes * PARITY_STRIPE_K;
+            let results: Vec<io::Result<(u64, u64, usize, bool)>> = thread::scope(|scope| {
+                let handles: Vec<_> = data_frames
+                    .chunks(chunk_frames)
+                    .enumerate()
+                    .map(|(ci, slice)| {
+                        let base = ci * chunk_frames;
+                        scope.spawn(move || verify_chunk(base, slice))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut running_hash = initial_hash;
+            let mut total_recs = 0usize;
+            let mut seen_large = false;
+            for res in results {
+                let (first_prev, end_h, recs, has_large) = res?;
+                if first_prev != running_hash {
+                    return Err(invalid("compacted lane frame chain hash mismatch"));
+                }
+                running_hash = end_h;
+                total_recs += recs;
+                seen_large |= has_large;
+            }
+            (running_hash, total_recs, seen_large)
+        } else {
+            let (first_prev, end_h, recs, has_large) = verify_chunk(0, data_frames)?;
+            if first_prev != initial_hash {
+                return Err(invalid("compacted lane frame chain hash mismatch"));
+            }
+            (end_h, recs, has_large)
+        };
+
+        if end_hash != expected_chain_hash {
+            return Err(invalid("compacted lane final chain hash mismatch"));
+        }
+
+        // Only run sequential large-record reassembly when at least one chunk frame exists.
+        if any_large {
+            let mut in_progress: Option<(usize, Vec<u8>)> = None;
+            for frame in data_frames {
+                let flags = u16::from_le_bytes([frame[6], frame[7]]);
+                let record_count = u32::from_le_bytes([frame[32], frame[33], frame[34], frame[35]]);
+                let used_bytes =
+                    u32::from_le_bytes([frame[36], frame[37], frame[38], frame[39]]) as usize;
+                let payload = &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + used_bytes];
+                if flags == FLAG_DATA {
+                    if in_progress.is_some() {
+                        return Err(invalid(
+                            "compacted lane data frame interleaved inside large record",
+                        ));
+                    }
+                    continue;
+                }
+                let is_start = flags == FLAG_LARGE_START;
+                let total_len =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let chunk_offset =
+                    u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                let data = &payload[LARGE_CHUNK_HEADER_LEN..];
+                if is_start {
+                    if in_progress.is_some() || chunk_offset != 0 {
+                        return Err(invalid("compacted lane invalid large-record start chunk"));
+                    }
+                    let mut buf = Vec::with_capacity(total_len);
+                    buf.extend_from_slice(data);
+                    if buf.len() == total_len {
+                        if record_count != 1 {
+                            return Err(invalid(
+                                "compacted lane completed large chunk must have record_count=1",
+                            ));
+                        }
+                        match WalRecord::decode_from(&buf) {
+                            Some((_, used)) if used == buf.len() => decoded_records += 1,
+                            _ => {
+                                return Err(invalid("compacted lane large record failed decode"));
+                            }
+                        }
+                    } else {
+                        if record_count != 0 {
+                            return Err(invalid(
+                                "compacted lane partial large chunk must have record_count=0",
+                            ));
+                        }
+                        in_progress = Some((total_len, buf));
+                    }
+                } else {
+                    let Some((exp_total, ref mut buf)) = in_progress else {
+                        return Err(invalid(
+                            "compacted lane unexpected large-record continuation",
+                        ));
+                    };
+                    if exp_total != total_len
+                        || buf.len() != chunk_offset
+                        || buf.len() + data.len() > exp_total
+                    {
+                        return Err(invalid("compacted lane large-record chunk bounds error"));
+                    }
+                    buf.extend_from_slice(data);
+                    if buf.len() == exp_total {
+                        if record_count != 1 {
+                            return Err(invalid(
+                                "compacted lane final large chunk must have record_count=1",
+                            ));
+                        }
+                        let (_, completed) = in_progress.take().unwrap();
+                        match WalRecord::decode_from(&completed) {
+                            Some((_, used)) if used == completed.len() => decoded_records += 1,
+                            _ => {
+                                return Err(invalid(
+                                    "compacted lane reassembled large record failed decode",
+                                ));
+                            }
+                        }
+                    } else if record_count != 0 {
+                        return Err(invalid(
+                            "compacted lane intermediate large chunk must have record_count=0",
+                        ));
+                    }
+                }
+            }
+            if in_progress.is_some() {
+                return Err(invalid("compacted lane ends with incomplete large record"));
+            }
+        }
+
+        if decoded_records != expected_record_count {
+            return Err(invalid("compacted lane record count mismatch"));
+        }
+
+        Ok(())
     }
 
     pub fn recover(
@@ -1847,6 +2977,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut live_keys: BTreeMap<Vec<u8>, BaseEntry> = BTreeMap::new();
         let mut key_prefix: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
+        let mut tombstones = BTreeMap::new();
         for rec in all_records {
             key_prefix.insert(rec.key.clone(), rec.prefix.clone());
             match rec.op {
@@ -1865,6 +2996,7 @@ impl<B: StorageBackend> WalEngine<B> {
                     live_keys.insert(rec.key.clone(), entry);
                 }
                 WalOp::Delete => {
+                    tombstones.insert(rec.key.clone(), rec.clone());
                     let _ = manifold.delete(rec.memory_id);
                     let entry = BaseEntry {
                         key: rec.key.clone(),
@@ -1927,6 +3059,7 @@ impl<B: StorageBackend> WalEngine<B> {
             lane_partial_stripes,
             frames_replayed,
             records_replayed,
+            tombstones,
             frames_healed_by_parity,
             repaired_frames,
         })
@@ -1937,6 +3070,315 @@ impl<B: StorageBackend> Drop for WalEngine<B> {
     fn drop(&mut self) {
         self.stop_background_flusher();
     }
+}
+
+/// Contiguous buffer for Phase 1 cold-compressed payloads, avoiding one heap
+/// allocation per compressed record.
+struct PackedEnc {
+    data: Vec<u8>,
+    index: HashMap<MemoryId, (usize, u32)>,
+}
+
+impl PackedEnc {
+    fn with_capacity(entries: usize, data_bytes: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(data_bytes),
+            index: HashMap::with_capacity(entries),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn insert(&mut self, id: MemoryId, bytes: &[u8]) {
+        let off = self.data.len();
+        self.data.extend_from_slice(bytes);
+        self.index.insert(id, (off, bytes.len() as u32));
+    }
+
+    #[inline]
+    fn get(&self, id: &MemoryId) -> Option<(usize, u32)> {
+        self.index.get(id).copied()
+    }
+
+    #[inline]
+    fn slice(&self, off: usize, len: u32) -> &[u8] {
+        &self.data[off..off + len as usize]
+    }
+}
+
+/// Deferred frame header fields populated after `old_frame_lsn` is read from `LaneFront`.
+struct CompactedFrameMeta {
+    flags: u16,
+    record_count: u32,
+    used_bytes: u32,
+    max_stamp: HlcStamp,
+}
+
+/// Zero-record-allocation streaming builder for compacted WAL frames.
+struct CompactedFrameBuilder {
+    frames: Vec<[u8; FRAME_SIZE]>,
+    metas: Vec<CompactedFrameMeta>,
+    open_payload: Vec<u8>,
+    open_records: u32,
+    open_max_stamp: HlcStamp,
+    large_scratch: Vec<u8>,
+    total_records: usize,
+}
+
+impl CompactedFrameBuilder {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            metas: Vec::new(),
+            open_payload: Vec::with_capacity(FRAME_MAX_PAYLOAD),
+            open_records: 0,
+            open_max_stamp: HlcStamp::ZERO,
+            large_scratch: Vec::new(),
+            total_records: 0,
+        }
+    }
+
+    fn seal_open(&mut self) {
+        if self.open_records == 0 {
+            return;
+        }
+        let used = self.open_payload.len();
+        let mut frame = [0u8; FRAME_SIZE];
+        frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + used].copy_from_slice(&self.open_payload);
+        self.frames.push(frame);
+        self.metas.push(CompactedFrameMeta {
+            flags: FLAG_DATA,
+            record_count: self.open_records,
+            used_bytes: used as u32,
+            max_stamp: self.open_max_stamp,
+        });
+        self.open_payload.clear();
+        self.open_records = 0;
+        self.open_max_stamp = HlcStamp::ZERO;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn push_slices(
+        &mut self,
+        op: WalOp,
+        stamp: HlcStamp,
+        memory_id: MemoryId,
+        rank_metric: Option<u64>,
+        decay_meta: Option<(u64, u64)>,
+        prefix: &[u8],
+        key: &[u8],
+        field: Option<&[u8]>,
+        value: &[u8],
+        compressed: bool,
+    ) {
+        let enc_len = WalRecord::encoded_len_slices(decay_meta, prefix, key, field, value);
+        if enc_len <= FRAME_MAX_PAYLOAD {
+            if self.open_records > 0 && self.open_payload.len() + enc_len > FRAME_MAX_PAYLOAD {
+                self.seal_open();
+            }
+            WalRecord::encode_slices_into(
+                &mut self.open_payload,
+                op,
+                stamp,
+                memory_id,
+                rank_metric,
+                decay_meta,
+                prefix,
+                key,
+                field,
+                value,
+                compressed,
+            );
+            self.open_records += 1;
+            if stamp > self.open_max_stamp {
+                self.open_max_stamp = stamp;
+            }
+            self.total_records += 1;
+            return;
+        }
+
+        if self.open_records > 0 {
+            self.seal_open();
+        }
+        self.large_scratch.clear();
+        self.large_scratch.reserve(enc_len);
+        WalRecord::encode_slices_into(
+            &mut self.large_scratch,
+            op,
+            stamp,
+            memory_id,
+            rank_metric,
+            decay_meta,
+            prefix,
+            key,
+            field,
+            value,
+            compressed,
+        );
+        let total_len = self.large_scratch.len() as u32;
+        let mut offset = 0usize;
+        while offset < self.large_scratch.len() {
+            let chunk_end = (offset + LARGE_CHUNK_MAX_DATA).min(self.large_scratch.len());
+            let is_start = offset == 0;
+            let is_last = chunk_end == self.large_scratch.len();
+            let used_bytes = LARGE_CHUNK_HEADER_LEN + (chunk_end - offset);
+            let mut frame = [0u8; FRAME_SIZE];
+            let p = FRAME_HEADER_LEN;
+            frame[p..p + 4].copy_from_slice(&total_len.to_le_bytes());
+            frame[p + 4..p + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+            frame[p + 8..p + used_bytes].copy_from_slice(&self.large_scratch[offset..chunk_end]);
+            self.frames.push(frame);
+            self.metas.push(CompactedFrameMeta {
+                flags: if is_start {
+                    FLAG_LARGE_START
+                } else {
+                    FLAG_LARGE_CONT
+                },
+                record_count: if is_last { 1 } else { 0 },
+                used_bytes: used_bytes as u32,
+                max_stamp: stamp,
+            });
+            offset = chunk_end;
+        }
+        self.total_records += 1;
+    }
+
+    fn finish(mut self) -> (Vec<[u8; FRAME_SIZE]>, Vec<CompactedFrameMeta>, usize) {
+        if self.open_records > 0 {
+            self.seal_open();
+        }
+        (self.frames, self.metas, self.total_records)
+    }
+}
+
+/// Validates a single 4 KiB frame header, CRC32C, bounds, and record framing without
+/// allocating `WalRecord` or field `Vec`s. Returns `(prev_chain_hash, flags, record_count, crc)`.
+fn verify_frame_in_place(
+    frame: &[u8; FRAME_SIZE],
+    expected_lane_id: u16,
+    expected_lsn: u64,
+    expected_stripe_id: u32,
+) -> io::Result<(u64, u16, u32, u32)> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    if magic != WAL_FRAME_MAGIC {
+        return Err(invalid("compacted lane frame failed integrity decode"));
+    }
+    let stored_crc = u32::from_le_bytes([frame[44], frame[45], frame[46], frame[47]]);
+    if compute_frame_crc(frame) != stored_crc {
+        return Err(invalid("compacted lane frame failed integrity decode"));
+    }
+    let lane_id = u16::from_le_bytes([frame[4], frame[5]]);
+    let flags = u16::from_le_bytes([frame[6], frame[7]]);
+    let lsn = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+    let prev_chain_hash = u64::from_le_bytes(frame[24..32].try_into().unwrap());
+    let record_count = u32::from_le_bytes([frame[32], frame[33], frame[34], frame[35]]);
+    let used_bytes = u32::from_le_bytes([frame[36], frame[37], frame[38], frame[39]]) as usize;
+    let stripe_id = u32::from_le_bytes([frame[40], frame[41], frame[42], frame[43]]);
+
+    if used_bytes > FRAME_MAX_PAYLOAD {
+        return Err(invalid("compacted lane frame failed integrity decode"));
+    }
+    let payload = &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + used_bytes];
+    match flags {
+        FLAG_DATA => {
+            if !verify_data_frame_records(payload, record_count) {
+                return Err(invalid("compacted lane frame failed integrity decode"));
+            }
+        }
+        FLAG_LARGE_START | FLAG_LARGE_CONT => {
+            if payload.len() <= LARGE_CHUNK_HEADER_LEN {
+                return Err(invalid("compacted lane frame failed integrity decode"));
+            }
+            let total_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let chunk_offset = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            if total_len == 0 || (total_len as usize) > MAX_RECORD_BYTES {
+                return Err(invalid("compacted lane frame failed integrity decode"));
+            }
+            let is_start = flags == FLAG_LARGE_START;
+            if (is_start && chunk_offset != 0) || (!is_start && chunk_offset == 0) {
+                return Err(invalid("compacted lane frame failed integrity decode"));
+            }
+            let end = (chunk_offset as usize)
+                .checked_add(payload.len() - LARGE_CHUNK_HEADER_LEN)
+                .ok_or_else(|| invalid("compacted lane frame failed integrity decode"))?;
+            if end > total_len as usize {
+                return Err(invalid("compacted lane frame failed integrity decode"));
+            }
+        }
+        _ => return Err(invalid("compacted lane frame failed integrity decode")),
+    }
+    if lane_id != expected_lane_id {
+        return Err(invalid("compacted lane frame lane_id mismatch"));
+    }
+    if lsn != expected_lsn {
+        return Err(invalid("compacted lane frame LSN mismatch or regression"));
+    }
+    if stripe_id != expected_stripe_id {
+        return Err(invalid("compacted lane frame stripe_id mismatch"));
+    }
+    Ok((prev_chain_hash, flags, record_count, stored_crc))
+}
+
+#[inline]
+fn verify_data_frame_records(payload: &[u8], record_count: u32) -> bool {
+    if record_count as usize > payload.len() / 44 {
+        return false;
+    }
+    let mut cursor = 0usize;
+    for _ in 0..record_count {
+        let buf = &payload[cursor..];
+        if buf.len() < 44 {
+            return false;
+        }
+        let op = buf[0];
+        if op != 1 && op != 2 {
+            return false;
+        }
+        let flags = buf[1];
+        let plen = u16::from_le_bytes([buf[34], buf[35]]) as usize;
+        let klen = u16::from_le_bytes([buf[36], buf[37]]) as usize;
+        let flen = u16::from_le_bytes([buf[38], buf[39]]) as usize;
+        let vlen = u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]) as usize;
+        let meta_len = if (flags & (1 << 3)) != 0 { 16usize } else { 0usize };
+        let Some(total) = 44usize
+            .checked_add(meta_len)
+            .and_then(|s| s.checked_add(plen))
+            .and_then(|s| s.checked_add(klen))
+            .and_then(|s| s.checked_add(flen))
+            .and_then(|s| s.checked_add(vlen))
+        else {
+            return false;
+        };
+        if buf.len() < total {
+            return false;
+        }
+        cursor += total;
+    }
+    cursor == payload.len()
+}
+
+#[inline]
+fn fits_in_place_slack(raw_len: usize, enc_len: usize) -> bool {
+    // Mirrors `ValueManifold::overwrite_compressed_in_place` header/granule slack limit
+    // (`RECORD_HEADER_LEN = 28`, `GRANULE_SIZE = 16`, `FLAG_SLACK_SHIFT = 4`).
+    const RECORD_HEADER_LEN: usize = 28;
+    const GRANULE_SIZE: usize = 16;
+    const MAX_IN_PLACE_SLACK_BYTES: usize = ((u16::MAX >> 4) as usize) * GRANULE_SIZE;
+    let align = |n: usize| (n + GRANULE_SIZE - 1) & !(GRANULE_SIZE - 1);
+    let old_aligned = align(RECORD_HEADER_LEN + raw_len);
+    let new_aligned = align(RECORD_HEADER_LEN + enc_len);
+    old_aligned >= new_aligned && (old_aligned - new_aligned) <= MAX_IN_PLACE_SLACK_BYTES
 }
 
 fn infer_prefix_bytes(key: &[u8]) -> &[u8] {
@@ -1957,13 +3399,7 @@ fn infer_prefix_bytes(key: &[u8]) -> &[u8] {
 
 #[inline]
 fn format_minted_prefix(agent_id: u32) -> [u8; 10] {
-    let mut buf = *b"ag:000000:";
-    let mut n = agent_id % 1_000_000;
-    for i in (3..9).rev() {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    buf
+    crate::db::format_agent_prefix(agent_id)
 }
 
 #[inline]
@@ -1977,4 +3413,1163 @@ fn format_minted_key(prefix: &[u8; 10], seq: u64) -> [u8; 21] {
         n /= 10;
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{WalConfig, WalEngine};
+    use crate::algebra::HlcStamp;
+    use crate::compress::LangCodec;
+    use crate::manifold::{DedupManifold, MemoryId};
+    use crate::sim::SimBackend;
+    use crate::wal::backend::StorageBackend;
+    use crate::wal::frame::{FRAME_MAX_PAYLOAD, FRAME_SIZE, WalOp, WalRecord};
+
+    type ReplacePause = (u16, mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    struct FaultBackend {
+        inner: Arc<SimBackend>,
+        fail_write: AtomicBool,
+        fail_sync: AtomicBool,
+        fail_truncate: AtomicBool,
+        fail_replace_lane: Mutex<Option<u16>>,
+        pause_replace_lane: Mutex<Option<ReplacePause>>,
+        writes_attempted: AtomicUsize,
+        replaces_attempted: AtomicUsize,
+    }
+
+    impl FaultBackend {
+        fn new(inner: Arc<SimBackend>) -> Self {
+            Self {
+                inner,
+                fail_write: AtomicBool::new(false),
+                fail_sync: AtomicBool::new(false),
+                fail_truncate: AtomicBool::new(false),
+                fail_replace_lane: Mutex::new(None),
+                pause_replace_lane: Mutex::new(None),
+                writes_attempted: AtomicUsize::new(0),
+                replaces_attempted: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl StorageBackend for FaultBackend {
+        fn write_frame(&self, lane_id: u16, frame_idx: u64, frame: &[u8; FRAME_SIZE]) -> io::Result<()> {
+            self.writes_attempted.fetch_add(1, Ordering::SeqCst);
+            if self.fail_write.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected repair write error"));
+            }
+            self.inner.write_frame(lane_id, frame_idx, frame)
+        }
+
+        fn fdatasync_lane(&self, lane_id: u16) -> io::Result<()> {
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected repair sync error"));
+            }
+            self.inner.fdatasync_lane(lane_id)
+        }
+
+        fn read_frame(&self, lane_id: u16, frame_idx: u64, out: &mut [u8; FRAME_SIZE]) -> io::Result<bool> {
+            self.inner.read_frame(lane_id, frame_idx, out)
+        }
+
+        fn lane_frame_count(&self, lane_id: u16) -> io::Result<u64> {
+            self.inner.lane_frame_count(lane_id)
+        }
+
+        fn write_parity_frame(&self, lane_id: u16, stripe_id: u64, frame: &[u8; FRAME_SIZE]) -> io::Result<()> {
+            self.inner.write_parity_frame(lane_id, stripe_id, frame)
+        }
+
+        fn fdatasync_parity(&self, lane_id: u16) -> io::Result<()> {
+            self.inner.fdatasync_parity(lane_id)
+        }
+
+        fn read_parity_frame(&self, lane_id: u16, stripe_id: u64, out: &mut [u8; FRAME_SIZE]) -> io::Result<bool> {
+            self.inner.read_parity_frame(lane_id, stripe_id, out)
+        }
+
+        fn truncate_lane(&self, lane_id: u16, data_frames: u64, parity_frames: u64) -> io::Result<()> {
+            if self.fail_truncate.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected tail truncate error"));
+            }
+            self.inner.truncate_lane(lane_id, data_frames, parity_frames)
+        }
+
+        fn replace_lane_atomic(
+            &self,
+            lane_id: u16,
+            data_frames: &[[u8; FRAME_SIZE]],
+            parity_frames: &[[u8; FRAME_SIZE]],
+        ) -> io::Result<()> {
+            self.replaces_attempted.fetch_add(1, Ordering::SeqCst);
+            let pause = {
+                let mut slot = self.pause_replace_lane.lock().unwrap();
+                if slot.as_ref().is_some_and(|(target, _, _)| *target == lane_id) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, entered_tx, release_rx)) = pause {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            if *self.fail_replace_lane.lock().unwrap() == Some(lane_id) {
+                return Err(io::Error::other(format!(
+                    "injected replace_lane_atomic error on lane {lane_id}"
+                )));
+            }
+            self.inner
+                .replace_lane_atomic(lane_id, data_frames, parity_frames)
+        }
+    }
+
+    fn seed_healed_recovery(seed: u64) -> (Arc<SimBackend>, WalConfig, super::RecoveredState) {
+        let cfg = WalConfig {
+            num_lanes: 2,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 64 * 1024,
+        };
+        let sim = Arc::new(SimBackend::new(2));
+        let wal = WalEngine::new(Arc::clone(&sim), cfg);
+        for i in 0..4u64 {
+            let key = format!("ag:000001:m{i:010}").into_bytes();
+            let val = vec![(i as u8).wrapping_add(1); 128];
+            wal.put(0, b"ag:000001:", &key, &val, Some(i), None).unwrap();
+        }
+        wal.flush_and_sync_lane(0).unwrap();
+        drop(wal);
+        let crashed = Arc::new(sim.crash_and_reboot(seed));
+        assert!(crashed.inject_durable_sector_tear(0, 0, 0, false));
+        let rec = WalEngine::recover(crashed.as_ref(), 2, 64 * 1024, true).unwrap();
+        assert_eq!(rec.frames_healed_by_parity, 1);
+        assert_eq!(rec.repaired_frames.len(), 1);
+        (crashed, cfg, rec)
+    }
+
+    #[test]
+    fn try_from_recovered_propagates_repair_write_sync_and_truncate_errors() {
+        // 1. Repair write failure
+        {
+            let (crashed, cfg, rec) = seed_healed_recovery(0x101);
+            let faulty = Arc::new(FaultBackend::new(crashed));
+            faulty.fail_write.store(true, Ordering::SeqCst);
+            let err = match WalEngine::try_from_recovered(Arc::clone(&faulty), cfg, rec) {
+                Ok(_) => panic!("expected repair write error"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("repair write"), "unexpected error: {err}");
+            assert!(faulty.writes_attempted.load(Ordering::SeqCst) >= 1);
+        }
+
+        // 2. Repair fdatasync failure (write succeeded, sync failed)
+        {
+            let (crashed, cfg, rec) = seed_healed_recovery(0x202);
+            let faulty = Arc::new(FaultBackend::new(crashed));
+            faulty.fail_sync.store(true, Ordering::SeqCst);
+            let err = match WalEngine::try_from_recovered(Arc::clone(&faulty), cfg, rec) {
+                Ok(_) => panic!("expected repair sync error"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("repair sync"), "unexpected error: {err}");
+            assert!(faulty.writes_attempted.load(Ordering::SeqCst) >= 1);
+        }
+
+        // 3. Tail truncate failure (repair write & sync succeeded, truncate failed)
+        {
+            let (crashed, cfg, rec) = seed_healed_recovery(0x303);
+            let faulty = Arc::new(FaultBackend::new(crashed));
+            faulty.fail_truncate.store(true, Ordering::SeqCst);
+            let err = match WalEngine::try_from_recovered(Arc::clone(&faulty), cfg, rec) {
+                Ok(_) => panic!("expected tail truncate error"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("tail truncate"), "unexpected error: {err}");
+            assert!(faulty.writes_attempted.load(Ordering::SeqCst) >= 1);
+        }
+    }
+
+    fn train_test_codec() -> LangCodec {
+        let corpus: Vec<Vec<u8>> = (0..16)
+            .map(|i| {
+                format!(
+                    "Per-lane cold compaction test payload #{i}: repeated compressible text repeated compressible text."
+                )
+                .into_bytes()
+            })
+            .collect();
+        LangCodec::train(corpus.iter().map(Vec::as_slice))
+    }
+
+    fn compressible_payload(tag: &str, idx: usize) -> Vec<u8> {
+        format!(
+            "Per-lane cold compaction test payload #{idx} ({tag}): repeated compressible text repeated compressible text."
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn independent_lane_writers_and_readers_progress_during_blocked_lane_replace() {
+        let codec = train_test_codec();
+        let cfg = WalConfig {
+            num_lanes: 3,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 128 * 1024,
+        };
+        let sim = Arc::new(SimBackend::new(3));
+        let faulty = Arc::new(FaultBackend::new(Arc::clone(&sim)));
+        let wal = Arc::new(WalEngine::new(Arc::clone(&faulty), cfg));
+
+        let mut expected: Vec<(u16, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut lane0_id = None;
+        for lane in 0..3u16 {
+            for i in 0..4usize {
+                let k = format!("kv:l{lane}:k{i}").into_bytes();
+                let v = compressible_payload(&format!("seed-l{lane}"), i);
+                let (id, _) = wal.put(lane, b"kv:", &k, &v, None, None).unwrap();
+                if lane == 0 && i == 0 {
+                    lane0_id = Some(id);
+                }
+                expected.push((lane, k, v));
+            }
+        }
+        let pre_frontier = wal.sync_all().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *faulty.pause_replace_lane.lock().unwrap() = Some((0, entered_tx, release_rx));
+
+        let wal_c1 = Arc::clone(&wal);
+        let codec_c1 = codec.clone();
+        let c1 = thread::spawn(move || wal_c1.compact_cold_records_verified(Some(&codec_c1), None));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("compaction never entered replace_lane_atomic on lane 0");
+
+        // Readers on lane 0 still proceed and observe uncompressed bytes before publication.
+        let id0 = lane0_id.unwrap();
+        let (r0_tx, r0_rx) = mpsc::channel();
+        let wal_r0 = Arc::clone(&wal);
+        let r0 = thread::spawn(move || {
+            let (raw, is_comp) = wal_r0.with_id_shard(id0, |st| {
+                let (_, b, comp) = st
+                    .manifold
+                    .get_at_locator(id0.arena_id(), id0.offset())
+                    .unwrap();
+                (b.to_vec(), comp)
+            });
+            r0_tx.send((raw, is_comp)).unwrap();
+        });
+        let (r0_bytes, r0_comp) = r0_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("lane 0 reader stalled during replace_lane_atomic");
+        r0.join().unwrap();
+        assert!(!r0_comp, "lane 0 must stay uncompressed until replacement succeeds");
+        assert_eq!(r0_bytes, compressible_payload("seed-l0", 0));
+
+        // Independent lane 1 and lane 2 writers + durability flushes proceed unblocked.
+        let (w_ind_tx, w_ind_rx) = mpsc::channel();
+        let wal_ind = Arc::clone(&wal);
+        let w_ind = thread::spawn(move || {
+            let k1 = b"kv:l1:during".to_vec();
+            let v1 = compressible_payload("during-l1", 99);
+            let (_, tok1) = wal_ind.put(1, b"kv:", &k1, &v1, None, None).unwrap();
+            let k2 = b"kv:l2:during".to_vec();
+            let v2 = compressible_payload("during-l2", 100);
+            let (_, tok2) = wal_ind.put(2, b"kv:", &k2, &v2, None, None).unwrap();
+            let mut prefix = [0u8; 10];
+            prefix.copy_from_slice(b"ag:000002:");
+            let mut mkey = [0u8; 21];
+            mkey[..10].copy_from_slice(&prefix);
+            mkey[10..].copy_from_slice(b"m0000000001");
+            let v_mint = compressible_payload("minted-l2", 101);
+            let (_, tok_m) = wal_ind
+                .put_minted_zero_alloc(2, 2, 1, &prefix, &mkey, &v_mint, false, None, 1, (1, 1))
+                .unwrap();
+            wal_ind.flush_and_sync_lane(1).unwrap();
+            wal_ind.flush_and_sync_lane(2).unwrap();
+            assert!(wal_ind.wait_durable(tok1).was_already_durable);
+            assert!(wal_ind.wait_durable(tok2).was_already_durable);
+            assert!(wal_ind.wait_durable(tok_m).was_already_durable);
+            w_ind_tx
+                .send(((k1, v1), (k2, v2), (mkey.to_vec(), v_mint)))
+                .unwrap();
+        });
+        let ((k1, v1), (k2, v2), (km, vm)) = w_ind_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("independent lane 1/2 writers stalled behind lane 0 compaction");
+        w_ind.join().unwrap();
+
+        // A writer targeting blocked lane 0 MUST block on lane_compaction_locks[0].
+        let (w0_tx, w0_rx) = mpsc::channel();
+        let wal_w0 = Arc::clone(&wal);
+        let w0 = thread::spawn(move || {
+            let k0 = b"kv:l0:after".to_vec();
+            let v0 = compressible_payload("after-l0", 200);
+            let (_, tok0) = wal_w0.put(0, b"kv:", &k0, &v0, None, None).unwrap();
+            w0_tx.send((k0, v0, tok0)).unwrap();
+        });
+        assert!(
+            matches!(
+                w0_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "lane 0 writer bypassed lane 0 compaction barrier"
+        );
+
+        // A second compactor MUST block on compaction_mu (compactor serialization).
+        let (c2_tx, c2_rx) = mpsc::channel();
+        let wal_c2 = Arc::clone(&wal);
+        let codec_c2 = codec.clone();
+        let c2 = thread::spawn(move || {
+            let res = wal_c2.compact_cold_records_verified(Some(&codec_c2), None);
+            c2_tx.send(res).unwrap();
+        });
+        assert!(
+            matches!(
+                c2_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "second compactor ran concurrently with first compactor"
+        );
+
+        // Release lane 0 replacement and let everything finish.
+        release_tx.send(()).unwrap();
+        let s1 = c1.join().unwrap().unwrap();
+        assert!(s1.compressed_records >= 12);
+        assert_eq!(s1.in_lthash, s1.out_lthash);
+
+        let (k0_after, v0_after, tok0) = w0_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lane 0 writer did not unblock after replacement");
+        w0.join().unwrap();
+        assert!(tok0.lsn > pre_frontier.lane_lsns[0]);
+
+        let s2 = c2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second compactor did not complete")
+            .unwrap();
+        c2.join().unwrap();
+        assert_eq!(s2.in_lthash, s2.out_lthash);
+
+        let post_frontier = wal.sync_all().unwrap();
+        for lane in 0..3 {
+            assert!(post_frontier.lane_lsns[lane] >= pre_frontier.lane_lsns[lane]);
+        }
+
+        // Crash and recover: every pre-compaction, concurrent, and post-barrier record survives.
+        let rec = WalEngine::recover(&sim.crash_and_reboot(0xC041), 3, 128 * 1024, true).unwrap();
+        expected.push((1, k1, v1));
+        expected.push((2, k2, v2));
+        expected.push((2, km, vm));
+        expected.push((0, k0_after, v0_after));
+        for (_, k, expected_val) in &expected {
+            let e = rec.state.live_keys.get(k).expect("missing recovered key");
+            assert!(!e.is_delete);
+            let (_, bytes, is_comp) = rec
+                .state
+                .manifold
+                .get_at_locator(e.locator.arena_id(), e.locator.offset())
+                .expect("missing recovered value");
+            let decoded = if is_comp {
+                codec.decode(bytes).expect("failed to decode compressed record")
+            } else {
+                bytes.to_vec()
+            };
+            assert_eq!(decoded, *expected_val);
+        }
+    }
+
+    #[test]
+    fn scheduled_lane_retries_and_drains_without_new_writes() {
+        let codec = train_test_codec();
+        let backend = Arc::new(FaultBackend::new(Arc::new(SimBackend::new(2))));
+        let wal = WalEngine::new(backend.clone(), WalConfig { num_lanes: 2, ..Default::default() });
+        assert!(wal.compact_next_dirty_lane(&codec).unwrap().is_none());
+        for i in 0..4 {
+            wal.put(1, b"kv:", &[i], &compressible_payload("dirty", i as usize), None, None).unwrap();
+        }
+        *backend.fail_replace_lane.lock().unwrap() = Some(1);
+        assert!(wal.compact_next_dirty_lane(&codec).is_err());
+        *backend.fail_replace_lane.lock().unwrap() = None;
+        let (lane, stats) = wal.compact_next_dirty_lane(&codec).unwrap().unwrap();
+        assert_eq!(lane, 1);
+        assert_eq!(stats.compressed_records, 4);
+        assert!(wal.compact_next_dirty_lane(&codec).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_replace_keeps_memory_uncompressed_and_retry_compacts_disk() {
+        let codec = train_test_codec();
+        let cfg = WalConfig {
+            num_lanes: 2,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 128 * 1024,
+        };
+        let sim = Arc::new(SimBackend::new(2));
+        let faulty = Arc::new(FaultBackend::new(Arc::clone(&sim)));
+        let wal = WalEngine::new(Arc::clone(&faulty), cfg);
+
+        let mut lane0 = Vec::new();
+        let mut lane1 = Vec::new();
+        for i in 0..4usize {
+            let k0 = format!("kv:l0:{i}").into_bytes();
+            let v0 = compressible_payload("retry-l0", i);
+            let (id0, _) = wal.put(0, b"kv:", &k0, &v0, None, None).unwrap();
+            lane0.push((id0, k0, v0));
+
+            let k1 = format!("kv:l1:{i}").into_bytes();
+            let v1 = compressible_payload("retry-l1", i);
+            let (id1, _) = wal.put(1, b"kv:", &k1, &v1, None, None).unwrap();
+            lane1.push((id1, k1, v1));
+        }
+        wal.sync_all().unwrap();
+
+        // Fail replacement only on lane 1 (lane 0 succeeds, lane 1 fails).
+        *faulty.fail_replace_lane.lock().unwrap() = Some(1);
+        let mut dedup = DedupManifold::new();
+        let err = wal
+            .compact_cold_records_verified(Some(&codec), Some(&mut dedup))
+            .unwrap_err();
+        assert!(err.to_string().contains("lane 1"), "unexpected error: {err}");
+        assert_eq!(
+            dedup.stats().logical_writes,
+            0,
+            "dedup must not run on failed compaction"
+        );
+
+        // Lane 0 published to memory; lane 1 stayed completely uncompressed in memory.
+        for (id0, _, raw0) in &lane0 {
+            let (bytes, comp) = wal.with_id_shard(*id0, |st| {
+                let (_, b, c) = st.manifold.get_at_locator(id0.arena_id(), id0.offset()).unwrap();
+                (b.to_vec(), c)
+            });
+            assert!(comp, "lane 0 should be compressed after successful lane 0 swap");
+            assert_eq!(codec.decode(&bytes).unwrap(), *raw0);
+        }
+        for (id1, _, raw1) in &lane1 {
+            let (bytes, comp) = wal.with_id_shard(*id1, |st| {
+                let (_, b, c) = st.manifold.get_at_locator(id1.arena_id(), id1.offset()).unwrap();
+                (b.to_vec(), c)
+            });
+            assert!(
+                !comp,
+                "lane 1 must remain uncompressed after failed replace_lane_atomic"
+            );
+            assert_eq!(bytes, *raw1);
+        }
+
+        // Pre-retry crash recovery sees lane 0 compressed and lane 1 intact uncompressed.
+        let mid_rec = WalEngine::recover(&sim.crash_and_reboot(0xFA12), 2, 128 * 1024, true).unwrap();
+        for (_, k1, raw1) in &lane1 {
+            let e = mid_rec.state.live_keys.get(k1).unwrap();
+            let (_, bytes, comp) = mid_rec
+                .state
+                .manifold
+                .get_at_locator(e.locator.arena_id(), e.locator.offset())
+                .unwrap();
+            assert!(!comp);
+            assert_eq!(bytes, raw1.as_slice());
+        }
+
+        // Clear fault and retry: lane 1 MUST now be compressed on both memory and disk.
+        *faulty.fail_replace_lane.lock().unwrap() = None;
+        let retry_stats = wal
+            .compact_cold_records_verified(Some(&codec), Some(&mut dedup))
+            .unwrap();
+        assert_eq!(retry_stats.compressed_records, lane1.len());
+        assert_eq!(retry_stats.in_lthash, retry_stats.out_lthash);
+        assert!(
+            dedup.stats().logical_writes > 0,
+            "dedup must run after successful retry"
+        );
+
+        let final_rec = WalEngine::recover(&sim.crash_and_reboot(0xFA13), 2, 128 * 1024, true).unwrap();
+        for (_, k, raw) in lane0.iter().chain(lane1.iter()) {
+            let e = final_rec.state.live_keys.get(k).unwrap();
+            let (_, bytes, comp) = final_rec
+                .state
+                .manifold
+                .get_at_locator(e.locator.arena_id(), e.locator.offset())
+                .unwrap();
+            assert!(comp, "expected {k:?} compressed on disk after retry");
+            assert_eq!(codec.decode(bytes).unwrap(), *raw);
+        }
+    }
+
+    #[test]
+    fn cross_lane_delete_under_compaction_barrier_and_tombstone_preservation() {
+        let codec = train_test_codec();
+        let cfg = WalConfig {
+            num_lanes: 3,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 128 * 1024,
+        };
+        let sim = Arc::new(SimBackend::new(3));
+        let faulty = Arc::new(FaultBackend::new(Arc::clone(&sim)));
+        let wal = Arc::new(WalEngine::new(Arc::clone(&faulty), cfg));
+
+        let target_key = b"kv:cross-del".to_vec();
+        let v1 = compressible_payload("cross-v1", 1);
+        let v2 = compressible_payload("cross-v2", 2);
+        let (_id1, _) = wal.put(0, b"kv:", &target_key, &v1, None, None).unwrap();
+        let (id2, _) = wal.put(1, b"kv:", &target_key, &v2, None, None).unwrap();
+
+        // Seed compressible records on lane 1 and lane 2 so lane 1 triggers compaction.
+        let keep_key = b"kv:keep".to_vec();
+        let keep_val = compressible_payload("keep", 3);
+        let (keep_id, _) = wal.put(1, b"kv:", &keep_key, &keep_val, None, None).unwrap();
+        wal.put(2, b"kv:", b"kv:l2", &compressible_payload("l2", 4), None, None)
+            .unwrap();
+        wal.sync_all().unwrap();
+
+        // Pause compaction inside replace_lane_atomic on lane 1.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *faulty.pause_replace_lane.lock().unwrap() = Some((1, entered_tx, release_rx));
+
+        let wal_c = Arc::clone(&wal);
+        let codec_c = codec.clone();
+        let comp_handle =
+            thread::spawn(move || wal_c.compact_cold_records_verified(Some(&codec_c), None));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("compaction never entered replace_lane_atomic on lane 1");
+
+        // Cross-lane delete (lane=0, shard=1) must block on lane 1's barrier.
+        let (del_tx, del_rx) = mpsc::channel();
+        let wal_d = Arc::clone(&wal);
+        let tk = target_key.clone();
+        let del_handle = thread::spawn(move || {
+            let tok = wal_d.delete(0, b"kv:", &tk, id2, None).unwrap();
+            del_tx.send(tok).unwrap();
+        });
+        assert!(
+            matches!(
+                del_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "cross-lane delete bypassed shard 1 compaction barrier"
+        );
+
+        // Even while cross-lane delete holds lane 0's read barrier and waits on lane 1,
+        // independent writers on lane 0 and lane 2 keep progressing (shared read lock!).
+        let (w_tx, w_rx) = mpsc::channel();
+        let wal_w = Arc::clone(&wal);
+        let w_handle = thread::spawn(move || {
+            wal_w
+                .put(0, b"kv:", b"kv:l0-live", &compressible_payload("l0-live", 5), None, None)
+                .unwrap();
+            wal_w
+                .put(2, b"kv:", b"kv:l2-live", &compressible_payload("l2-live", 6), None, None)
+                .unwrap();
+            w_tx.send(()).unwrap();
+        });
+        w_rx.recv_timeout(Duration::from_secs(2))
+            .expect("independent lane 0/2 writers stalled behind waiting cross-lane delete");
+        w_handle.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        let stats = comp_handle.join().unwrap().unwrap();
+        assert_eq!(stats.in_lthash, stats.out_lthash);
+        del_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cross-lane delete did not unblock");
+        del_handle.join().unwrap();
+
+        // Now run opposite-direction cross-lane deletes concurrently with compaction.
+        let mut cross_ids = Vec::new();
+        for i in 0..8usize {
+            let k = format!("kv:race:{i}").into_bytes();
+            let lane = (i % 2) as u16;
+            let (id, _) = wal
+                .put(lane, b"kv:", &k, &compressible_payload("race", i), None, None)
+                .unwrap();
+            cross_ids.push((k, id, 1 - lane));
+        }
+        wal.sync_all().unwrap();
+        thread::scope(|scope| {
+            let wal_rc = Arc::clone(&wal);
+            let codec_rc = codec.clone();
+            let c_h = scope.spawn(move || {
+                wal_rc
+                    .compact_cold_records_verified(Some(&codec_rc), None)
+                    .unwrap()
+            });
+            let d0 = {
+                let wal_d = Arc::clone(&wal);
+                let items: Vec<_> = cross_ids.iter().filter(|(_, _, l)| *l == 0).cloned().collect();
+                scope.spawn(move || {
+                    for (k, id, del_lane) in items {
+                        wal_d.delete(del_lane, b"kv:", &k, id, None).unwrap();
+                    }
+                })
+            };
+            let d1 = {
+                let wal_d = Arc::clone(&wal);
+                let items: Vec<_> = cross_ids.iter().filter(|(_, _, l)| *l == 1).cloned().collect();
+                scope.spawn(move || {
+                    for (k, id, del_lane) in items {
+                        wal_d.delete(del_lane, b"kv:", &k, id, None).unwrap();
+                    }
+                })
+            };
+            let _ = c_h.join().unwrap();
+            d0.join().unwrap();
+            d1.join().unwrap();
+        });
+
+        // Final compaction + crash + parity heal on compacted lane 1 + reopen.
+        let _ = wal
+            .compact_cold_records_verified(Some(&codec), None)
+            .unwrap();
+        wal.sync_all().unwrap();
+        let crashed = sim.crash_and_reboot(0xDE1E);
+        assert!(crashed.inject_durable_sector_tear(1, 0, 0, false));
+        let rec = WalEngine::recover(&crashed, 3, 128 * 1024, true).unwrap();
+        assert_eq!(rec.frames_healed_by_parity, 1);
+
+        assert!(
+            rec.state
+                .live_keys
+                .get(&target_key)
+                .is_none_or(|e| e.is_delete),
+            "deleted cross-lane key resurrected after compaction + recovery"
+        );
+        for (k, _, _) in &cross_ids {
+            assert!(
+                rec.state.live_keys.get(k).is_none_or(|e| e.is_delete),
+                "concurrent cross-lane deleted key {k:?} resurrected"
+            );
+        }
+        let ke = rec.state.live_keys.get(&keep_key).unwrap();
+        assert!(!ke.is_delete);
+        assert_eq!(ke.locator.arena_id(), keep_id.arena_id());
+    }
+
+    #[test]
+    fn verify_compacted_lane_image_rejects_corruption_and_accepts_large_records() {
+        let lane_id = 1u16;
+        let old_frame_lsn = 10u64;
+        let large_val = vec![b'Z'; FRAME_MAX_PAYLOAD * 2 + 123];
+        let records = vec![
+            WalRecord {
+                op: WalOp::Put,
+                stamp: HlcStamp::new(100, lane_id),
+                memory_id: MemoryId::from_le_bytes([1u8; 16]),
+                rank_metric: None,
+                decay_meta: None,
+                prefix: b"kv:".to_vec(),
+                key: b"kv:large".to_vec(),
+                field: None,
+                value: large_val,
+                compressed: false,
+            },
+            WalRecord {
+                op: WalOp::Put,
+                stamp: HlcStamp::new(101, lane_id),
+                memory_id: MemoryId::from_le_bytes([2u8; 16]),
+                rank_metric: None,
+                decay_meta: None,
+                prefix: b"kv:".to_vec(),
+                key: b"kv:small".to_vec(),
+                field: None,
+                value: b"hello".to_vec(),
+                compressed: false,
+            },
+        ];
+        let tombstones = vec![WalRecord {
+            op: WalOp::Delete,
+            stamp: HlcStamp::new(102, lane_id),
+            memory_id: MemoryId::from_le_bytes([3u8; 16]),
+            rank_metric: None,
+            decay_meta: None,
+            prefix: b"kv:".to_vec(),
+            key: b"kv:gone".to_vec(),
+            field: None,
+            value: Vec::new(),
+            compressed: false,
+        }];
+        let (data, parity, chain, _, _, last_lsn, last_count) =
+            WalEngine::<SimBackend>::build_compacted_lane_frames(
+                lane_id,
+                old_frame_lsn,
+                &records,
+                &tombstones,
+                true,
+            );
+        assert!(last_lsn > old_frame_lsn);
+        assert!(last_count >= 1);
+        assert!(data.len() >= 4);
+
+        // Valid image passes.
+        WalEngine::<SimBackend>::verify_compacted_lane_image(
+            lane_id,
+            old_frame_lsn,
+            records.len() + tombstones.len(),
+            &data,
+            &parity,
+            chain,
+            true,
+        )
+        .unwrap();
+
+        // LSN regression rejected.
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn + 1,
+                records.len() + tombstones.len(),
+                &data,
+                &parity,
+                chain,
+                true,
+            )
+            .is_err()
+        );
+
+        // Wrong record count rejected.
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                records.len(),
+                &data,
+                &parity,
+                chain,
+                true,
+            )
+            .is_err()
+        );
+
+        // Wrong final chain hash rejected.
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                records.len() + tombstones.len(),
+                &data,
+                &parity,
+                chain ^ 1,
+                true,
+            )
+            .is_err()
+        );
+
+        // Corrupted data frame rejected.
+        let mut bad_data = data.clone();
+        bad_data[0][100] ^= 0xFF;
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                records.len() + tombstones.len(),
+                &bad_data,
+                &parity,
+                chain,
+                true,
+            )
+            .is_err()
+        );
+
+        // Corrupted parity frame rejected.
+        let mut bad_parity = parity.clone();
+        bad_parity[0][16] ^= 0x01;
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                records.len() + tombstones.len(),
+                &data,
+                &bad_parity,
+                chain,
+                true,
+            )
+            .is_err()
+        );
+
+        // Wrong parity stripe count rejected.
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                records.len() + tombstones.len(),
+                &data,
+                &[],
+                chain,
+                true,
+            )
+            .is_err()
+        );
+
+        // Unexpected parity when disabled rejected.
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                records.len() + tombstones.len(),
+                &data,
+                &parity,
+                chain,
+                false,
+            )
+            .is_err()
+        );
+
+        // In-place slack boundary check mirrors ValueManifold's u16 slack field.
+        assert!(super::fits_in_place_slack(65_520, 0));
+        assert!(!super::fits_in_place_slack(65_536, 0));
+    }
+
+    #[test]
+    fn streaming_compacted_builder_matches_reference_byte_for_byte() {
+        let lane_id = 2u16;
+        let old_frame_lsn = 42u64;
+        let records = vec![
+            WalRecord {
+                op: WalOp::Put,
+                stamp: HlcStamp::new(200, lane_id),
+                memory_id: MemoryId::from_le_bytes([10u8; 16]),
+                rank_metric: Some(7),
+                decay_meta: Some((1.5f64.to_bits(), 2.5f64.to_bits())),
+                prefix: b"ag:000002:".to_vec(),
+                key: b"ag:000002:m0000000001".to_vec(),
+                field: Some(b"mem".to_vec()),
+                value: vec![b'A'; 192],
+                compressed: true,
+            },
+            WalRecord {
+                op: WalOp::Put,
+                stamp: HlcStamp::new(201, lane_id),
+                memory_id: MemoryId::from_le_bytes([11u8; 16]),
+                rank_metric: None,
+                decay_meta: None,
+                prefix: b"kv:".to_vec(),
+                key: b"kv:large".to_vec(),
+                field: None,
+                value: vec![b'B'; FRAME_MAX_PAYLOAD * 2 + 57],
+                compressed: false,
+            },
+            WalRecord {
+                op: WalOp::Put,
+                stamp: HlcStamp::new(202, lane_id),
+                memory_id: MemoryId::from_le_bytes([12u8; 16]),
+                rank_metric: None,
+                decay_meta: None,
+                prefix: b"kv:".to_vec(),
+                key: b"kv:small".to_vec(),
+                field: Some(b"f".to_vec()),
+                value: b"world".to_vec(),
+                compressed: false,
+            },
+        ];
+        let tombstones = vec![WalRecord {
+            op: WalOp::Delete,
+            stamp: HlcStamp::new(203, lane_id),
+            memory_id: MemoryId::from_le_bytes([13u8; 16]),
+            rank_metric: None,
+            decay_meta: None,
+            prefix: b"kv:".to_vec(),
+            key: b"kv:del".to_vec(),
+            field: None,
+            value: Vec::new(),
+            compressed: false,
+        }];
+
+        for enable_parity in [true, false] {
+            let (ref_data, ref_parity, ref_chain, _, _, ref_last_lsn, ref_last_count) =
+                WalEngine::<SimBackend>::build_compacted_lane_frames(
+                    lane_id,
+                    old_frame_lsn,
+                    &records,
+                    &tombstones,
+                    enable_parity,
+                );
+
+            let mut builder = super::CompactedFrameBuilder::new();
+            for r in records.iter().chain(tombstones.iter()) {
+                builder.push_slices(
+                    r.op,
+                    r.stamp,
+                    r.memory_id,
+                    r.rank_metric,
+                    r.decay_meta,
+                    &r.prefix,
+                    &r.key,
+                    r.field.as_deref(),
+                    &r.value,
+                    r.compressed,
+                );
+            }
+            let (mut data, metas, total_recs) = builder.finish();
+            let (chain, last_lsn, last_count) =
+                WalEngine::<SimBackend>::finalize_compacted_lane_frames(
+                    lane_id,
+                    old_frame_lsn,
+                    &mut data,
+                    &metas,
+                )
+                .unwrap();
+            let parity = if enable_parity {
+                WalEngine::<SimBackend>::encode_parity_frames(&data)
+            } else {
+                Vec::new()
+            };
+
+            assert_eq!(total_recs, records.len() + tombstones.len());
+            assert_eq!(data, ref_data);
+            assert_eq!(parity, ref_parity);
+            assert_eq!(chain, ref_chain);
+            assert_eq!(last_lsn, ref_last_lsn);
+            assert_eq!(last_count, ref_last_count);
+
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                total_recs,
+                &data,
+                &parity,
+                chain,
+                enable_parity,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn parallel_verify_and_parity_catch_data_seam_parity_and_record_faults() {
+        let lane_id = 0u16;
+        let old_frame_lsn = 5u64;
+        let val = vec![b'Q'; 1200];
+        let mut builder = super::CompactedFrameBuilder::new();
+        // ~160 frames (> PARALLEL_VERIFY_FRAMES = 128, > PARALLEL_PARITY_STRIPES = 64? 40 stripes).
+        // Use 280 records * ~1280B => ~100 frames; 700 records => ~234 frames (~59 stripes);
+        // 800 records => ~267 frames (67 stripes >= PARALLEL_PARITY_STRIPES).
+        let total = 800usize;
+        for i in 0..total {
+            let k = format!("kv:{i:06}").into_bytes();
+            builder.push_slices(
+                WalOp::Put,
+                HlcStamp::new(100 + i as u64, lane_id),
+                MemoryId::from_le_bytes((i as u128 + 1).to_le_bytes()),
+                None,
+                None,
+                b"kv:",
+                &k,
+                None,
+                &val,
+                false,
+            );
+        }
+        let (mut data, metas, count) = builder.finish();
+        assert_eq!(count, total);
+        assert!(data.len() >= super::PARALLEL_VERIFY_FRAMES);
+        assert!(data.len().div_ceil(crate::wal::frame::PARITY_STRIPE_K) >= super::PARALLEL_PARITY_STRIPES);
+
+        let (chain, _, _) = WalEngine::<SimBackend>::finalize_compacted_lane_frames(
+            lane_id,
+            old_frame_lsn,
+            &mut data,
+            &metas,
+        )
+        .unwrap();
+        let parity = WalEngine::<SimBackend>::encode_parity_frames(&data);
+
+        // Clean image passes.
+        WalEngine::<SimBackend>::verify_compacted_lane_image(
+            lane_id,
+            old_frame_lsn,
+            count,
+            &data,
+            &parity,
+            chain,
+            true,
+        )
+        .unwrap();
+
+        // Corrupt a frame inside a later parallel chunk.
+        let mut bad_data = data.clone();
+        bad_data[data.len() - 10][200] ^= 0x40;
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                count,
+                &bad_data,
+                &parity,
+                chain,
+                true,
+            )
+            .is_err()
+        );
+
+        // Corrupt a parity frame in the last stripe.
+        let mut bad_parity = parity.clone();
+        let last_p = bad_parity.len() - 1;
+        bad_parity[last_p][77] ^= 0x01;
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                count,
+                &data,
+                &bad_parity,
+                chain,
+                true,
+            )
+            .is_err()
+        );
+
+        // Invalid record `op` with valid frame CRC and chain hash must still be rejected.
+        let mut bad_op = vec![0u8; 44];
+        bad_op[0] = 9; // invalid WalOp
+        let (bad_frame, bad_chain) = crate::wal::frame::encode_frame_with_flags(
+            lane_id,
+            crate::wal::frame::FLAG_DATA,
+            old_frame_lsn + 1,
+            HlcStamp::new(1, lane_id),
+            0x517C_C1B7_2722_0A95 ^ (lane_id as u64),
+            1,
+            0,
+            &bad_op,
+        );
+        let bad_p = WalEngine::<SimBackend>::encode_parity_frames(&[bad_frame]);
+        assert!(
+            WalEngine::<SimBackend>::verify_compacted_lane_image(
+                lane_id,
+                old_frame_lsn,
+                1,
+                &[bad_frame],
+                &bad_p,
+                bad_chain,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parallel_lthash_reduction_and_large_lane_compaction_match_reference() {
+        use crate::integrity::LtHash;
+
+        // 1. Direct parity check on reduce_verified_lthash vs sequential LtHash::insert_kv.
+        let n = super::PARALLEL_COMPACT_ITEMS + 257;
+        let mut raw_buf = Vec::new();
+        let mut verified = Vec::with_capacity(n);
+        let mut exp_in = LtHash::zero();
+        let mut exp_out = LtHash::zero();
+        for i in 0..n {
+            let mem_id = MemoryId::from_le_bytes((i as u128 + 1).to_le_bytes());
+            let raw = format!("payload-{i:05}-abcdefghijklmnopqrstuvwxyz").into_bytes();
+            let ok = i != 1234;
+            let off = raw_buf.len();
+            raw_buf.extend_from_slice(&raw);
+            verified.push((mem_id, off, raw.len() as u32, ok));
+            exp_in.insert_kv(&mem_id.to_le_bytes(), &raw);
+            if ok {
+                exp_out.insert_kv(&mem_id.to_le_bytes(), &raw);
+            }
+        }
+        let (got_in, got_out) = WalEngine::<SimBackend>::reduce_verified_lthash(&verified, &raw_buf);
+        assert_eq!(got_in, exp_in);
+        assert_eq!(got_out, exp_out);
+        assert_ne!(got_in, got_out);
+
+        // 2. End-to-end single-lane compaction hitting parallel parity/verify/LtHash paths.
+        let codec = train_test_codec();
+        let cfg = WalConfig {
+            num_lanes: 1,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 4 * 1024 * 1024,
+        };
+        let sim = Arc::new(SimBackend::new(1));
+        let wal = WalEngine::new(Arc::clone(&sim), cfg);
+        let mut expected = Vec::with_capacity(n);
+        for i in 0..n {
+            let k = format!("kv:{i:06}").into_bytes();
+            let v = compressible_payload("par-lane", i);
+            let (id, _) = wal.put(0, b"kv:", &k, &v, None, None).unwrap();
+            expected.push((id, k, v));
+        }
+        let pre = wal.sync_all().unwrap();
+        let stats = wal
+            .compact_cold_records_verified(Some(&codec), None)
+            .unwrap();
+        assert_eq!(stats.compressed_records, n);
+        assert_eq!(stats.in_lthash, stats.out_lthash);
+        let post = wal.durable_frontier();
+        assert!(post.lane_lsns[0] > pre.lane_lsns[0]);
+
+        let crashed = sim.crash_and_reboot(0xBEEF);
+        assert!(crashed.inject_durable_sector_tear(0, 0, 0, false));
+        let rec = WalEngine::recover(&crashed, 1, 4 * 1024 * 1024, true).unwrap();
+        assert_eq!(rec.frames_healed_by_parity, 1);
+        for (_, k, v) in &expected {
+            let e = rec.state.live_keys.get(k).unwrap();
+            let (_, bytes, comp) = rec
+                .state
+                .manifold
+                .get_at_locator(e.locator.arena_id(), e.locator.offset())
+                .unwrap();
+            assert!(comp);
+            assert_eq!(codec.decode(bytes).unwrap(), *v);
+        }
+    }
+
+    #[test]
+    fn foreground_inplace_overwrite_and_field_transitions_preserve_state_and_recovery() {
+        let cfg = WalConfig {
+            num_lanes: 2,
+            enable_parity: true,
+            bg_flush_interval: Duration::from_millis(10),
+            arena_capacity: 64 * 1024,
+        };
+        let sim = Arc::new(SimBackend::new(2));
+        let wal = WalEngine::new(Arc::clone(&sim), cfg);
+
+        let k = b"kv:inplace".to_vec();
+        let (_, t1) = wal.put(0, b"kv:", &k, b"v1", Some(1), None).unwrap();
+        let (_, t2) = wal.put(0, b"kv:", &k, b"v2", Some(2), Some(b"short")).unwrap();
+        let (_, t3) = wal.put(0, b"kv:", &k, b"v3", Some(3), Some(b"longer-field")).unwrap();
+        let (_, t4) = wal.put(0, b"kv:", &k, b"v4", Some(4), Some(b"s")).unwrap();
+        let (id5, t5) = wal.put(0, b"kv:", &k, b"v5", Some(5), None).unwrap();
+        assert!(t1 < t2 && t2 < t3 && t3 < t4 && t4 < t5);
+        assert_eq!(wal.total_live_count(), 1);
+
+        let td = wal.delete(0, b"kv:", &k, id5, Some(b"tomb")).unwrap();
+        assert!(t5 < td);
+        assert_eq!(wal.total_live_count(), 0);
+
+        let (id6, t6) = wal.put(0, b"kv:", &k, b"v6-reborn", Some(6), Some(b"meta")).unwrap();
+        assert!(td < t6);
+        assert_eq!(wal.total_live_count(), 1);
+        wal.flush_and_sync_lane(0).unwrap();
+
+        let rec = WalEngine::recover(&sim.crash_and_reboot(0x5A5A), 2, 64 * 1024, true).unwrap();
+        let e = rec.state.live_keys.get(&k).unwrap();
+        assert!(!e.is_delete);
+        assert_eq!(e.field.as_deref(), Some(b"meta".as_slice()));
+        assert_eq!(e.rank_metric, Some(6));
+        let (mid, bytes, comp) = rec
+            .state
+            .manifold
+            .get_at_locator(e.locator.arena_id(), e.locator.offset())
+            .unwrap();
+        assert_eq!(mid, id6);
+        assert!(!comp);
+        assert_eq!(bytes, b"v6-reborn");
+    }
 }

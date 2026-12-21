@@ -170,16 +170,17 @@ impl WalRecord {
         if decay_meta.is_some() {
             flags |= 1 << 3;
         }
-        out.push(op as u8);
-        out.push(flags);
-        out.extend_from_slice(&stamp.as_u64().to_le_bytes());
-        out.extend_from_slice(&memory_id.to_le_bytes());
-        out.extend_from_slice(&rank_metric.unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&(prefix.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(key.len() as u16).to_le_bytes());
-        let flen = field.map_or(0, <[u8]>::len);
-        out.extend_from_slice(&(flen as u16).to_le_bytes());
-        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        let mut header = [0u8; 44];
+        header[0] = op as u8;
+        header[1] = flags;
+        header[2..10].copy_from_slice(&stamp.as_u64().to_le_bytes());
+        header[10..26].copy_from_slice(&memory_id.to_le_bytes());
+        header[26..34].copy_from_slice(&rank_metric.unwrap_or(0).to_le_bytes());
+        header[34..36].copy_from_slice(&(prefix.len() as u16).to_le_bytes());
+        header[36..38].copy_from_slice(&(key.len() as u16).to_le_bytes());
+        header[38..40].copy_from_slice(&(field.map_or(0, <[u8]>::len) as u16).to_le_bytes());
+        header[40..44].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
         if let Some((s0_bits, t0_bits)) = decay_meta {
             out.extend_from_slice(&s0_bits.to_le_bytes());
             out.extend_from_slice(&t0_bits.to_le_bytes());
@@ -278,12 +279,62 @@ pub struct FrameHeader {
     pub frame_crc: u32,
 }
 
-/// Computes the CRC32C over a 4 KiB frame excluding bytes `[44..48]` (the CRC field itself).
+/// CRC32C over the frame with the stored checksum field treated as zero.
 #[inline]
 pub fn compute_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: runtime feature detection guards every CRC instruction.
+        return unsafe { parallel_frame_crc(frame) };
+    }
     let mut tmp = *frame;
-    tmp[44..48].copy_from_slice(&0u32.to_le_bytes());
+    tmp[44..48].fill(0);
     fast_crc32(&tmp)
+}
+
+// A register-dependent CRC chain stalls on instruction latency. Interleave
+// four independent 1 KiB streams, then shift each partial remainder by its
+// remaining suffix length. Only the first stream carries the initial !0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn parallel_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
+    use std::arch::x86_64::_mm_crc32_u64;
+    use std::sync::LazyLock;
+    static SHIFT: LazyLock<[[[u32; 256]; 4]; 3]> = LazyLock::new(|| {
+        std::array::from_fn(|stream| {
+            std::array::from_fn(|byte| {
+                let mut row = [0; 256];
+                for bit in 0..8 {
+                    let rem = crate::integrity::crc32c_combine(
+                        1 << (8 * byte + bit),
+                        0,
+                        (3 - stream) * 1024,
+                    );
+                    for i in 0..1 << bit {
+                        row[i + (1 << bit)] = row[i] ^ rem;
+                    }
+                }
+                row
+            })
+        })
+    });
+    let words = frame.as_chunks::<8>().0;
+    let mut a = u32::MAX as u64;
+    let (mut b, mut c, mut d) = (0, 0, 0);
+    for i in 0..128 {
+        let word = u64::from_le_bytes(words[i]);
+        a = _mm_crc32_u64(a, if i == 5 { word & 0xffff_ffff } else { word });
+        b = _mm_crc32_u64(b, u64::from_le_bytes(words[i + 128]));
+        c = _mm_crc32_u64(c, u64::from_le_bytes(words[i + 256]));
+        d = _mm_crc32_u64(d, u64::from_le_bytes(words[i + 384]));
+    }
+    let mut result = d as u32;
+    for (tables, rem) in SHIFT.iter().zip([a, b, c]) {
+        for (table, byte) in tables.iter().zip((rem as u32).to_le_bytes()) {
+            result ^= table[byte as usize];
+        }
+    }
+    !result
 }
 
 /// Computes a 64-bit running chain hash linking frame `lsn` to `prev_chain_hash`.
@@ -398,6 +449,9 @@ pub fn decode_frame(frame: &[u8; FRAME_SIZE]) -> Option<(FrameHeader, DecodedFra
     let payload = &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
     match hdr.flags {
         FLAG_DATA => {
+            if hdr.record_count as usize > payload.len() / 44 {
+                return None;
+            }
             let mut records = Vec::with_capacity(hdr.record_count as usize);
             let mut cursor = 0usize;
             for _ in 0..hdr.record_count {
@@ -452,5 +506,16 @@ pub fn decode_data_frame(frame: &[u8; FRAME_SIZE]) -> Option<(FrameHeader, Vec<W
     match payload {
         DecodedFramePayload::Records(records) => Some((hdr, records)),
         DecodedFramePayload::LargeChunk { .. } => None,
+    }
+}
+
+#[test]
+fn frame_crc_matches_reference_across_all_byte_positions() {
+    let mut frame = [0u8; FRAME_SIZE];
+    for i in 0..FRAME_SIZE {
+        frame[i] = (i as u8).wrapping_mul(173) | 1;
+        let mut expected = frame;
+        expected[44..48].fill(0);
+        assert_eq!(compute_frame_crc(&frame), fast_crc32(&expected), "byte {i}");
     }
 }

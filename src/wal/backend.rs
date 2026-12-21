@@ -23,7 +23,8 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Abstraction over durable per-lane WAL files and `GF(2^8)` parity stripe storage.
 pub trait StorageBackend: Send + Sync + 'static {
     /// Writes a 4 KiB data frame at `(lane_id, frame_idx)` (into OS page cache until `fdatasync_lane`).
-    fn write_frame(&self, lane_id: u16, frame_idx: u64, frame: &[u8; FRAME_SIZE]) -> io::Result<()>;
+    fn write_frame(&self, lane_id: u16, frame_idx: u64, frame: &[u8; FRAME_SIZE])
+    -> io::Result<()>;
 
     /// Flushes all buffered writes on `lane_id` to durable storage (`fdatasync`).
     fn fdatasync_lane(&self, lane_id: u16) -> io::Result<()>;
@@ -86,7 +87,11 @@ pub trait StorageBackend: Send + Sync + 'static {
         if !parity_frames.is_empty() {
             self.fdatasync_parity(lane_id)?;
         }
-        self.truncate_lane(lane_id, data_frames.len() as u64, parity_frames.len() as u64)
+        self.truncate_lane(
+            lane_id,
+            data_frames.len() as u64,
+            parity_frames.len() as u64,
+        )
     }
 }
 
@@ -184,7 +189,12 @@ impl FileBackend {
 }
 
 impl StorageBackend for FileBackend {
-    fn write_frame(&self, lane_id: u16, frame_idx: u64, frame: &[u8; FRAME_SIZE]) -> io::Result<()> {
+    fn write_frame(
+        &self,
+        lane_id: u16,
+        frame_idx: u64,
+        frame: &[u8; FRAME_SIZE],
+    ) -> io::Result<()> {
         let f = self.lanes[lane_id as usize].lock().unwrap();
         f.write_all_at(frame, frame_idx * FRAME_SIZE as u64)
     }
@@ -246,12 +256,7 @@ impl StorageBackend for FileBackend {
         Ok(true)
     }
 
-    fn truncate_lane(
-        &self,
-        lane_id: u16,
-        data_frames: u64,
-        parity_frames: u64,
-    ) -> io::Result<()> {
+    fn truncate_lane(&self, lane_id: u16, data_frames: u64, parity_frames: u64) -> io::Result<()> {
         {
             let f = self.lanes[lane_id as usize].lock().unwrap();
             f.set_len(data_frames * FRAME_SIZE as u64)?;
@@ -276,30 +281,21 @@ impl StorageBackend for FileBackend {
         let par_tmp = self.dir.join(format!("wal_lane_{lane_id:02}.par.tmp"));
         let par_final = self.dir.join(format!("wal_lane_{lane_id:02}.par"));
 
-        {
-            let mut f = OpenOptions::new()
+        // Frames are already contiguous. Avoid a syscall per 4 KiB frame and
+        // keep both descriptors open across rename for subsequent positional I/O.
+        let stage = |path: &Path, frames: &[[u8; FRAME_SIZE]]| -> io::Result<File> {
+            let mut file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .open(&wal_tmp)?;
-            for frame in data_frames {
-                f.write_all(frame)?;
-            }
-            f.sync_data()?;
-        }
-        {
-            let mut pf = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&par_tmp)?;
-            for pframe in parity_frames {
-                pf.write_all(pframe)?;
-            }
-            pf.sync_data()?;
-        }
+                .open(path)?;
+            file.write_all(frames.as_flattened())?;
+            file.sync_data()?;
+            Ok(file)
+        };
+        let data = stage(&wal_tmp, data_frames)?;
+        let parity = stage(&par_tmp, parity_frames)?;
 
         let mut lane_guard = self.lanes[lane_id as usize].lock().unwrap();
         let mut par_guard = self.parities[lane_id as usize].lock().unwrap();
@@ -307,14 +303,53 @@ impl StorageBackend for FileBackend {
         std::fs::rename(&par_tmp, &par_final)?;
         sync_dir(&self.dir)?;
 
-        *lane_guard = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&wal_final)?;
-        *par_guard = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&par_final)?;
+        *lane_guard = data;
+        *par_guard = parity;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_replacement_preserves_frame_order_and_positional_writes() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "ko-bulk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let db = FileBackend::open(&dir, 2)?;
+        let mut data: Vec<_> = (0..257).map(|n| [n as u8; FRAME_SIZE]).collect();
+        let mut parity: Vec<_> = (0..65).map(|n| [255 - n; FRAME_SIZE]).collect();
+        db.replace_lane_atomic(1, &data, &parity)?;
+        data[4].fill(99);
+        parity[1].fill(37);
+        db.write_frame(1, 4, &data[4])?;
+        db.write_parity_frame(1, 1, &parity[1])?;
+        db.fdatasync_lane(1)?;
+        db.fdatasync_parity(1)?;
+        drop(db);
+        let db = FileBackend::open(&dir, 2)?;
+        let mut frame = [0; FRAME_SIZE];
+        for (idx, expected) in data.iter().enumerate() {
+            assert!(db.read_frame(1, idx as u64, &mut frame)?);
+            assert_eq!(&frame, expected);
+        }
+        for (idx, expected) in parity.iter().enumerate() {
+            assert!(db.read_parity_frame(1, idx as u64, &mut frame)?);
+            assert_eq!(&frame, expected);
+        }
+        assert_eq!(db.lane_frame_count(0)?, 0);
+        db.replace_lane_atomic(1, &[], &[])?;
+        assert_eq!(db.lane_frame_count(1)?, 0);
+        assert!(!db.read_parity_frame(1, 0, &mut frame)?);
+        drop(db);
+        std::fs::remove_dir_all(dir)
     }
 }
