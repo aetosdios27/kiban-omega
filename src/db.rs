@@ -15,7 +15,8 @@
 //! Logged negatives (B6 Fractional Cascading, B8 sparse Sort-then-Sweep) are
 //! intentionally excluded from the default hot path.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -120,8 +121,88 @@ struct HotAgentShard {
 /// generations share payload allocations without copying bytes across merges.
 type SharedBytes = Arc<[u8]>;
 
+/// Fast deterministic non-cryptographic hasher for in-memory shard deltas.
+/// Processes 8-byte chunks with golden-ratio mixing (zero SipHash overhead).
+#[derive(Clone, Copy, Default)]
+struct FxBuildHasher;
+
+struct FxHasher(u64);
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(FX_SEED);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(FX_SEED);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let w = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(FX_SEED);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(FX_SEED);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(FX_SEED);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Sparse immutable delta produced by sealing a shard's `active` map.
-type OrderedDelta = BTreeMap<SharedBytes, SharedBytes>;
+type OrderedDelta = HashMap<SharedBytes, SharedBytes, FxBuildHasher>;
+
+/// Cache-line-aligned per-shard slot separating writer-writer WAL ordering from
+/// the shard's read/write state lock. Readers and compaction never acquire
+/// `write_order`, so `get_key` / `get_batch_pipelined` never stall during
+/// `wal.put()` or off-lock `LtHash::from_kv()` computation.
+#[repr(align(64))]
+struct OrderedShardSlot {
+    write_order: Mutex<()>,
+    state: RwLock<OrderedShard>,
+}
+
+impl OrderedShardSlot {
+    fn new(shard: OrderedShard) -> Self {
+        Self {
+            write_order: Mutex::new(()),
+            state: RwLock::new(shard),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, OrderedShard>> {
+        self.state.write()
+    }
+}
 
 /// Target total word-local delta-gate memory across all ordered shards (256 KiB,
 /// matching the sweet spot in `examples/delta_gate.rs` and `docs/sustained/delta-gate.txt`).
@@ -297,7 +378,18 @@ impl OrderedGeneration {
     #[inline]
     fn get_index(&self, key: &[u8]) -> Option<usize> {
         self.transport
-            .get(key, |i| self.entries[i as usize].0.as_ref() == key)
+            .get(key, |i| {
+                let entry = &self.entries[i as usize];
+                // Overlap the value DRAM miss with the key-verification DRAM miss.
+                let vptr = entry.1.as_ptr();
+                let vlen = entry.1.len();
+                crate::simd::pocket::prefetch_read(vptr);
+                if vlen > 1 && ((vptr as usize) & 63) + vlen > 64 {
+                    // SAFETY: `vlen > 1` guarantees `vlen - 1` is in-bounds of `entry.1`.
+                    crate::simd::pocket::prefetch_read(unsafe { vptr.add(vlen - 1) });
+                }
+                entry.0.as_ref() == key
+            })
             .map(|i| i as usize)
     }
 
@@ -348,7 +440,7 @@ impl OrderedShard {
         Self {
             base: Arc::new(OrderedGeneration::empty()),
             sealed: Vec::new(),
-            active: OrderedDelta::new(),
+            active: OrderedDelta::with_hasher(FxBuildHasher),
             active_gate: DeltaGate::empty(gate_words, gate_shift),
             sealed_gate: DeltaGate::empty(gate_words, gate_shift),
             live_count: 0,
@@ -364,10 +456,10 @@ impl OrderedShard {
     fn rebuild_initial_base(&mut self) {
         debug_assert!(self.base.len() == 0 && self.sealed.is_empty());
         debug_assert!(self.active_gate.is_empty() && self.sealed_gate.is_empty());
-        let entries: Box<[(SharedBytes, SharedBytes)]> = std::mem::take(&mut self.active)
-            .into_iter()
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let mut entries_vec: Vec<(SharedBytes, SharedBytes)> =
+            std::mem::take(&mut self.active).into_iter().collect();
+        entries_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let entries: Box<[(SharedBytes, SharedBytes)]> = entries_vec.into_boxed_slice();
         let items: Vec<_> = entries
             .iter()
             .enumerate()
@@ -456,6 +548,22 @@ impl OrderedShard {
         self.base.get_value(key)
     }
 
+    #[inline]
+    fn get_entry_hashed(&self, key: &[u8], hash: u64) -> Option<(&SharedBytes, &SharedBytes)> {
+        if self.has_deltas() {
+            if !self.active.is_empty()
+                && self.active_gate.may_contain_hash(hash)
+                && let Some(entry) = self.active.get_key_value(key)
+            {
+                return Some(entry);
+            }
+            if let Some(entry) = self.get_sealed_entry_hashed(key, hash) {
+                return Some(entry);
+            }
+        }
+        self.base.get_entry(key)
+    }
+
     fn rebuild_sealed_gate(&mut self) {
         if self.sealed.len() <= 1 {
             self.sealed_gate.clear();
@@ -495,12 +603,38 @@ impl OrderedShard {
         true
     }
 
+    /// Applies an already-ordered, WAL-durable write into `active`, reusing the
+    /// caller's `key_arc` and `is_overwrite` result from under `write_order`.
+    #[inline]
+    fn apply_active_hashed(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        key_arc: SharedBytes,
+        value: SharedBytes,
+        is_overwrite: bool,
+    ) {
+        if !self.active.is_empty()
+            && self.active_gate.may_contain_hash(hash)
+            && let Some(slot) = self.active.get_mut(key)
+        {
+            *slot = value;
+            return;
+        }
+        self.active_gate.insert_hash(hash);
+        if !is_overwrite {
+            self.live_count += 1;
+        }
+        self.active.insert(key_arc, value);
+    }
+
     /// Upserts `(key, value)` into the sparse `active` delta.
     ///
     /// Reuses existing key `Arc<[u8]>` allocations whenever overwriting a key
     /// already present in `active`, `sealed`, or `base`, returning the shadowed
     /// previous value (if any) so `live_ordered_lthash` stays exact.
-    /// Uses `active_gate` / `sealed_gate` to skip unnecessary `BTreeMap` searches.
+    /// Uses `active_gate` / `sealed_gate` to skip unnecessary `HashMap` searches.
+    #[allow(dead_code)]
     fn upsert_active_hashed(
         &mut self,
         key: &[u8],
@@ -532,14 +666,14 @@ impl OrderedShard {
 }
 
 struct MergeGuard<'a> {
-    shard: &'a Mutex<OrderedShard>,
+    shard: &'a RwLock<OrderedShard>,
     active: bool,
 }
 
 impl Drop for MergeGuard<'_> {
     fn drop(&mut self) {
         if self.active
-            && let Ok(mut shard) = self.shard.lock()
+            && let Ok(mut shard) = self.shard.write()
         {
             shard.merge_in_flight = false;
         }
@@ -613,26 +747,31 @@ fn merge_generations(
 ) -> Box<[(SharedBytes, SharedBytes)]> {
     debug_assert!(!deltas.is_empty());
     if deltas.len() == 1 {
-        return merge_base_with_sorted(
-            &base.entries,
-            deltas[0].entries.iter(),
-            deltas[0].entries.len(),
-        );
+        let mut sorted: Vec<(&SharedBytes, &SharedBytes)> =
+            Vec::with_capacity(deltas[0].entries.len());
+        sorted.extend(deltas[0].entries.iter());
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let len = sorted.len();
+        return merge_base_with_sorted(&base.entries, sorted.into_iter(), len);
     }
-    let mut combined: BTreeMap<&[u8], (&SharedBytes, &SharedBytes)> = BTreeMap::new();
+    let cap: usize = deltas.iter().map(|d| d.entries.len()).sum();
+    let mut combined: HashMap<&[u8], (&SharedBytes, &SharedBytes), FxBuildHasher> =
+        HashMap::with_capacity_and_hasher(cap, FxBuildHasher);
     for delta in deltas {
         for (k, v) in delta.entries.iter() {
             combined.insert(k.as_ref(), (k, v));
         }
     }
-    let len = combined.len();
-    merge_base_with_sorted(&base.entries, combined.into_values(), len)
+    let mut sorted: Vec<(&SharedBytes, &SharedBytes)> = combined.into_values().collect();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let len = sorted.len();
+    merge_base_with_sorted(&base.entries, sorted.into_iter(), len)
 }
 
-/// Phase 1 (under `shard_mutex`): cheap O(1) seal of `active` onto `sealed` and
+/// Phase 1 (under `shard_lock`): cheap O(1) seal of `active` onto `sealed` and
 /// capture of immutable `Arc` references + point-in-time `live_ordered_lthash`.
-fn begin_ordered_merge<'a>(shard_mutex: &'a Mutex<OrderedShard>) -> (MergeGuard<'a>, MergeInput) {
-    let mut shard = shard_mutex.lock().unwrap();
+fn begin_ordered_merge<'a>(shard_lock: &'a RwLock<OrderedShard>) -> (MergeGuard<'a>, MergeInput) {
+    let mut shard = shard_lock.write().unwrap();
     assert!(
         !shard.merge_in_flight,
         "concurrent merge started on the same ordered shard"
@@ -649,7 +788,7 @@ fn begin_ordered_merge<'a>(shard_mutex: &'a Mutex<OrderedShard>) -> (MergeGuard<
     }
     drop(shard);
     let guard = MergeGuard {
-        shard: shard_mutex,
+        shard: shard_lock,
         active: true,
     };
     let input = MergeInput {
@@ -745,13 +884,13 @@ fn build_ordered_merge(input: &MergeInput) -> MergeOutput {
 /// the merged prefix of `sealed`. Any delta sealed after Phase 1 and all writes
 /// in `active` remain intact and continue to shadow `new_base`.
 fn publish_ordered_merge(
-    shard_mutex: &Mutex<OrderedShard>,
+    shard_lock: &RwLock<OrderedShard>,
     mut guard: MergeGuard<'_>,
     input: MergeInput,
     output: MergeOutput,
 ) -> (LtHash, LtHash, u32, u32, usize, usize) {
     {
-        let mut shard = shard_mutex.lock().unwrap();
+        let mut shard = shard_lock.write().unwrap();
         guard.active = false;
         shard.merge_in_flight = false;
         assert!(
@@ -801,11 +940,11 @@ fn publish_ordered_merge(
 ///    and drains only `sealed[..sealed_count]`. Any later writes in `active` or deltas
 ///    sealed after Phase 1 continue to shadow `new_base`. (There are no deletes on `OrderedShard`.)
 fn rebuild_shard_unlocked(
-    shard_mutex: &Mutex<OrderedShard>,
+    slot: &OrderedShardSlot,
 ) -> (LtHash, LtHash, u32, u32, usize, usize) {
-    let (guard, input) = begin_ordered_merge(shard_mutex);
+    let (guard, input) = begin_ordered_merge(&slot.state);
     let output = build_ordered_merge(&input);
-    publish_ordered_merge(shard_mutex, guard, input, output)
+    publish_ordered_merge(&slot.state, guard, input, output)
 }
 
 struct ColdAuxiliaryState {
@@ -848,7 +987,8 @@ pub struct KibanOmega<B: StorageBackend> {
     cold_sieve_cache: RwLock<SieveCache<MemoryId, Vec<u8>>>,
     /// Phase V3 per-agent cognitive retrieval indexes (lazily populated on `put_memory_cognitive`).
     cognitive: RwLock<HashMap<u32, AgentCognitiveIndex>>,
-    ordered: Vec<Mutex<OrderedShard>>,
+    ordered: Vec<OrderedShardSlot>,
+    ordered_mask: usize,
     aux: Mutex<ColdAuxiliaryState>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
@@ -1001,6 +1141,11 @@ impl<B: StorageBackend> KibanOmega<B> {
             last_verified_lthash: live_ordered_lthash,
         };
 
+        let ordered_mask = if shard_count.is_power_of_two() {
+            shard_count - 1
+        } else {
+            0
+        };
         let db = Self {
             wal,
             opts: opts.clone(),
@@ -1009,7 +1154,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
             cognitive: RwLock::new(HashMap::new()),
-            ordered: ordered.into_iter().map(Mutex::new).collect(),
+            ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
+            ordered_mask,
             aux: Mutex::new(aux),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
@@ -1018,7 +1164,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
         let mut cog_records: Vec<CognitiveRecord> = Vec::new();
         for shard in &db.ordered {
-            let aux_guard = shard.lock().unwrap();
+            let aux_guard = shard.state.read().unwrap();
             debug_assert!(!aux_guard.has_deltas());
             for (k, v) in aux_guard.base.entries.iter() {
                 if k.starts_with(COGNITIVE_WAL_PREFIX) {
@@ -1118,16 +1264,13 @@ impl<B: StorageBackend> KibanOmega<B> {
         )?;
 
         let rank_key = self.decay_ns.rank_key(boosted_s0, ts_secs);
-        let (global_seq, key, stamp) = {
-            let mut shard = self.hot_shards[shard_idx].write().unwrap();
-            shard.seq += 1;
-            // Globally unique key sequence with zero shared atomic counter!
-            let global_seq = shard.seq * (self.opts.num_lanes as u64) + (shard_idx as u64);
-            let stamp = shard.hlc.next(global_seq);
-            let key = format_agent_key(&prefix, global_seq);
-            shard.syndrome.toggle(hash_key_64(&key).max(1));
-            (global_seq, key, stamp)
-        };
+        let mut shard = self.hot_shards[shard_idx].write().unwrap();
+        shard.seq += 1;
+        // Globally unique key sequence with zero shared atomic counter!
+        let global_seq = shard.seq * (self.opts.num_lanes as u64) + (shard_idx as u64);
+        let stamp = shard.hlc.next(global_seq);
+        let key = format_agent_key(&prefix, global_seq);
+        shard.syndrome.toggle(hash_key_64(&key).max(1));
         if inline_rans && self.opts.enable_dedup {
             let _ = self.aux.lock().unwrap().dedup.put(payload_ref);
         }
@@ -1145,31 +1288,37 @@ impl<B: StorageBackend> KibanOmega<B> {
             (boosted_s0.to_bits(), ts_secs.to_bits()),
         )?;
 
-        {
-            let mut shard = self.hot_shards[shard_idx].write().unwrap();
-            let ns = self.decay_ns;
-            let dt = shard
-                .decay_crystals
-                .entry(agent_id)
-                .or_insert_with(|| DecayTopK::<10>::new(ns));
-            dt.insert_ranked(
-                rank_key,
-                boosted_s0,
-                ts_secs,
-                stamp,
-                ValueLocator::new(mem_id.arena_id(), mem_id.offset()),
-            );
-            if (agent_id as usize) < FAST_AGENT_SLOTS {
-                let mut snap = DecaySlot10::default();
-                let top = dt.top_k();
-                let n = top.len().min(10);
-                snap.entries[..n].copy_from_slice(&top[..n]);
-                snap.len = n as u64;
-                self.decay_fast_slots[agent_id as usize].store(snap);
-            }
+        let ns = self.decay_ns;
+        let dt = shard
+            .decay_crystals
+            .entry(agent_id)
+            .or_insert_with(|| DecayTopK::<10>::new(ns));
+        dt.insert_ranked(
+            rank_key,
+            boosted_s0,
+            ts_secs,
+            stamp,
+            ValueLocator::new(mem_id.arena_id(), mem_id.offset()),
+        );
+        if (agent_id as usize) < FAST_AGENT_SLOTS {
+            let mut snap = DecaySlot10::default();
+            let top = dt.top_k();
+            let n = top.len().min(10);
+            snap.entries[..n].copy_from_slice(&top[..n]);
+            snap.len = n as u64;
+            self.decay_fast_slots[agent_id as usize].store(snap);
         }
 
         Ok((mem_id, tok))
+    }
+
+    #[inline(always)]
+    fn ordered_idx(&self, hash: u64) -> usize {
+        if self.ordered_mask != 0 {
+            (hash as usize) & self.ordered_mask
+        } else {
+            (hash as usize) % self.ordered.len()
+        }
     }
 
     /// Inserts an ordered user-chosen key via Light-Cone WAL.
@@ -1182,18 +1331,46 @@ impl<B: StorageBackend> KibanOmega<B> {
 
     fn put_ordered(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
         let hash = hash_key_64(key).max(1);
-        let mut shard = self.ordered[hash as usize % self.ordered.len()]
-            .lock()
-            .unwrap();
+        // Precompute new entry's LtHash element before acquiring `write_order`
+        // so concurrent writers on the same shard overlap their XOF work.
+        let mut lt_delta = LtHash::from_kv(key, value);
+        let slot = &self.ordered[self.ordered_idx(hash)];
+        let _write_order = slot.write_order.lock().unwrap();
+
+        // Peek existing entry under a shared read lock. Holding `write_order` guarantees
+        // no concurrent writer on this shard can alter `key`'s value before publish below
+        // (compaction may move entries from `sealed` to `base` without changing values).
+        let existing = {
+            let shard = slot.state.read().unwrap();
+            shard
+                .get_entry_hashed(key, hash)
+                .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+        };
+
+        // Finish homomorphic LtHash delta completely outside `state` lock.
+        let (existing_key, is_overwrite) = match existing {
+            Some((k, old_val)) => {
+                let old_lt = LtHash::from_kv(key, &old_val);
+                lt_delta.sub_assign(&old_lt);
+                (Some(k), true)
+            }
+            None => (None, false),
+        };
+
+        // Append to WAL outside `state` lock so readers never stall during WAL I/O/locks.
         let (_, tok) = self.wal.put(lane_id, b"kv:", key, value, None, None)?;
+        let key_arc = existing_key.unwrap_or_else(|| Arc::from(key));
         let val_arc: SharedBytes = Arc::from(value);
-        if let Some(old_val) = shard.upsert_active_hashed(key, hash, val_arc) {
-            shard.live_ordered_lthash.remove_kv(key, &old_val);
-        } else {
-            // Membership is unchanged by overwrites, just as on WAL replay.
-            shard.syndrome.toggle(hash);
+
+        // Brief exclusive update of active delta, gate, syndrome, and running LtHash.
+        {
+            let mut shard = slot.state.write().unwrap();
+            shard.apply_active_hashed(key, hash, key_arc, val_arc, is_overwrite);
+            if !is_overwrite {
+                shard.syndrome.toggle(hash);
+            }
+            shard.live_ordered_lthash.add_assign(&lt_delta);
         }
-        shard.live_ordered_lthash.insert_kv(key, value);
         Ok(tok)
     }
 
@@ -1268,23 +1445,18 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// 1D Optimal Transport index).
     pub fn get_key(&self, key: &[u8]) -> Option<Vec<u8>> {
         let hash = hash_key_64(key).max(1);
-        let val = {
-            let shard = self.ordered[hash as usize % self.ordered.len()]
-                .lock()
-                .unwrap();
-            shard.get_shared_hashed(key, hash).map(Arc::clone)
-        };
-        val.map(|v| v.to_vec())
+        let shard = self.ordered[self.ordered_idx(hash)].state.read().unwrap();
+        shard.get_shared_hashed(key, hash).map(|v| v.to_vec())
     }
 
     /// 16-way pipelined batch lookup over per-shard word-local delta gates,
     /// sparse deltas, and immutable 1D Optimal Transport base generations.
     ///
-    /// Acquires all touched shard locks once in ascending order for the entire
-    /// batch (preserving atomic duplicate reads), runs a single continuous
-    /// 16-way sliding-window prefetch pipeline without per-shard grouping
-    /// allocations, and materializes owned `Vec<u8>` outputs after releasing
-    /// all shard locks.
+    /// Acquires all touched shard read locks once in ascending order for the entire
+    /// batch (preserving atomic duplicate reads while running concurrently with
+    /// other readers), runs a single continuous 16-way sliding-window prefetch
+    /// pipeline without per-shard grouping allocations, and materializes owned
+    /// `Vec<u8>` outputs directly without intermediate `Arc` refcount traffic.
     pub fn get_batch_pipelined(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
         let n = keys.len();
         if n == 0 {
@@ -1293,31 +1465,18 @@ impl<B: StorageBackend> KibanOmega<B> {
         if n == 1 {
             return vec![self.get_key(keys[0])];
         }
-        let shard_count = self.ordered.len();
         if n <= 64 {
             let mut touched = 0u64;
             let mut routes = [0u8; 64];
             let mut hashes = [0u64; 64];
             for i in 0..n {
                 let hash = hash_key_64(keys[i]).max(1);
-                let idx = hash as usize % shard_count;
+                let idx = self.ordered_idx(hash);
                 touched |= 1u64 << idx;
                 routes[i] = idx as u8;
                 hashes[i] = hash;
             }
-            let mut out_shared: [Option<SharedBytes>; 64] = [const { None }; 64];
-            self.lookup_batch_locked(
-                keys,
-                &routes[..n],
-                &hashes[..n],
-                touched,
-                &mut out_shared[..n],
-            );
-            let mut out = Vec::with_capacity(n);
-            for slot in &out_shared[..n] {
-                out.push(slot.as_deref().map(<[u8]>::to_vec));
-            }
-            return out;
+            return self.lookup_batch_locked(keys, &routes[..n], &hashes[..n], touched);
         }
         if n <= 256 {
             let mut touched = 0u64;
@@ -1325,34 +1484,24 @@ impl<B: StorageBackend> KibanOmega<B> {
             let mut hashes = [0u64; 256];
             for i in 0..n {
                 let hash = hash_key_64(keys[i]).max(1);
-                let idx = hash as usize % shard_count;
+                let idx = self.ordered_idx(hash);
                 touched |= 1u64 << idx;
                 routes[i] = idx as u8;
                 hashes[i] = hash;
             }
-            let mut out_shared: Vec<Option<SharedBytes>> = vec![None; n];
-            self.lookup_batch_locked(keys, &routes[..n], &hashes[..n], touched, &mut out_shared);
-            return out_shared
-                .into_iter()
-                .map(|v| v.map(|b| b.to_vec()))
-                .collect();
+            return self.lookup_batch_locked(keys, &routes[..n], &hashes[..n], touched);
         }
         let mut touched = 0u64;
         let mut routes = Vec::with_capacity(n);
         let mut hashes = Vec::with_capacity(n);
         for &key in keys {
             let hash = hash_key_64(key).max(1);
-            let idx = hash as usize % shard_count;
+            let idx = self.ordered_idx(hash);
             touched |= 1u64 << idx;
             routes.push(idx as u8);
             hashes.push(hash);
         }
-        let mut out_shared: Vec<Option<SharedBytes>> = vec![None; n];
-        self.lookup_batch_locked(keys, &routes, &hashes, touched, &mut out_shared);
-        out_shared
-            .into_iter()
-            .map(|v| v.map(|b| b.to_vec()))
-            .collect()
+        self.lookup_batch_locked(keys, &routes, &hashes, touched)
     }
 
     fn lookup_batch_locked(
@@ -1361,30 +1510,59 @@ impl<B: StorageBackend> KibanOmega<B> {
         routes: &[u8],
         hashes: &[u64],
         mut touched: u64,
-        out_shared: &mut [Option<SharedBytes>],
-    ) {
-        let mut guards: [Option<std::sync::MutexGuard<'_, OrderedShard>>; 64] =
+    ) -> Vec<Option<Vec<u8>>> {
+        let mut guards: [Option<std::sync::RwLockReadGuard<'_, OrderedShard>>; 64] =
             [const { None }; 64];
         while touched != 0 {
             let idx = touched.trailing_zeros() as usize;
-            guards[idx] = Some(self.ordered[idx].lock().unwrap());
+            guards[idx] = Some(self.ordered[idx].state.read().unwrap());
             touched &= touched - 1;
         }
+        let n = keys.len();
+        if n <= 64 {
+            let mut out_refs: [Option<&[u8]>; 64] = [None; 64];
+            Self::pipeline_lookup_refs(&guards, keys, routes, hashes, &mut out_refs[..n]);
+            let mut out = Vec::with_capacity(n);
+            for slot in &out_refs[..n] {
+                out.push(slot.map(<[u8]>::to_vec));
+            }
+            out
+        } else if n <= 256 {
+            let mut out_refs: [Option<&[u8]>; 256] = [None; 256];
+            Self::pipeline_lookup_refs(&guards, keys, routes, hashes, &mut out_refs[..n]);
+            let mut out = Vec::with_capacity(n);
+            for slot in &out_refs[..n] {
+                out.push(slot.map(<[u8]>::to_vec));
+            }
+            out
+        } else {
+            let mut out_refs: Vec<Option<&[u8]>> = vec![None; n];
+            Self::pipeline_lookup_refs(&guards, keys, routes, hashes, &mut out_refs);
+            out_refs.into_iter().map(|s| s.map(<[u8]>::to_vec)).collect()
+        }
+    }
 
+    #[inline]
+    fn pipeline_lookup_refs<'a>(
+        guards: &'a [Option<std::sync::RwLockReadGuard<'_, OrderedShard>>; 64],
+        keys: &[&[u8]],
+        routes: &[u8],
+        hashes: &[u64],
+        out_refs: &mut [Option<&'a [u8]>],
+    ) {
         const WIDTH: usize = 16;
         let n = keys.len();
         let mut ring: [Option<(usize, u64, u8)>; WIDTH] = [None; WIDTH];
 
-        let launch = |i: usize,
-                      guards: &[Option<std::sync::MutexGuard<'_, OrderedShard>>; 64],
-                      out_shared: &mut [Option<SharedBytes>]|
-         -> Option<(usize, u64, u8)> {
+        let launch = |i: usize, out_refs: &mut [Option<&'a [u8]>]| -> Option<(usize, u64, u8)> {
             let shard = guards[routes[i] as usize].as_ref().unwrap();
             let key = keys[i];
             if shard.has_deltas()
                 && let Some(v) = shard.get_delta_shared_hashed(key, hashes[i])
             {
-                out_shared[i] = Some(Arc::clone(v));
+                let bytes = v.as_ref();
+                crate::simd::pocket::prefetch_read(bytes.as_ptr());
+                out_refs[i] = Some(bytes);
                 None
             } else {
                 shard.base.transport.prefetch_key(key)
@@ -1393,7 +1571,7 @@ impl<B: StorageBackend> KibanOmega<B> {
 
         let prime = n.min(WIDTH);
         for (i, slot) in ring.iter_mut().enumerate().take(prime) {
-            *slot = launch(i, &guards, out_shared);
+            *slot = launch(i, out_refs);
         }
         for i in 0..n {
             let slot = i & (WIDTH - 1);
@@ -1405,15 +1583,23 @@ impl<B: StorageBackend> KibanOmega<B> {
                         .base
                         .transport
                         .probe_prefetched(pred, coord, fp, |loc| {
-                            shard.base.entries[loc as usize].0.as_ref() == key
+                            let entry = &shard.base.entries[loc as usize];
+                            let vptr = entry.1.as_ptr();
+                            let vlen = entry.1.len();
+                            crate::simd::pocket::prefetch_read(vptr);
+                            if vlen > 1 && ((vptr as usize) & 63) + vlen > 64 {
+                                // SAFETY: `vlen > 1` guarantees `vlen - 1` is in-bounds.
+                                crate::simd::pocket::prefetch_read(unsafe { vptr.add(vlen - 1) });
+                            }
+                            entry.0.as_ref() == key
                         })
                 {
-                    out_shared[i] = Some(Arc::clone(&shard.base.entries[loc as usize].1));
+                    out_refs[i] = Some(shard.base.entries[loc as usize].1.as_ref());
                 }
             }
             let next = i + WIDTH;
             if next < n {
-                ring[slot] = launch(next, &guards, out_shared);
+                ring[slot] = launch(next, out_refs);
             }
         }
     }
@@ -1500,7 +1686,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn on_llm_wait_hint(&self, agent_id: u32) -> Option<usize> {
         let aux = self.aux.lock().unwrap();
         self.ordered.iter().find_map(|shard| {
-            let shard = shard.lock().unwrap();
+            let shard = shard.state.read().unwrap();
             aux.prefetcher
                 .on_llm_wait_hint(agent_id, shard.base.transport.pockets())
         })
@@ -1508,7 +1694,7 @@ impl<B: StorageBackend> KibanOmega<B> {
 
     /// Captures a lightweight snapshot descriptor (`LtHash` + `GF(2^64)` syndrome sketch).
     pub fn snapshot(&self) -> EngineSnapshot {
-        let shards: Vec<_> = self.ordered.iter().map(|s| s.lock().unwrap()).collect();
+        let shards: Vec<_> = self.ordered.iter().map(|s| s.state.read().unwrap()).collect();
         let mut lt = LtHash::zero();
         let mut combined_syn = SyndromeSketch::new();
         for shard in &shards {
@@ -1562,7 +1748,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             let total_keys: usize = self
                 .ordered
                 .iter()
-                .map(|s| s.lock().unwrap().live_count)
+                .map(|s| s.state.read().unwrap().live_count)
                 .sum();
             let shard_results: Vec<_> = if total_keys >= 8192 {
                 let width = self.ordered.len().div_ceil(8);
@@ -4479,7 +4665,7 @@ mod tests {
         // Write k_s0 and k_s1 into active, then begin Phase 1 (seals them as sealed[0]).
         db.put_key(0, k_s0, b"sealed0_v0").unwrap();
         db.put_key(0, k_s1, b"sealed0_v0").unwrap();
-        let (guard, input) = super::begin_ordered_merge(&db.ordered[0]);
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0].state);
         assert_eq!(input.sealed_count, 1);
 
         // While Phase 2 runs off-lock: overwrite k_base, overwrite k_s0, insert k_new, seal as sealed[1],
@@ -4498,7 +4684,7 @@ mod tests {
         // Complete Phase 2 + Phase 3.
         let output = super::build_ordered_merge(&input);
         let (in_lt, out_lt, _, _, _, indexed_len) =
-            super::publish_ordered_merge(&db.ordered[0], guard, input, output);
+            super::publish_ordered_merge(&db.ordered[0].state, guard, input, output);
         assert_eq!(in_lt, out_lt);
         assert_eq!(indexed_len, 3);
 
@@ -4584,7 +4770,7 @@ mod tests {
         db.put_key(0, &keys[1], b"val_one").unwrap();
 
         // Begin merge (seals active -> sealed) and drop MergeGuard without publishing.
-        let (guard, input) = super::begin_ordered_merge(&db.ordered[0]);
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0].state);
         assert_eq!(input.sealed_count, 1);
         drop(input);
         drop(guard);
@@ -4790,7 +4976,7 @@ mod tests {
             assert!(shard.sealed_gate.may_contain_hash(h1));
         }
         db.put_key(0, k2, b"v2").unwrap();
-        let (guard, input) = super::begin_ordered_merge(&db.ordered[0]);
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0].state);
         assert_eq!(input.sealed_count, 3);
 
         // Concurrent post-Phase-1 sealed delta (k3) + active write (k4) + overwrite of k0.
@@ -4817,13 +5003,13 @@ mod tests {
 
         // Partial publish: capture first 4 sealed deltas, add 1 more sealed delta after Phase 1,
         // publish prefix, and confirm sealed_gate clears cleanly for the 1 remaining sealed delta.
-        let (guard2, input2) = super::begin_ordered_merge(&db.ordered[0]);
+        let (guard2, input2) = super::begin_ordered_merge(&db.ordered[0].state);
         assert_eq!(input2.sealed_count, 5); // previous 4 sealed + newly sealed active (k4)
         db.put_key(0, k1, b"v1_after_p1").unwrap();
         assert!(db.ordered[0].lock().unwrap().seal_active());
         let output2 = super::build_ordered_merge(&input2);
         let (in_lt, out_lt, _, _, _, _) =
-            super::publish_ordered_merge(&db.ordered[0], guard2, input2, output2);
+            super::publish_ordered_merge(&db.ordered[0].state, guard2, input2, output2);
         assert_eq!(in_lt, out_lt);
         {
             let shard = db.ordered[0].lock().unwrap();
