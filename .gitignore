@@ -13,3 +13,4 @@ tools/block_showdown/Cargo.lock
 tools/block_showdown/.venv/
 tools/longmemeval/*.bin
 tools/longmemeval/*.json
+/bindings/python/*.egg-info/

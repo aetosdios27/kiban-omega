@@ -593,3 +593,110 @@ fn open_frame_rewrites_never_lose_acknowledged_writes_3k_seeds() {
         }
     }
 }
+
+/// Exercise public DB replay, including state that WAL-only oracles cannot see.
+#[test]
+fn crash_reopen_preserves_binary_values_and_decay() {
+    use crate::db::{KibanOmega, KibanOmegaOptions};
+    for seed in 1..=32u64 {
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            enable_parity: seed & 1 != 0,
+            arena_capacity: 128 * 1024,
+            ..Default::default()
+        };
+        let disk = Arc::new(SimBackend::new(2));
+        let db = KibanOmega::open_with_backend(disk.clone(), opts.clone()).unwrap();
+        let agents = [0, 8193]; // seqlock and shard lookup paths
+        let mut records = Vec::new();
+        let mut rng = Rng(seed);
+        for agent in agents {
+            for i in 0..14 {
+                let key = format!("config/{agent}/{i}");
+                let mut bytes = vec![0; if i == 0 { 8193 } else { 73 }];
+                for byte in &mut bytes {
+                    *byte = rng.next_u64() as u8;
+                }
+                let lane = (agent % 2) as u16;
+                db.put_key(lane, key.as_bytes(), b"obsolete").unwrap();
+                db.put_key(lane, key.as_bytes(), &bytes).unwrap();
+                let s = 0.125 + (rng.next_u64() % 1000) as f64;
+                let t = 1_700_000_000.25 + i as f64 * 1234.5;
+                let (id, _) = db.put_new(agent, s, t, &bytes).unwrap();
+                records.push((key, id, bytes));
+            }
+        }
+        db.sync_all().unwrap();
+        let snapshot = |db: &KibanOmega<SimBackend>| {
+            agents.map(|agent| {
+                let entries = db.top_important(agent, 10);
+                assert_eq!(entries.len(), 10);
+                entries
+                    .into_iter()
+                    .map(|e| (e.rank, e.s0.to_bits(), e.t0.to_bits(), e.locator))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let expected = snapshot(&db);
+        let mut backend = disk;
+        let mut live = db;
+        for round in 0..2 {
+            if round == 1 {
+                assert!(live.compact().lthash_verified);
+            }
+            backend = Arc::new(backend.crash_and_reboot(seed + round));
+            live = KibanOmega::open_with_backend(backend.clone(), opts.clone()).unwrap();
+            for (key, id, bytes) in &records {
+                assert!(
+                    live.get_key(key.as_bytes()).as_ref() == Some(bytes),
+                    "seed {seed} round {round} key {key}"
+                );
+                assert!(
+                    live.get_id(*id).unwrap().as_ref() == Some(bytes),
+                    "seed {seed} round {round} id {id:?}"
+                );
+            }
+            assert_eq!(snapshot(&live), expected, "seed {seed} round {round}");
+        }
+    }
+}
+
+#[test]
+fn margit_failed_sync_holds_causal_output_until_retry() {
+    use crate::db::{KibanOmega, KibanOmegaOptions};
+    use crate::wal::CausalTokenVec;
+    use std::sync::{atomic::Ordering, mpsc};
+
+    let backend = Arc::new(FlakySync {
+        inner: Arc::new(SimBackend::new(2)),
+        fail: false.into(),
+    });
+    let opts = KibanOmegaOptions {
+        num_lanes: 2,
+        ..Default::default()
+    };
+    let db = Arc::new(KibanOmega::open_with_backend(backend.clone(), opts.clone()).unwrap());
+    let a = db.put_key(0, b"a", b"first").unwrap();
+    db.sync_all().unwrap();
+    let b = db.put_key(1, b"b", b"second").unwrap();
+    let mut deps = CausalTokenVec::from_token(a);
+    deps.record_token(b);
+    backend.fail.store(true, Ordering::SeqCst);
+    assert!(db.sync_all().is_err());
+    assert!(db.wal().is_durable(a));
+    assert!(!db.wal().is_durable(b));
+    let (tx, rx) = mpsc::channel();
+    let writer = db.clone();
+    let gate = std::thread::spawn(move || {
+        writer.output_gate(&deps, || tx.send(()).unwrap());
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout));
+    backend.fail.store(false, Ordering::SeqCst);
+    db.sync_all().unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    gate.join().unwrap();
+    let after = Arc::new(backend.inner.crash_and_reboot(17));
+    let reopened = KibanOmega::open_with_backend(after, opts).unwrap();
+    assert_eq!(reopened.get_key(b"a").unwrap(), b"first");
+    assert_eq!(reopened.get_key(b"b").unwrap(), b"second");
+}
