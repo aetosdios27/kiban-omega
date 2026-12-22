@@ -1,0 +1,26 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /m /tmp
+for a in $(cat /proc/cmdline); do case $a in pc.*) eval "${a#pc.}";; esac; done
+export RUST_BACKTRACE=0
+if [ "$mode" = write ]; then
+    mount -t $fs /dev/vda /m && /power_cut write /m/db /dev/vdb $load $cold
+    echo "WRITER-DIED $?"
+else
+    i=0
+    for d in b c d e f g h i; do
+        [ $i -lt $n ] || break
+        with=$cold; [ $cold = ram ] && [ $((i % 4)) = 3 ] && with=none
+        if mount -t $fs /dev/vd$d /m; then
+            files=$(cd /m && find db -type f 2>/dev/null | tr '\n' ',')
+            timeout 60 /power_cut verify /m/db /dev/vda $i $with >/tmp/out 2>&1
+            echo "RESULT $i $? $(tr '\n' ' ' </tmp/out) FILES $files"
+            umount /m
+        else
+            echo "RESULT $i MOUNT"
+        fi
+        i=$((i + 1))
+    done
+fi
+poweroff -f
