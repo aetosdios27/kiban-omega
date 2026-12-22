@@ -281,7 +281,8 @@ run_packaging() {
     fi
 
     section "Cargo package validation: kiban-omega (no publish)"
-    cargo package "${CARGO_PKG_ARGS[@]}" -p kiban-omega --target-dir "$pkg_target"
+    # With kiban-pocket, which is not on crates.io: packaged together, cargo finds it.
+    cargo package "${CARGO_PKG_ARGS[@]}" -p kiban-pocket -p kiban-omega --target-dir "$pkg_target"
     local crate_file
     crate_file="$(find "$pkg_target/package" -maxdepth 1 -name 'kiban-omega-*.crate' | head -n 1)"
     if [[ -z "$crate_file" ]]; then

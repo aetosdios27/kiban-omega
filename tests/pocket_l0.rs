@@ -650,7 +650,9 @@ fn a_failed_drain_evicts_nothing() {
         assert!(t0.elapsed().as_secs() < 20);
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(db.drain_to_cold().unwrap() > 0);
+    // Not how many it moved: the drain in the background may have got there first.
+    db.drain_to_cold().unwrap();
+    assert_eq!(db.pocket_l0_stats().unwrap().entries, 0);
     same(&everything(&db).into_iter().filter(|(k, _)| !k.starts_with(b"big")).collect(), &want);
 }
 

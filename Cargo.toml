@@ -15,7 +15,7 @@ libc = "0.2"
 io-uring = "0.7"
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-kiban-pocket = { path = "crates/kiban-pocket" }
+kiban-pocket = { path = "crates/kiban-pocket", version = "0.1.0" }
 
 [dev-dependencies]
 proptest = "1"

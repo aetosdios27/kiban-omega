@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.89"
 description = "Hot L0 engine: one-cacheline quotiented pockets with epoch-journalled group commit"
 license = "MIT"
-publish = false
 
 [dependencies]
 blake3 = "1"
