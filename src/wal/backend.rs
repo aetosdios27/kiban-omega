@@ -342,6 +342,112 @@ pub trait StorageBackend: Send + Sync + 'static {
             "cold extents not supported by backend",
         ))
     }
+
+    /// Returns `true` if this backend supports rotating the active hot WAL into an
+    /// immutable sealed segment so foreground puts and commit flushes continue
+    /// unblocked during cold-extent compaction.
+    fn supports_hot_rotation(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if `lane_id` currently has an immutable sealed hot segment
+    /// awaiting cold compaction and retirement.
+    fn has_sealed_hot_segment(&self, _lane_id: u16) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Atomically rotates `lane_id`'s active hot WAL into an immutable sealed segment
+    /// and opens a fresh empty active hot WAL for subsequent foreground flushes.
+    ///
+    /// Callers must guarantee no sealed segment currently exists for `lane_id`.
+    fn rotate_hot_lane(&self, _lane_id: u16) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "hot WAL rotation not supported by backend",
+        ))
+    }
+
+    /// Returns the number of 4 KiB frames in `lane_id`'s sealed hot segment (`0` if none).
+    fn sealed_frame_count(&self, _lane_id: u16) -> io::Result<u64> {
+        Ok(0)
+    }
+
+    /// Reads `count` contiguous 4 KiB frames starting at `start_idx` from `lane_id`'s
+    /// sealed hot segment.
+    fn read_sealed_frames_batch(
+        &self,
+        _lane_id: u16,
+        _start_idx: u64,
+        _count: usize,
+    ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+        Ok(Vec::new())
+    }
+
+    /// Reads the 4 KiB `GF(2^8)` parity frame for `stripe_id` from `lane_id`'s sealed
+    /// hot segment.
+    fn read_sealed_parity_frame(
+        &self,
+        _lane_id: u16,
+        _stripe_id: u64,
+        _out: &mut [u8; FRAME_SIZE],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Persists a parity-repaired 4 KiB frame back into `lane_id`'s sealed hot segment.
+    fn write_sealed_frame(
+        &self,
+        _lane_id: u16,
+        _frame_idx: u64,
+        _frame: &[u8; FRAME_SIZE],
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Flushes `lane_id`'s sealed hot segment data file (`fdatasync`).
+    fn fdatasync_sealed_hot(&self, _lane_id: u16) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Removes `lane_id`'s sealed hot segment and syncs the directory. Must only be
+    /// called after every record in the sealed segment is durably committed to the
+    /// cold extent.
+    fn retire_sealed_hot_segment(&self, _lane_id: u16) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Non-truncating variant of [`Self::commit_cold_delta`]: leaves the active hot
+    /// WAL untouched so concurrent foreground flushes are never discarded.
+    fn commit_cold_delta_no_truncate(
+        &self,
+        lane_id: u16,
+        base_data_frames: u64,
+        delta_data_frames: &[[u8; FRAME_SIZE]],
+        delta_parity_start_stripe: u64,
+        delta_parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        self.commit_cold_delta(
+            lane_id,
+            base_data_frames,
+            delta_data_frames,
+            delta_parity_start_stripe,
+            delta_parity_frames,
+            new_meta,
+        )
+    }
+
+    /// Non-truncating variant of [`Self::replace_cold_extent_atomic`]: leaves the
+    /// active hot WAL untouched so concurrent foreground flushes are never discarded.
+    fn replace_cold_extent_atomic_no_truncate(
+        &self,
+        lane_id: u16,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        self.replace_cold_extent_atomic(lane_id, data_frames, parity_frames, new_meta)
+    }
 }
 
 struct ColdLaneSlot {
@@ -350,15 +456,22 @@ struct ColdLaneSlot {
     parity_file: Option<File>,
 }
 
+struct SealedLaneSlot {
+    data_file: File,
+    parity_file: Option<File>,
+}
+
 /// Real Linux filesystem backend: one WAL file + one parity file per lane,
 /// using `pwrite`/`pread` and per-lane `fdatasync` (`File::sync_data`), plus
 /// ping-pong immutable cold extents (`wal_lane_XX.seg{0,1}.{log,par}`) committed
-/// via atomic superblock (`wal_lane_XX.ext`).
+/// via atomic superblock (`wal_lane_XX.ext`) and an optional immutable sealed
+/// hot segment (`wal_lane_XX.seal.{log,par}`) for non-blocking compaction.
 pub struct FileBackend {
     dir: PathBuf,
     lanes: Vec<Mutex<File>>,
     parities: Vec<Mutex<File>>,
     cold: Vec<Mutex<ColdLaneSlot>>,
+    sealed: Vec<Mutex<Option<SealedLaneSlot>>>,
 }
 
 impl FileBackend {
@@ -415,8 +528,29 @@ impl FileBackend {
         let mut lanes = Vec::with_capacity(num_lanes);
         let mut parities = Vec::with_capacity(num_lanes);
         let mut cold = Vec::with_capacity(num_lanes);
+        let mut sealed = Vec::with_capacity(num_lanes);
         for id in 0..num_lanes {
             let wal_path = dir.join(format!("wal_lane_{id:02}.log"));
+            let par_path = dir.join(format!("wal_lane_{id:02}.par"));
+            let seal_wal_path = dir.join(format!("wal_lane_{id:02}.seal.log"));
+            let seal_par_path = dir.join(format!("wal_lane_{id:02}.seal.par"));
+            let tmp_wal_path = dir.join(format!("wal_lane_{id:02}.log.new"));
+            let tmp_par_path = dir.join(format!("wal_lane_{id:02}.par.new"));
+
+            // Clean up any leftover staging files from a crash mid-rotate.
+            let _ = std::fs::remove_file(&tmp_wal_path);
+            let _ = std::fs::remove_file(&tmp_par_path);
+
+            // If a crash occurred between renaming `.par -> .seal.par` and
+            // `.log -> .seal.log`, restore `.seal.par` back to `.par`.
+            if !seal_wal_path.exists() && seal_par_path.exists() {
+                if !par_path.exists() {
+                    std::fs::rename(&seal_par_path, &par_path)?;
+                } else {
+                    let _ = std::fs::remove_file(&seal_par_path);
+                }
+            }
+
             let f = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -425,7 +559,6 @@ impl FileBackend {
                 .open(wal_path)?;
             lanes.push(Mutex::new(f));
 
-            let par_path = dir.join(format!("wal_lane_{id:02}.par"));
             let pf = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -433,6 +566,25 @@ impl FileBackend {
                 .truncate(false)
                 .open(par_path)?;
             parities.push(Mutex::new(pf));
+
+            let seal_slot = if seal_wal_path.exists() {
+                let data_file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&seal_wal_path)?;
+                let parity_file = if seal_par_path.exists() {
+                    Some(OpenOptions::new().read(true).open(&seal_par_path)?)
+                } else {
+                    None
+                };
+                Some(SealedLaneSlot {
+                    data_file,
+                    parity_file,
+                })
+            } else {
+                None
+            };
+            sealed.push(Mutex::new(seal_slot));
 
             let ext_path = dir.join(format!("wal_lane_{id:02}.ext"));
             let slot = if ext_path.exists() {
@@ -474,6 +626,7 @@ impl FileBackend {
             lanes,
             parities,
             cold,
+            sealed,
         })
     }
 
@@ -521,6 +674,125 @@ impl FileBackend {
 
     fn seg_parity_path(&self, lane_id: u16, slot: u8) -> PathBuf {
         self.dir.join(format!("wal_lane_{lane_id:02}.seg{slot}.par"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_cold_delta_inner(
+        &self,
+        lane_id: u16,
+        base_data_frames: u64,
+        delta_data_frames: &[[u8; FRAME_SIZE]],
+        delta_parity_start_stripe: u64,
+        delta_parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+        truncate_hot: bool,
+    ) -> io::Result<()> {
+        let mut g = self.cold[lane_id as usize].lock().unwrap();
+        let old_meta = g.meta.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "commit_cold_delta requires an existing cold extent",
+            )
+        })?;
+        if old_meta.generation != new_meta.generation || old_meta.data_frames != base_data_frames {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "commit_cold_delta metadata mismatch",
+            ));
+        }
+        let data_file = g.data_file.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cold extent data file not open")
+        })?;
+        let parity_file = g.parity_file.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cold extent parity file not open")
+        })?;
+
+        if !delta_data_frames.is_empty() {
+            data_file.write_all_at(
+                delta_data_frames.as_flattened(),
+                base_data_frames * FRAME_SIZE as u64,
+            )?;
+            data_file.sync_data()?;
+        }
+        if !delta_parity_frames.is_empty() {
+            parity_file.write_all_at(
+                delta_parity_frames.as_flattened(),
+                delta_parity_start_stripe * FRAME_SIZE as u64,
+            )?;
+            parity_file.sync_data()?;
+        }
+        // Atomic commit point: flips committed length, watermark, and boundary tail parity.
+        self.write_ext_meta_atomic(lane_id, new_meta)?;
+        g.meta = Some(*new_meta);
+        drop(g);
+
+        if truncate_hot {
+            self.truncate_hot_lane_zero(lane_id)?;
+        }
+        Ok(())
+    }
+
+    fn replace_cold_extent_atomic_inner(
+        &self,
+        lane_id: u16,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+        truncate_hot: bool,
+    ) -> io::Result<()> {
+        let mut g = self.cold[lane_id as usize].lock().unwrap();
+        if let Some(old) = g.meta
+            && new_meta.generation != old.generation.wrapping_add(1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replace_cold_extent_atomic requires generation + 1",
+            ));
+        }
+        let new_slot = (new_meta.generation & 1) as u8;
+        let old_slot = new_slot ^ 1;
+        let data_path = self.seg_data_path(lane_id, new_slot);
+        let par_path = self.seg_parity_path(lane_id, new_slot);
+
+        let stage = |path: &Path, frames: &[[u8; FRAME_SIZE]]| -> io::Result<File> {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?;
+            if !frames.is_empty() {
+                file.write_all(frames.as_flattened())?;
+            }
+            file.sync_data()?;
+            Ok(file)
+        };
+        let new_data_file = stage(&data_path, data_frames)?;
+        let new_parity_file = stage(&par_path, parity_frames)?;
+
+        // Single atomic superblock rename switches from old_slot to new_slot.
+        self.write_ext_meta_atomic(lane_id, new_meta)?;
+        g.meta = Some(*new_meta);
+        g.data_file = Some(new_data_file);
+        g.parity_file = Some(new_parity_file);
+        drop(g);
+
+        if truncate_hot {
+            self.truncate_hot_lane_zero(lane_id)?;
+        }
+
+        // Reclaim obsolete ping-pong slot data blocks without unlinking inodes.
+        for obsolete in [
+            self.seg_data_path(lane_id, old_slot),
+            self.seg_parity_path(lane_id, old_slot),
+        ] {
+            if obsolete.exists()
+                && let Ok(f) = OpenOptions::new().write(true).open(&obsolete)
+            {
+                let _ = f.set_len(0);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -816,47 +1088,15 @@ impl StorageBackend for FileBackend {
         delta_parity_frames: &[[u8; FRAME_SIZE]],
         new_meta: &ColdExtentMeta,
     ) -> io::Result<()> {
-        let mut g = self.cold[lane_id as usize].lock().unwrap();
-        let old_meta = g.meta.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "commit_cold_delta requires an existing cold extent",
-            )
-        })?;
-        if old_meta.generation != new_meta.generation || old_meta.data_frames != base_data_frames {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "commit_cold_delta metadata mismatch",
-            ));
-        }
-        let data_file = g.data_file.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "cold extent data file not open")
-        })?;
-        let parity_file = g.parity_file.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "cold extent parity file not open")
-        })?;
-
-        if !delta_data_frames.is_empty() {
-            data_file.write_all_at(
-                delta_data_frames.as_flattened(),
-                base_data_frames * FRAME_SIZE as u64,
-            )?;
-            data_file.sync_data()?;
-        }
-        if !delta_parity_frames.is_empty() {
-            parity_file.write_all_at(
-                delta_parity_frames.as_flattened(),
-                delta_parity_start_stripe * FRAME_SIZE as u64,
-            )?;
-            parity_file.sync_data()?;
-        }
-        // Atomic commit point: flips committed length, watermark, and boundary tail parity.
-        self.write_ext_meta_atomic(lane_id, new_meta)?;
-        g.meta = Some(*new_meta);
-        drop(g);
-
-        // Hot WAL records are now durable inside the cold extent; reclaim hot space.
-        self.truncate_hot_lane_zero(lane_id)
+        self.commit_cold_delta_inner(
+            lane_id,
+            base_data_frames,
+            delta_data_frames,
+            delta_parity_start_stripe,
+            delta_parity_frames,
+            new_meta,
+            true,
+        )
     }
 
     fn replace_cold_extent_atomic(
@@ -866,57 +1106,208 @@ impl StorageBackend for FileBackend {
         parity_frames: &[[u8; FRAME_SIZE]],
         new_meta: &ColdExtentMeta,
     ) -> io::Result<()> {
-        let mut g = self.cold[lane_id as usize].lock().unwrap();
-        if let Some(old) = g.meta
-            && new_meta.generation != old.generation.wrapping_add(1)
-        {
+        self.replace_cold_extent_atomic_inner(lane_id, data_frames, parity_frames, new_meta, true)
+    }
+
+    fn supports_hot_rotation(&self) -> bool {
+        true
+    }
+
+    fn has_sealed_hot_segment(&self, lane_id: u16) -> io::Result<bool> {
+        let g = self.sealed[lane_id as usize].lock().unwrap();
+        Ok(g.is_some())
+    }
+
+    fn rotate_hot_lane(&self, lane_id: u16) -> io::Result<()> {
+        let idx = lane_id as usize;
+        let wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.log"));
+        let par_path = self.dir.join(format!("wal_lane_{lane_id:02}.par"));
+        let seal_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.log"));
+        let seal_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.par"));
+        let tmp_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.log.new"));
+        let tmp_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.par.new"));
+
+        let mut lane_guard = self.lanes[idx].lock().unwrap();
+        let mut par_guard = self.parities[idx].lock().unwrap();
+        let mut seal_guard = self.sealed[idx].lock().unwrap();
+        if seal_guard.is_some() || seal_wal_path.exists() {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "replace_cold_extent_atomic requires generation + 1",
+                io::ErrorKind::AlreadyExists,
+                format!("sealed hot segment already exists for lane {lane_id}"),
             ));
         }
-        let new_slot = (new_meta.generation & 1) as u8;
-        let old_slot = new_slot ^ 1;
-        let data_path = self.seg_data_path(lane_id, new_slot);
-        let par_path = self.seg_parity_path(lane_id, new_slot);
 
-        let stage = |path: &Path, frames: &[[u8; FRAME_SIZE]]| -> io::Result<File> {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)?;
-            if !frames.is_empty() {
-                file.write_all(frames.as_flattened())?;
-            }
-            file.sync_data()?;
-            Ok(file)
+        // Ensure the segment being sealed is durable before renaming it out.
+        lane_guard.sync_data()?;
+        par_guard.sync_data()?;
+
+        // Pre-create fresh empty active files before touching the live paths.
+        let new_wal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_wal_path)?;
+        let new_par = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_par_path)?;
+
+        // Rename parity first so a crash between the two renames leaves `.log`
+        // intact and `open()` restores `.seal.par -> .par`.
+        std::fs::rename(&par_path, &seal_par_path)?;
+        if let Err(err) = std::fs::rename(&wal_path, &seal_wal_path) {
+            let _ = std::fs::rename(&seal_par_path, &par_path);
+            let _ = std::fs::remove_file(&tmp_wal_path);
+            let _ = std::fs::remove_file(&tmp_par_path);
+            return Err(err);
+        }
+
+        // Install the fresh empty active files and update in-memory handles.
+        std::fs::rename(&tmp_wal_path, &wal_path)?;
+        std::fs::rename(&tmp_par_path, &par_path)?;
+
+        let sealed_data = std::mem::replace(&mut *lane_guard, new_wal);
+        let sealed_par = std::mem::replace(&mut *par_guard, new_par);
+        *seal_guard = Some(SealedLaneSlot {
+            data_file: sealed_data,
+            parity_file: Some(sealed_par),
+        });
+        drop(seal_guard);
+        drop(par_guard);
+        drop(lane_guard);
+
+        sync_dir(&self.dir)
+    }
+
+    fn sealed_frame_count(&self, lane_id: u16) -> io::Result<u64> {
+        let g = self.sealed[lane_id as usize].lock().unwrap();
+        let Some(slot) = g.as_ref() else {
+            return Ok(0);
         };
-        let new_data_file = stage(&data_path, data_frames)?;
-        let new_parity_file = stage(&par_path, parity_frames)?;
+        Ok(slot.data_file.metadata()?.len() / FRAME_SIZE as u64)
+    }
 
-        // Single atomic superblock rename switches from old_slot to new_slot.
-        self.write_ext_meta_atomic(lane_id, new_meta)?;
-        g.meta = Some(*new_meta);
-        g.data_file = Some(new_data_file);
-        g.parity_file = Some(new_parity_file);
-        drop(g);
+    fn read_sealed_frames_batch(
+        &self,
+        lane_id: u16,
+        start_idx: u64,
+        count: usize,
+    ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let g = self.sealed[lane_id as usize].lock().unwrap();
+        let Some(slot) = g.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let len = slot.data_file.metadata()?.len();
+        let off = start_idx * FRAME_SIZE as u64;
+        if off >= len {
+            return Ok(Vec::new());
+        }
+        let avail = ((len - off) / FRAME_SIZE as u64) as usize;
+        let to_read = count.min(avail);
+        let mut frames = vec![[0u8; FRAME_SIZE]; to_read];
+        slot.data_file.read_exact_at(frames.as_flattened_mut(), off)?;
+        Ok(frames)
+    }
 
-        self.truncate_hot_lane_zero(lane_id)?;
+    fn read_sealed_parity_frame(
+        &self,
+        lane_id: u16,
+        stripe_id: u64,
+        out: &mut [u8; FRAME_SIZE],
+    ) -> io::Result<bool> {
+        let g = self.sealed[lane_id as usize].lock().unwrap();
+        let Some(pf) = g.as_ref().and_then(|s| s.parity_file.as_ref()) else {
+            return Ok(false);
+        };
+        let len = pf.metadata()?.len();
+        let off = stripe_id * FRAME_SIZE as u64;
+        if off + FRAME_SIZE as u64 > len {
+            return Ok(false);
+        }
+        pf.read_exact_at(out, off)?;
+        Ok(true)
+    }
 
-        // Reclaim obsolete ping-pong slot data blocks without unlinking inodes.
-        for obsolete in [
-            self.seg_data_path(lane_id, old_slot),
-            self.seg_parity_path(lane_id, old_slot),
-        ] {
-            if obsolete.exists()
-                && let Ok(f) = OpenOptions::new().write(true).open(&obsolete)
-            {
-                let _ = f.set_len(0);
-            }
+    fn write_sealed_frame(
+        &self,
+        lane_id: u16,
+        frame_idx: u64,
+        frame: &[u8; FRAME_SIZE],
+    ) -> io::Result<()> {
+        let g = self.sealed[lane_id as usize].lock().unwrap();
+        let slot = g.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "sealed hot segment not open")
+        })?;
+        slot.data_file
+            .write_all_at(frame, frame_idx * FRAME_SIZE as u64)
+    }
+
+    fn fdatasync_sealed_hot(&self, lane_id: u16) -> io::Result<()> {
+        let g = self.sealed[lane_id as usize].lock().unwrap();
+        if let Some(slot) = g.as_ref() {
+            slot.data_file.sync_data()?;
         }
         Ok(())
+    }
+
+    fn retire_sealed_hot_segment(&self, lane_id: u16) -> io::Result<()> {
+        let idx = lane_id as usize;
+        let mut seal_guard = self.sealed[idx].lock().unwrap();
+        let seal_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.log"));
+        let seal_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.par"));
+        let mut removed = false;
+        match std::fs::remove_file(&seal_wal_path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match std::fs::remove_file(&seal_par_path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        *seal_guard = None;
+        drop(seal_guard);
+        if removed {
+            sync_dir(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    fn commit_cold_delta_no_truncate(
+        &self,
+        lane_id: u16,
+        base_data_frames: u64,
+        delta_data_frames: &[[u8; FRAME_SIZE]],
+        delta_parity_start_stripe: u64,
+        delta_parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        self.commit_cold_delta_inner(
+            lane_id,
+            base_data_frames,
+            delta_data_frames,
+            delta_parity_start_stripe,
+            delta_parity_frames,
+            new_meta,
+            false,
+        )
+    }
+
+    fn replace_cold_extent_atomic_no_truncate(
+        &self,
+        lane_id: u16,
+        data_frames: &[[u8; FRAME_SIZE]],
+        parity_frames: &[[u8; FRAME_SIZE]],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        self.replace_cold_extent_atomic_inner(lane_id, data_frames, parity_frames, new_meta, false)
     }
 }
 
