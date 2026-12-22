@@ -18,6 +18,7 @@ use crate::integrity::LtHash;
 use crate::manifold::{DedupManifold, MemoryId, ValueManifold};
 use crate::simd::gf256::{ldc_encode_parity, ldc_reconstruct_stripe};
 use crate::wal::backend::{ColdExtentMeta, StorageBackend};
+use crate::wal::live_keys::LiveKeyMap;
 use crate::wal::frame::{
     FLAG_DATA, FLAG_LARGE_CONT, FLAG_LARGE_START, FRAME_HEADER_LEN,
     FRAME_MAX_PAYLOAD, FRAME_SIZE, LARGE_CHUNK_HEADER_LEN, LARGE_CHUNK_MAX_DATA, MAX_RECORD_BYTES,
@@ -438,7 +439,7 @@ pub struct MintedMeta {
 pub struct WiredState {
     pub manifold: ValueManifold,
     pub crystals: CrystalRegistry,
-    pub live_keys: BTreeMap<Vec<u8>, BaseEntry>,
+    pub live_keys: LiveKeyMap,
     pub minted_log: Vec<MintedMeta>,
     pub live_count: usize,
 }
@@ -545,7 +546,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         config.arena_capacity,
                     ),
                     crystals: CrystalRegistry::new(),
-                    live_keys: BTreeMap::new(),
+                    live_keys: LiveKeyMap::new(),
                     minted_log: Vec::new(),
                     live_count: 0,
                 })
@@ -724,7 +725,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut st = WiredState {
                 manifold: ValueManifold::with_shard(shard_idx as u32, num_lanes as u32, arena_cap),
                 crystals: CrystalRegistry::new(),
-                live_keys: BTreeMap::new(),
+                live_keys: LiveKeyMap::with_capacity(entries.len()),
                 minted_log: Vec::new(),
                 live_count: 0,
             };
@@ -969,10 +970,35 @@ impl<B: StorageBackend> WalEngine<B> {
         rank_metric: Option<u64>,
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        self.put_flagged(
+        self.put_hashed(
             lane_id,
             prefix,
             key,
+            crate::filter::monkey::hash_key_64(key).max(1),
+            value,
+            rank_metric,
+            field,
+        )
+    }
+
+    /// Same as [`Self::put`], accepting a precomputed key hash (`hash_key_64(key).max(1)`)
+    /// so callers that already routed the key avoid hashing it twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_hashed(
+        &self,
+        lane_id: u16,
+        prefix: &[u8],
+        key: &[u8],
+        key_hash: u64,
+        value: &[u8],
+        rank_metric: Option<u64>,
+        field: Option<&[u8]>,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        self.put_flagged_hashed(
+            lane_id,
+            prefix,
+            key,
+            key_hash,
             value,
             false,
             None,
@@ -998,6 +1024,35 @@ impl<B: StorageBackend> WalEngine<B> {
         decay_meta: Option<(u64, u64)>,
         field: Option<&[u8]>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        self.put_flagged_hashed(
+            lane_id,
+            prefix,
+            key,
+            crate::filter::monkey::hash_key_64(key).max(1),
+            value,
+            compressed,
+            logical_crc,
+            rank_metric,
+            decay_meta,
+            field,
+        )
+    }
+
+    /// Same as [`Self::put_flagged`], accepting a precomputed key hash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_flagged_hashed(
+        &self,
+        lane_id: u16,
+        prefix: &[u8],
+        key: &[u8],
+        key_hash: u64,
+        value: &[u8],
+        compressed: bool,
+        logical_crc: Option<u32>,
+        rank_metric: Option<u64>,
+        decay_meta: Option<(u64, u64)>,
+        field: Option<&[u8]>,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
         // Validate record size BEFORE acquiring locks or mutating any shard/index state.
         let enc_len = WalRecord::validate_slices(decay_meta, prefix, key, field, value)?;
         let _compact_guard = self.lane_compaction_locks[lane_id as usize].read().unwrap();
@@ -1011,35 +1066,38 @@ impl<B: StorageBackend> WalEngine<B> {
             let stamp = self.next_stamp(lane_id)?;
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
-            let existed = if let Some(slot) = st.live_keys.get_mut(key) {
-                let was_live = !slot.is_delete;
-                slot.stamp = stamp;
-                slot.locator = loc;
-                slot.is_delete = false;
-                slot.rank_metric = rank_metric;
-                match (&mut slot.field, field) {
-                    (Some(dst), Some(src)) => {
-                        dst.clear();
-                        dst.extend_from_slice(src);
-                    }
-                    (dst, src) => *dst = src.map(|f| f.to_vec()),
-                }
-                slot.decay_meta = decay_meta;
-                was_live
-            } else {
-                let key_vec = key.to_vec();
-                let entry = BaseEntry {
-                    key: key_vec.clone(),
-                    stamp,
-                    locator: loc,
-                    is_delete: false,
-                    rank_metric,
-                    field: field.map(|f| f.to_vec()),
-                    decay_meta,
-                };
-                st.live_keys.insert(key_vec, entry);
-                false
-            };
+            let existed = st
+                .live_keys
+                .upsert_hashed(
+                    key,
+                    key_hash,
+                    |slot| {
+                        let was_live = !slot.is_delete;
+                        slot.stamp = stamp;
+                        slot.locator = loc;
+                        slot.is_delete = false;
+                        slot.rank_metric = rank_metric;
+                        match (&mut slot.field, field) {
+                            (Some(dst), Some(src)) => {
+                                dst.clear();
+                                dst.extend_from_slice(src);
+                            }
+                            (dst, src) => *dst = src.map(|f| f.to_vec()),
+                        }
+                        slot.decay_meta = decay_meta;
+                        was_live
+                    },
+                    || BaseEntry {
+                        key: key.to_vec(),
+                        stamp,
+                        locator: loc,
+                        is_delete: false,
+                        rank_metric,
+                        field: field.map(|f| f.to_vec()),
+                        decay_meta,
+                    },
+                )
+                .unwrap_or(false);
             if !existed {
                 st.live_count += 1;
             }
@@ -1203,35 +1261,38 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut st = self.shards[shard].write().unwrap();
             stamp = self.next_stamp(lane_id)?;
             let _ = st.manifold.delete(memory_id);
-            let existed = if let Some(slot) = st.live_keys.get_mut(key) {
-                let was_live = !slot.is_delete;
-                slot.stamp = stamp;
-                slot.locator = ValueLocator::NONE;
-                slot.is_delete = true;
-                slot.rank_metric = None;
-                match (&mut slot.field, field) {
-                    (Some(dst), Some(src)) => {
-                        dst.clear();
-                        dst.extend_from_slice(src);
-                    }
-                    (dst, src) => *dst = src.map(|f| f.to_vec()),
-                }
-                slot.decay_meta = None;
-                was_live
-            } else {
-                let key_vec = key.to_vec();
-                let entry = BaseEntry {
-                    key: key_vec.clone(),
-                    stamp,
-                    locator: ValueLocator::NONE,
-                    is_delete: true,
-                    rank_metric: None,
-                    field: field.map(|f| f.to_vec()),
-                    decay_meta: None,
-                };
-                st.live_keys.insert(key_vec, entry);
-                false
-            };
+            let existed = st
+                .live_keys
+                .upsert_hashed(
+                    key,
+                    crate::filter::monkey::hash_key_64(key).max(1),
+                    |slot| {
+                        let was_live = !slot.is_delete;
+                        slot.stamp = stamp;
+                        slot.locator = ValueLocator::NONE;
+                        slot.is_delete = true;
+                        slot.rank_metric = None;
+                        match (&mut slot.field, field) {
+                            (Some(dst), Some(src)) => {
+                                dst.clear();
+                                dst.extend_from_slice(src);
+                            }
+                            (dst, src) => *dst = src.map(|f| f.to_vec()),
+                        }
+                        slot.decay_meta = None;
+                        was_live
+                    },
+                    || BaseEntry {
+                        key: key.to_vec(),
+                        stamp,
+                        locator: ValueLocator::NONE,
+                        is_delete: true,
+                        rank_metric: None,
+                        field: field.map(|f| f.to_vec()),
+                        decay_meta: None,
+                    },
+                )
+                .unwrap_or(false);
             if existed {
                 st.live_count = st.live_count.saturating_sub(1);
             }
@@ -1756,10 +1817,13 @@ impl<B: StorageBackend> WalEngine<B> {
     fn feed_dedup_read_only(&self, dedup: &mut DedupManifold) {
         for shard in &self.shards {
             let st = shard.read().unwrap();
-            for entry in st.live_keys.values() {
-                if entry.is_delete {
-                    continue;
-                }
+            let mut sorted_live: Vec<&BaseEntry> = st
+                .live_keys
+                .values()
+                .filter(|entry| !entry.is_delete)
+                .collect();
+            sorted_live.sort_unstable_by(|a, b| a.key.as_slice().cmp(b.key.as_slice()));
+            for entry in sorted_live {
                 if let Some((_, bytes, _)) = st
                     .manifold
                     .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
@@ -3768,7 +3832,7 @@ impl<B: StorageBackend> WalEngine<B> {
         // Insert only the winning record per key into manifold, live_keys, and crystals
         // (eliminating arena churn & allocations for superseded historical versions).
         let mut manifold = ValueManifold::with_arena_capacity(arena_capacity);
-        let mut live_keys: BTreeMap<Vec<u8>, BaseEntry> = BTreeMap::new();
+        let mut live_keys: LiveKeyMap = LiveKeyMap::with_capacity(global_latest.len());
         let mut key_prefix: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut final_entries: Vec<(Vec<u8>, BaseEntry)> = Vec::with_capacity(global_latest.len());
 
@@ -3930,6 +3994,9 @@ impl<B: StorageBackend> WalEngine<B> {
     pub(crate) fn encode_shard_snapshot(&self, shard_id: usize) -> Vec<u8> {
         let st = self.shards[shard_id].read().unwrap();
         let use_full_arena = st.manifold.has_remaps();
+        // Sort explicitly so checkpoint bytes stay deterministic and identical to the BTreeMap format.
+        let mut sorted_entries: Vec<&BaseEntry> = st.live_keys.values().collect();
+        sorted_entries.sort_unstable_by(|a, b| a.key.as_slice().cmp(b.key.as_slice()));
         let mut out = Vec::with_capacity(64 + st.live_keys.len() * 96 + st.minted_log.len() * 96);
         if use_full_arena {
             out.push(1u8);
@@ -3945,7 +4012,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let count_pos = out.len();
             out.extend_from_slice(&0u64.to_le_bytes());
             let mut rec_count = 0u64;
-            for entry in st.live_keys.values() {
+            for &entry in &sorted_entries {
                 if entry.is_delete {
                     continue;
                 }
@@ -3976,9 +4043,9 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         out.extend_from_slice(&(st.live_count as u64).to_le_bytes());
 
-        // BaseEntry list (already sorted by key).
-        out.extend_from_slice(&(st.live_keys.len() as u64).to_le_bytes());
-        for entry in st.live_keys.values() {
+        // BaseEntry list (explicitly sorted by key for stable checkpoint format).
+        out.extend_from_slice(&(sorted_entries.len() as u64).to_le_bytes());
+        for &entry in &sorted_entries {
             let mut flags = 0u8;
             if entry.is_delete {
                 flags |= 1 << 0;
@@ -4101,7 +4168,7 @@ impl<B: StorageBackend> WalEngine<B> {
 
         let live_count = read_u64(&mut c)? as usize;
         let num_entries = read_u64(&mut c)? as usize;
-        let mut live_keys = BTreeMap::new();
+        let mut live_keys = LiveKeyMap::with_capacity(num_entries);
         for _ in 0..num_entries {
             let flags = read_u8(&mut c)?;
             let is_delete = (flags & (1 << 0)) != 0;
@@ -4130,18 +4197,15 @@ impl<B: StorageBackend> WalEngine<B> {
             let klen = read_u16(&mut c)? as usize;
             let key = buf.get(c..c.checked_add(klen)?)?.to_vec();
             c += klen;
-            live_keys.insert(
-                key.clone(),
-                BaseEntry {
-                    key,
-                    stamp,
-                    locator,
-                    is_delete,
-                    rank_metric,
-                    field,
-                    decay_meta,
-                },
-            );
+            live_keys.insert_entry(BaseEntry {
+                key,
+                stamp,
+                locator,
+                is_delete,
+                rank_metric,
+                field,
+                decay_meta,
+            });
         }
 
         let num_minted = read_u64(&mut c)? as usize;

@@ -2055,7 +2055,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         };
 
         // Append to WAL outside `state` lock so readers never stall during WAL I/O/locks.
-        let (_, tok) = self.wal.put(lane_id, b"kv:", key, value, None, None)?;
+        let (_, tok) = self.wal.put_hashed(lane_id, b"kv:", key, hash, value, None, None)?;
         let key_arc = existing_key.unwrap_or_else(|| Arc::from(key));
         let val_arc: SharedBytes = Arc::from(value);
 
