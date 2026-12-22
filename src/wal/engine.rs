@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,10 +38,8 @@ const PARALLEL_PARITY_STRIPES: usize = 64;
 const PARALLEL_VERIFY_FRAMES: usize = 128;
 /// Minimum live record count on a lane to fan out compacted frame building across workers.
 const PARALLEL_BUILD_KEYS: usize = 8192;
-/// Maximum number of lanes compacted concurrently in the non-blocking rotation path.
-const MAX_COMPACT_LANE_WORKERS: usize = 4;
 /// Number of compressed records installed per brief shard write-lock slice.
-const INSTALL_SLICE_SIZE: usize = 64;
+const INSTALL_SLICE_SIZE: usize = 16;
 
 /// Maximum lanes tracked in a fixed-size stack `CausalTokenVec`.
 pub const MAX_CAUSAL_LANES: usize = 16;
@@ -530,6 +528,10 @@ pub struct WalEngine<B: StorageBackend> {
     /// `compaction_mu` -> `lane_compaction_locks[0..N]` (ascending) -> `shards[i]`
     /// -> `io_states[i]` -> `fronts[i]` -> `durability[i].wait_lock`.
     lane_compaction_locks: Vec<RwLock<()>>,
+    /// Foreground writers blocked on each shard lock. The sliced installer waits for this to
+    /// reach zero between slices: `RwLock` lets a thread that relocks at once overtake
+    /// sleeping waiters, which otherwise stalls a put for the whole install.
+    shard_writers_waiting: Box<[AtomicUsize]>,
     stop_flag: Arc<AtomicBool>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -574,6 +576,7 @@ impl<B: StorageBackend> WalEngine<B> {
             shards,
             compaction_mu: Mutex::new(None),
             lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
+            shard_writers_waiting: (0..config.num_lanes).map(|_| AtomicUsize::new(0)).collect(),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
@@ -826,6 +829,7 @@ impl<B: StorageBackend> WalEngine<B> {
             shards,
             compaction_mu: Mutex::new(None),
             lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
+            shard_writers_waiting: (0..config.num_lanes).map(|_| AtomicUsize::new(0)).collect(),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         })
@@ -1084,7 +1088,7 @@ impl<B: StorageBackend> WalEngine<B> {
         // `flush_and_sync_lane` never touches `shards`, so zero deadlock and zero window
         // where a reader can observe a write before it enters the WAL!).
         let (memory_id, token) = {
-            let mut st = self.shards[lane_id as usize].write().unwrap();
+            let mut st = self.lock_shard_foreground(lane_id as usize);
             let stamp = self.next_stamp(lane_id)?;
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
@@ -1192,7 +1196,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let enc_len = WalRecord::validate_slices(Some(decay_meta), prefix, key, Some(b"mem"), value)?;
         let _compact_guard = self.lane_compaction_locks[lane_id as usize].read().unwrap();
         let (memory_id, token) = {
-            let mut st = self.shards[lane_id as usize].write().unwrap();
+            let mut st = self.lock_shard_foreground(lane_id as usize);
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
             let stamp = self.next_stamp(lane_id)?;
 
@@ -1919,8 +1923,11 @@ impl<B: StorageBackend> WalEngine<B> {
                 }
                 return Ok(ColdCompactStats::empty());
             };
-            let workers = num_lanes.clamp(1, MAX_COMPACT_LANE_WORKERS);
-            let next_lane = std::sync::atomic::AtomicUsize::new(0);
+            // Leave at least half of the hardware threads to foreground work.
+            let workers = thread::available_parallelism()
+                .map_or(4, |n| n.get() / 2)
+                .clamp(1, num_lanes);
+            let next_lane = AtomicUsize::new(0);
             let results: Vec<io::Result<(usize, LtHash, LtHash)>> = if workers > 1 {
                 thread::scope(|scope| {
                     let handles: Vec<_> = (0..workers)
@@ -2888,6 +2895,19 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok((compressed_count, in_lt, out_lt))
     }
 
+    /// Takes a shard write lock ahead of a running compaction install.
+    #[inline]
+    fn lock_shard_foreground(&self, lane_idx: usize) -> std::sync::RwLockWriteGuard<'_, WiredState> {
+        if let Ok(guard) = self.shards[lane_idx].try_write() {
+            return guard;
+        }
+        let waiting = &self.shard_writers_waiting[lane_idx];
+        waiting.fetch_add(1, Ordering::Release);
+        let guard = self.shards[lane_idx].write().unwrap();
+        waiting.fetch_sub(1, Ordering::Release);
+        guard
+    }
+
     /// Flushes `lane_id` outside foreground `put()` locks, briefly acquires
     /// `io_states[lane_id] -> fronts[lane_id]` to seal any open frame cleanly,
     /// releases `fronts[lane_id]` immediately, rotates the active hot WAL into
@@ -3397,6 +3417,10 @@ impl<B: StorageBackend> WalEngine<B> {
                         });
                     verified.push((item.memory_id, item.raw_off, item.raw_len, ok));
                 }
+            }
+            drop(st);
+            while self.shard_writers_waiting[lane_idx].load(Ordering::Acquire) > 0 {
+                thread::yield_now();
             }
         }
 
@@ -5623,6 +5647,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 shards,
                 compaction_mu: Mutex::new(None),
                 lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
+            shard_writers_waiting: (0..config.num_lanes).map(|_| AtomicUsize::new(0)).collect(),
                 stop_flag: Arc::new(AtomicBool::new(false)),
                 bg_thread: Mutex::new(None),
             },
