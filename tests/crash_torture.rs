@@ -560,8 +560,9 @@ type WriteHook = Arc<dyn Fn(u16, u64) + Send + Sync>;
 type LaneHook = Arc<dyn Fn(u16) + Send + Sync>;
 
 /// Generic fault-injecting `StorageBackend` wrapper that forwards EVERY current
-/// `StorageBackend` method (including cold-extent and checkpoint methods) and
-/// automatically inherits any future methods with default implementations.
+/// `StorageBackend` method (including cold-extent, rotation and checkpoint methods).
+/// New trait methods with a default body must be forwarded here too: inheriting the
+/// default would silently test the default path instead of the wrapped backend's.
 struct FaultBackend<B: StorageBackend> {
     inner: B,
     /// Shared read lock held around every inner backend call; an exclusive write lock
@@ -908,6 +909,122 @@ impl<B: StorageBackend> StorageBackend for FaultBackend<B> {
         let _g = self.freeze.read().unwrap();
         self.inner
             .replace_cold_extent_atomic(lane_id, data_frames, parity_frames, new_meta)
+    }
+
+    fn supports_hot_rotation(&self) -> bool {
+        self.inner.supports_hot_rotation()
+    }
+
+    fn has_sealed_hot_segment(&self, lane_id: u16) -> io::Result<bool> {
+        self.inner.has_sealed_hot_segment(lane_id)
+    }
+
+    fn rotate_hot_lane(&self, lane_id: u16) -> io::Result<()> {
+        let _g = self.freeze.read().unwrap();
+        self.inner.rotate_hot_lane(lane_id)
+    }
+
+    fn sealed_frame_count(&self, lane_id: u16) -> io::Result<u64> {
+        let _g = self.freeze.read().unwrap();
+        self.inner.sealed_frame_count(lane_id)
+    }
+
+    fn read_sealed_frames_batch(
+        &self,
+        lane_id: u16,
+        start_idx: u64,
+        count: usize,
+    ) -> io::Result<Vec<Frame>> {
+        let _g = self.freeze.read().unwrap();
+        self.inner
+            .read_sealed_frames_batch(lane_id, start_idx, count)
+    }
+
+    fn read_sealed_parity_frame(
+        &self,
+        lane_id: u16,
+        stripe_id: u64,
+        out: &mut Frame,
+    ) -> io::Result<bool> {
+        let _g = self.freeze.read().unwrap();
+        self.inner.read_sealed_parity_frame(lane_id, stripe_id, out)
+    }
+
+    fn write_sealed_frame(&self, lane_id: u16, frame_idx: u64, frame: &Frame) -> io::Result<()> {
+        let _g = self.freeze.read().unwrap();
+        self.inner.write_sealed_frame(lane_id, frame_idx, frame)
+    }
+
+    fn fdatasync_sealed_hot(&self, lane_id: u16) -> io::Result<()> {
+        let _g = self.freeze.read().unwrap();
+        self.inner.fdatasync_sealed_hot(lane_id)
+    }
+
+    fn retire_sealed_hot_segment(&self, lane_id: u16) -> io::Result<()> {
+        let _g = self.freeze.read().unwrap();
+        self.inner.retire_sealed_hot_segment(lane_id)
+    }
+
+    fn commit_cold_delta_no_truncate(
+        &self,
+        lane_id: u16,
+        base_data_frames: u64,
+        delta_data_frames: &[Frame],
+        delta_parity_start_stripe: u64,
+        delta_parity_frames: &[Frame],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        self.cold_delta_calls.fetch_add(1, Ordering::Relaxed);
+        Self::maybe_pause(
+            &self.cold_commit_pause,
+            lane_id,
+            "FaultBackend::commit_cold_delta_no_truncate",
+        );
+        if self.fail_replace_all.load(Ordering::SeqCst)
+            || self.fail_cold_delta_once[lane_id as usize].swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::other(format!(
+                "injected commit_cold_delta failure on lane {lane_id}"
+            )));
+        }
+        let _g = self.freeze.read().unwrap();
+        self.inner.commit_cold_delta_no_truncate(
+            lane_id,
+            base_data_frames,
+            delta_data_frames,
+            delta_parity_start_stripe,
+            delta_parity_frames,
+            new_meta,
+        )
+    }
+
+    fn replace_cold_extent_atomic_no_truncate(
+        &self,
+        lane_id: u16,
+        data_frames: &[Frame],
+        parity_frames: &[Frame],
+        new_meta: &ColdExtentMeta,
+    ) -> io::Result<()> {
+        self.cold_replace_calls.fetch_add(1, Ordering::Relaxed);
+        Self::maybe_pause(
+            &self.cold_commit_pause,
+            lane_id,
+            "FaultBackend::replace_cold_extent_atomic_no_truncate",
+        );
+        if self.fail_replace_all.load(Ordering::SeqCst)
+            || self.fail_cold_replace_once[lane_id as usize].swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::other(format!(
+                "injected replace_cold_extent_atomic failure on lane {lane_id}"
+            )));
+        }
+        let _g = self.freeze.read().unwrap();
+        self.inner.replace_cold_extent_atomic_no_truncate(
+            lane_id,
+            data_frames,
+            parity_frames,
+            new_meta,
+        )
     }
 }
 
