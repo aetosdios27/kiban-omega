@@ -482,6 +482,12 @@ impl LiveKeyMap {
         self.insert_entry(entry)
     }
 
+    /// The `idx`-th run of entries, or `None` past the end. Lets a caller walk the map in
+    /// pieces without holding a lock for the whole walk.
+    pub fn chunk(&self, idx: usize) -> Option<&[BaseEntry]> {
+        self.slab.chunks.get(idx).map(Vec::as_slice)
+    }
+
     #[inline]
     pub fn values(&self) -> impl Iterator<Item = &BaseEntry> {
         self.slab.iter()

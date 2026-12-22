@@ -461,14 +461,13 @@ pub fn verify_lane_anchor<B: StorageBackend>(backend: &B, meta: &LaneCheckpointM
     if backend.has_sealed_hot_segment(meta.lane_id).unwrap_or(true) {
         return false;
     }
-    let cur_cold = match backend.read_cold_extent_meta(meta.lane_id) {
+    let cur_cold = match backend.cold_version(meta.lane_id) {
         Ok(m) => m,
         Err(_) => return false,
     };
     match meta.cold_meta {
         Some((exp_gen, exp_frames)) => {
-            let (cur_gen, cur_frames) = cur_cold.map_or((0, 0), |m| (m.generation, m.data_frames));
-            if cur_gen != exp_gen || cur_frames != exp_frames {
+            if cur_cold.unwrap_or((0, 0)) != (exp_gen, exp_frames) {
                 return false;
             }
         }

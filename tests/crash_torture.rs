@@ -24,6 +24,7 @@ use kiban_omega::integrity::LtHash;
 use kiban_omega::manifold::MemoryId;
 use kiban_omega::sim::SimBackend;
 use kiban_omega::wal::backend::ColdExtentMeta;
+use kiban_omega::wal::cold_segments::{ColdCommit, ColdManifest, ColdSegment};
 use kiban_omega::wal::{
     CHECKPOINT_FILENAME, CausalTokenVec, DurabilityToken, FRAME_SIZE, FileBackend,
     StorageBackend, WalConfig, WalEngine,
@@ -584,6 +585,11 @@ struct FaultBackend<B: StorageBackend> {
     on_write_hook: Mutex<Option<WriteHook>>,
     on_fdatasync_pre_hook: Mutex<Option<LaneHook>>,
     on_replace_pre_hook: Mutex<Option<LaneHook>>,
+    /// Runs before each cold segment is read, which compaction does after rotating the log.
+    on_segment_read_hook: Mutex<Option<LaneHook>>,
+    /// Hides segment support, to create data in the format that preceded it.
+    segments_disabled: AtomicBool,
+    segment_reads: AtomicUsize,
 }
 
 impl<B: StorageBackend> FaultBackend<B> {
@@ -607,6 +613,9 @@ impl<B: StorageBackend> FaultBackend<B> {
             on_write_hook: Mutex::new(None),
             on_fdatasync_pre_hook: Mutex::new(None),
             on_replace_pre_hook: Mutex::new(None),
+            on_segment_read_hook: Mutex::new(None),
+            segments_disabled: AtomicBool::new(false),
+            segment_reads: AtomicUsize::new(0),
         }
     }
 
@@ -1025,6 +1034,66 @@ impl<B: StorageBackend> StorageBackend for FaultBackend<B> {
             parity_frames,
             new_meta,
         )
+    }
+
+    fn supports_cold_segments(&self) -> bool {
+        !self.segments_disabled.load(Ordering::SeqCst) && self.inner.supports_cold_segments()
+    }
+
+    fn read_cold_manifest(&self, lane_id: u16) -> io::Result<Option<ColdManifest>> {
+        self.inner.read_cold_manifest(lane_id)
+    }
+
+    fn read_cold_segment(
+        &self,
+        lane_id: u16,
+        segment: &ColdSegment,
+    ) -> io::Result<(Vec<Frame>, Vec<Frame>)> {
+        self.segment_reads.fetch_add(1, Ordering::Relaxed);
+        let hook = self.on_segment_read_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(lane_id);
+        }
+        let _g = self.freeze.read().unwrap();
+        self.inner.read_cold_segment(lane_id, segment)
+    }
+
+    fn repair_cold_segment_frame(
+        &self,
+        lane_id: u16,
+        segment: &ColdSegment,
+        frame_idx: u64,
+        frame: &Frame,
+    ) -> io::Result<()> {
+        let _g = self.freeze.read().unwrap();
+        self.inner
+            .repair_cold_segment_frame(lane_id, segment, frame_idx, frame)
+    }
+
+    fn commit_cold_segments(
+        &self,
+        lane_id: u16,
+        commit: &ColdCommit<'_>,
+    ) -> io::Result<ColdManifest> {
+        self.cold_replace_calls.fetch_add(1, Ordering::Relaxed);
+        Self::maybe_pause(
+            &self.cold_commit_pause,
+            lane_id,
+            "FaultBackend::commit_cold_segments",
+        );
+        if self.fail_replace_all.load(Ordering::SeqCst)
+            || self.fail_cold_replace_once[lane_id as usize].swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::other(format!(
+                "injected commit_cold_segments failure on lane {lane_id}"
+            )));
+        }
+        let _g = self.freeze.read().unwrap();
+        self.inner.commit_cold_segments(lane_id, commit)
+    }
+
+    fn cold_version(&self, lane_id: u16) -> io::Result<Option<(u64, u64)>> {
+        self.inner.cold_version(lane_id)
     }
 }
 
@@ -2556,4 +2625,414 @@ fn durability_tokens_monotonic_and_is_durable_sound_across_commit_modes() {
         assert_eq!(reopened.get_key(k).as_deref(), Some(v.as_slice()));
     }
     assert_eq!(reopened.snapshot().lthash, expected_lthash(&latest));
+}
+
+// ---------------------------------------------------------------------------------------
+// Segmented cold storage
+// ---------------------------------------------------------------------------------------
+
+type SegEngine = WalEngine<FaultBackend<FileBackend>>;
+
+const SEG_ARENA: usize = 1 << 20;
+
+fn seg_config(num_lanes: usize) -> WalConfig {
+    WalConfig {
+        num_lanes,
+        enable_parity: true,
+        arena_capacity: SEG_ARENA,
+        ..WalConfig::default()
+    }
+}
+
+fn open_engine(dir: &Path, num_lanes: usize, segmented: bool) -> io::Result<Arc<SegEngine>> {
+    let backend = Arc::new(FaultBackend::new(FileBackend::open(dir, num_lanes)?));
+    backend.segments_disabled.store(!segmented, Ordering::SeqCst);
+    let recovered = WalEngine::recover(backend.as_ref(), num_lanes, SEG_ARENA, true)?;
+    WalEngine::try_from_recovered(backend, seg_config(num_lanes), recovered).map(Arc::new)
+}
+
+/// Every live key of an engine's in-memory state, decoded.
+fn engine_contents<B: StorageBackend>(
+    eng: &WalEngine<B>,
+    codec: &LangCodec,
+) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut newest: BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)> = BTreeMap::new();
+    for shard in 0..eng.num_lanes() {
+        eng.with_shard(shard, |st| {
+            for e in st.live_keys.values() {
+                let val = (!e.is_delete).then(|| {
+                    let (_, bytes, compressed) = st
+                        .manifold
+                        .get_at_locator(e.locator.arena_id(), e.locator.offset())
+                        .expect("live entry has a value");
+                    if compressed {
+                        codec.decode(bytes).expect("decodable")
+                    } else {
+                        bytes.to_vec()
+                    }
+                });
+                let stamp = e.stamp.as_u64();
+                if newest.get(&e.key).is_none_or(|(s, _)| stamp > *s) {
+                    newest.insert(e.key.clone(), (stamp, val));
+                }
+            }
+        });
+    }
+    newest
+        .into_iter()
+        .filter_map(|(k, (_, v))| v.map(|v| (k, v)))
+        .collect()
+}
+
+/// All versions ever written per key, in order. After a crash a key must hold its last
+/// version known to be durable or any later one.
+#[derive(Default)]
+struct History {
+    versions: BTreeMap<Vec<u8>, Vec<Option<Vec<u8>>>>,
+    /// Number of versions of each key known to be durable.
+    durable: BTreeMap<Vec<u8>, usize>,
+    ids: BTreeMap<Vec<u8>, MemoryId>,
+}
+
+impl History {
+    fn mark_durable(&mut self) {
+        self.durable = self.versions.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+    }
+
+    fn check(&self, label: &str, got: &BTreeMap<Vec<u8>, Vec<u8>>, after_crash: bool) {
+        assert!(got.keys().all(|k| self.versions.contains_key(k)), "{label}: unknown key");
+        for (key, versions) in &self.versions {
+            let known = if after_crash {
+                self.durable.get(key).copied().unwrap_or(0)
+            } else {
+                versions.len()
+            };
+            let value = got.get(key);
+            let ok = (known == 0 && value.is_none())
+                || versions[known.saturating_sub(1)..]
+                    .iter()
+                    .any(|v| v.as_ref() == value);
+            assert!(
+                ok,
+                "{label}: key {} holds version {:?}, but {known} of {} are durable",
+                String::from_utf8_lossy(key),
+                versions.iter().rposition(|v| v.as_ref() == value),
+                versions.len(),
+            );
+        }
+    }
+
+    /// Continue from whatever a crash left behind.
+    fn reset_to(&mut self, eng: &SegEngine, got: &BTreeMap<Vec<u8>, Vec<u8>>) {
+        for (key, versions) in &mut self.versions {
+            *versions = vec![got.get(key).cloned()];
+        }
+        self.ids.clear();
+        for shard in 0..eng.num_lanes() {
+            eng.with_shard(shard, |st| {
+                for e in st.live_keys.values().filter(|e| !e.is_delete) {
+                    let (id, ..) = st
+                        .manifold
+                        .get_at_locator(e.locator.arena_id(), e.locator.offset())
+                        .unwrap();
+                    self.ids.insert(e.key.clone(), id);
+                }
+            });
+        }
+        self.mark_durable();
+    }
+}
+
+fn random_write(eng: &SegEngine, hist: &Mutex<History>, rng: &mut Rng, keys: u64) {
+    let lanes = eng.num_lanes() as u64;
+    // Skewed, so segments end up with very different shares of live data.
+    let id = if rng.next_u64().is_multiple_of(2) {
+        rng.next_u64() % (keys / 8)
+    } else {
+        rng.next_u64() % keys
+    };
+    let key = format!("k:{id:05}").into_bytes();
+    let lane = (id % lanes) as u16;
+    let mut h = hist.lock().unwrap();
+    let roll = rng.next_u64() % 100;
+    if roll < 12
+        && let Some(&mem_id) = h.ids.get(&key)
+    {
+        // Mostly on the key's own lane; sometimes logged by another one.
+        let log_lane = if roll < 3 { (lane + 1) % lanes as u16 } else { lane };
+        eng.delete(log_lane, b"k", &key, mem_id, None).unwrap();
+        h.ids.remove(&key);
+        h.versions.entry(key).or_default().push(None);
+        return;
+    }
+    let len = match roll % 25 {
+        0 => 9_000,
+        n => 200 + 60 * n as usize,
+    };
+    let nonce = rng.next_u64();
+    let value: Vec<u8> = if roll.is_multiple_of(3) {
+        (0..len / 8).flat_map(|_| rng.next_u64().to_le_bytes()).collect()
+    } else {
+        let mut v = vec![b'A' + (nonce % 6) as u8; len];
+        v[..8].copy_from_slice(&nonce.to_le_bytes());
+        v
+    };
+    let (mem_id, _) = eng.put(lane, b"k", &key, &value, None, None).unwrap();
+    h.ids.insert(key.clone(), mem_id);
+    h.versions.entry(key).or_default().push(Some(value));
+}
+
+/// Random overwrites, deletes, compactions, injected commit failures, clean restarts and
+/// crashes. Writes also land in the middle of compactions, after the log was rotated and
+/// while old segments are being rewritten, and are then lost in the crash: the versions they
+/// replaced must still be there.
+#[test]
+fn cold_segments_survive_random_histories_with_writes_during_cleaning() {
+    let seeds = sweep_seeds(12);
+    let workers = thread::available_parallelism().map_or(4, |n| (n.get() / 2).min(8)) as u64;
+    let cleaned = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for w in 0..workers {
+            let cleaned = &cleaned;
+            scope.spawn(move || {
+                for seed in (w..seeds).step_by(workers as usize) {
+                    cleaned.fetch_add(cold_segment_history(seed), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    assert!(cleaned.into_inner() > 0, "no segment was ever rewritten");
+}
+
+fn cold_segment_history(seed: u64) -> usize {
+    let num_lanes = 1 + (seed % 3) as usize;
+    let keys = 240 * num_lanes as u64;
+    let codec = train_codec();
+    let mut dir = TempDir::new("segments");
+    let mut eng = open_engine(dir.path(), num_lanes, true).unwrap();
+    let hist = Arc::new(Mutex::new(History::default()));
+    let mut rng = Rng::new(0x5E6_0000 + seed);
+    let mut cleaned = 0;
+
+    for round in 0..50 {
+        let label = format!("seed {seed} round {round}");
+        for _ in 0..rng.next_u64() % (260 * num_lanes as u64) {
+            random_write(&eng, &hist, &mut rng, keys);
+        }
+        if rng.next_u64().is_multiple_of(2) {
+            eng.sync_all().unwrap();
+            hist.lock().unwrap().mark_durable();
+        }
+
+        let weak = Arc::downgrade(&eng);
+        let hook_rng = Mutex::new(Rng::new(rng.next_u64() | 1));
+        let hook_hist = Arc::clone(&hist);
+        *eng.backend().on_segment_read_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            let eng = weak.upgrade().unwrap();
+            let mut rng = hook_rng.lock().unwrap();
+            for _ in 0..25 {
+                random_write(&eng, &hook_hist, &mut rng, keys);
+            }
+        }));
+        let inject = rng.next_u64().is_multiple_of(6);
+        if inject {
+            eng.backend().fail_cold_replace_once(0);
+        }
+        let res = eng.compact_cold_records(Some(&codec), None);
+        assert!(res.is_ok() || inject, "{label}: {res:?}");
+        *eng.backend().on_segment_read_hook.lock().unwrap() = None;
+        cleaned += eng.backend().segment_reads.load(Ordering::Relaxed);
+        eng.backend().segment_reads.store(0, Ordering::Relaxed);
+        eng.backend().fail_cold_replace_once[0].store(false, Ordering::SeqCst);
+        hist.lock()
+            .unwrap()
+            .check(&label, &engine_contents(&eng, &codec), false);
+
+        match rng.next_u64() % 5 {
+            0 => {
+                // Crash: unflushed writes vanish, everything on disk stays.
+                let next = TempDir::new("segments");
+                eng.backend()
+                    .with_frozen_backend(|_| copy_dir_files(dir.path(), next.path()))
+                    .unwrap();
+                eng = open_engine(next.path(), num_lanes, true).unwrap();
+                dir = next;
+                let got = engine_contents(&eng, &codec);
+                let mut h = hist.lock().unwrap();
+                h.check(&format!("{label} (crash)"), &got, true);
+                h.reset_to(&eng, &got);
+            }
+            1 => {
+                eng.sync_all().unwrap();
+                eng = open_engine(dir.path(), num_lanes, true).unwrap();
+                let got = engine_contents(&eng, &codec);
+                let mut h = hist.lock().unwrap();
+                h.check(&format!("{label} (restart)"), &got, false);
+                h.reset_to(&eng, &got);
+            }
+            _ => {}
+        }
+    }
+    cleaned
+}
+
+fn fill_and_compact(eng: &SegEngine, codec: &LangCodec, round: u64, keys: std::ops::Range<u64>) {
+    for id in keys {
+        let key = format!("k:{id:05}").into_bytes();
+        let mut rng = Rng::new(round * 1_000_003 + id + 1);
+        let value: Vec<u8> = (0..125).flat_map(|_| rng.next_u64().to_le_bytes()).collect();
+        eng.put(0, b"k", &key, &value, None, None).unwrap();
+    }
+    eng.compact_cold_records(Some(codec), None).unwrap();
+}
+
+/// Steady random overwrites: disk use stays bounded and cleaning costs less than rewriting
+/// everything would. Neither may depend on having been running since the start.
+#[test]
+fn cold_segments_bound_space_and_write_cost() {
+    let dir = TempDir::new("segments_space");
+    let codec = train_codec();
+    let keys = 9_000u64;
+    let mut eng = open_engine(dir.path(), 1, true).unwrap();
+    fill_and_compact(&eng, &codec, 0, 0..keys);
+    let live_frames = eng.backend().read_cold_manifest(0).unwrap().unwrap().data_frames();
+    let mut rng = Rng::new(7);
+    let (mut last_id, mut ingested, mut written) = (0, 0u64, 0u64);
+    for round in 1..=60u64 {
+        if round % 20 == 0 {
+            eng = open_engine(dir.path(), 1, true).unwrap();
+        }
+        let start = rng.next_u64() % (keys - 900);
+        let mut picked: Vec<u64> = (0..900).map(|_| rng.next_u64() % keys).collect();
+        picked.push(start);
+        picked.sort_unstable();
+        picked.dedup();
+        for id in &picked {
+            fill_key(&eng, round, *id);
+        }
+        eng.compact_cold_records(Some(&codec), None).unwrap();
+        let m = eng.backend().read_cold_manifest(0).unwrap().unwrap();
+        if round > 25 {
+            ingested += (picked.len() as u64).div_ceil(3);
+            written += m
+                .segments
+                .iter()
+                .filter(|s| s.id > last_id)
+                .map(|s| s.data_frames)
+                .sum::<u64>();
+        }
+        last_id = m.segments.iter().map(|s| s.id).max().unwrap();
+        assert!(
+            m.data_frames() < 3 * live_frames,
+            "round {round}: {} frames for {live_frames} live",
+            m.data_frames()
+        );
+        let file = std::fs::metadata(dir.path().join("wal_lane_00.cold")).unwrap().len();
+        assert!(file / (FRAME_SIZE as u64) < 5 * live_frames, "round {round}: file {file}");
+    }
+    let amplification = written as f64 / ingested as f64;
+    assert!(amplification < 2.0, "cleaning wrote {amplification:.2} frames per new frame");
+}
+
+fn fill_key(eng: &SegEngine, round: u64, id: u64) {
+    let mut rng = Rng::new(round * 1_000_003 + id + 1);
+    let value: Vec<u8> = (0..125).flat_map(|_| rng.next_u64().to_le_bytes()).collect();
+    eng.put(0, b"k", format!("k:{id:05}").as_bytes(), &value, None, None)
+        .unwrap();
+}
+
+/// One damaged frame per parity stripe is repaired and written back; more is reported
+/// instead of silently opening with records missing.
+#[test]
+fn cold_segment_damage_is_repaired_or_reported() {
+    use std::os::unix::fs::FileExt;
+    let dir = TempDir::new("segments_damage");
+    let codec = train_codec();
+    let want = {
+        let eng = open_engine(dir.path(), 1, true).unwrap();
+        fill_and_compact(&eng, &codec, 1, 0..600);
+        fill_and_compact(&eng, &codec, 2, 100..300);
+        engine_contents(&eng, &codec)
+    };
+    let path = dir.path().join("wal_lane_00.cold");
+    let clean = std::fs::read(&path).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let damage = |frame: u64| file.write_all_at(&[0xEE; 700], frame * FRAME_SIZE as u64 + 90).unwrap();
+
+    damage(3);
+    damage(41);
+    let eng = open_engine(dir.path(), 1, true).unwrap();
+    assert_eq!(engine_contents(&eng, &codec), want);
+    drop(eng);
+    assert_eq!(std::fs::read(&path).unwrap(), clean, "repair must be written back");
+
+    damage(0);
+    damage(1);
+    let err = open_engine(dir.path(), 1, true).err().expect("must not open");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+}
+
+/// Every state a crash can leave during a segment commit opens with the right contents:
+/// new data written but the manifest still old, and the manifest new with the previous
+/// hot segment still present. Also covers migration from the unsegmented format.
+#[test]
+fn cold_segment_commit_and_migration_crash_points() {
+    let codec = train_codec();
+    for migrate in [false, true] {
+        let dir = TempDir::new("segments_commit");
+        let label = format!("migrate={migrate}");
+        {
+            let eng = open_engine(dir.path(), 1, !migrate).unwrap();
+            fill_and_compact(&eng, &codec, 1, 0..900);
+            fill_and_compact(&eng, &codec, 2, 0..500);
+        }
+        let has = |name: &str| dir.path().join(name).exists();
+        assert_eq!(has("wal_lane_00.cold.manifest"), !migrate, "{label}");
+
+        let eng = open_engine(dir.path(), 1, true).unwrap();
+        for id in 0..850 {
+            fill_key(&eng, 3, id);
+        }
+        eng.sync_all().unwrap();
+        let want = engine_contents(&eng, &codec);
+
+        // A directory in the way of the temporary manifest fails the commit after the new
+        // segments were written, which is also what a crash at that point leaves behind.
+        let block = dir.path().join("wal_lane_00.cold.manifest.tmp");
+        std::fs::create_dir(&block).unwrap();
+        for _ in 0..3 {
+            assert!(eng.compact_cold_records(Some(&codec), None).is_err(), "{label}");
+        }
+        let crashed = TempDir::new("segments_commit_old");
+        copy_dir_files(dir.path(), crashed.path()).unwrap();
+        let reopened = open_engine(crashed.path(), 1, true).unwrap();
+        assert_eq!(engine_contents(&reopened, &codec), want, "{label}: old manifest");
+        reopened.compact_cold_records(Some(&codec), None).unwrap();
+        drop(reopened);
+        let reopened = open_engine(crashed.path(), 1, true).unwrap();
+        assert_eq!(engine_contents(&reopened, &codec), want, "{label}: after redo");
+
+        // Files of the state just before the commit, put next to the committed manifest.
+        std::fs::remove_dir(&block).unwrap();
+        let before = TempDir::new("segments_commit_new");
+        copy_dir_files(dir.path(), before.path()).unwrap();
+        eng.compact_cold_records(Some(&codec), None).unwrap();
+        assert_eq!(engine_contents(&eng, &codec), want, "{label}: in memory");
+        for name in ["wal_lane_00.cold", "wal_lane_00.cold.manifest"] {
+            std::fs::copy(dir.path().join(name), before.path().join(name)).unwrap();
+        }
+        let reopened = open_engine(before.path(), 1, true).unwrap();
+        assert_eq!(engine_contents(&reopened, &codec), want, "{label}: new manifest");
+        // The hot segment is still there and must be recognized as already absorbed.
+        let gen_before = reopened.backend().cold_version(0).unwrap();
+        reopened.compact_cold_records(Some(&codec), None).unwrap();
+        assert_eq!(reopened.backend().cold_version(0).unwrap(), gen_before, "{label}");
+        drop(reopened);
+        let reopened = open_engine(before.path(), 1, true).unwrap();
+        assert_eq!(engine_contents(&reopened, &codec), want, "{label}: after retire");
+        assert!(!before.path().join("wal_lane_00.seg0.log").exists(), "{label}");
+        assert!(!before.path().join("wal_lane_00.seg1.log").exists(), "{label}");
+        let ext = std::fs::read(before.path().join("wal_lane_00.ext")).unwrap();
+        assert!(ext.starts_with(b"KOMOVED1"), "{label}: old versions must refuse to open");
+    }
 }

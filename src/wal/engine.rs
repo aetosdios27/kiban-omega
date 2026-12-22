@@ -27,6 +27,9 @@ use crate::wal::frame::{
 };
 
 /// Wire magic matching `src/wal/frame.rs` (`"KWAL"`).
+mod segments;
+use segments::{SegmentAccounting, SupersededLog, replay_segment};
+
 const WAL_FRAME_MAGIC: u32 = 0x4B57_414C;
 /// Threshold above which intra-lane parity/verification/LtHash work uses bounded threads.
 const PARALLEL_COMPACT_ITEMS: usize = 2048;
@@ -382,6 +385,19 @@ impl ColdExtentState {
             partial_frames: Vec::new(),
         }
     }
+
+    /// State of a lane whose cold data is segmented. Segments are never appended to, so the
+    /// append position (chain, partial stripe) does not apply.
+    fn from_manifest(lane_id: u16, m: &crate::wal::cold_segments::ColdManifest) -> Self {
+        Self {
+            generation: m.generation,
+            data_frames: m.data_frames(),
+            last_lsn: m.last_lsn,
+            total_records: m.segments.iter().map(|s| s.records).sum(),
+            cut_stamp_ns: HlcStamp::from_u64(m.cut_put_stamp).hlc_ns(),
+            ..Self::new(lane_id)
+        }
+    }
 }
 
 #[inline]
@@ -449,6 +465,7 @@ pub struct WiredState {
     pub live_keys: LiveKeyMap,
     pub minted_log: Vec<MintedMeta>,
     pub live_count: usize,
+    pub superseded: SupersededLog,
 }
 
 /// Recovered metadata for one lane's immutable cold-extent file.
@@ -462,6 +479,8 @@ pub struct RecoveredColdExtent {
     pub total_records: u64,
     pub cut_stamp_ns: u64,
     pub partial_frames: Vec<[u8; FRAME_SIZE]>,
+    /// The lane's cold data is segmented; the append position above does not apply.
+    pub segmented: bool,
 }
 
 /// Result of WAL recovery from durable storage.
@@ -482,6 +501,9 @@ pub struct RecoveredState {
     pub repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
     /// Cold-extent chain frames rebuilt by parity healing: `(lane, position, frame)`.
     pub repaired_cold_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
+    /// Cold-segment frames rebuilt by parity healing: `(lane, segment, position, frame)`.
+    pub repaired_segment_frames:
+        Vec<(u16, crate::wal::cold_segments::ColdSegment, u64, [u8; FRAME_SIZE])>,
     /// Sealed hot-segment chain frames rebuilt by parity healing: `(lane, position, frame)`.
     pub repaired_sealed_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
 }
@@ -532,6 +554,7 @@ pub struct WalEngine<B: StorageBackend> {
     /// reach zero between slices: `RwLock` lets a thread that relocks at once overtake
     /// sleeping waiters, which otherwise stalls a put for the whole install.
     shard_writers_waiting: Box<[AtomicUsize]>,
+    segment_accounting: Box<[Mutex<SegmentAccounting>]>,
     stop_flag: Arc<AtomicBool>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -562,6 +585,7 @@ impl<B: StorageBackend> WalEngine<B> {
                     live_keys: LiveKeyMap::new(),
                     minted_log: Vec::new(),
                     live_count: 0,
+                    superseded: SupersededLog::enabled(backend.supports_cold_segments()),
                 })
             })
             .collect();
@@ -577,6 +601,7 @@ impl<B: StorageBackend> WalEngine<B> {
             compaction_mu: Mutex::new(None),
             lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
             shard_writers_waiting: (0..config.num_lanes).map(|_| AtomicUsize::new(0)).collect(),
+            segment_accounting: Self::new_segment_accounting(config.num_lanes),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         }
@@ -612,6 +637,9 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         for lane in repaired_cold_lanes {
             backend.fdatasync_cold_extent(lane)?;
+        }
+        for (lane, segment, pos, frame) in &recovered.repaired_segment_frames {
+            backend.repair_cold_segment_frame(*lane, segment, *pos, frame)?;
         }
         // Persist parity-healed sealed hot-segment frames if a crash left one on disk.
         let mut repaired_sealed_lanes: Vec<u16> = Vec::new();
@@ -702,12 +730,14 @@ impl<B: StorageBackend> WalEngine<B> {
             if let Some(cold) = recovered.lane_cold_extents.get(i)
                 && cold.data_frames > 0
             {
+                if !cold.segmented {
                 let cold_par = if config.enable_parity {
                     cold.data_frames.div_ceil(PARITY_STRIPE_K as u64)
                 } else {
                     cold.parity_frames
                 };
                 backend.truncate_cold_extent(i as u16, cold.data_frames, cold_par)?;
+                }
                 io_st.cold = ColdExtentState {
                     generation: cold.generation,
                     data_frames: cold.data_frames,
@@ -745,6 +775,7 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         let rec_manifold = &recovered.state.manifold;
         let arena_cap = config.arena_capacity;
+        let track_superseded = backend.supports_cold_segments();
         let build_shard = |shard_idx: usize, mut entries: Vec<BaseEntry>| -> WiredState {
             entries.sort_by_key(|e| e.stamp);
             let mut st = WiredState {
@@ -753,6 +784,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 live_keys: LiveKeyMap::with_capacity(entries.len()),
                 minted_log: Vec::new(),
                 live_count: 0,
+                superseded: SupersededLog::enabled(track_superseded),
             };
             for entry in entries {
                 if let Some((mem_id, bytes, is_comp)) = rec_manifold
@@ -830,6 +862,7 @@ impl<B: StorageBackend> WalEngine<B> {
             compaction_mu: Mutex::new(None),
             lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
             shard_writers_waiting: (0..config.num_lanes).map(|_| AtomicUsize::new(0)).collect(),
+            segment_accounting: Self::new_segment_accounting(config.num_lanes),
             stop_flag: Arc::new(AtomicBool::new(false)),
             bg_thread: Mutex::new(None),
         })
@@ -1092,13 +1125,18 @@ impl<B: StorageBackend> WalEngine<B> {
             let stamp = self.next_stamp(lane_id)?;
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
-            let existed = st
-                .live_keys
+            let WiredState {
+                ref mut live_keys,
+                ref mut superseded,
+                ..
+            } = *st;
+            let existed = live_keys
                 .upsert_hashed(
                     key,
                     key_hash,
                     |slot| {
                         let was_live = !slot.is_delete;
+                        superseded.push(slot.stamp, lane_id as usize);
                         slot.stamp = stamp;
                         slot.locator = loc;
                         slot.is_delete = false;
@@ -1282,18 +1320,27 @@ impl<B: StorageBackend> WalEngine<B> {
             None
         };
 
-        let stamp;
+        // The shard lock is held until the record is in the log, as for puts: compaction relies
+        // on a shard's records reaching the log in stamp order.
+        let mut st = self.lock_shard_foreground(shard);
+        let stamp = self.next_stamp(lane_id)?;
         {
-            let mut st = self.shards[shard].write().unwrap();
-            stamp = self.next_stamp(lane_id)?;
             let _ = st.manifold.delete(memory_id);
-            let existed = st
-                .live_keys
+            let WiredState {
+                ref mut live_keys,
+                ref mut superseded,
+                ref minted_log,
+                ..
+            } = *st;
+            let mut in_index = false;
+            let existed = live_keys
                 .upsert_hashed(
                     key,
                     crate::filter::monkey::hash_key_64(key).max(1),
                     |slot| {
                         let was_live = !slot.is_delete;
+                        in_index = true;
+                        superseded.push(slot.stamp, shard);
                         slot.stamp = stamp;
                         slot.locator = ValueLocator::NONE;
                         slot.is_delete = true;
@@ -1319,6 +1366,12 @@ impl<B: StorageBackend> WalEngine<B> {
                     },
                 )
                 .unwrap_or(false);
+            // Minted records are not in the index. They are logged in id order.
+            if !in_index
+                && let Ok(i) = minted_log.binary_search_by_key(&memory_id, |m| m.memory_id)
+            {
+                superseded.push(minted_log[i].stamp, shard);
+            }
             if existed {
                 st.live_count = st.live_count.saturating_sub(1);
             }
@@ -1378,6 +1431,8 @@ impl<B: StorageBackend> WalEngine<B> {
         );
         // Retain deletes until a generation-wide cut can retire older lane copies.
         front.tombstones.insert(key_vec, rec);
+        drop(front);
+        drop(st);
         Ok(token)
     }
 
@@ -2996,15 +3051,6 @@ impl<B: StorageBackend> WalEngine<B> {
         lane_idx: usize,
         codec: &LangCodec,
     ) -> io::Result<(usize, LtHash, LtHash)> {
-        struct PlannedInstall {
-            memory_id: MemoryId,
-            key: Vec<u8>,
-            raw_off: usize,
-            raw_len: u32,
-            enc_off: usize,
-            enc_len: u32,
-        }
-
         let lane_id = lane_idx as u16;
         if !self.rotate_lane_for_compaction(lane_idx)? {
             return Ok((0, LtHash::zero(), LtHash::zero()));
@@ -3054,6 +3100,10 @@ impl<B: StorageBackend> WalEngine<B> {
             return Ok((0, LtHash::zero(), LtHash::zero()));
         }
 
+        if self.backend.supports_cold_segments() {
+            return self.compact_into_segments(lane_idx, codec, latest, &seal_out);
+        }
+
         let sealed_max_stamp_ns = latest
             .values()
             .map(|(r, _)| r.stamp.hlc_ns())
@@ -3076,121 +3126,7 @@ impl<B: StorageBackend> WalEngine<B> {
         // For major GC, merge existing cold-extent records with the sealed segment
         // by newest HLC stamp (preserving winning tombstones and avoiding resurrection).
         if !use_delta && cold_snap.data_frames > 0 {
-            let mut raw_frames = self.backend.read_cold_frames_batch(
-                lane_id,
-                0,
-                cold_snap.data_frames as usize,
-            )?;
-            let mut headers: Vec<Option<crate::wal::frame::FrameHeader>> = raw_frames
-                .iter()
-                .map(validate_frame_header_and_body)
-                .collect();
-            let _ = Self::heal_stripe_frames(
-                self.backend.as_ref(),
-                lane_id,
-                &mut raw_frames,
-                &mut headers,
-                SegmentKind::Cold,
-                self.config.enable_parity,
-            )?;
-            let mut dummy_tombstones: HashMap<Vec<u8>, WalRecord> = HashMap::new();
-            let mut dummy_deletes: Vec<(HlcStamp, MemoryId)> = Vec::new();
-            let mut expected_hash = initial_lane_hash(lane_id);
-            let mut prev_lsn = 0u64;
-            let mut in_progress: Option<(usize, Vec<u8>)> = None;
-            let mut decoded_frames = 0u64;
-            for (pos, slot) in headers.into_iter().enumerate() {
-                let Some(hdr) = slot else { break };
-                if hdr.lane_id != lane_id
-                    || hdr.prev_chain_hash != expected_hash
-                    || hdr.lsn <= prev_lsn
-                {
-                    break;
-                }
-                expected_hash = chain_hash(expected_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
-                prev_lsn = hdr.lsn;
-                decoded_frames += 1;
-                let payload = &raw_frames[pos]
-                    [FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
-                match hdr.flags {
-                    FLAG_DATA => {
-                        if in_progress.is_some() {
-                            break;
-                        }
-                        apply_data_frame_dedup(
-                            payload,
-                            hdr.record_count,
-                            true,
-                            &mut latest,
-                            &mut dummy_tombstones,
-                            None,
-                            &mut dummy_deletes,
-                        );
-                    }
-                    FLAG_LARGE_START | FLAG_LARGE_CONT => {
-                        let total_len =
-                            u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-                        let chunk_offset =
-                            u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-                        let data = &payload[LARGE_CHUNK_HEADER_LEN..];
-                        if hdr.flags == FLAG_LARGE_START {
-                            if in_progress.is_some() || chunk_offset != 0 {
-                                break;
-                            }
-                            let mut buf = Vec::with_capacity(total_len);
-                            buf.extend_from_slice(data);
-                            if buf.len() == total_len {
-                                if !apply_single_record_dedup(
-                                    &buf,
-                                    true,
-                                    &mut latest,
-                                    &mut dummy_tombstones,
-                                    None,
-                                    &mut dummy_deletes,
-                                ) {
-                                    break;
-                                }
-                            } else {
-                                in_progress = Some((total_len, buf));
-                            }
-                        } else {
-                            let Some((exp_total, ref mut buf)) = in_progress else {
-                                break;
-                            };
-                            if exp_total != total_len
-                                || buf.len() != chunk_offset
-                                || buf.len() + data.len() > exp_total
-                            {
-                                break;
-                            }
-                            buf.extend_from_slice(data);
-                            if buf.len() == exp_total {
-                                let (_, completed) = in_progress.take().unwrap();
-                                if !apply_single_record_dedup(
-                                    &completed,
-                                    true,
-                                    &mut latest,
-                                    &mut dummy_tombstones,
-                                    None,
-                                    &mut dummy_deletes,
-                                ) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            if decoded_frames != cold_snap.data_frames || in_progress.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "corrupt cold extent on lane {lane_id} during major GC ({decoded_frames}/{})",
-                        cold_snap.data_frames
-                    ),
-                ));
-            }
+            self.merge_cold_extent(lane_id, cold_snap.data_frames, &mut latest)?;
         }
 
         // Encode raw records with `codec` and build compacted frames completely outside all locks.
@@ -3198,48 +3134,13 @@ impl<B: StorageBackend> WalEngine<B> {
         records.sort_by_key(|(r, _)| r.stamp);
 
         let mut builder = CompactedFrameBuilder::new();
-        let mut planned: Vec<PlannedInstall> = Vec::new();
-        let mut raw_buf: Vec<u8> = Vec::new();
-        let mut enc_buf: Vec<u8> = Vec::new();
-        let mut failed_in_lt = LtHash::zero();
-
+        let mut encoder = ColdEncoder::default();
         for (rec, _from_cold) in &records {
-            if rec.op == WalOp::Put && !rec.compressed {
-                let enc = codec.encode(&rec.value);
-                if enc.len() < rec.value.len() {
-                    if codec.decode(&enc).is_some_and(|dec| dec == rec.value) {
-                        if fits_in_place_slack(rec.value.len(), enc.len()) {
-                            let raw_off = raw_buf.len();
-                            raw_buf.extend_from_slice(&rec.value);
-                            let enc_off = enc_buf.len();
-                            enc_buf.extend_from_slice(&enc);
-                            planned.push(PlannedInstall {
-                                memory_id: rec.memory_id,
-                                key: rec.key.clone(),
-                                raw_off,
-                                raw_len: rec.value.len() as u32,
-                                enc_off,
-                                enc_len: enc.len() as u32,
-                            });
-                            builder.push_slices(
-                                rec.op,
-                                rec.stamp,
-                                rec.memory_id,
-                                rec.rank_metric,
-                                rec.decay_meta,
-                                &rec.prefix,
-                                &rec.key,
-                                rec.field.as_deref(),
-                                &enc,
-                                true,
-                            );
-                            continue;
-                        }
-                    } else {
-                        failed_in_lt.insert_kv(&rec.memory_id.to_le_bytes(), &rec.value);
-                    }
-                }
-            }
+            let encoded = encoder.encode(codec, rec);
+            let (value, compressed) = match &encoded {
+                Some(enc) => (enc.as_slice(), true),
+                None => (rec.value.as_slice(), rec.compressed),
+            };
             builder.push_slices(
                 rec.op,
                 rec.stamp,
@@ -3249,15 +3150,15 @@ impl<B: StorageBackend> WalEngine<B> {
                 &rec.prefix,
                 &rec.key,
                 rec.field.as_deref(),
-                &rec.value,
-                rec.compressed,
+                value,
+                compressed,
             );
         }
 
         let (mut compacted_data, metas, expected_record_count) = builder.finish();
         if compacted_data.is_empty() {
             self.backend.retire_sealed_hot_segment(lane_id)?;
-            return Ok((0, failed_in_lt, LtHash::zero()));
+            return Ok((0, encoder.failed_in_lt, LtHash::zero()));
         }
 
         let base_frames = if use_delta { cold_snap.data_frames } else { 0 };
@@ -3380,12 +3281,16 @@ impl<B: StorageBackend> WalEngine<B> {
         // Only after the cold commit is durable, retire the sealed segment.
         self.backend.retire_sealed_hot_segment(lane_id)?;
 
-        // Install compressed payloads in memory in small slices, skipping any
-        // record that has been superseded, deleted, or already compressed.
-        // Do NOT touch `dur.durable_lsn`: compaction never makes new active writes durable.
+        Ok(self.install_compressed(lane_idx, encoder))
+    }
+
+    /// Install compressed payloads in memory in small slices, skipping any
+    /// record that has been superseded, deleted, or already compressed.
+    /// Do NOT touch `dur.durable_lsn`: compaction never makes new active writes durable.
+    fn install_compressed(&self, lane_idx: usize, enc: ColdEncoder) -> (usize, LtHash, LtHash) {
         let mut compressed_count = 0usize;
-        let mut verified: Vec<(MemoryId, usize, u32, bool)> = Vec::with_capacity(planned.len());
-        for slice in planned.chunks(INSTALL_SLICE_SIZE) {
+        let mut verified: Vec<(MemoryId, usize, u32, bool)> = Vec::with_capacity(enc.planned.len());
+        for slice in enc.planned.chunks(INSTALL_SLICE_SIZE) {
             let mut st = self.shards[lane_idx].write().unwrap();
             for item in slice {
                 let loc = ValueLocator::new(item.memory_id.arena_id(), item.memory_id.offset());
@@ -3403,7 +3308,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 if !live_and_raw {
                     continue;
                 }
-                let enc_slice = &enc_buf[item.enc_off..item.enc_off + item.enc_len as usize];
+                let enc_slice = &enc.enc_buf[item.enc_off..item.enc_off + item.enc_len as usize];
                 if st
                     .manifold
                     .overwrite_compressed_in_place(item.memory_id, enc_slice)
@@ -3424,9 +3329,51 @@ impl<B: StorageBackend> WalEngine<B> {
             }
         }
 
-        let (mut in_lt, out_lt) = Self::reduce_verified_lthash(&verified, &raw_buf);
-        in_lt.add_assign(&failed_in_lt);
-        Ok((compressed_count, in_lt, out_lt))
+        let (mut in_lt, out_lt) = Self::reduce_verified_lthash(&verified, &enc.raw_buf);
+        in_lt.add_assign(&enc.failed_in_lt);
+        (compressed_count, in_lt, out_lt)
+    }
+
+    /// Replays all `data_frames` frames of a lane's unsegmented cold extent into `latest`.
+    fn merge_cold_extent(
+        &self,
+        lane_id: u16,
+        data_frames: u64,
+        latest: &mut HashMap<Vec<u8>, (WalRecord, bool)>,
+    ) -> io::Result<()> {
+        if data_frames == 0 {
+            return Ok(());
+        }
+        let mut raw_frames =
+            self.backend
+                .read_cold_frames_batch(lane_id, 0, data_frames as usize)?;
+        let mut headers: Vec<Option<crate::wal::frame::FrameHeader>> = raw_frames
+            .iter()
+            .map(validate_frame_header_and_body)
+            .collect();
+        Self::heal_stripe_frames(
+            &mut raw_frames,
+            &mut headers,
+            self.config.enable_parity,
+            |stripe, out| self.backend.read_cold_parity_frame(lane_id, stripe, out),
+        )?;
+        let intact = raw_frames.len() as u64 == data_frames
+            && replay_cold_chain(
+                lane_id,
+                &raw_frames,
+                &headers,
+                latest,
+                &mut HashMap::new(),
+                &mut Vec::new(),
+            )
+            .is_some();
+        if !intact {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt cold extent on lane {lane_id} during major GC"),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -3911,13 +3858,13 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok(())
     }
 
+    /// Rebuilds the damaged frame of every parity stripe that has exactly one.
+    /// `read_parity(stripe, out)` returns whether that stripe has a parity frame.
     fn heal_stripe_frames(
-        backend: &B,
-        lane_id: u16,
         raw_frames: &mut [[u8; FRAME_SIZE]],
         headers: &mut [Option<crate::wal::frame::FrameHeader>],
-        kind: SegmentKind,
         enable_parity_healing: bool,
+        mut read_parity: impl FnMut(u64, &mut [u8; FRAME_SIZE]) -> io::Result<bool>,
     ) -> io::Result<Vec<usize>> {
         let mut healed_pos = Vec::new();
         if !enable_parity_healing {
@@ -3941,17 +3888,7 @@ impl<B: StorageBackend> WalEngine<B> {
             }
             let bad_local = bad_global - start;
             let mut parity = [0u8; FRAME_SIZE];
-            let has_par = match kind {
-                SegmentKind::Cold => {
-                    backend.read_cold_parity_frame(lane_id, stripe_id as u64, &mut parity)?
-                }
-                SegmentKind::Sealed => {
-                    backend.read_sealed_parity_frame(lane_id, stripe_id as u64, &mut parity)?
-                }
-                SegmentKind::Active => {
-                    backend.read_parity_frame(lane_id, stripe_id as u64, &mut parity)?
-                }
-            };
+            let has_par = read_parity(stripe_id as u64, &mut parity)?;
             if !has_par {
                 continue;
             }
@@ -4017,18 +3954,17 @@ impl<B: StorageBackend> WalEngine<B> {
             .iter()
             .map(validate_frame_header_and_body)
             .collect();
-        let kind = if is_sealed {
-            SegmentKind::Sealed
-        } else {
-            SegmentKind::Active
-        };
         let healed_pos = Self::heal_stripe_frames(
-            backend,
-            lane_id,
             &mut raw_frames,
             &mut headers,
-            kind,
             enable_parity_healing,
+            |stripe, out| {
+                if is_sealed {
+                    backend.read_sealed_parity_frame(lane_id, stripe, out)
+                } else {
+                    backend.read_parity_frame(lane_id, stripe, out)
+                }
+            },
         )?;
         out.frames_healed = healed_pos.len();
 
@@ -4227,6 +4163,8 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_healed: usize,
             repaired_hot: Vec<(u16, u64, [u8; FRAME_SIZE])>,
             repaired_cold: Vec<(u16, u64, [u8; FRAME_SIZE])>,
+            repaired_segments:
+                Vec<(u16, crate::wal::cold_segments::ColdSegment, u64, [u8; FRAME_SIZE])>,
             repaired_sealed: Vec<(u16, u64, [u8; FRAME_SIZE])>,
             latest: HashMap<Vec<u8>, (WalRecord, bool)>,
             tombstones: HashMap<Vec<u8>, WalRecord>,
@@ -4299,12 +4237,10 @@ impl<B: StorageBackend> WalEngine<B> {
                     .map(validate_frame_header_and_body)
                     .collect();
                 let healed_pos = Self::heal_stripe_frames(
-                    backend,
-                    lane_id as u16,
                     &mut raw_frames,
                     &mut headers,
-                    SegmentKind::Cold,
                     enable_parity_healing,
+                    |stripe, out| backend.read_cold_parity_frame(lane_id as u16, stripe, out),
                 )?;
                 frames_healed += healed_pos.len();
 
@@ -4466,6 +4402,40 @@ impl<B: StorageBackend> WalEngine<B> {
                     total_records: meta.total_records,
                     cut_stamp_ns: if intact { meta.cut_stamp_ns } else { 0 },
                     partial_frames,
+                    segmented: false,
+                };
+            }
+            let mut repaired_segments = Vec::new();
+            if let Some(manifest) = backend.read_cold_manifest(lane_id as u16)? {
+                // Newest first, so that superseded records are skipped without copying them.
+                for seg in manifest.segments.iter().rev() {
+                    let healed = replay_segment(
+                        backend,
+                        lane_id as u16,
+                        seg,
+                        enable_parity_healing,
+                        &mut latest,
+                        &mut tombstones,
+                        &mut delete_mem_ids,
+                    )?;
+                    frames_healed += healed.len();
+                    repaired_segments
+                        .extend(healed.into_iter().map(|(p, f)| (lane_id as u16, *seg, p, f)));
+                    frames_replayed += seg.data_frames as usize;
+                    records_replayed += seg.records as usize;
+                }
+                cold_durable_lsn = token_pos(manifest.last_lsn, 0);
+                let state = ColdExtentState::from_manifest(lane_id as u16, &manifest);
+                cold_extent = RecoveredColdExtent {
+                    generation: state.generation,
+                    data_frames: state.data_frames,
+                    parity_frames: manifest.segments.iter().map(|s| s.parity_frames).sum(),
+                    last_lsn: state.last_lsn,
+                    chain_hash: state.chain_hash,
+                    total_records: state.total_records,
+                    cut_stamp_ns: state.cut_stamp_ns,
+                    partial_frames: Vec::new(),
+                    segmented: true,
                 };
             }
 
@@ -4488,6 +4458,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 frames_healed,
                 repaired_hot,
                 repaired_cold,
+                repaired_segments,
                 repaired_sealed,
                 latest,
                 tombstones,
@@ -4523,6 +4494,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut frames_healed_by_parity = 0usize;
         let mut repaired_frames = Vec::new();
         let mut repaired_cold_frames = Vec::new();
+        let mut repaired_segment_frames = Vec::new();
         let mut repaired_sealed_frames = Vec::new();
         let mut global_latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
         let mut tombstones = BTreeMap::new();
@@ -4542,6 +4514,7 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_healed_by_parity += out.frames_healed;
             repaired_frames.extend(out.repaired_hot);
             repaired_cold_frames.extend(out.repaired_cold);
+            repaired_segment_frames.extend(out.repaired_segments);
             repaired_sealed_frames.extend(out.repaired_sealed);
             all_hot_superseded_puts.extend(out.hot_superseded_puts);
             all_delete_mem_ids.extend(out.delete_mem_ids);
@@ -4669,6 +4642,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 live_keys,
                 minted_log: Vec::new(),
                 live_count: recovered_live_count,
+                superseded: SupersededLog::default(),
             },
             durable_lsns,
             lane_chain_hashes,
@@ -4681,6 +4655,7 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_healed_by_parity,
             repaired_frames,
             repaired_cold_frames,
+            repaired_segment_frames,
             repaired_sealed_frames,
         })
     }
@@ -4726,10 +4701,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
-        let cold_meta = self
-            .backend
-            .read_cold_extent_meta(lane_id as u16)?
-            .map_or((0, 0), |m| (m.generation, m.data_frames));
+        // From memory rather than the backend, whose lock is held while a compaction syncs.
+        let cold_meta = (io_st.cold.generation, io_st.cold.data_frames);
         let meta = crate::wal::checkpoint::LaneCheckpointMeta {
             lane_id: lane_id as u16,
             durable_lsn,
@@ -5005,6 +4978,7 @@ impl<B: StorageBackend> WalEngine<B> {
             live_keys,
             minted_log,
             live_count,
+            superseded: SupersededLog::default(),
         })
     }
 
@@ -5367,6 +5341,9 @@ impl<B: StorageBackend> WalEngine<B> {
     /// tail frames do not form a valid hash-chained suffix ending at the committed frame count.
     fn cold_state_from_tail(backend: &B, lane_id: u16) -> io::Result<ColdExtentState> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "cold extent tail mismatch");
+        if let Some(manifest) = backend.read_cold_manifest(lane_id)? {
+            return Ok(ColdExtentState::from_manifest(lane_id, &manifest));
+        }
         let Some(meta) = backend.read_cold_extent_meta(lane_id)? else {
             return Ok(ColdExtentState::new(lane_id));
         };
@@ -5423,6 +5400,10 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         for lane in repaired_lanes {
             backend.fdatasync_lane(lane)?;
+        }
+
+        for st in &mut shard_states {
+            st.superseded = SupersededLog::enabled(backend.supports_cold_segments());
         }
 
         let mut fronts: Vec<Mutex<LaneFront>> = (0..config.num_lanes)
@@ -5648,6 +5629,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 compaction_mu: Mutex::new(None),
                 lane_compaction_locks: (0..config.num_lanes).map(|_| RwLock::new(())).collect(),
             shard_writers_waiting: (0..config.num_lanes).map(|_| AtomicUsize::new(0)).collect(),
+            segment_accounting: Self::new_segment_accounting(config.num_lanes),
                 stop_flag: Arc::new(AtomicBool::new(false)),
                 bg_thread: Mutex::new(None),
             },
@@ -5668,11 +5650,132 @@ struct LaneTailResult {
     repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SegmentKind {
-    Active,
-    Sealed,
-    Cold,
+/// A compressed payload waiting to replace its uncompressed version in memory.
+struct PlannedInstall {
+    memory_id: MemoryId,
+    key: Vec<u8>,
+    raw_off: usize,
+    raw_len: u32,
+    enc_off: usize,
+    enc_len: u32,
+}
+
+/// Compresses records on their way to cold storage and remembers what to install in memory.
+#[derive(Default)]
+struct ColdEncoder {
+    planned: Vec<PlannedInstall>,
+    raw_buf: Vec<u8>,
+    enc_buf: Vec<u8>,
+    /// Records whose encoding did not round-trip; surfaces as a proof mismatch.
+    failed_in_lt: LtHash,
+}
+
+impl ColdEncoder {
+    /// Returns the compressed value, or `None` if the record should be stored as it is.
+    fn encode(&mut self, codec: &LangCodec, rec: &WalRecord) -> Option<Vec<u8>> {
+        if rec.op != WalOp::Put || rec.compressed {
+            return None;
+        }
+        let enc = codec.encode(&rec.value);
+        if enc.len() >= rec.value.len() {
+            return None;
+        }
+        if codec.decode(&enc).is_none_or(|dec| dec != rec.value) {
+            self.failed_in_lt
+                .insert_kv(&rec.memory_id.to_le_bytes(), &rec.value);
+            return None;
+        }
+        if !fits_in_place_slack(rec.value.len(), enc.len()) {
+            return None;
+        }
+        self.planned.push(PlannedInstall {
+            memory_id: rec.memory_id,
+            key: rec.key.clone(),
+            raw_off: self.raw_buf.len(),
+            raw_len: rec.value.len() as u32,
+            enc_off: self.enc_buf.len(),
+            enc_len: enc.len() as u32,
+        });
+        self.raw_buf.extend_from_slice(&rec.value);
+        self.enc_buf.extend_from_slice(&enc);
+        Some(enc)
+    }
+}
+
+/// End of a fully replayed cold frame chain.
+struct ColdChainEnd {
+    chain_hash: u64,
+    records: usize,
+}
+
+/// Replays a complete chain of cold frames into `latest`. Returns `None` if any frame is
+/// missing, damaged or out of order; `latest` may then hold part of the records.
+fn replay_cold_chain(
+    lane_id: u16,
+    raw_frames: &[[u8; FRAME_SIZE]],
+    headers: &[Option<crate::wal::frame::FrameHeader>],
+    latest: &mut HashMap<Vec<u8>, (WalRecord, bool)>,
+    tombstones: &mut HashMap<Vec<u8>, WalRecord>,
+    delete_mem_ids: &mut Vec<(HlcStamp, MemoryId)>,
+) -> Option<ColdChainEnd> {
+    let mut end = ColdChainEnd {
+        chain_hash: initial_lane_hash(lane_id),
+        records: 0,
+    };
+    let mut prev_lsn = 0u64;
+    let mut in_progress: Option<(usize, Vec<u8>)> = None;
+    for (frame, hdr) in raw_frames.iter().zip(headers) {
+        let hdr = (*hdr)?;
+        if hdr.lane_id != lane_id || hdr.prev_chain_hash != end.chain_hash || hdr.lsn <= prev_lsn {
+            return None;
+        }
+        end.chain_hash = chain_hash(end.chain_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
+        prev_lsn = hdr.lsn;
+        let payload = &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
+        match hdr.flags {
+            FLAG_DATA if in_progress.is_none() => {
+                end.records += apply_data_frame_dedup(
+                    payload,
+                    hdr.record_count,
+                    true,
+                    latest,
+                    tombstones,
+                    None,
+                    delete_mem_ids,
+                );
+            }
+            FLAG_LARGE_START | FLAG_LARGE_CONT => {
+                let total = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                let offset = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                let data = &payload[LARGE_CHUNK_HEADER_LEN..];
+                let mut buf = match (hdr.flags, in_progress.take()) {
+                    (FLAG_LARGE_START, None) => Vec::with_capacity(total),
+                    (FLAG_LARGE_CONT, Some((t, buf))) if t == total => buf,
+                    _ => return None,
+                };
+                if buf.len() != offset || buf.len() + data.len() > total {
+                    return None;
+                }
+                buf.extend_from_slice(data);
+                if buf.len() < total {
+                    in_progress = Some((total, buf));
+                } else if apply_single_record_dedup(
+                    &buf,
+                    true,
+                    latest,
+                    tombstones,
+                    None,
+                    delete_mem_ids,
+                ) {
+                    end.records += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    in_progress.is_none().then_some(end)
 }
 
 struct HotSegmentScanOut {

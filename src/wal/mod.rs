@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod checkpoint;
+pub mod cold_segments;
 pub mod engine;
 pub mod frame;
 pub mod live_keys;
