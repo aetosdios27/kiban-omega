@@ -1,7 +1,7 @@
 """Draws the README images. Text becomes outlines, because GitHub does not load fonts in SVGs.
 
 usage: art.py <fonts dir> <out dir>     needs: fonttools numpy scipy, rsvg-convert, magick
-fonts (all SIL OFL): archivo.ttf, geistmono.ttf from github.com/google/fonts, and Noto Sans CJK
+fonts (SIL OFL): archivo.ttf from github.com/google/fonts, and Noto Sans CJK
 """
 import math
 import subprocess
@@ -17,8 +17,7 @@ from fontTools.varLib.instancer import instantiateVariableFont
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 
 FONTS, OUT = sys.argv[1:3]
-RED, INK, PAPER = "#FF4719", "#0D0B0A", "#F4EFE6"
-W = 1600
+ORANGE = "#FF4719"
 
 
 def load(name, **axes):
@@ -26,12 +25,12 @@ def load(name, **axes):
     return instantiateVariableFont(f, axes) if axes else f
 
 
-BIG = load("archivo.ttf", wdth=100, wght=800)
-MONO = load("geistmono.ttf", wght=500)
+REGULAR = load("archivo.ttf", wdth=100, wght=450)
+BOLD = load("archivo.ttf", wdth=100, wght=700)
 KANJI = TTFont("/usr/share/fonts/noto-cjk/NotoSansCJK-Black.ttc", fontNumber=0)
 
 
-def text(s, x, y, size, font=BIG, track=0.0, anchor="start", fill=INK, extra=""):
+def text(s, x, y, size, font=REGULAR, track=0.0, anchor="start", fill="#000"):
     """`track` is in em. Returns (svg, width)."""
     cmap, glyphs = font.getBestCmap(), font.getGlyphSet()
     k = size / font["head"].unitsPerEm
@@ -49,7 +48,7 @@ def text(s, x, y, size, font=BIG, track=0.0, anchor="start", fill=INK, extra="")
     for n, a in zip(names, advance):
         glyphs[n].draw(TransformPen(pen, (k, 0, 0, -k, x0 + cx, y)))
         cx += a
-    return f'<path fill="{fill}" {extra} d="{pen.getCommands()}"/>', width
+    return f'<path fill="{fill}" d="{pen.getCommands()}"/>', width
 
 
 _kern = {}
@@ -85,14 +84,13 @@ def pairs(font):
     return _kern[id(font)]
 
 
-def save(name, h, bg, body, title, style=""):
+def save(name, w, h, body, title):
     svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {h}" role="img" aria-label="{title}">'
-        f"<title>{title}</title>{f'<style>{style}</style>' if style else ''}"
-        f'<rect width="{W}" height="{h}" fill="{bg}"/>{"".join(body)}</svg>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{title}">'
+        f'<title>{title}</title>{"".join(body)}</svg>\n'
     )
     open(f"{OUT}/{name}.svg", "w").write(svg)
-    print(name, f"{len(svg) / 1024:.0f} KB, {len(zlib.compress(svg.encode())) / 1024:.0f} KB gzipped")
+    print(name, f"{len(svg) / 1024:.0f} KB")
 
 
 def omega(cx, cy, size, step):
@@ -133,92 +131,30 @@ def omega(cx, cy, size, step):
     return rows
 
 
-def dots(rows, cls=""):
-    out = []
-    for i, (y, row) in enumerate(rows):
-        d = "".join(
-            f"M{x - r:.1f} {y:.1f}a{r:.1f} {r:.1f} 0 1 0 {2 * r:.1f} 0a{r:.1f} {r:.1f} 0 1 0 {-2 * r:.1f} 0"
-            for x, r in row
-        )
-        # Rows return bottom to top.
-        delay = 0.57 * (len(rows) - 1 - i) / len(rows)
-        out.append(f'<path class="{cls}" style="animation-delay:{delay:.3f}s" d="{d}"/>')
-    return f'<g fill="{INK}">{"".join(out)}</g>'
-
-
-def hero():
-    h = 900
-    b = []
-    b.append(dots(omega(1192, 402, 740, 14.6), "k"))
-    b.append(text("kiban-omega", 64, 92, 40, BIG, -0.02)[0])
-    for i, line in enumerate(("Go", "ahead.", "Kill it.")):
-        b.append(text(line, 54, 322 + 198 * i, 232, BIG, -0.055)[0])
-    b.append(f'<rect y="{h - 118}" width="{W}" height="118" fill="{INK}"/>')
-    b.append(text("$ pkill -9 your-app", 64, h - 46, 38, MONO, -0.01, fill=RED)[0])
-    b.append(text("5,000,000 keys back in 0.57 s", W - 64, h - 46, 38, MONO, -0.01, "end", PAPER, 'class="b"')[0])
-    style = (
-        ".k{animation:k 9s infinite}.b{animation:b 9s infinite}"
-        "@keyframes k{0%,55%{opacity:1}55.1%,70%{opacity:0}70.1%,to{opacity:1}}"
-        "@keyframes b{0%,55%{opacity:1}55.1%,76.6%{opacity:0}76.7%,to{opacity:1}}"
-        "@media(prefers-reduced-motion:reduce){.k,.b{animation:none}}"
+def logo():
+    d = "".join(
+        f"M{x - r:.1f} {y:.1f}a{r:.1f} {r:.1f} 0 1 0 {2 * r:.1f} 0a{r:.1f} {r:.1f} 0 1 0 {-2 * r:.1f} 0"
+        for y, row in omega(128, 128, 250, 7.4)
+        for x, r in row
     )
-    save("hero", h, RED, b, "kiban-omega. Go ahead. Kill it. Five million keys back in 0.57 seconds.", style)
+    save("logo", 256, 256, [f'<path fill="{ORANGE}" d="{d}"/>'], "kiban-omega")
 
 
-def race():
-    h, b = 1000, []
-    b.append(text("Faster than FASTER.", 60, 168, 146, BIG, -0.05)[0])
-    b.append(text("Microsoft Research built FASTER. Both of us saving to disk:", 66, 236, 36, MONO, -0.03)[0])
+def chart(theme, ink, quiet):
     rows = [
-        ("Mostly reads", 208.3, 63.1),
-        ("Half writes", 108.7, 36.0),
-        ("Half writes, random keys", 83.4, 16.0),
+        ("kiban-omega, sync every 5 ms", 108.7, ORANGE, BOLD),
+        ("FASTER, memory only", 85.0, quiet, REGULAR),
+        ("FASTER, checkpoint every 1 s", 36.0, quiet, REGULAR),
     ]
-    scale, y = 1130 / 208.3, 334
-    for name, us, them in rows:
-        b.append(text(name, 64, y, 34, BIG, -0.02)[0])
-        b.append(f'<rect x="64" y="{y + 18}" width="{us * scale:.0f}" height="76" fill="{RED}"/>')
-        b.append(text(f"{us:.0f}M", 84, y + 73, 46, BIG, -0.03)[0])
-        b.append(f'<rect x="64" y="{y + 100}" width="{them * scale:.0f}" height="34" fill="{INK}"/>')
-        b.append(text(f"{them:.0f}M", 64 + them * scale + 14, y + 128, 30, BIG, -0.02)[0])
-        b.append(text(f"{us / them:.1f}×", W - 60, y + 112, 124, BIG, -0.055, "end")[0])
-        y += 206
-    b.append(f'<rect x="64" y="{h - 78}" width="26" height="26" fill="{RED}"/>')
-    _, w = t = text("kiban-omega", 102, h - 55, 34, MONO, -0.03)
-    b.append(t[0])
-    b.append(f'<rect x="{102 + w + 36:.0f}" y="{h - 78}" width="26" height="26" fill="{INK}"/>')
-    b.append(text("FASTER", 102 + w + 74, h - 55, 34, MONO, -0.03)[0])
-    b.append(text("ops per second, 8-byte values", W - 64, h - 55, 34, MONO, -0.03, "end")[0])
-    save("race", h, PAPER, b, "Operations per second while saving to disk. Mostly reads: kiban-omega 208M, FASTER 63M. Half writes: 109M, 36M. Half writes on random keys: 83M, 16M.")
+    b, left, scale = [], 262, 420 / 108.7
+    for i, (name, mops, color, font) in enumerate(rows):
+        y = 12 + i * 38
+        b.append(text(name, left - 14, y + 18, 15.5, font, 0, "end", ink)[0])
+        b.append(f'<rect x="{left}" y="{y}" width="{mops * scale:.1f}" height="25" fill="{color}"/>')
+        b.append(text(f"{mops:.0f}M", left + mops * scale + 9, y + 18, 15.5, font, 0, "start", ink)[0])
+    save(f"bench-{theme}", 760, 126, b, "Operations per second. kiban-omega syncing every 5 ms: 109 million. FASTER in memory only: 85 million. FASTER with a checkpoint every second: 36 million.")
 
 
-def saves():
-    h, b = 700, []
-    b.append(text("A crash costs you", 60, 146, 116, BIG, -0.05, fill=PAPER)[0])
-    b.append(text("whatever isn’t saved.", 60, 262, 116, BIG, -0.05, fill=PAPER)[0])
-    full = W - 128
-    b.append(text("FASTER, saving every second", 64, 372, 38, MONO, -0.03, fill=PAPER)[0])
-    b.append(f'<rect x="64" y="394" width="{full}" height="78" fill="{PAPER}"/>')
-    b.append(text("kiban-omega, saving every 5 ms", 64, 546, 38, MONO, -0.03, fill=RED)[0])
-    b.append(f'<rect x="64" y="568" width="{full * 0.005:.1f}" height="78" fill="{RED}"/>')
-    b.append(text("to scale", W - 64, 632, 38, MONO, -0.03, "end", fill=PAPER)[0])
-    save("saves", h, INK, b, "Time between saves, to scale. FASTER: one second. kiban-omega: five milliseconds.")
-
-
-def once():
-    h, b = 760, []
-    b.append(text("Write it 500 times.", 60, 146, 124, BIG, -0.05)[0])
-    b.append(text("Log it once.", 60, 270, 124, BIG, -0.05)[0])
-    cols, step = 50, (W - 128 - 20) / 49
-    ring, solid = [], ""
-    for i in range(500):
-        x, y = 74 + i % cols * step, 366 + i // cols * step * 1.12
-        if i == 0:
-            solid = f'<circle cx="{x:.1f}" cy="{y:.1f}" r="13" fill="{INK}"/>'
-        else:
-            ring.append(f"M{x - 9:.1f} {y:.1f}a9 9 0 1 0 18 0a9 9 0 1 0-18 0")
-    b.append(f'<path d="{"".join(ring)}" fill="none" stroke="{INK}" stroke-width="2.2"/>{solid}')
-    save("once", h, RED, b, "Write a key 500 times within one 5 ms window and it is logged once.")
-
-
-hero(), race(), saves(), once()
+logo()
+chart("light", "#1F2328", "#AFB8C1")
+chart("dark", "#E6EDF3", "#4B535D")
