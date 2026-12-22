@@ -5,7 +5,7 @@ use kiban_pocket::hash::mix;
 use kiban_pocket::{Config, Engine, Op, log};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -357,4 +357,48 @@ fn reopening_beside_forks() {
             eng.session().put_u64(i, i).unwrap();
         }
     });
+}
+
+/// Epochs that follow each other faster than they can be written must not put off the
+/// sync for ever.
+#[test]
+fn a_storm_of_epochs_does_not_hold_up_the_sync() {
+    for io_uring in [true, false] {
+        let d = Dir::on_disk(&format!("storm{io_uring}"));
+        let eng = Engine::open(Config { io_uring, ..small(&d.0) }).unwrap();
+        let stop = AtomicBool::new(false);
+        let longest = std::thread::scope(|sc| {
+            for t in 0..4 {
+                let (eng, stop) = (&eng, &stop);
+                sc.spawn(move || {
+                    let mut s = eng.session();
+                    let mut i = 0;
+                    while !stop.load(Relaxed) {
+                        i += 1;
+                        s.put(&key((t << 32) | (i % 1000)), &content(i)).unwrap();
+                        eng.seal();
+                    }
+                });
+            }
+            let mut s = eng.session();
+            let mut longest = Duration::ZERO;
+            let begin = Instant::now();
+            for i in 0..u64::MAX {
+                if begin.elapsed() > Duration::from_secs(2) {
+                    break;
+                }
+                s.put_u64(i, i).unwrap();
+                let t = Instant::now();
+                // Not `wait_durable`, which would hang the test.
+                while eng.durable_epoch() < s.last_write() && t.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                longest = longest.max(t.elapsed());
+            }
+            stop.store(true, Relaxed);
+            longest
+        });
+        println!("io_uring {io_uring}: longest wait {longest:?}, {:?}", eng.stats());
+        assert!(longest < Duration::from_secs(5), "a write was not durable after 5 s, io_uring: {io_uring}");
+    }
 }

@@ -245,6 +245,8 @@ pub(crate) struct Shared {
     pub gathering: AtomicBool,
     /// Bytes of records not yet written.
     pub queued: AtomicUsize,
+    /// Number of those records.
+    pub waiting: AtomicUsize,
     pub pace: Pace,
     pub order: Order,
     pub tee: Mutex<Option<Tee>>,
@@ -452,6 +454,7 @@ impl Engine {
             gather: Default::default(),
             gathering: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             pace: Pace::default(),
             order: Order::default(),
             tee: Default::default(),
@@ -703,6 +706,8 @@ type SlotSet = HashMap<u64, (), BuildHasherDefault<SlotHash>>;
 
 /// From how many journal entries on helpers are worth waking.
 const MANY: usize = 32768;
+/// Most records waiting for the disk.
+const LINE: usize = 64;
 /// Shortest time between epochs nobody asked for while the disk cannot keep up.
 const SLOW: Duration = Duration::from_millis(80);
 
@@ -853,6 +858,7 @@ impl Committer<'_> {
             let rec = (entries > 0).then(|| self.collect(e, ops, entries, now, then));
             if let Some(r) = &rec {
                 let before = s.queued.fetch_add(r.size(), Relaxed);
+                s.waiting.fetch_add(1, Relaxed);
                 s.pace.queued(r.size(), entries, before, s.cfg.queue_bytes);
             }
             let _ = self.tx.send(Msg::Epoch(e, rec));
@@ -878,9 +884,12 @@ impl Committer<'_> {
         s.gathered.store(e, Release);
         s.arena.reap_orphans(e);
         s.order.poke();
-        // Far too much on its way to the disk: hold the next epoch back.
+        // Far too much on its way to the disk, or too many small records, which would do as
+        // well as a few larger ones: hold the next epoch back.
         let mut n = 0;
-        while s.queued.load(Acquire) > s.cfg.queue_bytes && !s.failed.load(Relaxed) {
+        while (s.queued.load(Acquire) > s.cfg.queue_bytes || s.waiting.load(Acquire) > LINE)
+            && !s.failed.load(Relaxed)
+        {
             pause(&mut n);
         }
         // The same for an export whose sink cannot keep up.

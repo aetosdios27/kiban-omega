@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CHUNK: usize = 1 << 20;
 const DEPTH: usize = 32;
@@ -91,6 +91,11 @@ struct Write {
     of: u64,
 }
 
+/// Without `io_uring`: how long to go on writing before a sync.
+const LONGEST: Duration = Duration::from_millis(5);
+/// Messages to take before looking after writes and syncs again.
+const AT_ONCE: usize = 64;
+
 impl Writer {
     pub fn run(mut self, ring: Option<IoUring>) {
         let r = match ring {
@@ -118,6 +123,7 @@ impl Writer {
 
     fn release(&self, r: Record) {
         self.s.queued.fetch_sub(r.size(), Release);
+        self.s.waiting.fetch_sub(1, Release);
         let _ = self.back.send(r.bufs);
     }
 
@@ -173,6 +179,7 @@ impl Writer {
         while let Ok(first) = self.rx.recv() {
             let (mut upto, mut dirty, mut turn) = ((self.epoch, self.rec), false, None);
             let mut next = Some(first);
+            let begin = Instant::now();
             while let Some(m) = next.take() {
                 match m {
                     Msg::Rotate(tx) => {
@@ -190,6 +197,11 @@ impl Writer {
                         self.release(r);
                         (upto, dirty) = ((e, e), true);
                     }
+                }
+                // Epochs may arrive as fast as they are written. The sync must not wait for a
+                // moment without any.
+                if begin.elapsed() > LONGEST {
+                    break;
                 }
                 next = self.rx.try_recv().ok();
             }
@@ -238,7 +250,11 @@ impl Writer {
                 }
                 return Err(e);
             }
-            while open && turn.is_none() && error.is_none() {
+            // Not until there are none left: they may arrive as fast as this takes them.
+            for _ in 0..AT_ONCE {
+                if !open || turn.is_some() || error.is_some() {
+                    break;
+                }
                 let idle = line.is_empty() && syncing.is_none() && written.is_none();
                 let m = if idle {
                     self.rx.recv().map_err(|_| TryRecvError::Disconnected)
