@@ -1,181 +1,196 @@
-<div align="center">
+<img src="assets/hero.svg" width="100%" alt="kiban-omega. Go ahead. Kill it. 5,000,000 keys back in 0.57 seconds.">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
-  <img alt="kiban-omega" src="assets/banner-dark.svg" width="100%">
-</picture>
+<br>
 
-<br/><br/>
+**kiban-omega is a key-value store you embed in a Rust program.** It writes at the speed of memory and syncs to disk every 5 milliseconds. Kill your app mid-write and you lose the last few milliseconds.
 
-### Stop choosing between 16 nanoseconds and surviving a power cut.
+[Benchmarks](BENCHMARKS.md) &nbsp;·&nbsp; [How it works](docs/pocket-l0.md) &nbsp;·&nbsp; [The engine inside](crates/kiban-pocket/README.md) &nbsp;·&nbsp; [Architecture](ARCHITECTURE.md)
 
-Every storage engine since 1970 sold you the same lie: log every write and crawl, or checkpoint once a second and pray.
-
-**kiban-omega** breaks the trade-off — **208M durable ops/sec** on one laptop, **16 ns** hot writes, **0.57 s** cold reopen, real **`fdatasync` every 5 ms**.
-
-<br/>
-
-[Architecture](ARCHITECTURE.md) &nbsp;·&nbsp; [Pocket L0 Spec](docs/pocket-l0.md) &nbsp;·&nbsp; [`kiban-pocket`](crates/kiban-pocket/README.md) &nbsp;·&nbsp; [Benchmarks](BENCHMARKS.md)
-
-</div>
-
-<br/>
-
-<picture>
-  <img alt="Kiban-Omega vs Microsoft FASTER Durable Throughput" src="assets/benchmark-hero.svg" width="100%">
-</picture>
-
-<br/>
-
-## Why it works
-
-Light travels **5 meters** in 16 nanoseconds. In that time, `kiban-pocket` hashes an arbitrary key, probes a single 64-byte cache line, atomically swaps the value across 16 competing cores, and decides whether this core owns the epoch log entry.
-
-Three ideas do the heavy lifting:
-
-- **One trip to RAM, not two.** Microsoft FASTER chases a pointer from hash bucket to log record. We pack quotiented `<= 8 B` keys and values straight into their home 64-byte cache line (**99.2%** home-line hit rate). Larger payloads spill cleanly into an epoch-reclaimed slab.
-- **First-touch epoch journaling.** Every slot carries a wide epoch tag. A single atomic CAS elects **the one core globally** that first touched a key in the current 5 ms window. That core writes one 16-byte entry. Writes `#2` through `#500` across all 16 cores log **nothing** — collapsing skewed traffic down to **2.96 bytes on disk per write**.
-- **Real `fdatasync`, 200× tighter than FASTER.** FASTER takes an unsynced `O_DIRECT` checkpoint once a second and loses half its speed doing it. We encode dirty keys in parallel and `fdatasync` every **5 ms**, then drain cold entries into immutable, emptiest-first compacted segments.
-
-> **We killed our own clever math.**
->
-> We built a homomorphic telescoping XOR-IBLT first (`(v₀⊕v₁) ⊕ (v₁⊕v₂) = v₀⊕v₂`) to cancel hot writes algebraically across cores. The math was airtight; silicon killed it. Merging 16 private sketches dragged **1.4 KB of cross-core L3 traffic per dirty key**, making it 3–4× slower than the exact first-touch journal we built as its fallback (`24.5M` vs `88M` ops/s). We deleted the IBLT and kept what won on bare metal.
-
-<br/>
-
-<picture>
-  <img alt="Kiban-Omega Two-Tier Architecture" src="assets/architecture.svg" width="100%">
-</picture>
-
-<br/>
-
-## The Numbers
-
-Measured on an **Intel Core Ultra 9 185H** (`AVX2 · GFNI · BMI2 · SSE4.2`) over real **WD PC SN740 NVMe + `dm-crypt` + `btrfs`**. 16 threads, 5M keys, 3 interleaved runs (**276 / 276 valid**, zero bad reads).
-
-| Workload | Kiban-Ω `bg` *(5 ms `fdatasync`)* | FASTER `ck1000` *(1s unsynced)* | FASTER `ck0` *(memory-only)* | Old Kiban *(commit)* |
-| --- | ---: | ---: | ---: | ---: |
-| **8 B · `z0`** *(100% read)* | **235.5M** | – | 106.2M | – |
-| **8 B · `z5`** *(95/5 Zipf)* | **208.3M** *(3.3×)* | 63.1M | 100.5M | – |
-| **8 B · `z50`** *(50/50 Zipf)* | **108.7M** *(3.0×)* | 36.0M | 85.0M | – |
-| **8 B · `u50`** *(50/50 Unif)* | **83.4M** *(5.2×)* | 16.0M | 59.7M | – |
-| **64 B · `z0`** *(100% read)* | **121.7M** *(265.7M batch 32)* | – | 93.5M | 45.0M |
-| **64 B · `z5`** *(95/5 Zipf)* | **98.1M** *(1.9×)* | 52.7M | 89.6M | 8.5M |
-| **64 B · `z50`** *(50/50 Zipf)* | **65.5M** *(1.8×)* | 36.3M | 63.5M | 1.7M |
-| **64 B · `u50`** *(50/50 Unif)* | **29.2M** *(unstable)* | 15.5M | **47.6M** | 1.4M |
-
-<details>
-<summary><b>Every-op latency, cold reopen &amp; memory breakdown</b></summary>
-
-<br/>
-
-| Metric *(64 B, 16T, 5M keys)* | Kiban-Ω `bg` | FASTER `ck1000` | Old Kiban |
-| --- | ---: | ---: | ---: |
-| `z50` Read `p50 / p99 / p99.9` | **272 ns / 688 ns / 1.0 µs** | 444 ns / 1.8 µs / 3.3 µs | 672 ns / 2.3 µs / 35 µs |
-| `z50` Write `p50 / p99 / p99.9` | **256 ns / 624 ns / 2.7 µs** | 472 ns / 2.4 µs / 4.5 µs | 3.3 µs / 137 µs / 2.1 ms |
-| Cold reopen after load *(cache evicted)* | **0.57 s** | – | 24.4 s *(42×)* |
-| Cold reopen after 5 s `z50` writes | **1.34 s** | – | 28.2 s *(21×)* |
-| Peak RSS (`z5` / `z50` / `u50`) | **1.0 / 2.3 / 2.1 GB** | 1.3 / 1.4 / 2.0 GB | 6.3 / 6.6 / 7.4 GB |
-
-Standalone `kiban-pocket` single-thread median latency (8 B): **8 ns** hot get · **16 ns** hot put · **147 ns** cold get (**18 ns** batched) · **155 ns** cold put (**23 ns** batched).
-
-</details>
-
-<br/>
-
-## What's still broken
-
-No marketing gloss — here is where it still loses today:
-
-- **64 B uniform random (`u50`).** Loses to memory-only FASTER/F2 (`29.2M` vs `47.6M`), 5 of 11 disk runs dipped to 10–18M, and it hits a real **128–162 ms** housekeeping stall (present on `tmpfs` too). Next bug on the chopping block.
-- **Bigger-than-RAM.** `pocket_l0` bounds the hot tier and drains cleanly, but the cold tier still holds its keys and values in RAM. True 1 TB-on-16 GB needs a disk-backed cold reader.
-- **Per-256-write synchronous `wait`.** Blocking writer threads on `fdatasync` caps 50/50 throughput at **6.1–7.8M ops/s** (physics of NVMe sync).
-- **Platform.** `pocket_l0` targets `x86_64` Linux with `AVX2`; other platforms fall back to the cold tier.
-
-<br/>
-
-## Crash-tested, not wishful thinking
-
-**388 tests passing** (`cargo test --workspace --release`, clean `clippy -D warnings`):
-
-- **126 `kill -9` rounds** across `kiban-pocket`, `io_uring`, checkpoints, and mid-drain transitions.
-- **Simulated power loss & injected `fsync` failures** in the cold tier — zero lost acknowledged writes, zero resurrected deletes.
-- **22,000 deterministic simulation seeds** (`src/sim/`) covering external synchrony, cross-lane causal taint, `GF(2⁸)` torn-sector self-healing, and `LtHash` conservation.
-- **32,000+ property & SIMD differential tests** verifying bit-exact equivalence across `AVX2`, `GFNI`, `BMI2`, `SSE4.2`, and scalar.
-
-<br/>
-
-## Quickstart
+```toml
+kiban-omega = { git = "https://github.com/aetosdios27/kiban-omega" }
+```
 
 ```rust
 use kiban_omega::db::{KibanOmega, KibanOmegaOptions, PocketL0Config};
 
-let db = KibanOmega::open("./data", KibanOmegaOptions {
-    pocket_l0: Some(PocketL0Config::default()), // 5 ms fdatasync epoch journal
-    ..Default::default()
-})?;
+fn main() -> std::io::Result<()> {
+    let db = KibanOmega::open("./data".as_ref(), KibanOmegaOptions {
+        pocket_l0: Some(PocketL0Config::default()), // the fast part
+        ..Default::default()
+    })?;
 
-let tok = db.put(b"user:42", b"rust-systems")?;
-assert_eq!(db.get(b"user:42")?.as_deref(), Some(&b"rust-systems"[..]));
+    let saved = db.put(b"user:42", b"ships on fridays")?; // back in nanoseconds
+    db.wait_durable(saved)?;                              // on disk, milliseconds later
 
-db.wait_durable(tok)?; // or let 5 ms background epochs flush continuously
+    assert_eq!(db.get(b"user:42").unwrap(), b"ships on fridays");
+    Ok(())
+}
 ```
+
+<br>
+
+<img src="assets/race.svg" width="100%" alt="Faster than FASTER. Millions of operations per second, both saving to disk. Mostly reads: kiban-omega 208, FASTER 63. Half writes: 109 against 36. Half writes on random keys: 83 against 16.">
+
+<sub>One laptop, 16 threads, 5 million keys, median of 3 runs. kiban-omega syncs every 5 ms, FASTER takes a checkpoint every second. <a href="#all-the-numbers">All the numbers</a>, including the ones we lose.</sub>
+
+<br>
+
+<img src="assets/saves.svg" width="100%" alt="A crash costs you whatever isn't saved. Drawn to scale: FASTER saves every second, kiban-omega every 5 milliseconds.">
+
+<sub>Add the time your disk takes to finish the sync. Can't lose a single write? Call <code>wait_durable</code> and it comes back when the write is on disk.</sub>
+
+<br>
+
+<img src="assets/once.svg" width="100%" alt="Write it 500 times. Log it once.">
+
+Most databases log every write. But if a counter goes up 500 times in 5 milliseconds, only the last value matters after a crash.
+
+So the first core to touch a key in each 5 ms window puts it on a list. Everyone after that just updates memory and leaves. When the window closes, the final value goes to disk, once.
+
+Small keys and values sit together in a single cache line, so finding one is usually one trip to memory.
+
+<br>
+
+## Seriously, kill it
+
+```bash
+git clone https://github.com/aetosdios27/kiban-omega && cd kiban-omega
+cargo run --release --example kill_me
+```
+
+This starts a writer, hits it with `kill -9` at a random moment, reopens the store and looks for every write it had confirmed. Then it does it again.
+
+```text
+kill -9 #1     4675000 writes confirmed   back in  72.0 ms   0 lost
+kill -9 #2     5990000 writes confirmed   back in 200.0 ms   0 lost
+kill -9 #3     1275000 writes confirmed   back in 204.1 ms   0 lost
+kill -9 #4     8895000 writes confirmed   back in 331.2 ms   0 lost
+...
+still here.
+```
+
+If you ever see a number other than 0 in that last column, [open an issue](https://github.com/aetosdios27/kiban-omega/issues). We want it badly.
+
+<br>
+
+## Where it still gets beaten
+
+- **Bigger values, random keys, half writes.** At 64 bytes, FASTER with saving turned off does 48M and we do 29M. Some writes also freeze for a tenth of a second, and the worst one took 0.3 s. That one is next.
+- **More data than RAM.** Everything has to fit in memory today.
+- **Waiting for the disk all the time.** Wait after every 256 writes and half-write loads drop to 6–9M a second.
+- **Anything but x86-64 Linux with AVX2.** The fast part needs it, and you have to switch it on, as above.
+- **An actual power cut.** We've killed the process, cut up the log files and simulated power loss. Nobody has yanked the cord on a real machine yet.
+
+<br>
+
+## All the numbers
 
 <details>
-<summary><b>Agent memory (<code>output_gate</code> + crystals), Python, C ABI &amp; MCP server</b></summary>
+<summary><b>Throughput against FASTER</b></summary>
 
-<br/>
+<br>
 
-**Rust — Agent Memory & External Synchrony**
+Millions of operations per second, one operation at a time.
+
+| 8-byte values | kiban-omega | FASTER, saving | FASTER, memory only |
+| --- | ---: | ---: | ---: |
+| Only reads | **235.5** | – | 106.2 |
+| 5% writes | **208.3** | 63.1 | 100.5 |
+| 50% writes | **108.7** | 36.0 | 85.0 |
+| 50% writes, random keys | **83.4** | 16.0 | 59.7 |
+
+| 64-byte values | kiban-omega | FASTER, saving | FASTER, memory only |
+| --- | ---: | ---: | ---: |
+| Only reads | **121.7** | – | 93.5 |
+| 5% writes | **98.1** | 52.7 | 89.6 |
+| 50% writes | **65.5** | 36.3 | 63.5 |
+| 50% writes, random keys | 29.2 | 21.6 | **47.6** |
+
+"kiban-omega" is always saving, every 5 ms. "FASTER, saving" takes a checkpoint every second. Except in the "random keys" rows, some keys are much hotter than others (Zipf). The last row jumps around a lot between runs, for both.
+
+Intel Core Ultra 9 185H, WD SN740 NVMe, dm-crypt, btrfs.
+
+</details>
+
+<details>
+<summary><b>Latency and reopening</b></summary>
+
+<br>
+
+64-byte values, 50% writes, 16 threads, all of them going flat out.
+
+| | median | p99 | p99.9 |
+| --- | ---: | ---: | ---: |
+| Read, kiban-omega | **272 ns** | **688 ns** | **1.0 µs** |
+| Read, FASTER | 444 ns | 1.8 µs | 3.3 µs |
+| Write, kiban-omega | **256 ns** | **624 ns** | **2.7 µs** |
+| Write, FASTER | 472 ns | 2.4 µs | 4.5 µs |
+
+Reopening 5 million keys after an unclean exit, with nothing cached: **0.57 s** right after loading them, **1.34 s** after another 5 seconds of writes. The more it has written since its last checkpoint, the longer it takes.
+
+</details>
+
+<br>
+
+## Also in the box
+
+<details>
+<summary><b>Memory for AI agents</b></summary>
+
+<br>
+
+Store what an agent learns, get back what matters most or what happened last, and hold a reply until the memory behind it is on disk.
+
 ```rust
-use kiban_omega::db::{CompressionPolicy, KibanOmega, KibanOmegaOptions};
+use kiban_omega::db::{KibanOmega, KibanOmegaOptions};
 use kiban_omega::wal::CausalTokenVec;
 
-let db = KibanOmega::open("./agent_mem", KibanOmegaOptions {
-    num_lanes: 8,
-    compression_policy: CompressionPolicy::HotRawColdRans,
-    ..Default::default()
-})?;
+fn main() -> std::io::Result<()> {
+    let db = KibanOmega::open("./agent".as_ref(), KibanOmegaOptions::default())?;
 
-let (id, tok) = db.put_new(42, 10.0, 1_700_000_000.0, b"user prefers Rust storage engines")?;
+    // agent 42, importance 10, timestamp, memory
+    let (id, saved) = db.put_new(42, 10.0, 1_700_000_000.0, b"prefers window seats")?;
 
-let mut causal = CausalTokenVec::default();
-causal.record_token(tok);
-db.output_gate(&causal, || "saved");
+    // Don't say "I'll remember that" until it's true.
+    let mut waits_for = CausalTokenVec::default();
+    waits_for.record_token(saved);
+    db.output_gate(&waits_for, || println!("I'll remember that."));
 
-let bytes  = db.get_id(id)?.unwrap();      // CRC32C-verified zero-index recall
-let top    = db.top_important(42, 10);     // 0.04 us p50 (time-invariant decay)
-let recent = db.recent_for_agent(42, 10);  // 0.06 us p50 (recency crystal)
+    assert_eq!(db.get_id(id).unwrap().unwrap(), b"prefers window seats");
+    let important = db.top_important(42, 10);
+    let recent = db.recent_for_agent(42, 10);
+    println!("{} important, {} recent", important.len(), recent.len());
+    Ok(())
+}
 ```
 
-**Python (`ctypes`) & stdio MCP Server**
+</details>
+
+<details>
+<summary><b>Python, and an MCP server</b></summary>
+
+<br>
+
 ```bash
 cargo build --release -p kiban-omega-ffi
-PYTHONPATH=bindings/python python3 -m kiban_omega_mcp --dir ./agent_mem
+export PYTHONPATH=bindings/python
 ```
 
 ```python
 from kiban_omega import KibanOmega
 
-with KibanOmega("./agent_mem") as db:
-    mem_id, tok = db.put_new(42, 10.0, 1_700_000_000.0, b"user prefers Rust")
-    db.output_gate([tok])
-    assert db.get_id(mem_id) == b"user prefers Rust"
+with KibanOmega("./agent") as db:
+    mem_id, saved = db.put_new(42, b"prefers window seats", importance=10.0)
+    db.sync_all()
+    assert db.get_id(mem_id) == b"prefers window seats"
+```
+
+```bash
+KIBAN_OMEGA_DIR=./agent python3 -m kiban_omega_mcp
 ```
 
 </details>
 
-```bash
-# Run all 388 tests (crash, power-loss, SIMD differential, Pocket L0)
-cargo test --workspace --release
+<br>
 
-# Standalone kiban-pocket latency & throughput
-RUSTFLAGS="-C target-cpu=native" cargo run --release -p kiban-pocket --example pocket_bench -- lat 5000000
-```
-
-<br/>
-
-<div align="center">
-  <sub>MIT · Built in Rust with 3 core dependencies (<code>blake3</code>, <code>libc</code>, <code>io-uring</code>)</sub>
-</div>
+<sub>基盤, <i>kiban</i>: the foundation, the thing everything else stands on. &nbsp;·&nbsp; <a href="LICENSE">MIT</a></sub>
