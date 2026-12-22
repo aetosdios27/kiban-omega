@@ -18,7 +18,7 @@ pub use checkpoint::{
 };
 pub use engine::{
     CausalTokenVec, ColdCompactStats, DurabilityToken, DurableFrontier, GateWaitStats,
-    MAX_CAUSAL_LANES, RecoveredState, WalConfig, WalEngine,
+    L0_LANE, MAX_CAUSAL_LANES, RecoveredState, WalConfig, WalEngine,
 };
 pub use frame::{FRAME_SIZE, MAX_RECORD_BYTES, PARITY_STRIPE_K, WalOp, WalRecord};
 pub use live_keys::{LiveKeyMap, LiveKeyMapStats};

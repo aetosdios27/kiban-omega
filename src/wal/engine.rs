@@ -46,6 +46,9 @@ const INSTALL_SLICE_SIZE: usize = 16;
 
 /// Maximum lanes tracked in a fixed-size stack `CausalTokenVec`.
 pub const MAX_CAUSAL_LANES: usize = 16;
+/// Lane number of tokens for writes to the pocket L0 tier, which has a journal of its own:
+/// their `lsn` is an epoch. Only `KibanOmega` can wait for them, not the `WalEngine`.
+pub const L0_LANE: u16 = MAX_CAUSAL_LANES as u16;
 
 /// Opaque durability handle returned immediately by `WalEngine::put()` / `delete()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,22 +66,23 @@ pub struct DurabilityToken {
 /// ensures `output_gate_causal` waits until BOTH lanes are durable!
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CausalTokenVec {
-    pub lsns: [u64; MAX_CAUSAL_LANES],
+    /// One per WAL lane, and the last one ([`L0_LANE`]) for the pocket L0 tier.
+    pub lsns: [u64; MAX_CAUSAL_LANES + 1],
 }
 
 impl CausalTokenVec {
     #[inline]
     pub const fn empty() -> Self {
         Self {
-            lsns: [0u64; MAX_CAUSAL_LANES],
+            lsns: [0u64; MAX_CAUSAL_LANES + 1],
         }
     }
 
     #[inline]
     pub const fn from_token(token: DurabilityToken) -> Self {
-        let mut lsns = [0u64; MAX_CAUSAL_LANES];
+        let mut lsns = [0u64; MAX_CAUSAL_LANES + 1];
         let idx = token.lane_id as usize;
-        if idx < MAX_CAUSAL_LANES {
+        if idx <= MAX_CAUSAL_LANES {
             lsns[idx] = token.lsn;
         }
         Self { lsns }
@@ -87,8 +91,8 @@ impl CausalTokenVec {
     #[inline]
     pub fn record_token(&mut self, token: DurabilityToken) {
         let idx = token.lane_id as usize;
-        debug_assert!(idx < MAX_CAUSAL_LANES);
-        if idx < MAX_CAUSAL_LANES && token.lsn > self.lsns[idx] {
+        debug_assert!(idx <= MAX_CAUSAL_LANES);
+        if idx <= MAX_CAUSAL_LANES && token.lsn > self.lsns[idx] {
             self.lsns[idx] = token.lsn;
         }
     }
@@ -102,8 +106,8 @@ impl JoinSemilattice for CausalTokenVec {
 
     #[inline]
     fn join(&self, other: &Self) -> Self {
-        let mut out = [0u64; MAX_CAUSAL_LANES];
-        for i in 0..MAX_CAUSAL_LANES {
+        let mut out = [0u64; MAX_CAUSAL_LANES + 1];
+        for i in 0..=MAX_CAUSAL_LANES {
             out[i] = self.lsns[i].max(other.lsns[i]);
         }
         Self { lsns: out }
@@ -111,7 +115,7 @@ impl JoinSemilattice for CausalTokenVec {
 
     #[inline]
     fn join_assign(&mut self, other: &Self) {
-        for i in 0..MAX_CAUSAL_LANES {
+        for i in 0..=MAX_CAUSAL_LANES {
             if other.lsns[i] > self.lsns[i] {
                 self.lsns[i] = other.lsns[i];
             }
@@ -526,6 +530,8 @@ impl ColdCompactStats {
         }
     }
 }
+
+const NOT_OURS: &str = "a token of the pocket L0 tier: wait through KibanOmega, not its WAL";
 
 /// Multi-lane WAL engine implementing Light-Cone Commit (A1a) + `GF(2^8)` parity (A1c).
 pub struct WalEngine<B: StorageBackend> {
@@ -1782,6 +1788,11 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok(synced_lsn)
     }
 
+    /// Token of the newest record buffered in `lane_id`.
+    pub(crate) fn newest_token(&self, lane_id: u16) -> DurabilityToken {
+        DurabilityToken { lane_id, lsn: self.fronts[lane_id as usize].lock().unwrap().buffered_lsn }
+    }
+
     pub fn sync_all(&self) -> io::Result<DurableFrontier> {
         for lane_id in 0..self.config.num_lanes {
             self.flush_and_sync_lane(lane_id as u16)?;
@@ -1801,6 +1812,7 @@ impl<B: StorageBackend> WalEngine<B> {
 
     #[inline]
     pub fn is_durable(&self, token: DurabilityToken) -> bool {
+        assert_ne!(token.lane_id, L0_LANE, "{NOT_OURS}");
         self.durability[token.lane_id as usize]
             .durable_lsn
             .load(Ordering::Acquire)
@@ -1808,6 +1820,7 @@ impl<B: StorageBackend> WalEngine<B> {
     }
 
     pub fn wait_durable(&self, token: DurabilityToken) -> GateWaitStats {
+        assert_ne!(token.lane_id, L0_LANE, "{NOT_OURS}");
         let dur = &self.durability[token.lane_id as usize];
         if dur.durable_lsn.load(Ordering::Acquire) >= token.lsn {
             return GateWaitStats {
@@ -1843,6 +1856,8 @@ impl<B: StorageBackend> WalEngine<B> {
 
     /// Blocks until every lane in `causal` reaches its required LSN.
     pub fn wait_durable_causal(&self, causal: &CausalTokenVec) -> GateWaitStats {
+        // Skipping it silently would release output that a crash can still take back.
+        assert_eq!(causal.lsns[L0_LANE as usize], 0, "{NOT_OURS}");
         let t_start = Instant::now();
         let mut all_already_durable = true;
         let mut last_fsync_to_release = Duration::ZERO;

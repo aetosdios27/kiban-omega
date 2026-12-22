@@ -37,6 +37,15 @@ use crate::manifold::{DedupManifold, ManifoldError, MemoryId, fast_crc32};
 use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
 use crate::sched::PkIoScheduler;
 use crate::transport::TransportIndex;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hot;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[path = "db/hot_stub.rs"]
+mod hot;
+mod tiered;
+use hot::{Found, Hot};
+pub use tiered::{PocketL0Config, PocketL0Stats, ValueBatch};
+
 use crate::wal::{
     CausalTokenVec, CheckpointMeta, ColdCompactStats, DurabilityToken, DurableFrontier,
     FileBackend, GateWaitStats, MAX_RECORD_BYTES, SectionBlob, SectionKind, StorageBackend,
@@ -76,6 +85,13 @@ pub struct KibanOmegaOptions {
     /// Write a checkpoint when the database is dropped, so a clean shutdown reopens without
     /// replaying the WAL. A crash still recovers by replay (or from the last valid checkpoint).
     pub checkpoint_on_close: bool,
+    /// Keep recently written keys in a `kiban-pocket` engine in front of everything else.
+    /// `None` (the default) turns this off; a tier left by an earlier run is then moved to
+    /// the cold tier on open. Needs a backend with a directory, x86-64 Linux and AVX2.
+    ///
+    /// Builds from before this option existed do not see that tier. Before going back to
+    /// one, open the store once with `None`. See `docs/pocket-l0.md`.
+    pub pocket_l0: Option<PocketL0Config>,
 }
 
 impl Default for KibanOmegaOptions {
@@ -93,6 +109,7 @@ impl Default for KibanOmegaOptions {
             sieve_cache_bytes: 32 * 1024 * 1024,
             checkpoint_every_compactions: 0,
             checkpoint_on_close: true,
+            pocket_l0: None,
         }
     }
 }
@@ -262,6 +279,12 @@ impl OrderedShardSlot {
 const DELTA_GATE_TOTAL_BYTES: usize = 256 * 1024;
 const DELTA_GATE_MIN_WORDS: usize = 512;
 const DELTA_GATE_MAX_WORDS: usize = 1024;
+
+/// The ordered shard, of `n`, that a key with this hash belongs to.
+#[inline]
+const fn shard_of(n: usize, hash: u64) -> usize {
+    if n.is_power_of_two() { hash as usize & (n - 1) } else { hash as usize % n }
+}
 
 #[inline]
 const fn delta_gate_words_for_shards(shard_count: usize) -> usize {
@@ -608,68 +631,80 @@ struct OrderedShard {
     verify_state: ShardVerifyState,
 }
 
+/// Keys to take out of an `OrderedShard`, with everything that takes long already done.
+struct Removal<'k> {
+    /// Keys the shard has, and their hashes.
+    keys: Vec<(&'k [u8], u64)>,
+    /// `base` without them; `None` if it had none of them.
+    base: Option<OrderedGeneration>,
+    base_lt: LtHash,
+    live_lt: LtHash,
+}
+
 impl OrderedShard {
-    /// Removes a key during incremental post-checkpoint WAL tail delete replay.
-    fn remove_key_for_recovery(&mut self, key: &[u8], hash: u64) {
-        let mut removed_val: Option<SharedBytes> = None;
-        if let Some(v) = self.active.remove(key) {
-            removed_val = Some(v);
-        }
-        // Check sealed deltas and base; rebuild `base` lazily only if a deleted key lived there.
-        let in_sealed = self
-            .sealed
-            .iter()
-            .any(|d| d.entries.contains_key(key));
-        let in_base = self.base.get_index(key);
-        if in_sealed {
-            for delta in &mut self.sealed {
-                if delta.entries.contains_key(key) {
-                    let mut map = delta.entries.clone();
-                    if let Some(v) = map.remove(key)
-                        && removed_val.is_none()
-                    {
-                        removed_val = Some(v);
-                    }
-                    *delta = Arc::new(SealedDelta {
-                        entries: map,
-                        gate: delta.gate.clone(),
-                    });
-                }
+    /// Prepares the removal of `keys` (no duplicates) with their hashes. The result is
+    /// valid until the shard's keys or values, or its `base`, change. One removal
+    /// rebuilds `base` once, however many keys it takes out.
+    fn plan_removal<'k>(&self, keys: impl IntoIterator<Item = (&'k [u8], u64)>) -> Removal<'k> {
+        let mut out = Removal {
+            keys: Vec::new(),
+            base: None,
+            base_lt: LtHash::zero(),
+            live_lt: LtHash::zero(),
+        };
+        let mut gone = Vec::new();
+        for (key, hash) in keys {
+            let Some(live) = self.get_shared_hashed(key, hash) else { continue };
+            out.live_lt.insert_kv(key, live);
+            out.keys.push((key, hash));
+            if let Some(i) = self.base.get_index(key) {
+                out.base_lt.insert_kv(key, &self.base.entries[i].1);
+                gone.push(i);
             }
         }
-        if let Some(idx) = in_base {
-            let base_val = Arc::clone(&self.base.entries[idx].1);
-            if removed_val.is_none() {
-                removed_val = Some(Arc::clone(&base_val));
-            }
-            let mut entries = Vec::with_capacity(self.base.entries.len().saturating_sub(1));
-            for (i, pair) in self.base.entries.iter().enumerate() {
-                if i != idx {
-                    entries.push((Arc::clone(&pair.0), Arc::clone(&pair.1)));
-                }
-            }
-            let boxed = entries.into_boxed_slice();
-            let items: Vec<_> = boxed
+        if !gone.is_empty() {
+            gone.sort_unstable();
+            let mut gone = gone.into_iter().peekable();
+            let entries: Box<[_]> = (self.base.entries.iter().enumerate())
+                .filter(|(i, _)| gone.next_if_eq(i).is_none())
+                .map(|(_, e)| e.clone())
+                .collect();
+            let items: Vec<_> = entries
                 .iter()
                 .enumerate()
                 .map(|(i, (k, _))| (k.as_ref(), i as u32))
                 .collect();
             let transport = TransportIndex::build(&items, 1);
-            let key_block_crcs = compute_key_block_crcs(&boxed);
-            self.next_gen_id = self.next_gen_id.wrapping_add(1);
-            self.base = Arc::new(OrderedGeneration {
-                entries: boxed,
-                transport,
-                key_block_crcs,
-                gen_id: self.next_gen_id,
-            });
-            self.base_carried_lthash.remove_kv(key, &base_val);
-            self.verify_state.reset();
+            let key_block_crcs = compute_key_block_crcs(&entries);
+            out.base = Some(OrderedGeneration { entries, transport, key_block_crcs, gen_id: 0 });
         }
-        if let Some(old_val) = removed_val {
-            self.live_count = self.live_count.saturating_sub(1);
-            self.syndrome.toggle(hash);
-            self.live_ordered_lthash.remove_kv(key, &old_val);
+        out
+    }
+
+    fn apply_removal(&mut self, plan: Removal<'_>) {
+        for (key, hash) in &plan.keys {
+            self.active.remove(*key);
+            self.live_count -= 1;
+            self.syndrome.toggle(*hash);
+        }
+        if self.active.is_empty() {
+            self.active_gate.clear();
+        }
+        // Gates may stay as they are: they only ever say "maybe".
+        for delta in &mut self.sealed {
+            if plan.keys.iter().any(|(k, _)| delta.entries.contains_key(*k)) {
+                let mut entries = delta.entries.clone();
+                plan.keys.iter().for_each(|(k, _)| drop(entries.remove(*k)));
+                *delta = Arc::new(SealedDelta { entries, gate: delta.gate.clone() });
+            }
+        }
+        self.live_ordered_lthash.sub_assign(&plan.live_lt);
+        if let Some(mut base) = plan.base {
+            self.next_gen_id = self.next_gen_id.wrapping_add(1);
+            base.gen_id = self.next_gen_id;
+            self.base = Arc::new(base);
+            self.base_carried_lthash.sub_assign(&plan.base_lt);
+            self.verify_state.reset();
         }
     }
 }
@@ -1784,13 +1819,15 @@ pub struct KibanOmega<B: StorageBackend> {
     cold_sieve_cache: RwLock<SieveCache<MemoryId, Vec<u8>>>,
     /// Phase V3 per-agent cognitive retrieval indexes (lazily populated on `put_memory_cognitive`).
     cognitive: RwLock<HashMap<u32, AgentCognitiveIndex>>,
-    ordered: Vec<OrderedShardSlot>,
+    ordered: Arc<[OrderedShardSlot]>,
     ordered_mask: usize,
-    aux: Mutex<ColdAuxiliaryState>,
+    aux: Arc<Mutex<ColdAuxiliaryState>>,
     pk_sched: PkIoScheduler,
     frames_healed_on_open: usize,
     loaded_from_checkpoint: bool,
     compactions: std::sync::atomic::AtomicU64,
+    /// See `tiered`.
+    hot: Option<Arc<Hot>>,
 }
 
 impl KibanOmega<FileBackend> {
@@ -1805,6 +1842,7 @@ impl KibanOmega<FileBackend> {
 
 impl<B: StorageBackend> Drop for KibanOmega<B> {
     fn drop(&mut self) {
+        self.close_hot();
         // Only backends that store checkpoints are synced here; simulated crash backends keep
         // their unsynced state exactly as the test left it.
         if self.opts.checkpoint_on_close
@@ -1821,6 +1859,13 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// Opens (and recovers if existing WAL frames are present) a `KibanOmega` engine
     /// over any `StorageBackend` (`FileBackend` or `SimBackend`).
     pub fn open_with_backend(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
+        let mut db = Self::open_cold(backend, opts)?;
+        db.open_hot()?;
+        Ok(db)
+    }
+
+    /// Opens everything but the pocket L0 tier.
+    fn open_cold(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
         if let Some(dir) = backend.checkpoint_dir()
             && let Some(db) = Self::try_open_from_checkpoint(&backend, &opts, dir)?
         {
@@ -1975,11 +2020,12 @@ impl<B: StorageBackend> KibanOmega<B> {
             cognitive: RwLock::new(HashMap::new()),
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
-            aux: Mutex::new(aux),
+            aux: Arc::new(Mutex::new(aux)),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
             loaded_from_checkpoint: false,
             compactions: std::sync::atomic::AtomicU64::new(0),
+            hot: None,
         };
 
         // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
@@ -1993,7 +2039,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         owners: &HashMap<u128, Option<u32>>,
     ) -> io::Result<()> {
         let mut cog_records: Vec<CognitiveRecord> = Vec::new();
-        for shard in &db.ordered {
+        for shard in db.ordered.iter() {
             let aux_guard = shard.state.read().unwrap();
             debug_assert!(!aux_guard.has_deltas());
             for (k, v) in aux_guard.base.entries.iter() {
@@ -2282,6 +2328,7 @@ impl<B: StorageBackend> KibanOmega<B> {
 
         // Reconcile any delete tombstones recorded before the checkpoint (e.g. via `wal().delete()`)
         // unless a newer `Put` superseded the tombstone.
+        let mut doomed: Vec<HashMap<&[u8], u64>> = vec![HashMap::new(); shard_count];
         for lane_meta in &loaded.lanes {
             for (k, tomb_rec) in &lane_meta.tombstones {
                 let is_still_deleted = (0..num_lanes).all(|lane_idx| {
@@ -2293,13 +2340,24 @@ impl<B: StorageBackend> KibanOmega<B> {
                 });
                 if is_still_deleted {
                     let kh = hash_key_64(k).max(1);
-                    ordered[kh as usize % shard_count].remove_key_for_recovery(k, kh);
+                    doomed[kh as usize % shard_count].insert(k.as_slice(), kh);
                 }
             }
         }
+        for (shard, keys) in ordered.iter_mut().zip(&mut doomed) {
+            let plan = shard.plan_removal(keys.drain());
+            shard.apply_removal(plan);
+        }
 
-        // Apply post-checkpoint tail records to `ordered` and `hot_shards`.
-        for rec in &applied_tail {
+        // Apply post-checkpoint tail records to `ordered` and `hot_shards`. Of a key's records
+        // only the last matters to `ordered`; deletes are collected and applied in one go,
+        // since each removal rebuilds a whole shard.
+        let mut last: HashMap<&[u8], usize> = HashMap::new();
+        for (i, rec) in applied_tail.iter().enumerate() {
+            last.insert(&rec.key, i);
+        }
+        for (i, rec) in applied_tail.iter().enumerate() {
+            let is_last = last[rec.key.as_slice()] == i;
             let kh = hash_key_64(&rec.key).max(1);
             match rec.op {
                 WalOp::Put => {
@@ -2329,7 +2387,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                             rec.stamp,
                             ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset()),
                         );
-                    } else {
+                    } else if is_last {
                         let shard = &mut ordered[kh as usize % shard_count];
                         let val_bytes = if rec.compressed {
                             opts.lang_codec
@@ -2349,10 +2407,15 @@ impl<B: StorageBackend> KibanOmega<B> {
                     }
                 }
                 WalOp::Delete => {
-                    let shard = &mut ordered[kh as usize % shard_count];
-                    shard.remove_key_for_recovery(&rec.key, kh);
+                    if is_last {
+                        doomed[kh as usize % shard_count].insert(&rec.key, kh);
+                    }
                 }
             }
+        }
+        for (shard, keys) in ordered.iter_mut().zip(&mut doomed) {
+            let plan = shard.plan_removal(keys.drain());
+            shard.apply_removal(plan);
         }
 
         // Rebuild `decay_fast_slots` from `hot_shards`.
@@ -2451,11 +2514,12 @@ impl<B: StorageBackend> KibanOmega<B> {
             cognitive: RwLock::new(HashMap::new()),
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
-            aux: Mutex::new(aux),
+            aux: Arc::new(Mutex::new(aux)),
             pk_sched: PkIoScheduler::new(opts.pk_slice_bytes),
             frames_healed_on_open,
             loaded_from_checkpoint: true,
             compactions: std::sync::atomic::AtomicU64::new(0),
+            hot: None,
         };
         if !owners.is_empty() && Self::rebuild_cognitive_indexes(&db, &owners).is_err() {
             return Ok(None);
@@ -2645,6 +2709,9 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.frames_healed_on_open
     }
 
+    /// The cold tier's WAL. It knows nothing of the pocket L0 tier: with that,
+    /// `wal().sync_all()` does **not** make recent writes durable. Use [`Self::sync_all`]
+    /// or [`Self::wait_durable`] instead.
     pub fn wal(&self) -> &Arc<WalEngine<B>> {
         &self.wal
     }
@@ -2746,19 +2813,37 @@ impl<B: StorageBackend> KibanOmega<B> {
     }
 
     /// Inserts an ordered user-chosen key via Light-Cone WAL.
+    ///
+    /// With a pocket L0 tier the write goes there instead, `lane_id` is ignored, and the
+    /// token must be waited for with [`Self::wait_durable`] or [`Self::output_gate`]:
+    /// syncing a WAL lane does nothing for it.
     pub fn put_key(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
         if key.starts_with(COGNITIVE_WAL_PREFIX) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved cognitive key"));
         }
+        if let Some(hot) = &self.hot {
+            return Self::put_hot(hot, key, value);
+        }
         self.put_ordered(lane_id, key, value)
     }
 
+    #[inline]
     fn put_ordered(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
+        Self::put_cold(&self.wal, &self.ordered, lane_id, key, value)
+    }
+
+    fn put_cold(
+        wal: &WalEngine<B>,
+        ordered: &[OrderedShardSlot],
+        lane_id: u16,
+        key: &[u8],
+        value: &[u8],
+    ) -> io::Result<DurabilityToken> {
         let hash = hash_key_64(key).max(1);
         // Precompute new entry's LtHash element before acquiring `write_order`
         // so concurrent writers on the same shard overlap their XOF work.
         let mut lt_delta = LtHash::from_kv(key, value);
-        let slot = &self.ordered[self.ordered_idx(hash)];
+        let slot = &ordered[shard_of(ordered.len(), hash)];
         let _write_order = slot.write_order.lock().unwrap();
 
         // Peek existing entry under a shared read lock. Holding `write_order` guarantees
@@ -2799,7 +2884,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         }
 
         // Append to WAL outside `state` lock so readers never stall during WAL I/O/locks.
-        let (_, tok) = self.wal.put_hashed(lane_id, b"kv:", key, hash, value, None, None)?;
+        let (_, tok) = wal.put_hashed(lane_id, b"kv:", key, hash, value, None, None)?;
         let key_arc = existing_key.unwrap_or_else(|| Arc::from(key));
         let val_arc: SharedBytes = Arc::from(value);
 
@@ -2912,6 +2997,18 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// `active` / `sealed` deltas, then the immutable `base` generation's
     /// 1D Optimal Transport index).
     pub fn get_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(hot) = &self.hot {
+            let mut out = Vec::new();
+            match hot.find(key, &mut out) {
+                Found::Live => return Some(out),
+                Found::Buried => return None,
+                Found::Absent => {}
+            }
+        }
+        self.get_cold(key)
+    }
+
+    fn get_cold(&self, key: &[u8]) -> Option<Vec<u8>> {
         let hash = hash_key_64(key).max(1);
         let shard = self.ordered[self.ordered_idx(hash)].state.read().unwrap();
         shard.get_shared_hashed(key, hash).map(|v| v.to_vec())
@@ -2926,12 +3023,19 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// pipeline without per-shard grouping allocations, and materializes owned
     /// `Vec<u8>` outputs directly without intermediate `Arc` refcount traffic.
     pub fn get_batch_pipelined(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        match &self.hot {
+            Some(hot) => self.get_batch_tiered(hot, keys),
+            None => self.get_batch_cold(keys),
+        }
+    }
+
+    fn get_batch_cold(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
         let n = keys.len();
         if n == 0 {
             return Vec::new();
         }
         if n == 1 {
-            return vec![self.get_key(keys[0])];
+            return vec![self.get_cold(keys[0])];
         }
         if n <= 64 {
             let mut touched = 0u64;
@@ -3142,12 +3246,14 @@ impl<B: StorageBackend> KibanOmega<B> {
         causal: &CausalTokenVec,
         emit_output: F,
     ) -> (T, GateWaitStats) {
-        self.wal.output_gate_causal(causal, emit_output)
+        let stats = self.wait_durable_causal(causal);
+        (emit_output(), stats)
     }
 
-    /// Classic synchronous durability barrier across all WAL lanes.
+    /// Classic synchronous durability barrier across all WAL lanes and the pocket L0 tier.
     pub fn sync_all(&self) -> io::Result<DurableFrontier> {
-        self.wal.sync_all()
+        let frontier = self.wal.sync_all()?;
+        self.sync_hot(frontier)
     }
 
     /// A7 idle / LLM-wait hint: warms predicted next reads via Markov model.
@@ -3161,7 +3267,10 @@ impl<B: StorageBackend> KibanOmega<B> {
     }
 
     /// Captures a lightweight snapshot descriptor (`LtHash` + `GF(2^64)` syndrome sketch).
+    /// With a pocket L0 tier this reads all of that tier, and is exact only while nobody
+    /// writes to it.
     pub fn snapshot(&self) -> EngineSnapshot {
+        let _still = self.hold_drains();
         let shards: Vec<_> = self.ordered.iter().map(|s| s.state.read().unwrap()).collect();
         let mut lt = LtHash::zero();
         let mut combined_syn = SyndromeSketch::new();
@@ -3176,12 +3285,15 @@ impl<B: StorageBackend> KibanOmega<B> {
             total_seq += guard.seq;
         }
         let live_keys = self.wal.total_live_count();
-        EngineSnapshot {
+        drop(shards);
+        let mut snap = EngineSnapshot {
             stamp: HlcStamp::new(total_seq, 0),
             lthash: lt,
             syndrome: combined_syn,
             live_keys,
-        }
+        };
+        self.overlay_hot(&mut snap);
+        snap
     }
 
     /// `O(diff^2)` snapshot diffing via `GF(2^64)` power-sum syndromes.
@@ -3316,7 +3428,10 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// threshold; carried `LtHash` proofs hash only changed entries; and a rotating
     /// incremental verifier re-checks unchanged `base` entries (both `LtHash` and
     /// `key_block_crcs` `crc32c_combine`) with a bounded budget per compaction.
+    ///
+    /// Also drains the pocket L0 tier if it is close to its budget.
     pub fn try_compact(&self) -> io::Result<CompactReport> {
+        self.relieve_hot()?;
         let (report, _) = self.pk_sched.run_background_slice(|| -> io::Result<CompactReport> {
             let mut aux = self.aux.lock().unwrap();
 
@@ -6447,7 +6562,7 @@ mod tests {
             db.put_key((i % 2) as u16, &k, &v).unwrap();
             expected.insert(k, v);
         }
-        for s in &db.ordered {
+        for s in db.ordered.iter() {
             s.lock().unwrap().seal_active();
         }
 
@@ -6464,7 +6579,7 @@ mod tests {
             db.put_key((i % 2) as u16, &k, &v).unwrap();
             expected.insert(k, v);
         }
-        for s in &db.ordered {
+        for s in db.ordered.iter() {
             s.lock().unwrap().seal_active();
         }
 
@@ -6519,7 +6634,7 @@ mod tests {
         // Compact merges base + sealed[0] + sealed[1] + active cleanly.
         let rep2 = db.try_compact().unwrap();
         assert!(rep2.lthash_verified && rep2.crc_combine_verified);
-        for s in &db.ordered {
+        for s in db.ordered.iter() {
             let g = s.lock().unwrap();
             assert!(g.active.is_empty());
             assert!(g.sealed.is_empty());
@@ -6923,7 +7038,7 @@ mod tests {
         db.sync_all().unwrap();
         let reopened =
             KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xDA7A)), opts).unwrap();
-        for shard in &reopened.ordered {
+        for shard in reopened.ordered.iter() {
             let g = shard.lock().unwrap();
             assert!(g.active.is_empty() && g.sealed.is_empty());
             assert!(g.active_gate.is_empty() && g.sealed_gate.is_empty());
@@ -6966,7 +7081,7 @@ mod tests {
             db.put_key((i % 4) as u16, &k, &v).unwrap();
             expected.insert(k, v);
         }
-        for s in &db.ordered {
+        for s in db.ordered.iter() {
             s.lock().unwrap().seal_active();
         }
 
@@ -6983,7 +7098,7 @@ mod tests {
             db.put_key((i % 4) as u16, &k, &v).unwrap();
             expected.insert(k, v);
         }
-        for s in &db.ordered {
+        for s in db.ordered.iter() {
             s.lock().unwrap().seal_active();
         }
 
@@ -7140,7 +7255,7 @@ mod tests {
 
         let rep = db.try_compact().unwrap();
         assert!(rep.lthash_verified && rep.crc_combine_verified);
-        for s in &db.ordered {
+        for s in db.ordered.iter() {
             let g = s.lock().unwrap();
             assert!(g.active.is_empty() && g.sealed.is_empty());
             assert!(g.active_gate.is_empty() && g.sealed_gate.is_empty());

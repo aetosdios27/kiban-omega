@@ -14,6 +14,9 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+kiban-pocket = { path = "crates/kiban-pocket" }
+
 [dev-dependencies]
 proptest = "1"
 
@@ -89,6 +92,6 @@ name = "v3_frontier_math"
 harness = false
 
 [workspace]
-members = ["crates/kiban-omega-ffi"]
+members = ["crates/kiban-omega-ffi", "crates/kiban-pocket"]
 default-members = ["."]
 resolver = "3"

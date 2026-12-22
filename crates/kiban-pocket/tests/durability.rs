@@ -1,0 +1,344 @@
+//! What is on disk after closing, checkpointing and damage.
+mod common;
+use common::*;
+use kiban_pocket::hash::mix;
+use kiban_pocket::{Config, Engine, Op, log};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::time::Duration;
+
+type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The state on disk, read without an engine. `None` if recovery refuses.
+fn on_disk(d: &Dir) -> Option<(u64, bool, Map)> {
+    let f = log::recover(&d.0, 4).ok()?;
+    let mut m = Map::new();
+    if let Some(c) = &f.checkpoint {
+        for i in 0..c.chunks() {
+            c.read(i, |k, v| assert!(m.insert(k.to_vec(), v.to_vec().unwrap()).is_none())).unwrap();
+        }
+        assert_eq!(m.len() as u64, c.entries);
+    }
+    f.replay(|_, k, v| {
+        match v.to_vec() {
+            Some(v) => m.insert(k.to_vec(), v),
+            None => m.remove(&k.to_vec()),
+        };
+    })
+    .unwrap();
+    Some((f.tail.epoch, f.tail.torn, m))
+}
+fn only(d: &Dir, prefix: &str) -> std::path::PathBuf {
+    let f: Vec<_> = d.files().into_iter().filter(|f| f.starts_with(prefix)).collect();
+    assert_eq!(f.len(), 1, "{f:?}");
+    d.0.join(&f[0])
+}
+
+/// Cut the log anywhere: what is left must be the exact state of an earlier epoch.
+#[test]
+fn a_torn_tail_leaves_an_exact_epoch() {
+    let d = Dir::new("torn");
+    let cfg = small(&d.0);
+    let eng = Engine::open(cfg.clone()).unwrap();
+    let seen = hammer(&eng, 8, 4000, 1000, 1000, 1);
+    drop(eng);
+    let oracle = Oracle::new(&seen);
+    let all = log::recover(&d.0, 4).unwrap().epochs();
+    let seg = only(&d, "epochs-");
+    let bytes = std::fs::read(&seg).unwrap();
+    // `ends[i]`: where the log ends if its newest epoch is `ends[i].1`.
+    let mut ends = vec![(4096, 0)];
+    ends.extend(all.iter().scan(4096, |at, e| {
+        *at += e.3;
+        Some((*at, e.0))
+    }));
+    assert_eq!(ends.last().unwrap().0, bytes.len());
+    let mut r = Rng(5);
+    for i in 0..120 {
+        // Right at, just before and just after a record's end, and anywhere.
+        let at = r.below(ends.len() as u64 - 1) as usize;
+        let cut = match i % 4 {
+            0 => ends[at].0,
+            1 => ends[at].0 + 1,
+            2 => ends[at + 1].0 - 1,
+            _ => 4096 + r.below(bytes.len() as u64 - 4096) as usize,
+        };
+        let mut b = bytes[..cut].to_vec();
+        if i % 3 == 0 {
+            // Preallocated but never written.
+            b.resize(bytes.len() + 8192, 0);
+        }
+        std::fs::write(&seg, &b).unwrap();
+        // The last bytes of a record are padding, and zeros do for those.
+        let whole = |e: usize| b.len() >= e && b[..e] == bytes[..e];
+        let want = ends.iter().rev().find(|e| whole(e.0)).unwrap().1;
+        let (epoch, _, got) = on_disk(&d).unwrap();
+        assert_eq!(epoch, want, "cut at {cut}");
+        same(&got, &oracle.at(want), "after the cut");
+        if i % 10 == 0 {
+            // A real reopen drops the torn bytes, and the store works on.
+            let eng = Engine::open(cfg.clone()).unwrap();
+            assert_eq!(eng.recovered().epoch, want);
+            let mut s = eng.session();
+            s.put(b"written after the crash", b"yes").unwrap();
+            s.sync().unwrap();
+            assert!(s.last_write() > want);
+            drop(s);
+            let live = state(&eng);
+            drop(eng);
+            same(&on_disk(&d).unwrap().2, &live, "continued");
+            assert_eq!(live.len(), got.len() + 1);
+        }
+    }
+}
+
+/// Garbage in the middle: either nothing acknowledged was after it, and the epochs
+/// before it survive, or opening must fail. It must never pass unnoticed.
+#[test]
+fn damage_is_cut_off_or_refused() {
+    let d = Dir::new("damage");
+    let eng = Engine::open(small(&d.0)).unwrap();
+    let seen = hammer(&eng, 8, 6000, 1000, 1000, 2);
+    drop(eng);
+    let oracle = Oracle::new(&seen);
+    let all = log::recover(&d.0, 4).unwrap().epochs();
+    let seg = only(&d, "epochs-");
+    let bytes = std::fs::read(&seg).unwrap();
+    let (mut cut, mut refused, mut r) = (0, 0, Rng(6));
+    for i in 0..200 {
+        let mut b = bytes.clone();
+        // Half of the time in the last few records, where nothing vouches for it yet.
+        let n = if i % 2 == 0 { all.len() - 1 - r.below(3) as usize } else { r.below(all.len() as u64) as usize };
+        let from = 4096 + all[..n].iter().map(|e| e.3).sum::<usize>();
+        let at = from + r.below(all[n].3 as u64) as usize;
+        match i % 3 {
+            0 => b[at] ^= 1 << r.below(8),
+            1 => b[at / 4096 * 4096..][..4096].fill(0),
+            _ => b[at / 512 * 512..][..512].iter_mut().for_each(|x| *x = r.next() as u8),
+        }
+        if b == bytes {
+            continue;
+        }
+        std::fs::write(&seg, &b).unwrap();
+        let before = if n == 0 { 0 } else { all[n - 1].0 };
+        match on_disk(&d) {
+            None => refused += 1,
+            Some((e, torn, got)) => {
+                // A flipped bit in the padding after a record is no damage to it.
+                if e == all.last().unwrap().0 {
+                    same(&got, &oracle.last(), "harmless damage");
+                    continue;
+                }
+                // The last record turned to zeros looks as if it had never been written.
+                let wiped = n == all.len() - 1 && b[from..from + all[n].3].iter().all(|x| *x == 0);
+                assert!((torn || wiped) && e == before, "kept epoch {e}, damaged the one after {before}, torn: {torn}");
+                same(&got, &oracle.at(e), "before the damage");
+                cut += 1;
+            }
+        }
+        if n + 40 < all.len() {
+            assert!(on_disk(&d).is_none(), "lost {} acknowledged epochs silently", all.len() - n);
+        }
+    }
+    println!("cut {cut}, refused {refused}");
+    assert!(cut > 10 && refused > 10, "cut {cut}, refused {refused}");
+    // The segment header has nothing before it.
+    for at in [0, 8, 20, 40, 70] {
+        let mut b = bytes.clone();
+        b[at] ^= 1;
+        std::fs::write(&seg, &b).unwrap();
+        assert!(on_disk(&d).is_none(), "damaged header accepted");
+    }
+}
+
+/// Checkpoints while 16 threads write and the table grows, with both ways of writing.
+#[test]
+fn checkpoints_under_load() {
+    for io_uring in [true, false] {
+        let d = Dir::new(&format!("ckpt{io_uring}"));
+        let cfg = Config { io_uring, ..small(&d.0) };
+        let eng = Engine::open(cfg.clone()).unwrap();
+        let done = AtomicBool::new(false);
+        let (seen, n) = std::thread::scope(|sc| {
+            let c = sc.spawn(|| {
+                let mut n = 0;
+                while !done.load(Relaxed) {
+                    eng.checkpoint().unwrap();
+                    n += 1;
+                }
+                n
+            });
+            let mut seen = Vec::new();
+            for round in 0..8 {
+                seen.extend(hammer(&eng, 16, 6000, 3000, 6000, round));
+            }
+            done.store(true, Relaxed);
+            (seen, c.join().unwrap())
+        });
+        assert!(n >= 3 && eng.stats().resizes > 0, "{n} checkpoints, {:?}", eng.stats());
+        eng.wait_durable(eng.epoch()).unwrap();
+        let want = Oracle::new(&seen).last();
+        same(&state(&eng), &want, "live");
+        same(&on_disk(&d).unwrap().2, &want, "checkpoint and log");
+        only(&d, "checkpoint-");
+        drop(eng);
+        let eng = Engine::open(cfg).unwrap();
+        assert!(eng.recovered().checkpoint.is_some());
+        same(&state(&eng), &want, "reopened");
+    }
+}
+
+/// With the automatic trigger, disk use follows the live data and not the writes.
+#[test]
+fn the_log_stays_bounded() {
+    let d = Dir::new("bounded");
+    let cfg = Config { checkpoint_log_bytes: Some(4 << 20), ..small(&d.0) };
+    let eng = Engine::open(cfg.clone()).unwrap();
+    let size = || -> u64 { std::fs::read_dir(&d.0).unwrap().filter_map(|e| Some(e.ok()?.metadata().ok()?.len())).sum() };
+    let (mut s, mut most) = (eng.session(), 0);
+    for i in 0..3_000_000u64 {
+        s.put(&key(i % 5000), &content(i)).unwrap();
+        if i % 20_000 == 0 {
+            s.sync().unwrap();
+            most = most.max(size());
+        }
+    }
+    s.sync().unwrap();
+    drop(s);
+    let st = eng.stats();
+    println!("wrote {} MB, at most {} MB on disk, {} checkpoints", st.log_bytes >> 20, most >> 20, st.checkpoints);
+    assert!(st.log_bytes > 200 << 20 && most < st.log_bytes / 3 && st.checkpoints > 5);
+    let live = state(&eng);
+    drop(eng);
+    same(&state(&Engine::open(cfg).unwrap()), &live, "reopened");
+}
+
+/// A store whose checkpoint or segments are damaged or missing must not open; one
+/// with leftovers of an interrupted checkpoint must, and must clean them up.
+#[test]
+fn checkpoint_files_are_checked() {
+    let d = Dir::new("files");
+    let copy = Dir::new("files-copy");
+    let cfg = Config { interval: Duration::from_millis(1), ..small(&d.0) };
+    let eng = Engine::open(cfg.clone()).unwrap();
+    drop(hammer(&eng, 4, 5000, 2000, 0, 1));
+    eng.wait_durable(eng.epoch()).unwrap();
+    let old: Vec<_> = d.files().into_iter().filter(|f| f != "LOCK").map(|f| (std::fs::read(d.0.join(&f)).unwrap(), f)).collect();
+    eng.checkpoint().unwrap();
+    drop(hammer(&eng, 4, 2000, 2000, 0, 2));
+    let want = state(&eng);
+    drop(eng);
+    let (snap, seg) = (only(&d, "checkpoint-"), only(&d, "epochs-"));
+    let there = |p: &std::path::Path| copy.0.join(p.file_name().unwrap());
+    let opens = || log::recover(&copy.0, 4).is_ok() && Engine::open(small(&copy.0)).is_ok();
+
+    let (len, mut r) = (std::fs::metadata(&snap).unwrap().len(), Rng(7));
+    for i in 0..60 {
+        copy_dir(&d.0, &copy.0);
+        let mut b = std::fs::read(&snap).unwrap();
+        // Every part of head and foot, then the body.
+        let at = match i {
+            0..16 => i * 4,
+            16..40 => len - 4096 + (i - 16) * 160 / 24,
+            _ => 64 + r.below(len / 2),
+        };
+        b[at as usize] ^= 0x10;
+        std::fs::write(there(&snap), &b).unwrap();
+        assert!(!opens(), "opened with byte {at} of {len} of the checkpoint damaged");
+    }
+    for cut in [0, 100, 4096, len / 2, len - 1] {
+        copy_dir(&d.0, &copy.0);
+        std::fs::OpenOptions::new().write(true).open(there(&snap)).unwrap().set_len(cut).unwrap();
+        assert!(!opens(), "opened with a checkpoint cut to {cut} bytes");
+    }
+    copy_dir(&d.0, &copy.0);
+    std::fs::remove_file(there(&seg)).unwrap();
+    assert!(!opens(), "opened without the segment after the checkpoint");
+    copy_dir(&d.0, &copy.0);
+    std::fs::remove_file(there(&snap)).unwrap();
+    assert!(!opens(), "opened a log without its beginning");
+
+    // Everything an interrupted checkpoint can leave behind.
+    copy_dir(&d.0, &copy.0);
+    for (b, f) in &old {
+        std::fs::write(copy.0.join(f), b).unwrap();
+    }
+    std::fs::write(copy.0.join("checkpoint.tmp"), b"half").unwrap();
+    std::fs::write(copy.0.join("segment.tmp"), b"half").unwrap();
+    let eng = Engine::open(small(&copy.0)).unwrap();
+    same(&state(&eng), &want, "with leftovers");
+    assert_eq!(copy.files(), d.files());
+}
+
+/// One long random history with every kind of call, checkpoints and reopens.
+#[test]
+fn a_model_through_many_lives() {
+    let d = Dir::new("lives");
+    let (mut m, mut r, mut id) = (Map::new(), Rng(8), 0);
+    for life in 0..40u64 {
+        let cfg = Config {
+            seed: None,
+            io_uring: life % 2 == 0,
+            pocket_bits: 15 + (life % 3) as u32,
+            interval: Duration::from_micros(20 << (life % 8)),
+            checkpoint_log_bytes: (life % 4 == 0).then_some(1 << 20),
+            ..small(&d.0)
+        };
+        let eng = Engine::open(cfg).unwrap();
+        same(&state(&eng), &m, "reopened");
+        let mut s = eng.session();
+        for _ in 0..r.below(8000) {
+            id += 1;
+            let k = key(r.skewed(20_000));
+            match r.below(20) {
+                0..=9 => {
+                    let old = m.insert(k.clone(), content(id));
+                    assert_eq!(s.put(&k, &content(id)).unwrap().old.1 != 0, old.is_some());
+                }
+                10..=13 => assert_eq!(s.delete(&k).unwrap().epoch != 0, m.remove(&k).is_some()),
+                14..=17 => assert_eq!(s.get(&k).as_ref(), m.get(&k)),
+                18 => {
+                    // 8-byte keys of the same space, with values the size of a batch's.
+                    let mut ops = [Op::<8>::Delete { key: 0 }; 16];
+                    for (j, o) in ops.iter_mut().enumerate() {
+                        let key = mix(id << 5 | j as u64) % 500 * 10;
+                        *o = if j % 3 == 0 { Op::Delete { key } } else { Op::Put { key, val: mix(id).to_le_bytes() } };
+                    }
+                    s.batch(&mut ops).unwrap();
+                    for o in ops {
+                        match o {
+                            Op::Put { key, val } => drop(m.insert(key.to_le_bytes().to_vec(), val.to_vec())),
+                            Op::Delete { key } => drop(m.remove(key.to_le_bytes().as_slice())),
+                            Op::Get { .. } => unreachable!(),
+                        }
+                    }
+                }
+                _ if r.below(100) == 0 => eng.checkpoint().unwrap(),
+                _ => eng.seal(),
+            }
+        }
+    }
+}
+
+/// Children that have forked but not yet exec'd hold copies of all descriptors; they
+/// must not keep the store locked.
+#[test]
+fn reopening_beside_forks() {
+    let d = Dir::new("forks");
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| {
+                while !stop.load(Relaxed) {
+                    assert!(std::process::Command::new("true").status().unwrap().success());
+                }
+            });
+        }
+        for i in 0..100u64 {
+            let eng = Engine::open(small(&d.0)).expect("reopen");
+            assert_eq!(eng.len() as u64, i);
+            eng.session().put_u64(i, i).unwrap();
+        }
+        stop.store(true, Relaxed);
+    });
+}

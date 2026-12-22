@@ -1,0 +1,1001 @@
+//! Shared state, opening and closing, and the committer (seal, gather, hand over).
+
+use crate::arena::Arena;
+use crate::format::{Buf, HEADER, Item, PART, RUN, Record, emit_run};
+use crate::io::{Msg, Wake, Writer};
+use crate::log::{self, Tail};
+use crate::maint;
+use crate::pocket::{MAX_POCKET_BITS, MIN_POCKET_BITS, Table};
+use crate::region::{Pool, Region};
+use crate::session::{Ctx, JEntry, MAX_SESSIONS, SLACK, Session};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+pub(crate) const IDLE: u64 = 0;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Directory of the store. `None` = memory only, nothing is ever durable.
+    pub path: Option<PathBuf>,
+    /// The table starts with, and never shrinks below, `2^pocket_bits` pockets of
+    /// four slots.
+    pub pocket_bits: u32,
+    /// The table never grows beyond this. Up to 5/8 of its slots are then always
+    /// usable; beyond that inserts can fail with [`Error::Full`].
+    pub max_pocket_bits: u32,
+    /// Address space for keys and values longer than 8 bytes, backed lazily.
+    pub arena_bytes: usize,
+    pub huge_pages: bool,
+    /// First touches one session may make per epoch before it waits.
+    pub journal_cap: usize,
+    /// Longest an epoch with writes stays open.
+    pub interval: Duration,
+    /// Overwritten bytes one session may have waiting for reclamation before its
+    /// writes wait for the epochs to catch up.
+    pub retire_cap: u64,
+    /// Threads that encode a large epoch side by side (and that move a table).
+    pub helpers: usize,
+    /// Encoded epochs waiting for the disk may take this much memory.
+    pub queue_bytes: usize,
+    /// Take a checkpoint once the log is this long *and* longer than the last
+    /// checkpoint. `None` = only when [`Engine::checkpoint`] is called.
+    pub checkpoint_log_bytes: Option<u64>,
+    /// Use `io_uring` when the kernel has it.
+    pub io_uring: bool,
+    /// Bypass the page cache for the log and checkpoints, where possible.
+    pub direct_io: bool,
+    /// On btrfs, create log files without copy-on-write.
+    pub nocow: bool,
+    /// Fixed hash seed, for tests. Normally every open draws a random one, so nobody
+    /// can choose keys that collide.
+    pub seed: Option<u64>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            path: None,
+            pocket_bits: 16,
+            max_pocket_bits: 32,
+            arena_bytes: 256 << 30,
+            huge_pages: true,
+            journal_cap: 1 << 16,
+            interval: Duration::from_millis(5),
+            retire_cap: 64 << 20,
+            helpers: 4,
+            queue_bytes: 256 << 20,
+            checkpoint_log_bytes: Some(4 << 30),
+            io_uring: true,
+            direct_io: true,
+            nocow: true,
+            seed: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The table is at its size limit, or the arena is used up.
+    Full,
+    /// The key holds a value of another length than the batch asked for.
+    Shape,
+    /// Key plus value exceed 256 MiB.
+    TooLarge,
+    /// The log failed; nothing after `durable_epoch()` is safe.
+    Log,
+    /// The engine is memory-only.
+    Volatile,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Error::Full => "table or arena is full",
+            Error::Shape => "value has another length than the batch asked for",
+            Error::TooLarge => "key and value are too large",
+            Error::Log => "the epoch log has failed",
+            Error::Volatile => "the engine has no log",
+        })
+    }
+}
+impl std::error::Error for Error {}
+impl From<Error> for io::Error {
+    fn from(e: Error) -> Self {
+        io::Error::other(e)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Counters {
+    epochs: AtomicU64,
+    ops: AtomicU64,
+    distinct: AtomicU64,
+    pub log_bytes: AtomicU64,
+    syncs: AtomicU64,
+    sync_ns: AtomicU64,
+    gather_ns: AtomicU64,
+    chase_ns: AtomicU64,
+    scrubbed: AtomicU64,
+    pub resizes: AtomicU64,
+    pub checkpoints: AtomicU64,
+}
+impl Counters {
+    pub fn sync(&self, since: Instant) {
+        self.syncs.fetch_add(1, Relaxed);
+        self.sync_ns.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+/// Totals since open.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Epochs that had writes, their operations and distinct keys.
+    pub epochs: u64,
+    pub ops: u64,
+    pub distinct: u64,
+    pub log_bytes: u64,
+    pub syncs: u64,
+    pub sync_ns: u64,
+    /// Time spent resolving and encoding epochs.
+    pub gather_ns: u64,
+    /// Part of that spent on keys the next epoch had already overwritten.
+    pub chase_ns: u64,
+    pub scrubbed: u64,
+    /// Tables finished replacing: growth, shrinkage and tombstone removal.
+    pub resizes: u64,
+    pub checkpoints: u64,
+}
+
+/// Slots claimed in one table. Shared between the views it appears in.
+#[repr(align(128))]
+#[derive(Default)]
+pub(crate) struct Usage {
+    /// Taken over from the table before.
+    pub moved: AtomicUsize,
+    /// Claimed by inserts, and how many of those there may be.
+    pub fresh: AtomicUsize,
+    pub room: AtomicUsize,
+}
+impl Usage {
+    pub fn claimed(&self) -> usize {
+        self.moved.load(Relaxed) + self.fresh.load(Relaxed)
+    }
+}
+
+/// The table(s) in use during a range of epochs. Never freed before the engine, so
+/// comparing addresses tells whether anything changed.
+///
+/// While a table is being replaced, `old` is immutable from the moment `sealed` is
+/// set, and the new table wins wherever it has an entry.
+pub(crate) struct View {
+    pub new: Table,
+    pub old: Option<Table>,
+    pub usage: Arc<Usage>,
+    /// First epoch of this view.
+    pub born: u64,
+    /// Everyone has left the last epoch that wrote to `old`.
+    pub sealed: AtomicBool,
+    pub job: Job,
+}
+/// Progress of the threads emptying `old`, in chunks.
+#[repr(align(128))]
+#[derive(Default)]
+pub(crate) struct Job {
+    pub next: AtomicUsize,
+    pub done: AtomicUsize,
+    pub finished: AtomicBool,
+    /// Some entry did not fit the new table. Both tables then stay in use.
+    pub stuck: AtomicBool,
+}
+
+/// Encoded epochs copied for a running [`Session::export`].
+#[derive(Default)]
+pub(crate) struct Tee {
+    pub epochs: VecDeque<(u64, Vec<Vec<u8>>)>,
+    pub bytes: usize,
+    /// The export is busy in its sink, and will come back for more without needing
+    /// the committer.
+    pub sinking: bool,
+}
+
+pub(crate) struct Shared {
+    pub cfg: Config,
+    pub seed: u64,
+    pub arena: Arena,
+    pub pool: Pool,
+    /// Current epoch; starts at 1 so `IDLE` is never an epoch.
+    pub cur: AtomicU64,
+    /// Newest epoch that is quiescent and fully copied out of shared memory.
+    pub gathered: AtomicU64,
+    pub durable: AtomicU64,
+    pub durable_rec: AtomicU64,
+    /// First epoch that is logged; `u64::MAX` while memory-only or recovering.
+    pub log_from: AtomicU64,
+    /// Set by `open` after recovery: start logging, from an epoch of at least this.
+    start_log: AtomicU64,
+    pub failed: AtomicBool,
+    /// View of each live epoch, by parity, and the newest one.
+    pub views: [AtomicPtr<View>; 2],
+    pub view: AtomicPtr<View>,
+    all_views: Mutex<Vec<*mut View>>,
+    /// View in which somebody ran out of room, and view known to be beyond help.
+    pub want_room: AtomicPtr<View>,
+    pub no_room: AtomicPtr<View>,
+    pub movers: Mutex<Vec<JoinHandle<()>>>,
+    seal: AtomicBool,
+    pub stop: AtomicBool,
+    committer: OnceLock<Thread>,
+    ctxs: [OnceLock<Box<Ctx>>; MAX_SESSIONS],
+    n_ctx: AtomicUsize,
+    wait: (Mutex<()>, Condvar),
+    /// Bytes of records not yet written.
+    pub queued: AtomicUsize,
+    pub tee: Mutex<Option<Tee>>,
+    pub closed_bytes: AtomicU64,
+    pub ckpt: maint::Request,
+    pub n: Counters,
+}
+// SAFETY: the raw pointers are to leaked `View`s, freed only in `drop`; everything
+// else is `Sync` on its own.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        for v in self.all_views.get_mut().unwrap().drain(..) {
+            // SAFETY: made by `Box::into_raw`; no session can outlive us.
+            drop(unsafe { Box::from_raw(v) });
+        }
+    }
+}
+
+impl Shared {
+    pub fn request_seal(&self) {
+        if !self.seal.load(Relaxed) && !self.seal.swap(true, AcqRel)
+            && let Some(t) = self.committer.get() {
+                t.unpark();
+            }
+    }
+    pub fn ctxs(&self) -> impl Iterator<Item = &Ctx> {
+        self.ctxs[..self.n_ctx.load(Acquire)].iter().filter_map(|c| c.get().map(|b| &**b))
+    }
+    pub fn notify(&self) {
+        let _g = self.wait.0.lock().unwrap();
+        self.wait.1.notify_all();
+    }
+    pub fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+    pub fn live(&self) -> usize {
+        self.ctxs().map(|c| c.live.load(Relaxed)).sum::<i64>().max(0) as usize
+    }
+    /// Claim a place for a session, reusing one that is free.
+    pub fn ctx(&self) -> Option<&Ctx> {
+        if let Some(c) = self.ctxs().find(|c| !c.taken.swap(true, AcqRel)) {
+            return Some(c);
+        }
+        let _g = self.wait.0.lock().unwrap();
+        let i = self.n_ctx.load(Relaxed);
+        if i == MAX_SESSIONS {
+            return None;
+        }
+        let n = if self.cfg.path.is_some() { self.cfg.journal_cap } else { 0 };
+        let half = (n * size_of::<JEntry>()).next_multiple_of(4096).max(4096);
+        let mem = Region::new(2 * half, self.cfg.huge_pages).expect("session buffers");
+        let ctx = self.ctxs[i].get_or_init(|| Box::new(Ctx::new(mem, half)));
+        self.n_ctx.store(i + 1, Release);
+        Some(ctx)
+    }
+    pub fn publish_view(&self, v: View) -> *mut View {
+        let p = Box::into_raw(Box::new(v));
+        self.all_views.lock().unwrap().push(p);
+        p
+    }
+    pub fn wait_durable(&self, e: u64) -> Result<(), Error> {
+        if self.cfg.path.is_none() {
+            return Err(Error::Volatile);
+        }
+        while self.durable.load(Acquire) < e {
+            if self.failed.load(Acquire) {
+                return Err(Error::Log);
+            }
+            if self.cur.load(Acquire) <= e {
+                self.request_seal();
+            }
+            let g = self.wait.0.lock().unwrap();
+            if self.durable.load(Acquire) < e && !self.failed.load(Acquire) {
+                drop(self.wait.1.wait_timeout(g, Duration::from_millis(1)).unwrap());
+            }
+        }
+        Ok(())
+    }
+    /// Block until epoch `e` is quiescent and gathered.
+    pub fn wait_gathered(&self, e: u64) {
+        let mut n = 0;
+        while self.gathered.load(Acquire) < e {
+            self.request_seal();
+            pause(&mut n);
+        }
+    }
+}
+
+/// Spin, then yield, then sleep.
+pub(crate) fn pause(n: &mut u32) {
+    *n += 1;
+    match *n {
+        0..100 => std::hint::spin_loop(),
+        100..200 => thread::yield_now(),
+        _ => thread::sleep(Duration::from_micros(50)),
+    }
+}
+
+pub struct Engine {
+    s: Arc<Shared>,
+    /// In the order in which they must stop.
+    threads: Vec<JoinHandle<()>>,
+    recovered: Tail,
+    uring: bool,
+    lock: Option<File>,
+}
+
+fn membarrier(cmd: libc::c_int) -> io::Result<()> {
+    // SAFETY: no pointers involved.
+    let r = unsafe { libc::syscall(libc::SYS_membarrier, cmd, 0, 0) };
+    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Smallest table that `live` keys fill at most half.
+fn bits_for(live: usize, least: u32) -> u32 {
+    (live * 2).div_ceil(4).max(1).next_power_of_two().trailing_zeros().max(least)
+}
+/// Slots that may be claimed at all, of `slots`; and while entries are being moved in.
+fn capacity(slots: usize) -> usize {
+    slots / 8 * 7
+}
+fn moving_capacity(slots: usize) -> usize {
+    slots / 8 * 5
+}
+
+impl Engine {
+    /// Open the store at `cfg.path`, or make one: load the checkpoint, then replay the
+    /// log after it.
+    pub fn open(mut cfg: Config) -> io::Result<Self> {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("cmpxchg16b")) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "needs AVX2 and CMPXCHG16B"));
+        }
+        assert!(cfg.journal_cap > 2 * SLACK, "journal_cap too small");
+        cfg.pocket_bits = cfg.pocket_bits.max(MIN_POCKET_BITS);
+        cfg.max_pocket_bits = cfg.max_pocket_bits.clamp(cfg.pocket_bits, MAX_POCKET_BITS);
+        cfg.helpers = cfg.helpers.max(1);
+        membarrier(libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)?;
+
+        let cores = thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+        let mut found = None;
+        let mut lock = None;
+        if let Some(dir) = &cfg.path {
+            std::fs::create_dir_all(dir)?;
+            let l = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("LOCK"))?;
+            l.try_lock().map_err(|e| io::Error::other(format!("store is in use: {e}")))?;
+            lock = Some(l);
+            found = Some(log::recover(dir, cores)?);
+        }
+        let keys = found.as_ref().and_then(|f| f.tail.checkpoint).unwrap_or(0) as usize;
+        let bits = bits_for(keys, cfg.pocket_bits).min(cfg.max_pocket_bits);
+
+        let pool = Pool::default();
+        let table = Table::new(pool.take(64 << bits, cfg.huge_pages)?, bits);
+        let usage = Usage { room: AtomicUsize::new(capacity(table.slots())), ..Default::default() };
+        let view = View {
+            new: table,
+            old: None,
+            usage: Arc::new(usage),
+            born: 1,
+            sealed: AtomicBool::new(true),
+            job: Job::default(),
+        };
+        let random = || std::hash::RandomState::new().build_hasher().finish();
+        let s = Arc::new(Shared {
+            seed: cfg.seed.unwrap_or_else(random),
+            arena: Arena::new(cfg.arena_bytes, cfg.huge_pages)?,
+            pool,
+            cur: AtomicU64::new(1),
+            gathered: AtomicU64::new(0),
+            durable: AtomicU64::new(0),
+            durable_rec: AtomicU64::new(0),
+            log_from: AtomicU64::new(u64::MAX),
+            start_log: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            views: Default::default(),
+            view: Default::default(),
+            all_views: Default::default(),
+            want_room: Default::default(),
+            no_room: Default::default(),
+            movers: Default::default(),
+            seal: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            committer: OnceLock::new(),
+            ctxs: [const { OnceLock::new() }; MAX_SESSIONS],
+            n_ctx: AtomicUsize::new(0),
+            wait: Default::default(),
+            queued: AtomicUsize::new(0),
+            tee: Default::default(),
+            closed_bytes: AtomicU64::new(0),
+            ckpt: Default::default(),
+            n: Counters::default(),
+            cfg,
+        });
+        let v = s.publish_view(view);
+        s.views.iter().chain([&s.view]).for_each(|p| p.store(v, Release));
+
+        // Recovery runs through ordinary sessions, on an engine that does not log yet.
+        let (tx, rx) = channel();
+        let (back_tx, back) = channel();
+        let wake = Arc::new(Wake::new()?);
+        let (s2, tx2, wake2) = (s.clone(), tx.clone(), wake.clone());
+        let committer = spawn("pocket-commit", move || {
+            let _ = s2.committer.set(thread::current());
+            Committer { s: &s2, tx: tx2, wake: wake2, back, spare: Vec::new(), scrub_at: 0 }.run();
+        })?;
+        let mut eng = Self { s, threads: vec![committer], recovered: Tail::default(), uring: false, lock };
+        if let Some(found) = found {
+            eng.start(found, cores, tx, rx, back_tx, wake)?;
+        }
+        Ok(eng)
+    }
+
+    /// Apply what recovery found, then switch logging on.
+    fn start(
+        &mut self,
+        found: log::Recovered,
+        cores: usize,
+        tx: Sender<Msg>,
+        rx: Receiver<Msg>,
+        back: Sender<Vec<Buf>>,
+        wake: Arc<Wake>,
+    ) -> io::Result<()> {
+        let s = &self.s;
+        let dir = s.cfg.path.clone().unwrap();
+        maint::load(s, &found, cores)?;
+        let mut tail = found.tail.clone();
+        let size = found.checkpoint.as_ref().map_or(0, |c| c.size);
+        s.ckpt.last_size.store(size, Relaxed);
+        for f in &found.stale {
+            std::fs::remove_file(f)?;
+        }
+        drop(found);
+        let file = if tail.seq == 0 {
+            tail.seq = 1;
+            tail.valid_bytes = crate::format::BLOCK as u64;
+            tail.log_bytes = tail.valid_bytes;
+            log::new_segment(&dir, 1, tail.epoch, &tail.digest, s.cfg.direct_io, s.cfg.nocow)?
+        } else {
+            let f = log::open_rw(&log::seg_path(&dir, tail.seq), s.cfg.direct_io)?;
+            // Drop the torn tail, so it can never sit in front of a new record.
+            f.set_len(tail.valid_bytes)?;
+            f.sync_all()?;
+            f
+        };
+        log::sync_dir(&dir)?;
+        s.closed_bytes.store(tail.log_bytes - tail.valid_bytes, Relaxed);
+        s.start_log.store(tail.epoch + 1, Release);
+        let mut n = 0;
+        while s.log_from.load(Acquire) == u64::MAX {
+            s.request_seal();
+            pause(&mut n);
+        }
+        let ring = if s.cfg.io_uring { crate::io::ring() } else { None };
+        self.uring = ring.is_some();
+        let w = Writer {
+            s: s.clone(),
+            rx,
+            back,
+            wake: wake.clone(),
+            dir,
+            file,
+            seq: tail.seq,
+            at: tail.valid_bytes,
+            end: tail.valid_bytes,
+            prev: tail.digest,
+            epoch: s.log_from.load(Acquire) - 1,
+            rec: tail.epoch,
+        };
+        self.threads.push(spawn("pocket-io", move || w.run(ring))?);
+        let s2 = s.clone();
+        self.threads.insert(0, spawn("pocket-ckpt", move || maint::checkpointer(&s2, tx, wake))?);
+        self.recovered = tail;
+        Ok(())
+    }
+
+    /// What `open` found on disk.
+    pub fn recovered(&self) -> &Tail {
+        &self.recovered
+    }
+    /// Whether the log goes through `io_uring` (as opposed to `pwrite`).
+    pub fn uses_io_uring(&self) -> bool {
+        self.uring
+    }
+    /// One per thread. Dropping it frees the place for another session.
+    ///
+    /// # Panics
+    /// With 128 sessions open, some of which are the engine's own.
+    pub fn session(&self) -> Session<'_> {
+        Session::new(&self.s)
+    }
+    /// Like [`session`](Self::session), but `None` when there are too many.
+    pub fn try_session(&self) -> Option<Session<'_>> {
+        Session::try_new(&self.s)
+    }
+    /// The log has failed: writes are no longer made durable.
+    pub fn failed(&self) -> bool {
+        self.s.failed()
+    }
+    pub fn epoch(&self) -> u64 {
+        self.s.cur.load(Acquire)
+    }
+    /// Every epoch up to this one survives a crash.
+    pub fn durable_epoch(&self) -> u64 {
+        self.s.durable.load(Acquire)
+    }
+    /// End the current epoch soon, without waiting for it.
+    pub fn seal(&self) {
+        self.s.request_seal();
+    }
+    /// Block until epoch `e` is on disk.
+    pub fn wait_durable(&self, e: u64) -> Result<(), Error> {
+        self.s.wait_durable(e)
+    }
+    /// Write all live keys to a checkpoint and drop the log before it. Writers keep
+    /// running. Returns when it is durable.
+    pub fn checkpoint(&self) -> io::Result<()> {
+        if self.s.cfg.path.is_none() {
+            return Err(Error::Volatile.into());
+        }
+        self.s.ckpt.run(&self.s)
+    }
+    /// Live and buried keys. Exact when no write is running.
+    pub fn len(&self) -> usize {
+        self.s.live()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// log2 of the table's pockets.
+    pub fn pocket_bits(&self) -> u32 {
+        // SAFETY: views live as long as the engine.
+        unsafe { &*self.s.view.load(Acquire) }.new.lay.b
+    }
+    /// How long, in epochs, the engine remembers that a key was written: the largest
+    /// useful `min_idle` for [`Session::drain_cold_epoch`].
+    pub fn idle_horizon(&self) -> u64 {
+        // SAFETY: as above.
+        unsafe { &*self.s.view.load(Acquire) }.new.lay.horizon()
+    }
+    /// Out-of-line bytes that live and buried keys take up. Exact when no write is running.
+    pub fn arena_live(&self) -> u64 {
+        self.s.ctxs().map(|c| c.bytes.load(Relaxed)).sum::<i64>().max(0) as u64
+    }
+    /// Out-of-line bytes that removed long keys hold until the table is replaced.
+    pub fn arena_dead(&self) -> u64 {
+        self.s.ctxs().map(|c| c.dead.load(Relaxed)).sum::<i64>().max(0) as u64
+    }
+    /// Replace the table soon, which frees what removed keys still take up. Does
+    /// nothing while a replacement is running.
+    pub fn sweep(&self) {
+        self.s.want_room.store(self.s.view.load(Acquire), Release);
+        self.s.request_seal();
+    }
+    /// High-water mark of out-of-line memory, in bytes.
+    pub fn arena_used(&self) -> u64 {
+        self.s.arena.used()
+    }
+    pub fn stats(&self) -> Stats {
+        let n = &self.s.n;
+        let g = |a: &AtomicU64| a.load(Relaxed);
+        Stats {
+            epochs: g(&n.epochs),
+            ops: g(&n.ops),
+            distinct: g(&n.distinct),
+            log_bytes: g(&n.log_bytes),
+            syncs: g(&n.syncs),
+            sync_ns: g(&n.sync_ns),
+            gather_ns: g(&n.gather_ns),
+            chase_ns: g(&n.chase_ns),
+            scrubbed: g(&n.scrubbed),
+            resizes: g(&n.resizes),
+            checkpoints: g(&n.checkpoints),
+        }
+    }
+}
+
+impl Drop for Engine {
+    /// Commits what is left, then stops. Sessions borrow the engine, so none are live.
+    fn drop(&mut self) {
+        self.s.stop.store(true, Release);
+        self.s.ckpt.wake();
+        for t in self.threads.drain(..) {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+        for t in std::mem::take(&mut *self.s.movers.lock().unwrap()) {
+            let _ = t.join();
+        }
+        // Closing alone would leave the lock with any child that has forked but not
+        // yet exec'd, and reopening would then fail.
+        if let Some(l) = &self.lock {
+            let _ = l.unlock();
+        }
+    }
+}
+
+/// A background thread that panics has found a broken invariant. Writers would wait
+/// for it for ever, and going on could lose data, so the process stops instead.
+pub(crate) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    struct FailStop;
+    impl Drop for FailStop {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                std::process::abort();
+            }
+        }
+    }
+    thread::Builder::new().name(name.into()).spawn(move || {
+        let _guard = FailStop;
+        f()
+    })
+}
+
+// --------------------------------------------------------------- committer
+
+/// Slot numbers are already spread by the key hash; one multiply is enough.
+#[derive(Default)]
+struct SlotHash(u64);
+impl Hasher for SlotHash {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys")
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = x.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(26);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type SlotSet = HashMap<u64, (), BuildHasherDefault<SlotHash>>;
+
+/// Journal entries one helper takes at a time, and from how many on helpers are
+/// worth waking.
+const TASK: usize = 8192;
+const MANY: usize = 4 * TASK;
+/// How far ahead slots and blocks are prefetched.
+const AHEAD: usize = 24;
+
+struct Committer<'a> {
+    s: &'a Shared,
+    tx: Sender<Msg>,
+    wake: Arc<Wake>,
+    /// Buffers coming back from the log writer.
+    back: Receiver<Vec<Buf>>,
+    spare: Vec<Buf>,
+    scrub_at: usize,
+}
+
+impl Committer<'_> {
+    fn run(&mut self) {
+        let s = self.s;
+        let mut last = Instant::now();
+        loop {
+            let stop = s.stop.load(Acquire);
+            if !stop && !s.seal.load(Acquire) {
+                let left = s.cfg.interval.saturating_sub(last.elapsed());
+                if !left.is_zero() {
+                    thread::park_timeout(left);
+                    continue;
+                }
+            }
+            let asked = s.seal.swap(false, AcqRel);
+            last = Instant::now();
+            let e = s.cur.load(Relaxed);
+            let quiet = e >= s.log_from.load(Relaxed)
+                && s.ctxs().all(|c| c.sides[(e & 1) as usize].jlen.load(Relaxed) == 0);
+            // Memory-only epochs still turn over: that is what frees old blocks.
+            if asked || stop || !quiet {
+                // SAFETY: CPU features checked at open; this is the only committer.
+                unsafe { self.commit(e) };
+            }
+            if stop {
+                return;
+            }
+        }
+    }
+
+    /// The view for the epoch after `e`: usually the same one.
+    fn next_view(&self, now: *mut View, next: u64) -> *mut View {
+        let s = self.s;
+        // SAFETY: views live as long as the engine.
+        let v = unsafe { &*now };
+        if v.old.is_some() {
+            if !v.job.finished.load(Acquire) {
+                return now;
+            }
+            s.n.resizes.fetch_add(1, Relaxed);
+            let moved = v.usage.moved.load(Relaxed);
+            v.usage.room.store(capacity(v.new.slots()).saturating_sub(moved), Relaxed);
+            return s.publish_view(View {
+                new: v.new,
+                old: None,
+                usage: v.usage.clone(),
+                born: next,
+                sealed: AtomicBool::new(true),
+                job: Job::default(),
+            });
+        }
+        let (claimed, slots, bits) = (v.usage.claimed(), v.new.slots(), v.new.lay.b);
+        let forced = s.want_room.load(Acquire) == now;
+        if claimed <= slots / 4 * 3 && !forced {
+            return now;
+        }
+        s.no_room.store(std::ptr::null_mut(), Release);
+        let live = s.live();
+        let dead = claimed.saturating_sub(live);
+        let few_dead = dead < slots / 16;
+        let mut want = bits_for(live, s.cfg.pocket_bits).min(s.cfg.max_pocket_bits);
+        if claimed < slots / 8 {
+            // Somebody's probe run is full in a nearly empty table. Those keys were
+            // made to collide, so a larger one is no help, only fewer dead ones are.
+            want = bits;
+        } else if want <= bits && few_dead {
+            want = (bits + 1).min(s.cfg.max_pocket_bits);
+        }
+        if want == bits && dead == 0 || want == bits && few_dead && !forced || live >= moving_capacity(4 << want) {
+            s.no_room.store(now, Release);
+            return now;
+        }
+        let ptr = match s.pool.take(64 << want, s.cfg.huge_pages) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("kiban-pocket: cannot grow the table: {e}");
+                s.no_room.store(now, Release);
+                return now;
+            }
+        };
+        s.publish_view(View {
+            new: Table::new(ptr, want),
+            old: Some(v.new),
+            usage: Arc::default(),
+            born: next,
+            sealed: AtomicBool::new(false),
+            job: Job::default(),
+        })
+    }
+
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn commit(&mut self, e: u64) {
+        let s = self.s;
+        let mut next = e + 1;
+        let start = s.start_log.swap(0, AcqRel);
+        if start > 0 {
+            // Recovery is over: continue above every epoch on disk, keeping parity.
+            while next < start {
+                next += 2;
+            }
+            s.durable.store(next - 1, Release);
+            s.log_from.store(next, Release);
+        }
+        let now = s.views[(e & 1) as usize].load(Relaxed);
+        let then = self.next_view(now, next);
+        s.views[(next & 1) as usize].store(then, Release);
+        s.view.store(then, Release);
+        s.cur.store(next, SeqCst);
+        membarrier(libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED).expect("membarrier was registered");
+        for c in s.ctxs() {
+            let mut n = 0u32;
+            while c.active.load(Acquire) == e {
+                n += 1;
+                if n < 1000 { std::hint::spin_loop() } else { thread::yield_now() }
+            }
+        }
+        // Epoch e is now frozen: nobody writes its journals or, if the view changed,
+        // reads a table that only the old view had.
+        let (now, then) = (&*now, &*then);
+        let changed = !std::ptr::eq(now, then);
+        if changed && let Some(old) = then.old {
+            let live = s.live();
+            then.usage.room.store(moving_capacity(then.new.slots()).saturating_sub(live), Relaxed);
+            debug_assert!(std::ptr::eq(old.ptr(), now.new.ptr()));
+            then.sealed.store(true, Release);
+            maint::start_movers(s, then);
+        }
+        if e >= s.log_from.load(Relaxed) {
+            let par = (e & 1) as usize;
+            let entries = s.ctxs().map(|c| c.sides[par].jlen.load(Acquire) as usize).sum::<usize>();
+            let ops = s.ctxs().map(|c| c.sides[par].ops.load(Relaxed)).sum::<u64>();
+            let rec = (entries > 0).then(|| self.collect(e, ops, entries, now, then));
+            if let Some(r) = &rec {
+                s.queued.fetch_add(r.size(), Relaxed);
+            }
+            let _ = self.tx.send(Msg::Epoch(e, rec));
+            self.wake.notify();
+            for c in s.ctxs() {
+                c.sides[par].jlen.store(0, Relaxed);
+                c.sides[par].ops.store(0, Relaxed);
+            }
+            // Every sweep ends within a quarter of the tag period, so with the horizon
+            // at another quarter no tag gets old enough to alias.
+            let t = &then.new;
+            if changed {
+                self.scrub_at = 0;
+            }
+            let slice = t.pockets().div_ceil((t.lay.period as usize / 4).max(1));
+            let end = (self.scrub_at + slice).min(t.pockets());
+            s.n.scrubbed.fetch_add(t.scrub(self.scrub_at..end, next) as u64, Relaxed);
+            self.scrub_at = end % t.pockets();
+        }
+        if changed && let (Some(old), None) = (now.old, then.old) {
+            s.pool.give(old.ptr());
+        }
+        s.gathered.store(e, Release);
+        s.arena.reap_orphans(e);
+        // Too much on its way to the disk: hold the next epoch back.
+        let mut n = 0;
+        while s.queued.load(Acquire) > s.cfg.queue_bytes && !s.failed.load(Relaxed) {
+            pause(&mut n);
+        }
+        // The same for an export whose sink cannot keep up.
+        while s.tee.lock().unwrap().as_ref().is_some_and(|t| t.sinking && t.bytes > s.cfg.queue_bytes) {
+            pause(&mut n);
+        }
+    }
+
+    fn buf(&mut self) -> Buf {
+        self.spare.extend(self.back.try_iter().flatten());
+        // Keep no more memory around than the queue may use anyway.
+        let mut total = 0;
+        let cap = self.s.cfg.queue_bytes;
+        self.spare.retain(|b| {
+            total += b.capacity();
+            total <= cap
+        });
+        self.spare.pop().unwrap_or_default()
+    }
+
+    /// Turn frozen epoch `e` into a record.
+    ///
+    /// The journals name each slot written in `e` exactly once. Its final value is
+    /// still in the slot, unless `e + 1` has already overwritten it, and then it is
+    /// what the first toucher in `e + 1` journalled. If the table was replaced between
+    /// the two epochs, the old one is immutable and no slot is overwritten.
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn collect(&mut self, e: u64, ops: u64, entries: usize, now: &View, then: &View) -> Record {
+        let s = self.s;
+        let t0 = Instant::now();
+        let par = (e & 1) as usize;
+        let table = now.new;
+        let chase = std::ptr::eq(table.ptr(), then.new.ptr());
+        let mut tasks = Vec::new();
+        for c in s.ctxs() {
+            let j = std::slice::from_raw_parts(c.sides[par].journal, c.sides[par].jlen.load(Acquire) as usize);
+            tasks.extend(j.chunks(TASK).map(Work));
+        }
+        let helpers = if entries >= MANY { s.cfg.helpers.min(tasks.len()) } else { 0 };
+        let mut bufs: Vec<Buf> = (0..=helpers).map(|_| self.buf()).collect();
+        let mut table_of_parts = vec![[0; PART]; helpers + 1];
+        let mut open = Vec::new();
+        Record::begin(&mut bufs[0], helpers + 1);
+        if helpers == 0 {
+            for w in &tasks {
+                gather(s, table, chase, e, w.0, &mut bufs[0], &mut open);
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            let all = Mutex::new(&mut open);
+            thread::scope(|sc| {
+                for (buf, part) in bufs[1..].iter_mut().zip(&mut table_of_parts[1..]) {
+                    let (tasks, next, all) = (&tasks, &next, &all);
+                    sc.spawn(move || {
+                        buf.clear();
+                        let mut open = Vec::new();
+                        while let Some(w) = tasks.get(next.fetch_add(1, Relaxed)) {
+                            gather(s, table, chase, e, w.0, buf, &mut open);
+                        }
+                        *part = Record::seal_part(buf, 0);
+                        all.lock().unwrap().append(&mut open);
+                    });
+                }
+            });
+        }
+        let t1 = Instant::now();
+        self.chase(e, table, &open, &mut bufs[0]);
+        s.n.chase_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
+        table_of_parts[0] = Record::seal_part(&mut bufs[0], HEADER + (helpers + 1) * PART);
+        if let Some(tee) = &mut *s.tee.lock().unwrap() {
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            for (i, (b, p)) in bufs.iter().zip(&table_of_parts).enumerate() {
+                let from = if i == 0 { HEADER + (helpers + 1) * PART } else { 0 };
+                parts.push(b.bytes()[from..from + crate::format::word(p, 0) as usize].to_vec());
+            }
+            tee.bytes += parts.iter().map(|p| p.len()).sum::<usize>();
+            tee.epochs.push_back((e, parts));
+        }
+        let rec = Record::finish(e, ops, entries as u64, bufs, &table_of_parts);
+        s.n.epochs.fetch_add(1, Relaxed);
+        s.n.ops.fetch_add(ops, Relaxed);
+        s.n.distinct.fetch_add(entries as u64, Relaxed);
+        s.n.gather_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        rec
+    }
+
+    /// Find the final value of slots that `e + 1` has overwritten: it is the pre-image
+    /// their first toucher journalled, or is about to. Its CAS came just before.
+    unsafe fn chase(&self, e: u64, table: Table, open: &[u64], buf: &mut Buf) {
+        let s = self.s;
+        let mut left: SlotSet = open.iter().map(|&s| (s, ())).collect();
+        let mut seen = [0usize; MAX_SESSIONS];
+        let mut items = Vec::with_capacity(RUN);
+        while !left.is_empty() {
+            for (c, seen) in s.ctxs().zip(&mut seen) {
+                let side = &c.sides[((e + 1) & 1) as usize];
+                let n = side.jlen.load(Acquire) as usize;
+                for x in std::slice::from_raw_parts(side.journal.add(*seen), n - *seen) {
+                    if left.remove(&x.slot()).is_some() {
+                        let m = table.load(x.slot() as usize).1;
+                        items.push(item(&table, x.slot() as usize, x.old, m, x.vk()));
+                        if items.len() == RUN {
+                            emit_run(buf, &s.arena, s.seed, &items);
+                            items.clear();
+                        }
+                    }
+                }
+                *seen = n;
+            }
+            std::hint::spin_loop();
+        }
+        emit_run(buf, &s.arena, s.seed, &items);
+    }
+}
+
+struct Work<'a>(&'a [JEntry]);
+// SAFETY: a frozen journal is read-only.
+unsafe impl Sync for Work<'_> {}
+
+#[inline(always)]
+fn item(t: &Table, slot: usize, word: u64, meta: u64, vk: u64) -> Item {
+    Item { h: t.lay.hash_at(slot / 4, meta), word, kk: t.lay.kk(meta) as u8, vk: vk as u8 }
+}
+
+/// Encode the final state of the slots in `j`; slots already overwritten in the next
+/// epoch go to `open` instead.
+#[target_feature(enable = "avx2")]
+unsafe fn gather(s: &Shared, t: Table, chase: bool, e: u64, j: &[JEntry], buf: &mut Buf, open: &mut Vec<u64>) {
+    let next = t.lay.tag_of_epoch(e + 1);
+    let mut items = Vec::with_capacity(RUN);
+    for (n, part) in j.chunks(RUN).enumerate() {
+        items.clear();
+        for (i, x) in part.iter().enumerate() {
+            if let Some(a) = j.get(n * RUN + i + AHEAD) {
+                t.prefetch_slot(a.slot() as usize);
+            }
+            let slot = x.slot() as usize;
+            let (v, m) = t.load(slot);
+            if chase && t.lay.tag(m) == next {
+                open.push(slot as u64);
+                continue;
+            }
+            let it = item(&t, slot, v, m, t.lay.vk(m));
+            // Final values of e stay in place until e+1 has been gathered too.
+            it.prefetch(&s.arena);
+            items.push(it);
+        }
+        emit_run(buf, &s.arena, s.seed, &items);
+    }
+}
+
+pub(crate) fn live_add(a: &AtomicI64, d: i64) {
+    // Only the owning session writes it.
+    a.store(a.load(Relaxed) + d, Relaxed);
+}

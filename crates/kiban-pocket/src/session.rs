@@ -1,0 +1,1170 @@
+//! Sessions: the read, write and batch paths.
+//!
+//! A write announces the current epoch, moves its slot with one 128-bit CAS that also
+//! stamps the epoch into it, and if that was the slot's first write in the epoch,
+//! journals `(slot, old state)`. Nothing else is shared between threads.
+
+use crate::arena::{Heap, MAX_BLOCK, footprint, len_of};
+use crate::engine::{Error, IDLE, Shared, View, live_add, pause};
+use crate::format::{Item, KeyRef, ValRef, pack_short, unpack};
+use crate::hash::{hash_long, mix, mix4, unmix};
+use crate::pocket::*;
+use crate::region::Region;
+use std::cell::UnsafeCell;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*, compiler_fence};
+use std::thread;
+
+pub(crate) const MAX_SESSIONS: usize = 128;
+/// Operations that share one epoch announcement and prefetch round.
+pub const BATCH: usize = 16;
+/// Journal entries kept free so a whole batch always fits.
+pub(crate) const SLACK: usize = 4 * BATCH;
+/// Inserts a session makes before it adds them to the shared count.
+const CREDIT: usize = 64;
+
+/// First write to a slot in an epoch.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct JEntry {
+    /// `slot | old value kind << 62`.
+    slot: u64,
+    pub old: u64,
+}
+impl JEntry {
+    #[inline(always)]
+    pub fn slot(&self) -> u64 {
+        self.slot & ((1 << 62) - 1)
+    }
+    #[inline(always)]
+    pub fn vk(&self) -> u64 {
+        self.slot >> 62
+    }
+}
+
+/// A session's journal for one epoch parity.
+#[repr(align(128))]
+pub(crate) struct Side {
+    /// Published entries of `journal`.
+    pub jlen: AtomicU64,
+    pub ops: AtomicU64,
+    pub journal: *mut JEntry,
+}
+#[repr(align(128))]
+pub(crate) struct Ctx {
+    /// Epoch the session is working in, or `IDLE`.
+    pub active: AtomicU64,
+    /// Keys this place has added minus keys it has removed.
+    pub live: AtomicI64,
+    /// Out-of-line bytes it has added minus those it has removed, likewise, and the
+    /// same for records that dead long keys keep.
+    pub bytes: AtomicI64,
+    pub dead: AtomicI64,
+    pub sides: [Side; 2],
+    pub taken: AtomicBool,
+    heap: UnsafeCell<Heap>,
+    _mem: Region,
+}
+// SAFETY: `heap` belongs to the session holding `taken`. A side's journal is written by
+// that session in its epoch; entries below `jlen` are immutable until the committer,
+// after the epoch is quiescent, resets it.
+unsafe impl Send for Ctx {}
+unsafe impl Sync for Ctx {}
+impl Ctx {
+    pub fn new(mem: Region, half: usize) -> Self {
+        // SAFETY: `mem` holds two halves.
+        let side = |k: usize| Side {
+            jlen: AtomicU64::new(0),
+            ops: AtomicU64::new(0),
+            journal: unsafe { mem.ptr().add(k * half) }.cast(),
+        };
+        Self {
+            active: AtomicU64::new(IDLE),
+            live: AtomicI64::new(0),
+            bytes: AtomicI64::new(0),
+            dead: AtomicI64::new(0),
+            sides: [side(0), side(1)],
+            taken: AtomicBool::new(true),
+            heap: UnsafeCell::default(),
+            _mem: mem,
+        }
+    }
+}
+
+/// What a write replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Swapped {
+    /// Epoch the write belongs to. 0 if it changed nothing (deleting a missing key).
+    pub epoch: u64,
+    /// The slot's state before: `(word, kind)`, kind 0 meaning the key was absent. The
+    /// word is the value itself if it has 8 bytes (kind 1), else opaque.
+    pub old: (u64, u64),
+    /// The same after the write.
+    pub new: (u64, u64),
+}
+const NOTHING: Swapped = Swapped { epoch: 0, old: (0, 0), new: (0, 0) };
+
+/// One operation of a batch over 8-byte keys and values of `L >= 8` bytes.
+#[derive(Clone, Copy, Debug)]
+pub enum Op<const L: usize> {
+    Get { key: u64, out: [u8; L], hit: bool },
+    Put { key: u64, val: [u8; L] },
+    Delete { key: u64 },
+}
+impl<const L: usize> Op<L> {
+    #[inline(always)]
+    fn key(&self) -> u64 {
+        match self {
+            Op::Get { key, .. } | Op::Put { key, .. } | Op::Delete { key } => *key,
+        }
+    }
+}
+
+/// What the engine knows about a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    Live,
+    /// Deleted by [`Session::bury`]: do not ask a colder tier.
+    Buried,
+    Absent,
+}
+/// A key, and its value unless it is buried.
+pub type Entry = (Vec<u8>, Option<Vec<u8>>);
+
+/// Results of [`Session::find_batch`]. Reuse it to avoid allocating.
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    bytes: Vec<u8>,
+    ends: Vec<(usize, Found)>,
+}
+impl Batch {
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+    pub fn found(&self, i: usize) -> Found {
+        self.ends[i].1
+    }
+    /// The value of key number `i`, if it is live.
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        let (end, f) = self.ends[i];
+        let from = if i == 0 { 0 } else { self.ends[i - 1].0 };
+        (f == Found::Live).then(|| &self.bytes[from..end])
+    }
+}
+
+enum Step {
+    Done(Swapped),
+    /// The slot is already in the next epoch; re-announce and retry.
+    Refresh,
+    Full,
+}
+/// Why a batch stopped early.
+enum Halt {
+    Room,
+    Memory,
+    Shape,
+}
+/// What the table being replaced has to say about a key the new one lacks.
+enum Old {
+    /// Look at the new table again.
+    Retry,
+    Absent,
+}
+
+pub struct Session<'a> {
+    pub(crate) s: &'a Shared,
+    ctx: &'a Ctx,
+    seed: u64,
+    /// Epoch the cached fields below belong to.
+    pub(crate) e: u64,
+    tag: u64,
+    next_tag: u64,
+    pub(crate) view: &'a View,
+    t: Table,
+    /// The table is being replaced.
+    moving: bool,
+    logging: bool,
+    journal: *mut JEntry,
+    jlen: usize,
+    ops: u64,
+    /// Do not start another operation in this epoch: the journal is full.
+    stall: u64,
+    last_write: u64,
+    /// Inserts not yet added to the shared count.
+    fresh: usize,
+    /// Much memory is waiting for reclamation.
+    over: bool,
+    _not_sync: PhantomData<*mut ()>,
+}
+
+/// Kind and hash of a key.
+#[inline(always)]
+pub(crate) fn classify(key: &[u8], seed: u64) -> (u64, u64) {
+    match key.len() {
+        8 => (K_WORD, mix(u64::from_le_bytes(key.try_into().unwrap()) ^ seed)),
+        0..8 => (K_SHORT, mix(pack_short(key) ^ seed)),
+        _ => (K_LONG, hash_long(key, seed)),
+    }
+}
+
+impl<'a> Session<'a> {
+    pub(crate) fn new(s: &'a Shared) -> Self {
+        Self::try_new(s).expect("too many sessions")
+    }
+    pub(crate) fn try_new(s: &'a Shared) -> Option<Self> {
+        // SAFETY: views live as long as `s`.
+        let view = unsafe { &*s.view.load(Acquire) };
+        Some(Self {
+            s,
+            ctx: s.ctx()?,
+            seed: s.seed,
+            e: IDLE,
+            tag: 0,
+            next_tag: u64::MAX,
+            view,
+            t: view.new,
+            moving: view.old.is_some(),
+            logging: false,
+            journal: std::ptr::null_mut(),
+            jlen: 0,
+            ops: 0,
+            stall: IDLE,
+            last_write: IDLE,
+            fresh: 0,
+            over: false,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Announce the current epoch. Pairs with the committer's `membarrier`: either
+    /// it sees our announcement, or our second load sees its new epoch.
+    #[inline(always)]
+    pub(crate) fn enter(&mut self) {
+        loop {
+            let e = self.s.cur.load(Acquire);
+            self.ctx.active.store(e, Release);
+            compiler_fence(SeqCst);
+            if self.s.cur.load(Acquire) == e {
+                if e != self.e {
+                    self.new_epoch(e);
+                }
+                if e != self.stall {
+                    return;
+                }
+                self.leave();
+                self.wait_epoch(e);
+            }
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn leave(&mut self) {
+        self.ctx.sides[(self.e & 1) as usize].ops.store(self.ops, Relaxed);
+        self.ctx.active.store(IDLE, Release);
+    }
+    #[cold]
+    fn new_epoch(&mut self, e: u64) {
+        let s = self.s;
+        // SAFETY: views live as long as `s`.
+        let view = unsafe { &*s.views[(e & 1) as usize].load(Acquire) };
+        if !std::ptr::eq(view, self.view) {
+            self.flush_fresh();
+            (self.view, self.t, self.moving) = (view, view.new, view.old.is_some());
+        }
+        // Until everyone has left the epoch before, the old table may still change.
+        // They never wait for us, so this is as short as their current operation.
+        let mut n = 0;
+        while !view.sealed.load(Acquire) {
+            pause(&mut n);
+        }
+        self.e = e;
+        self.logging = e >= s.log_from.load(Acquire);
+        if self.logging {
+            self.tag = self.t.lay.tag_of_epoch(e);
+            self.next_tag = self.t.lay.tag_of_epoch(e + 1);
+        }
+        let side = &self.ctx.sides[(e & 1) as usize];
+        self.journal = side.journal;
+        // Non-zero when an earlier session left this place in the same epoch.
+        self.jlen = side.jlen.load(Relaxed) as usize;
+        self.ops = side.ops.load(Relaxed);
+        if self.logging && self.jlen + SLACK > s.cfg.journal_cap {
+            self.stall = e;
+        }
+    }
+    #[cold]
+    fn wait_epoch(&self, e: u64) {
+        let mut n = 0u32;
+        while self.s.cur.load(Acquire) == e {
+            self.s.request_seal();
+            n += 1;
+            if n < 100 { std::hint::spin_loop() } else { thread::yield_now() }
+        }
+    }
+    /// Move to the current epoch mid-batch; what is done so far stays in the old one.
+    #[cold]
+    fn refresh(&mut self) {
+        self.leave();
+        self.enter();
+    }
+    fn flush_fresh(&mut self) {
+        self.view.usage.fresh.fetch_add(std::mem::take(&mut self.fresh), Relaxed);
+    }
+
+    /// Does `slot` of `t` hold the long key `key`?
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn holds(&self, t: &Table, slot: usize, key: &[u8]) -> bool {
+        self.s.arena.record(t.load(slot).0).0 == key
+    }
+
+    /// The write path: one probe, one 128-bit CAS, one private journal append.
+    /// `ok(word, kind)` may veto based on the current state.
+    #[inline]
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn swap<const LONG: bool>(
+        &mut self,
+        h: u64,
+        kk: u64,
+        key: &[u8],
+        val: (u64, u64),
+        ok: impl Fn(u64, u64) -> bool,
+    ) -> Step {
+        let t = self.t;
+        let (word, vk) = val;
+        // Set once the old table is known not to have the key.
+        let mut settled = !self.moving;
+        let (slot, old, ovk, new, first) = 'done: loop {
+            match t.probe(h, kk, |s| !LONG || self.holds(&t, s, key)) {
+                Probe::Found(slot) => {
+                    let (mut v, mut m) = t.load(slot);
+                    loop {
+                        let tag = t.lay.tag(m);
+                        if tag == self.next_tag {
+                            return Step::Refresh;
+                        }
+                        let ovk = t.lay.vk(m);
+                        if vk | ovk == V_NONE || !ok(v, ovk) {
+                            return Step::Done(NOTHING);
+                        }
+                        // A deleted long key keeps its record: the slot is still its own.
+                        let new = if LONG && vk == V_NONE { v } else { word };
+                        match t.cas(slot, (v, m), (new, t.lay.meta(m, vk, self.tag))) {
+                            Ok(()) => break 'done (slot, v, ovk, new, tag != self.tag),
+                            Err(now) => (v, m) = now,
+                        }
+                    }
+                }
+                Probe::Empty(slot, ident) => {
+                    if !settled {
+                        match self.pull::<LONG>(h, kk, key, slot, ident) {
+                            Old::Retry => continue,
+                            Old::Absent => {
+                                // Another thread may have moved it since our probe.
+                                settled = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if vk == V_NONE || !ok(0, V_NONE) {
+                        return Step::Done(NOTHING);
+                    }
+                    let u = &self.view.usage;
+                    if u.fresh.load(Relaxed) >= u.room.load(Relaxed) {
+                        return Step::Full;
+                    }
+                    if t.cas(slot, (0, 0), (word, t.lay.meta(ident, vk, self.tag))).is_ok() {
+                        self.claimed();
+                        break (slot, 0, V_NONE, word, true);
+                    }
+                }
+                Probe::Full => return Step::Full,
+            }
+        };
+        if self.logging && first {
+            self.first_touch(slot, old, ovk);
+        }
+        if ovk == V_LOC && !LONG || LONG && old != 0 && old != new {
+            // While a table is replaced, a stale copy of the locator may be seen for
+            // one epoch longer (see `maint`).
+            let e = self.e + self.moving as u64;
+            self.heap().retire(e, old);
+            // A long key that was dead had its record counted apart.
+            live_add(if ovk == V_NONE { &self.ctx.dead } else { &self.ctx.bytes }, -footprint(old));
+            self.over = self.heap().waiting > self.s.cfg.retire_cap / 2;
+        }
+        if LONG && vk == V_NONE {
+            live_add(&self.ctx.bytes, -footprint(old));
+            live_add(&self.ctx.dead, footprint(old));
+        }
+        if ovk == V_NONE || vk == V_NONE {
+            live_add(&self.ctx.live, (vk != V_NONE) as i64 - (ovk != V_NONE) as i64);
+        }
+        self.ops += 1;
+        self.last_write = self.e;
+        Step::Done(Swapped { epoch: self.e, old: (old, ovk), new: (new, vk) })
+    }
+
+    #[inline(always)]
+    fn claimed(&mut self) {
+        self.fresh += 1;
+        if self.fresh == CREDIT {
+            self.flush_fresh();
+            if self.view.usage.claimed() > self.t.slots() / 4 * 3 {
+                self.s.request_seal();
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn first_touch(&mut self, slot: usize, old: u64, ovk: u64) {
+        self.journal.add(self.jlen).write(JEntry { slot: slot as u64 | ovk << 62, old });
+        self.jlen += 1;
+        self.ctx.sides[(self.e & 1) as usize].jlen.store(self.jlen as u64, Release);
+        if self.jlen.is_multiple_of(32) {
+            self.journal_level();
+        }
+    }
+    #[cold]
+    fn journal_level(&mut self) {
+        let cap = self.s.cfg.journal_cap;
+        if self.jlen + SLACK + 32 > cap {
+            self.stall = self.e;
+        }
+        if self.jlen * 2 > cap {
+            self.s.request_seal();
+        }
+    }
+
+    // ------------------------------------------------------ table replacement
+
+    /// The new table lacks this key: bring it over if the old one has it. `slot` is
+    /// where the new table wants it.
+    #[cold]
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn pull<const LONG: bool>(&mut self, h: u64, kk: u64, key: &[u8], slot: usize, ident: u64) -> Old {
+        let old = self.view.old.expect("only called while moving");
+        let Some((s, v, m)) = self.probe_old::<LONG>(&old, h, kk, key) else { return Old::Absent };
+        // A dead entry comes first: it gets the mark too, but never a copy.
+        if old.lay.vk(m) == V_NONE {
+            return Old::Absent;
+        }
+        if old.lay.tag(m) == old.lay.moved {
+            return Old::Retry;
+        }
+        self.bring(&old, s, (v, m), slot, ident);
+        Old::Retry
+    }
+    /// A key's slot in the old table. A long key whose entry has been moved is not
+    /// found: its record may be gone.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn probe_old<const LONG: bool>(&self, old: &Table, h: u64, kk: u64, key: &[u8]) -> Option<(usize, u64, u64)> {
+        let same = |s: usize| {
+            if !LONG {
+                return true;
+            }
+            let (v, m) = old.load(s);
+            old.lay.tag(m) != old.lay.moved && self.s.arena.record(v).0 == key
+        };
+        let Probe::Found(s) = old.probe(h, kk, same) else { return None };
+        let (v, m) = old.load(s);
+        Some((s, v, m))
+    }
+    /// Copy one live entry to `slot` of the new table, then mark it as moved. False if
+    /// the slot was taken in the meantime.
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn bring(&self, old: &Table, from: usize, (v, m): (u64, u64), slot: usize, ident: u64) -> bool {
+        let (o, n, born) = (&old.lay, &self.t.lay, self.view.born);
+        // Remember when it was last written, unless that is so long ago by *now* that
+        // the stamp could come round again before a sweep of the new table clears it.
+        let tag = match o.tag(m) {
+            0 => 0,
+            t => match o.age(t, born) + (self.e - born) {
+                a if a > self.e - born && a < n.horizon() => n.tag_of_epoch(self.e - a),
+                _ => 0,
+            },
+        };
+        let ok = self.t.cas(slot, (0, 0), (v, n.meta(ident, o.vk(m), tag))).is_ok();
+        if ok {
+            self.view.usage.moved.fetch_add(1, Relaxed);
+            self.mark(old, from, (v, m));
+        }
+        ok
+    }
+    #[target_feature(enable = "cmpxchg16b")]
+    unsafe fn mark(&self, old: &Table, slot: usize, (v, m): (u64, u64)) -> bool {
+        old.cas(slot, (v, m), (v, old.lay.meta(m, old.lay.vk(m), old.lay.moved))).is_ok()
+    }
+    /// Move every entry in `pockets` of the old table. Call announced. False if one
+    /// did not fit.
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    pub(crate) unsafe fn move_pockets(&mut self, old: &Table, pockets: std::ops::Range<usize>) -> bool {
+        let mut fits = true;
+        for p in pockets.clone() {
+            // Homes keep their order across table sizes, so this is nearly sequential.
+            for s in p * 4..p * 4 + 4 {
+                let (v, m) = old.load(s);
+                if m == 0 || old.lay.tag(m) == old.lay.moved {
+                    continue;
+                }
+                let (h, kk) = (old.lay.hash_at(p, m), old.lay.kk(m));
+                if old.lay.vk(m) == V_NONE {
+                    // A tombstone ends here. Only we handle these, so the record a
+                    // long key kept is retired once.
+                    if self.mark(old, s, (v, m)) && kk == K_LONG {
+                        let e = self.e + 1;
+                        self.heap().retire(e, v);
+                        live_add(&self.ctx.dead, -footprint(v));
+                    }
+                    continue;
+                }
+                let t = self.t;
+                loop {
+                    let same = |n: usize| kk != K_LONG || self.holds(&t, n, self.s.arena.record(v).0);
+                    match t.probe(h, kk, same) {
+                        Probe::Found(_) => {
+                            self.mark(old, s, (v, m));
+                        }
+                        Probe::Empty(slot, ident) if !self.bring(old, s, (v, m), slot, ident) => continue,
+                        Probe::Empty(..) => {}
+                        Probe::Full => fits = false,
+                    }
+                    break;
+                }
+            }
+        }
+        fits
+    }
+
+    // ------------------------------------------------------- waiting for space
+
+    /// Out of slots: ask for a bigger table and wait for it.
+    #[cold]
+    fn wait_room(&mut self) -> Result<(), Error> {
+        self.flush_fresh();
+        let (s, v) = (self.s, self.view as *const View as *mut View);
+        let claimed = self.view.usage.claimed();
+        if !self.moving && claimed < self.t.slots() / 8 && claimed <= s.live() {
+            // Nearly empty and nothing dead, yet one probe run is full: the keys were
+            // made to collide, and no table would help.
+            return Err(Error::Full);
+        }
+        let (e, mut n) = (s.cur.load(Acquire), 0);
+        while s.view.load(Acquire) == v {
+            if self.view.job.stuck.load(Acquire) {
+                return Err(Error::Full);
+            }
+            if s.cur.load(Acquire) > e + 1 && s.no_room.load(Acquire) == v {
+                return Err(Error::Full);
+            }
+            s.want_room.store(v, Release);
+            s.request_seal();
+            pause(&mut n);
+        }
+        Ok(())
+    }
+    /// Out of arena: let two epochs pass and see what comes free. `tries` counts down.
+    #[cold]
+    fn wait_memory(&mut self, tries: &mut u32) -> Result<(), Error> {
+        if *tries == 0 {
+            return Err(Error::Full);
+        }
+        *tries -= 1;
+        let s = self.s;
+        s.wait_gathered(s.cur.load(Acquire) + 2);
+        self.heap().reap(&s.arena, s.gathered.load(Acquire));
+        Ok(())
+    }
+    /// Keep the memory waiting for reclamation bounded. Call while not announced.
+    #[cold]
+    fn throttle(&mut self) {
+        let (s, mut n) = (self.s, 0);
+        loop {
+            self.heap().reap(&s.arena, s.gathered.load(Acquire));
+            let w = self.heap().waiting;
+            self.over = w > s.cfg.retire_cap / 2;
+            if self.over {
+                s.request_seal();
+            }
+            if w <= s.cfg.retire_cap {
+                return;
+            }
+            pause(&mut n);
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    fn heap(&self) -> &mut Heap {
+        // SAFETY: only the session that owns the context touches its heap, never
+        // through two references at once.
+        unsafe { &mut *self.ctx.heap.get() }
+    }
+    #[inline(always)]
+    fn alloc(&self, len: usize) -> Option<u64> {
+        let loc = self.heap().alloc(&self.s.arena, len, self.s.gathered.load(Acquire))?;
+        live_add(&self.ctx.bytes, footprint(loc));
+        Some(loc)
+    }
+    /// Give back a block that was never published.
+    #[cold]
+    fn unalloc(&self, loc: u64) {
+        live_add(&self.ctx.bytes, -footprint(loc));
+        self.heap().release(&self.s.arena, loc);
+    }
+    /// Copy `parts` into a fresh block.
+    #[inline]
+    fn store(&mut self, parts: &[&[u8]]) -> Result<u64, Error> {
+        let len = parts.iter().map(|p| p.len()).sum::<usize>();
+        if len > MAX_BLOCK {
+            return Err(Error::TooLarge);
+        }
+        let mut tries = 4;
+        let loc = loop {
+            match self.alloc(len) {
+                Some(l) => break l,
+                None => self.wait_memory(&mut tries)?,
+            }
+        };
+        let mut at = self.s.arena.at(loc);
+        for p in parts {
+            // SAFETY: a private block of `len` bytes until the CAS publishes it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(p.as_ptr(), at, p.len());
+                at = at.add(p.len());
+            }
+        }
+        Ok(loc)
+    }
+
+    // -------------------------------------------------------------- writes
+
+    #[inline]
+    fn write<const LONG: bool>(
+        &mut self,
+        h: u64,
+        kk: u64,
+        key: &[u8],
+        val: (u64, u64),
+        ok: impl Fn(u64, u64) -> bool + Copy,
+    ) -> Result<Swapped, Error> {
+        if self.over {
+            self.throttle();
+        }
+        self.enter();
+        loop {
+            // SAFETY: CPU features checked at open; we are announced.
+            match unsafe { self.swap::<LONG>(h, kk, key, val, ok) } {
+                Step::Done(r) => {
+                    self.leave();
+                    return Ok(r);
+                }
+                Step::Refresh => self.refresh(),
+                Step::Full => {
+                    self.leave();
+                    self.wait_room()?;
+                    self.enter();
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn write_any(
+        &mut self,
+        key: &[u8],
+        val: (u64, u64),
+        ok: impl Fn(u64, u64) -> bool + Copy,
+    ) -> Result<Swapped, Error> {
+        let (kk, h) = classify(key, self.seed);
+        if kk == K_LONG {
+            self.write::<true>(h, kk, key, val, ok)
+        } else {
+            self.write::<false>(h, kk, &[], val, ok)
+        }
+    }
+
+    /// Same as [`put`](Self::put) with both sides as 8 little-endian bytes.
+    #[inline]
+    pub fn put_u64(&mut self, key: u64, val: u64) -> Result<Swapped, Error> {
+        self.write::<false>(mix(key ^ self.seed), K_WORD, &[], (val, V_WORD), |_, _| true)
+    }
+    /// Same as [`delete`](Self::delete) for an 8-byte key.
+    #[inline]
+    pub fn delete_u64(&mut self, key: u64) -> Result<Swapped, Error> {
+        self.write::<false>(mix(key ^ self.seed), K_WORD, &[], (0, V_NONE), |_, _| true)
+    }
+    /// Set `key` to `val`. Keys and values of up to 8 bytes stay inside the pocket.
+    #[inline]
+    pub fn put(&mut self, key: &[u8], val: &[u8]) -> Result<Swapped, Error> {
+        if key.len() > 8 {
+            if key.len() > MAX_BLOCK {
+                return Err(Error::TooLarge);
+            }
+            let len = (key.len() as u32).to_le_bytes();
+            let loc = self.store(&[&len, key, val])?;
+            return self.put_loc(key, (loc, V_LOC));
+        }
+        match val.len() {
+            8 => self.write_any(key, (u64::from_le_bytes(val.try_into().unwrap()), V_WORD), |_, _| true),
+            0..8 => self.write_any(key, (pack_short(val), V_SHORT), |_, _| true),
+            _ => {
+                let loc = self.store(&[val])?;
+                self.put_loc(key, (loc, V_LOC))
+            }
+        }
+    }
+    #[inline]
+    fn put_loc(&mut self, key: &[u8], val: (u64, u64)) -> Result<Swapped, Error> {
+        let r = self.write_any(key, val, |_, _| true);
+        if r.is_err() {
+            self.unalloc(val.0);
+        }
+        r
+    }
+    /// Set all of `pairs`, in order. The pockets are prefetched sixteen at a time.
+    pub fn put_batch<K: AsRef<[u8]>, V: AsRef<[u8]>>(&mut self, pairs: &[(K, V)]) -> Result<(), Error> {
+        for c in pairs.chunks(BATCH) {
+            for (k, _) in c {
+                self.t.prefetch::<true>(classify(k.as_ref(), self.seed).1);
+            }
+            for (k, v) in c {
+                self.put(k.as_ref(), v.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+    /// Record that `key` is deleted, whatever a colder tier says about it. To `get` it
+    /// is absent, but [`find_into`](Self::find_into), [`drain`](Self::drain), the log
+    /// and checkpoints know the difference. Keys of up to 8 bytes stay in the pocket.
+    #[inline]
+    pub fn bury(&mut self, key: &[u8]) -> Result<Swapped, Error> {
+        if key.len() <= 8 {
+            return self.write_any(key, (BURIED, V_SHORT), |_, _| true);
+        }
+        if key.len() > MAX_BLOCK {
+            return Err(Error::TooLarge);
+        }
+        let loc = self.store(&[&(key.len() as u32).to_le_bytes(), key])?;
+        self.put_loc(key, (loc, V_SHORT))
+    }
+    /// Forget `key`, so that a colder tier decides about it.
+    #[inline]
+    pub fn delete(&mut self, key: &[u8]) -> Result<Swapped, Error> {
+        self.write_any(key, (0, V_NONE), |_, _| true)
+    }
+    /// Remove `key` if its value is still exactly `val`.
+    pub fn delete_if(&mut self, key: &[u8], val: &[u8]) -> Result<bool, Error> {
+        self.forget_if(key, Some(val))
+    }
+    /// Forget `key` if it still is as [`drain`](Self::drain) reports it: `Some` value,
+    /// or `None` for buried.
+    pub fn forget_if(&mut self, key: &[u8], val: Option<&[u8]>) -> Result<bool, Error> {
+        let (arena, long) = (&self.s.arena, key.len() > 8);
+        // SAFETY: called while announced, on a word just read from the key's slot.
+        let same = |w: u64, vk: u64| match val {
+            Some(val) => unsafe { with_value(arena, long, w, vk, |b| b == val).unwrap_or(false) },
+            None => is_buried(long, w, vk),
+        };
+        Ok(self.write_any(key, (0, V_NONE), same)?.epoch != 0)
+    }
+    pub(crate) fn apply(&mut self, k: KeyRef, v: ValRef) -> Result<(), Error> {
+        let (kb, vb);
+        let key = match k {
+            KeyRef::Word(kk, w) => {
+                kb = w.to_le_bytes();
+                unpack(&kb, kk == K_WORD)
+            }
+            KeyRef::Long(b) => b,
+        };
+        let val = match v {
+            ValRef::Gone => return self.delete(key).map(drop),
+            ValRef::Buried => return self.bury(key).map(drop),
+            ValRef::Word(vk, w) => {
+                vb = w.to_le_bytes();
+                unpack(&vb, vk == V_WORD)
+            }
+            ValRef::Bytes(b) => b,
+        };
+        self.put(key, val).map(drop)
+    }
+
+    // --------------------------------------------------------------- reads
+
+    /// The value of an 8-byte key; `None` if it is absent or not 8 bytes long. One
+    /// atomic slot read, nothing announced.
+    #[inline]
+    pub fn get_u64(&mut self, key: u64) -> Option<u64> {
+        let h = mix(key ^ self.seed);
+        match self.home_word(h) {
+            None => self.get_slow(h),
+            r => r,
+        }
+    }
+    /// An 8-byte value found where it nearly always is; `None` says nothing.
+    #[inline(always)]
+    fn home_word(&self, h: u64) -> Option<u64> {
+        // The session's own copy of the table is usually current; checking that is a
+        // well-predicted branch, where following the pointer would be a dependency.
+        // While the table is being replaced, what the new one has still wins.
+        // SAFETY: CPU features checked at open.
+        let r = unsafe { self.t.home_word(h) };
+        if std::ptr::eq(self.s.view.load(Acquire), self.view) { r } else { None }
+    }
+    #[cold]
+    fn get_slow(&mut self, h: u64) -> Option<u64> {
+        if !std::ptr::eq(self.s.view.load(Acquire), self.view) {
+            // A session that only reads would never learn of a new table otherwise.
+            self.enter();
+            self.leave();
+        }
+        // SAFETY: CPU features checked at open.
+        let (v, vk) = unsafe { self.peek(h, K_WORD) };
+        (vk == V_WORD).then_some(v)
+    }
+    /// Current `(word, kind)` of a key of up to 8 bytes, without announcing. If the
+    /// tables changed meanwhile, the memory read may have been anything: start over.
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn peek(&self, h: u64, kk: u64) -> (u64, u64) {
+        loop {
+            let p = self.s.view.load(Acquire);
+            let v = &*p;
+            let mut r = find(&v.new, h, kk);
+            if let (None, Some(old)) = (r, &v.old) {
+                // Absent from the new table a moment ago, so then the old one ruled.
+                r = find(old, h, kk);
+            }
+            compiler_fence(SeqCst);
+            if self.s.view.load(Acquire) == p {
+                return r.unwrap_or((0, V_NONE));
+            }
+        }
+    }
+    /// Current `(word, kind)` of any key. Call announced; the word stays valid until
+    /// [`leave`](Self::leave).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn lookup<const LONG: bool>(&self, h: u64, kk: u64, key: &[u8]) -> (u64, u64) {
+        let t = &self.t;
+        let look = || match t.probe(h, kk, |s| !LONG || self.holds(t, s, key)) {
+            Probe::Found(s) => {
+                let (v, m) = t.load(s);
+                Some((v, t.lay.vk(m)))
+            }
+            _ => None,
+        };
+        if let Some(r) = look() {
+            return r;
+        }
+        let Some(old) = &self.view.old else { return (0, V_NONE) };
+        match self.probe_old::<LONG>(old, h, kk, key) {
+            Some((_, v, m)) if old.lay.tag(m) != old.lay.moved => (v, old.lay.vk(m)),
+            // Moved while we looked, so by now it is in the new table or nowhere.
+            _ => look().unwrap_or((0, V_NONE)),
+        }
+    }
+
+    /// Copy the value of `key` into `out` (replacing its content); false if absent.
+    #[inline]
+    pub fn get_into(&mut self, key: &[u8], out: &mut Vec<u8>) -> bool {
+        self.find_into(key, out) == Found::Live
+    }
+    /// Like [`get_into`](Self::get_into), but tells a buried key from an unknown one.
+    #[inline]
+    pub fn find_into(&mut self, key: &[u8], out: &mut Vec<u8>) -> Found {
+        let (kk, h) = classify(key, self.seed);
+        if kk == K_WORD
+            && let Some(w) = self.home_word(h) {
+                out.clear();
+                out.extend_from_slice(&w.to_le_bytes());
+                return Found::Live;
+            }
+        if kk != K_LONG {
+            // SAFETY: CPU features checked at open.
+            let (w, vk) = unsafe { self.peek(h, kk) };
+            if vk != V_LOC {
+                out.clear();
+                if vk == V_NONE {
+                    return Found::Absent;
+                }
+                if is_buried(false, w, vk) {
+                    return Found::Buried;
+                }
+                out.extend_from_slice(unpack(&w.to_le_bytes(), vk == V_WORD));
+                return Found::Live;
+            }
+        }
+        self.enter();
+        // SAFETY: announced, so what we find is not reused until we leave.
+        let hit = unsafe {
+            let long = kk == K_LONG;
+            let (w, vk) = if long { self.lookup::<true>(h, kk, key) } else { self.lookup::<false>(h, kk, key) };
+            out.clear();
+            found(&self.s.arena, long, w, vk, out)
+        };
+        self.leave();
+        hit
+    }
+    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let mut v = Vec::new();
+        self.get_into(key, &mut v).then_some(v)
+    }
+
+    /// Look up all of `keys`, sixteen at a time: hash all, prefetch all pockets, then
+    /// probe each; out-of-line values get one more prefetch round. `out` is replaced.
+    pub fn find_batch<K: AsRef<[u8]>>(&mut self, keys: &[K], out: &mut Batch) {
+        out.bytes.clear();
+        out.ends.clear();
+        for c in keys.chunks(BATCH) {
+            let mut at = [(0, 0); BATCH];
+            for (k, at) in c.iter().zip(&mut at) {
+                *at = classify(k.as_ref(), self.seed);
+            }
+            self.enter();
+            for (_, h) in &at[..c.len()] {
+                self.t.prefetch::<false>(*h);
+            }
+            for (k, x) in c.iter().zip(&mut at) {
+                let (kk, h) = *x;
+                // SAFETY: CPU features checked at open; announced until all are copied.
+                let (w, vk) = unsafe {
+                    if kk == K_LONG { self.lookup::<true>(h, kk, k.as_ref()) } else { self.lookup::<false>(h, kk, &[]) }
+                };
+                if vk == V_LOC {
+                    prefetch(self.s.arena.at(w));
+                }
+                *x = (w, vk);
+            }
+            for (k, (w, vk)) in c.iter().zip(at) {
+                // SAFETY: as above.
+                let f = unsafe { found(&self.s.arena, k.as_ref().len() > 8, w, vk, &mut out.bytes) };
+                out.ends.push((out.bytes.len(), f));
+            }
+            self.leave();
+        }
+    }
+
+    // -------------------------------------------------------------- batches
+
+    /// Run `ops` in order, sixteen at a time: hash all, prefetch all pockets, then
+    /// probe and apply each; out-of-line values get one more prefetch round.
+    #[inline]
+    pub fn batch<const L: usize>(&mut self, ops: &mut [Op<L>]) -> Result<(), Error> {
+        const { assert!(L >= 8, "batches take values of at least 8 bytes") }
+        for c in ops.chunks_mut(BATCH) {
+            let (mut from, mut tries) = (0, 4);
+            loop {
+                if self.over {
+                    self.throttle();
+                }
+                self.enter();
+                // SAFETY: CPU features checked at open; we are announced.
+                let r = unsafe { self.lockstep(&mut c[from..]) };
+                self.leave();
+                let Err((done, why)) = r else { break };
+                from += done;
+                match why {
+                    Halt::Room => self.wait_room()?,
+                    Halt::Memory => self.wait_memory(&mut tries)?,
+                    Halt::Shape => return Err(Error::Shape),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run up to 16 operations; on `Err` the given number are done.
+    #[inline]
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn lockstep<const L: usize>(&mut self, ops: &mut [Op<L>]) -> Result<(), (usize, Halt)> {
+        let s = self.s;
+        let n = ops.len();
+        let mut h = [0u64; BATCH];
+        for (i, o) in ops.iter().enumerate() {
+            h[i] = o.key() ^ self.seed;
+        }
+        for q in h[..n.next_multiple_of(4)].as_chunks_mut::<4>().0 {
+            *q = mix4(q);
+        }
+        for (o, &h) in ops.iter().zip(&h) {
+            if matches!(o, Op::Get { .. }) { self.t.prefetch::<false>(h) } else { self.t.prefetch::<true>(h) }
+        }
+        // Blocks found whose bytes are still to be copied. Leaving the epoch gives up
+        // their protection, so `finish` always runs first.
+        let mut locs = [0u64; BATCH];
+        for i in 0..n {
+            let val = match &ops[i] {
+                Op::Get { .. } => {
+                    let (v, vk) = loop {
+                        let t = &self.t;
+                        let Probe::Found(slot) = t.probe(h[i], K_WORD, |_| true) else {
+                            break if self.moving { self.lookup::<false>(h[i], K_WORD, &[]) } else { (0, 0) };
+                        };
+                        let (v, m) = t.load(slot);
+                        if t.lay.tag(m) != self.next_tag {
+                            break (v, t.lay.vk(m));
+                        }
+                        // Having read epoch e+1, no later write of ours may commit in e.
+                        self.finish(ops, &mut locs);
+                        self.refresh();
+                    };
+                    let Op::Get { out, hit, .. } = &mut ops[i] else { unreachable!() };
+                    *hit = vk != V_NONE && !is_buried(false, v, vk);
+                    if *hit {
+                        if L == 8 && vk == V_WORD {
+                            out[..8].copy_from_slice(&v.to_le_bytes());
+                        } else if L != 8 && vk == V_LOC && len_of(v) == L {
+                            locs[i] = v;
+                            prefetch(s.arena.at(v));
+                        } else {
+                            self.finish(ops, &mut locs);
+                            return Err((i, Halt::Shape));
+                        }
+                    }
+                    continue;
+                }
+                Op::Put { val, .. } if L == 8 => (u64::from_le_bytes(val[..8].try_into().unwrap()), V_WORD),
+                Op::Put { val, .. } => {
+                    let Some(loc) = self.alloc(L) else {
+                        self.finish(ops, &mut locs);
+                        return Err((i, Halt::Memory));
+                    };
+                    // SAFETY: a private block of `L` bytes until the CAS publishes it.
+                    std::ptr::copy_nonoverlapping(val.as_ptr(), s.arena.at(loc), L);
+                    (loc, V_LOC)
+                }
+                Op::Delete { .. } => (0, V_NONE),
+            };
+            loop {
+                match self.swap::<false>(h[i], K_WORD, &[], val, |_, _| true) {
+                    Step::Done(_) => break,
+                    Step::Refresh => {
+                        self.finish(ops, &mut locs);
+                        self.refresh();
+                    }
+                    Step::Full => {
+                        if val.1 == V_LOC {
+                            self.unalloc(val.0);
+                        }
+                        self.finish(ops, &mut locs);
+                        return Err((i, Halt::Room));
+                    }
+                }
+            }
+        }
+        self.finish(ops, &mut locs);
+        Ok(())
+    }
+    #[inline(always)]
+    fn finish<const L: usize>(&self, ops: &mut [Op<L>], locs: &mut [u64; BATCH]) {
+        if L == 8 {
+            return;
+        }
+        for (o, loc) in ops.iter_mut().zip(locs) {
+            if let (Op::Get { out, .. }, true) = (o, *loc != 0) {
+                // SAFETY: still announced in the epoch the locator was read in.
+                unsafe { std::ptr::copy_nonoverlapping(self.s.arena.at(*loc), out.as_mut_ptr(), L) };
+                *loc = 0;
+            }
+        }
+    }
+
+    /// Epoch of this session's newest write.
+    pub fn last_write(&self) -> u64 {
+        self.last_write
+    }
+    /// Block until every write of this session survives a crash.
+    pub fn sync(&self) -> Result<(), Error> {
+        self.s.wait_durable(self.last_write)
+    }
+
+    // ---------------------------------------------------------------- scans
+
+    /// Read the slots of `t` whose keys hash into `from..to`. Call announced.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn read_range(&self, t: &Table, from: u128, to: u128, mut f: impl FnMut(Item, u64)) {
+        let lay = &t.lay;
+        let (a, b) = (lay.home(from as u64), lay.home((to - 1) as u64));
+        // A key sits up to REACH - 1 pockets after its home.
+        for p in a..b + REACH {
+            let p = p & (t.pockets() - 1);
+            for slot in p * 4..p * 4 + 4 {
+                let (v, m) = t.load(slot);
+                if m == 0 {
+                    continue;
+                }
+                let h = lay.hash_at(p, m);
+                if (from..to).contains(&(h as u128)) {
+                    f(Item { h, word: v, kk: lay.kk(m) as u8, vk: lay.vk(m) as u8 }, m);
+                }
+            }
+        }
+    }
+    /// Bytes of an item read in the current announcement, if `keep` likes its key. No
+    /// value means it is buried.
+    pub(crate) unsafe fn item_bytes(&self, i: &Item, keep: impl FnOnce(&[u8]) -> bool) -> Option<Entry> {
+        let a = &self.s.arena;
+        let long = i.kk as u64 == K_LONG;
+        let word = (unmix(i.h) ^ self.seed).to_le_bytes();
+        let key = if long { a.record(i.word).0 } else { unpack(&word, i.kk as u64 == K_WORD) };
+        keep(key).then(|| (key.to_vec(), with_value(a, long, i.word, i.vk as u64, |b| b.to_vec())))
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.flush_fresh();
+        self.heap().close(&self.s.arena);
+        self.ctx.taken.store(false, Release);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn find(t: &Table, h: u64, kk: u64) -> Option<(u64, u64)> {
+    let Probe::Found(s) = t.probe(h, kk, |_| true) else { return None };
+    let (v, m) = t.load(s);
+    Some((v, t.lay.vk(m)))
+}
+/// Append a slot's value to `out`.
+///
+/// # Safety
+/// As [`with_value`].
+#[inline(always)]
+unsafe fn found(a: &crate::arena::Arena, long: bool, word: u64, vk: u64, out: &mut Vec<u8>) -> Found {
+    match with_value(a, long, word, vk, |b| out.extend_from_slice(b)) {
+        Some(()) => Found::Live,
+        None if vk == V_NONE => Found::Absent,
+        None => Found::Buried,
+    }
+}
+/// Call `f` with the bytes of a slot's value, unless it has none.
+///
+/// # Safety
+/// The caller must be announced since before the word was read.
+#[inline(always)]
+unsafe fn with_value<R>(
+    a: &crate::arena::Arena,
+    long: bool,
+    word: u64,
+    vk: u64,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    Some(match vk {
+        V_NONE => return None,
+        V_SHORT if is_buried(long, word, vk) => return None,
+        V_LOC if long => f(a.record(word).1),
+        V_LOC => f(a.bytes(word)),
+        _ => f(unpack(&word.to_le_bytes(), vk == V_WORD)),
+    })
+}
+
+#[inline(always)]
+fn prefetch(p: *const u8) {
+    // SAFETY: prefetch never faults.
+    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast()) }
+}

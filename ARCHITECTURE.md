@@ -32,6 +32,9 @@ Kiban-Ω is a greenfield, embedded, ordered byte-key/byte-value storage engine i
 6. **Layer F — Coroutine Prefetch Pipelining (`src/exec/`)** *(Phase 1)*
    - 16-way zero-allocation stackless 3-stage prefetch state machine.
 
+7. **Pocket L0 Tier (`src/db/hot.rs`, `src/db/tiered.rs`, `crates/kiban-pocket/`)** *(optional)*
+   - A lock-free hash table with its own epoch journal takes byte-key writes and deletes, and drains into the ordered index and the WAL within a memory budget. See [docs/pocket-l0.md](docs/pocket-l0.md).
+
 ## SIMD Differential Equivalence Policy
 
 Every SIMD kernel in `src/simd/` has:
