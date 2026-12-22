@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::manifold::fast_crc32;
 use crate::wal::frame::{FRAME_SIZE, PARITY_STRIPE_K};
@@ -472,6 +473,10 @@ pub struct FileBackend {
     parities: Vec<Mutex<File>>,
     cold: Vec<Mutex<ColdLaneSlot>>,
     sealed: Vec<Mutex<Option<SealedLaneSlot>>>,
+    /// Set while a lane's active file name may not be durable yet (a rotation's directory
+    /// sync is pending or failed). `fdatasync_lane` syncs the directory before reporting
+    /// success, so no write is acknowledged into a file a crash could unlink.
+    dir_dirty: Vec<AtomicBool>,
 }
 
 impl FileBackend {
@@ -627,6 +632,7 @@ impl FileBackend {
             parities,
             cold,
             sealed,
+            dir_dirty: (0..num_lanes).map(|_| AtomicBool::new(false)).collect(),
         })
     }
 
@@ -670,6 +676,15 @@ impl FileBackend {
 
     fn seg_data_path(&self, lane_id: u16, slot: u8) -> PathBuf {
         self.dir.join(format!("wal_lane_{lane_id:02}.seg{slot}.log"))
+    }
+
+    fn sync_dir_if_dirty(&self, lane_id: u16) -> io::Result<()> {
+        let dirty = &self.dir_dirty[lane_id as usize];
+        if dirty.load(Ordering::Acquire) {
+            sync_dir(&self.dir)?;
+            dirty.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn seg_parity_path(&self, lane_id: u16, slot: u8) -> PathBuf {
@@ -809,7 +824,8 @@ impl StorageBackend for FileBackend {
 
     fn fdatasync_lane(&self, lane_id: u16) -> io::Result<()> {
         let f = self.lanes[lane_id as usize].lock().unwrap();
-        f.sync_data()
+        f.sync_data()?;
+        self.sync_dir_if_dirty(lane_id)
     }
 
     fn read_frame(
@@ -1165,9 +1181,18 @@ impl StorageBackend for FileBackend {
             return Err(err);
         }
 
-        // Install the fresh empty active files and update in-memory handles.
-        std::fs::rename(&tmp_wal_path, &wal_path)?;
-        std::fs::rename(&tmp_par_path, &par_path)?;
+        // Install the fresh empty active files. On failure put the old names back, since the
+        // open handles still point at the old files.
+        if let Err(err) = std::fs::rename(&tmp_wal_path, &wal_path)
+            .and_then(|()| std::fs::rename(&tmp_par_path, &par_path))
+        {
+            let _ = std::fs::rename(&seal_wal_path, &wal_path);
+            let _ = std::fs::rename(&seal_par_path, &par_path);
+            let _ = std::fs::remove_file(&tmp_wal_path);
+            let _ = std::fs::remove_file(&tmp_par_path);
+            return Err(err);
+        }
+        self.dir_dirty[idx].store(true, Ordering::Release);
 
         let sealed_data = std::mem::replace(&mut *lane_guard, new_wal);
         let sealed_par = std::mem::replace(&mut *par_guard, new_par);
@@ -1179,7 +1204,7 @@ impl StorageBackend for FileBackend {
         drop(par_guard);
         drop(lane_guard);
 
-        sync_dir(&self.dir)
+        self.sync_dir_if_dirty(lane_id)
     }
 
     fn sealed_frame_count(&self, lane_id: u16) -> io::Result<u64> {

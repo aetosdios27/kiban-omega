@@ -148,6 +148,8 @@ struct RotatingSimBackend {
     pause_retire: Mutex<Option<PausePoint>>,
     active_commits: AtomicUsize,
     max_concurrent_commits: AtomicUsize,
+    fail_rotate_before_swap: AtomicBool,
+    fail_rotate_after_swap: AtomicBool,
 }
 
 impl RotatingSimBackend {
@@ -177,6 +179,8 @@ impl RotatingSimBackend {
             pause_retire: Mutex::new(None),
             active_commits: AtomicUsize::new(0),
             max_concurrent_commits: AtomicUsize::new(0),
+            fail_rotate_before_swap: AtomicBool::new(false),
+            fail_rotate_after_swap: AtomicBool::new(false),
         }
     }
 
@@ -311,6 +315,8 @@ impl RotatingSimBackend {
             pause_retire: Mutex::new(None),
             active_commits: AtomicUsize::new(0),
             max_concurrent_commits: AtomicUsize::new(0),
+            fail_rotate_before_swap: AtomicBool::new(false),
+            fail_rotate_after_swap: AtomicBool::new(false),
         }
     }
 
@@ -538,6 +544,9 @@ impl StorageBackend for RotatingSimBackend {
     }
 
     fn rotate_hot_lane(&self, lane_id: u16) -> io::Result<()> {
+        if self.fail_rotate_before_swap.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::other("injected failure before rotation swap"));
+        }
         self.fdatasync_lane(lane_id)?;
         self.fdatasync_parity(lane_id)?;
         let count = self.lane_frame_count(lane_id)?;
@@ -566,6 +575,9 @@ impl StorageBackend for RotatingSimBackend {
         g.durable_data.retain(|&(l, _), _| l != lane_id);
         g.pending_parity.retain(|&(l, _), _| l != lane_id);
         g.durable_parity.retain(|&(l, _), _| l != lane_id);
+        if self.fail_rotate_after_swap.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::other("injected failure after rotation swap"));
+        }
         Ok(())
     }
 
@@ -998,14 +1010,15 @@ fn v1_v2_trap_sealed_vs_buffered_active_and_delete_variants() {
 
         // Buffer v2 on lane 1 (unflushed).
         let (id2, tok_v2) = wal.put(1, b"kv:", &k, &v2, None, None).unwrap();
-        assert!(!wal.is_durable(tok_v2));
 
         release.set();
         h.join().unwrap().unwrap();
 
-        // Crash before lane 1 flushes: lane 0's durable v1 MUST survive!
+        // Lane 1's own compaction worker may have flushed v2 by now. If it has not,
+        // lane 0's durable v1 MUST survive!
+        let newest = if wal.is_durable(tok_v2) { &v2 } else { &v1 };
         let rec = WalEngine::recover(&backend.crash_and_reboot(0xC001), 2, cfg.arena_capacity, true).unwrap();
-        assert_eq!(decode_entry(&rec, &codec, &k).as_deref(), Some(v1.as_slice()));
+        assert_eq!(decode_entry(&rec, &codec, &k).as_ref(), Some(newest));
 
         // Flush lane 1, delete on lane 0 (durable), compact lane 0, crash -> deleted!
         wal.flush_and_sync_lane(1).unwrap();
@@ -1513,4 +1526,124 @@ fn legacy_checkpoint_lane_meta_decode_and_safety_guard() {
         .replace_cold_extent_atomic_no_truncate(0, &[[0u8; FRAME_SIZE]], &[[0u8; FRAME_SIZE]], &meta)
         .unwrap();
     assert!(!verify_lane_anchor(backend.as_ref(), &decoded));
+}
+
+fn reopen(backend: &Arc<RotatingSimBackend>, cfg: WalConfig) -> WalEngine<RotatingSimBackend> {
+    let rec = WalEngine::recover(backend.as_ref(), cfg.num_lanes, cfg.arena_capacity, true).unwrap();
+    WalEngine::try_from_recovered(Arc::clone(backend), cfg, rec).unwrap()
+}
+
+fn assert_recovers(
+    backend: &RotatingSimBackend,
+    cfg: WalConfig,
+    codec: &LangCodec,
+    expected: &BTreeMap<Vec<u8>, Vec<u8>>,
+    label: &str,
+) {
+    let crashed = backend.crash_and_reboot(7);
+    let rec = WalEngine::recover(&crashed, cfg.num_lanes, cfg.arena_capacity, true).unwrap();
+    let lost = expected
+        .iter()
+        .filter(|(k, v)| decode_entry(&rec, codec, k).as_ref() != Some(*v))
+        .count();
+    assert_eq!(lost, 0, "[{label}] lost {lost} of {} acknowledged writes", expected.len());
+}
+
+/// Cold frames take LSNs above the sealed segment's while the active segment keeps
+/// counting from the same point. Reopening must continue the active segment's own
+/// LSN chain, or frames appended after the reopen are unreadable at the next one.
+#[test]
+fn writes_after_reopen_survive_when_cold_lsns_run_ahead_of_active() {
+    let codec = train_codec();
+    let cfg = wal_cfg(1);
+    let backend = Arc::new(RotatingSimBackend::new(1));
+    let mut expected = BTreeMap::new();
+    let put = |wal: &WalEngine<RotatingSimBackend>,
+               expected: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+               tag: &str,
+               n: usize| {
+        for i in 0..n {
+            let k = format!("kv:{tag}:{i:04}").into_bytes();
+            let v = payload(tag, i);
+            let (_, tok) = wal.put(0, b"kv:", &k, &v, None, None).unwrap();
+            if i % 50 == 0 || i + 1 == n {
+                wal.wait_durable(tok);
+            }
+            expected.insert(k, v);
+        }
+    };
+    let wal = WalEngine::new(Arc::clone(&backend), cfg);
+    put(&wal, &mut expected, "before", 800);
+    wal.compact_cold_records_verified(Some(&codec), None).unwrap();
+    put(&wal, &mut expected, "active", 3);
+    drop(wal);
+
+    for round in 0..3 {
+        let wal = reopen(&backend, cfg);
+        put(&wal, &mut expected, &format!("reopen{round}"), 60);
+        assert_recovers(&backend, cfg, &codec, &expected, &format!("round {round}"));
+        if round == 1 {
+            wal.compact_cold_records_verified(Some(&codec), None).unwrap();
+            put(&wal, &mut expected, "active-again", 2);
+        }
+        drop(wal);
+    }
+    assert_recovers(&backend, cfg, &codec, &expected, "final");
+}
+
+/// A rotation that fails on either side of the file swap must leave the lane able
+/// to keep accepting and recovering acknowledged writes.
+#[test]
+fn failed_rotation_keeps_later_acknowledged_writes_recoverable() {
+    let codec = train_codec();
+    let cfg = wal_cfg(1);
+    for after_swap in [false, true] {
+        let backend = Arc::new(RotatingSimBackend::new(1));
+        let wal = WalEngine::new(Arc::clone(&backend), cfg);
+        let mut expected = BTreeMap::new();
+        for i in 0..200usize {
+            if i == 100 {
+                if after_swap {
+                    backend.fail_rotate_after_swap.store(true, Ordering::Release);
+                } else {
+                    backend.fail_rotate_before_swap.store(true, Ordering::Release);
+                }
+                assert!(wal.compact_cold_records_verified(Some(&codec), None).is_err());
+            }
+            let k = format!("kv:rot:{i:04}").into_bytes();
+            let v = payload("rot", i);
+            let (_, tok) = wal.put(0, b"kv:", &k, &v, None, None).unwrap();
+            wal.wait_durable(tok);
+            expected.insert(k, v);
+        }
+        assert_recovers(&backend, cfg, &codec, &expected, &format!("after_swap={after_swap}"));
+        wal.compact_cold_records_verified(Some(&codec), None).unwrap();
+        assert_recovers(&backend, cfg, &codec, &expected, "after retry");
+    }
+}
+
+/// Damage beyond parity repair in the middle of a sealed segment hides every later
+/// frame. Compaction must fail and keep the segment instead of retiring records it
+/// never read.
+#[test]
+fn partially_unreadable_sealed_segment_is_never_retired() {
+    let codec = train_codec();
+    let cfg = wal_cfg(1);
+    let backend = Arc::new(RotatingSimBackend::new(1));
+    let wal = WalEngine::new(Arc::clone(&backend), cfg);
+    for i in 0..800usize {
+        let k = format!("kv:dmg:{i:04}").into_bytes();
+        wal.put(0, b"kv:", &k, &payload("dmg", i), None, None).unwrap();
+    }
+    wal.sync_all().unwrap();
+    backend.fail_replace_once(0);
+    assert!(wal.compact_cold_records_verified(Some(&codec), None).is_err());
+    assert!(backend.sealed_frame_count(0).unwrap() > 4);
+    assert!(backend.inject_sealed_tear(0, 1));
+    assert!(backend.inject_sealed_tear(0, 2));
+    let err = wal
+        .compact_cold_records_verified(Some(&codec), None)
+        .expect_err("compaction must not accept a truncated scan");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(backend.has_sealed_hot_segment(0).unwrap());
 }

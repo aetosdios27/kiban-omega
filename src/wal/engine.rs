@@ -408,6 +408,10 @@ struct LaneIoState {
     parity_dirty: bool,
     /// Immutable cold-extent state (used when `backend.supports_cold_extents()`).
     cold: ColdExtentState,
+    /// Position of the last durable record in the sealed hot segment, or 0 if unknown
+    /// (no sealed segment, or one left by an earlier process). Compaction must read at
+    /// least this far before it may retire the segment.
+    sealed_end: u64,
 }
 
 impl LaneIoState {
@@ -422,6 +426,7 @@ impl LaneIoState {
             stripes: StripeCache::default(),
             parity_dirty: false,
             cold: ColdExtentState::new(lane_id),
+            sealed_end: 0,
         }
     }
 }
@@ -1908,6 +1913,7 @@ impl<B: StorageBackend> WalEngine<B> {
         if use_rotating {
             let Some(c) = codec else {
                 drop(compactor_guard);
+                let _ = self.sync_all()?;
                 if let Some(d) = dedup {
                     self.feed_dedup_read_only(d);
                 }
@@ -2898,67 +2904,63 @@ impl<B: StorageBackend> WalEngine<B> {
         // Flush buffered records to the active hot segment outside any lock `put()` needs.
         let _ = self.flush_and_sync_lane(lane_id)?;
 
-        let parity_dirty = {
-            let mut io_st = self.io_states[lane_idx].lock().unwrap();
-            if self.backend.has_sealed_hot_segment(lane_id)? {
-                return Ok(true);
-            }
-            let nothing_on_disk = io_st.next_frame_idx == 0 && io_st.open.is_none();
-            if nothing_on_disk {
-                return Ok(false);
-            }
+        let mut io_st = self.io_states[lane_idx].lock().unwrap();
+        if self.backend.has_sealed_hot_segment(lane_id)? {
+            return Ok(true);
+        }
+        if io_st.next_frame_idx == 0 && io_st.open.is_none() {
+            return Ok(false);
+        }
+        if io_st.parity_dirty {
+            self.backend.fdatasync_parity(lane_id)?;
+            io_st.parity_dirty = false;
+        }
 
-            // Hold `fronts[lane_idx]` only for pure-RAM open-frame finalization (<1 us).
-            {
-                let mut front = self.fronts[lane_idx].lock().unwrap();
-                if let Some(o) = io_st.open.take()
-                    && front.next_lsn == o.lsn
-                {
-                    if front.pending_records == o.records {
-                        // Every record in the open frame is already durable in the
-                        // segment we are about to seal.
-                        front.pending_payload.clear();
-                        front.pending_records = 0;
-                        front.pending_max_stamp = HlcStamp::ZERO;
-                        front.next_lsn = o.lsn + 1;
-                        front.buffered_lsn =
-                            front.buffered_lsn.max(token_pos(o.lsn, o.records));
-                    } else if front.pending_records > o.records {
-                        // New records arrived in `pending_payload` after our flush:
-                        // advance `next_lsn` past the sealed copy and seal the full
-                        // frame so it flushes cleanly into the new active segment.
-                        let pending_recs = front.pending_records;
-                        let next_frame_lsn = o.lsn + 1;
-                        front.next_lsn = next_frame_lsn;
-                        front.seal_pending();
-                        front.buffered_lsn = front
-                            .buffered_lsn
-                            .max(token_pos(next_frame_lsn, pending_recs));
-                    }
-                    // If `front.next_lsn > o.lsn`, `o` was already sealed into
-                    // `front.ready_batches` and will flush cleanly to the new segment.
+        // Change no engine state until the backend has swapped files: if it fails before
+        // the swap, the lane keeps appending to the old segment exactly where it was. If it
+        // fails after the swap, the state must still move to the new segment.
+        let rotated = self.backend.rotate_hot_lane(lane_id);
+        if rotated.is_err() && !self.backend.has_sealed_hot_segment(lane_id)? {
+            return rotated.map(|()| false);
+        }
+
+        io_st.sealed_end = io_st
+            .open
+            .map_or(token_pos(io_st.anchor_lsn, 0), |o| token_pos(o.lsn, o.records));
+
+        // Hold `fronts[lane_idx]` only for pure-RAM open-frame finalization (<1 us).
+        // Flushers are excluded by `io_st`, so the open frame is still the one sealed above.
+        if let Some(o) = io_st.open.take() {
+            let mut front = self.fronts[lane_idx].lock().unwrap();
+            if front.next_lsn == o.lsn {
+                front.next_lsn = o.lsn + 1;
+                if front.pending_records == o.records {
+                    // Every record in the open frame is already durable in the sealed segment.
+                    front.pending_payload.clear();
+                    front.pending_records = 0;
+                    front.pending_max_stamp = HlcStamp::ZERO;
+                    front.buffered_lsn = front.buffered_lsn.max(token_pos(o.lsn, o.records));
+                } else {
+                    // Records arrived after our flush: seal the full frame under the next LSN
+                    // so it flushes cleanly into the new active segment.
+                    let end = token_pos(front.next_lsn, front.pending_records);
+                    front.seal_pending();
+                    front.buffered_lsn = front.buffered_lsn.max(end);
                 }
             }
+            // If `front.next_lsn > o.lsn`, `o` was already sealed into
+            // `front.ready_batches` and will flush cleanly to the new segment.
+        }
 
-            if io_st.parity_dirty {
-                self.backend.fdatasync_parity(lane_id)?;
-                io_st.parity_dirty = false;
-            }
-            self.backend.rotate_hot_lane(lane_id)?;
-
-            // Reset active-segment I/O state for the fresh empty hot WAL.
-            // `io_st.cold` stays untouched until the cold-extent commit succeeds.
-            io_st.next_frame_idx = 0;
-            io_st.chain_hash = initial_lane_hash(lane_id);
-            io_st.anchor_pos = 0;
-            io_st.anchor_lsn = 0;
-            io_st.anchor_crc = 0;
-            io_st.open = None;
-            io_st.parity_dirty = false;
-            io_st.stripes.seed(0, &[]);
-            false
-        };
-        let _ = parity_dirty;
+        // Reset active-segment I/O state for the fresh empty hot WAL.
+        // `io_st.cold` stays untouched until the cold-extent commit succeeds.
+        io_st.next_frame_idx = 0;
+        io_st.chain_hash = initial_lane_hash(lane_id);
+        io_st.anchor_pos = 0;
+        io_st.anchor_lsn = 0;
+        io_st.anchor_crc = 0;
+        io_st.stripes.seed(0, &[]);
+        rotated?;
         Ok(true)
     }
 
@@ -2989,7 +2991,10 @@ impl<B: StorageBackend> WalEngine<B> {
         }
 
         // Snapshot cold-extent metadata under a brief `io_states` lock (~100 ns).
-        let cold_snap = self.io_states[lane_idx].lock().unwrap().cold.clone();
+        let (cold_snap, sealed_end) = {
+            let io_st = self.io_states[lane_idx].lock().unwrap();
+            (io_st.cold.clone(), io_st.sealed_end)
+        };
 
         // Read & decode all records from the immutable sealed hot segment.
         let mut latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
@@ -3005,8 +3010,18 @@ impl<B: StorageBackend> WalEngine<B> {
             None,
             &mut delete_mem_ids,
         )?;
-        let _ = tombstones;
-        let _ = delete_mem_ids;
+        // A scan stops at the first frame it cannot read or repair. Retiring the segment
+        // after a short scan would destroy acknowledged records nobody has copied.
+        if seal_out.durable_lsn < sealed_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sealed hot segment on lane {lane_id} is readable only up to LSN {} of {}",
+                    seal_out.durable_lsn >> REC_SHIFT,
+                    sealed_end >> REC_SHIFT
+                ),
+            ));
+        }
 
         if latest.is_empty() {
             if seal_out.frames_replayed == 0 && self.backend.sealed_frame_count(lane_id)? > 0 {
@@ -4432,7 +4447,14 @@ impl<B: StorageBackend> WalEngine<B> {
 
             Ok(LaneRecoveryOut {
                 lane_id,
-                durable_lsn: sealed_durable_lsn.max(hot_durable_lsn).max(cold_durable_lsn),
+                // New frames continue the active segment's chain, which requires consecutive
+                // LSNs. Cold frames are numbered separately and can run ahead of it, so they
+                // (and the sealed segment) only decide the position when it is empty.
+                durable_lsn: if hot_durable_lsn > 0 {
+                    hot_durable_lsn
+                } else {
+                    sealed_durable_lsn.max(cold_durable_lsn)
+                },
                 chain_hash: hot_chain_hash,
                 frame_count: hot_frame_count,
                 partial_stripe: hot_partial_stripe,
