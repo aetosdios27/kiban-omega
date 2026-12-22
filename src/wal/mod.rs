@@ -6,6 +6,7 @@ pub mod backend;
 pub mod checkpoint;
 pub mod engine;
 pub mod frame;
+pub mod live_keys;
 #[cfg(target_os = "linux")]
 pub mod uring_backend;
 
@@ -19,5 +20,6 @@ pub use engine::{
     MAX_CAUSAL_LANES, RecoveredState, WalConfig, WalEngine,
 };
 pub use frame::{FRAME_SIZE, MAX_RECORD_BYTES, PARITY_STRIPE_K, WalOp, WalRecord};
+pub use live_keys::{LiveKeyMap, LiveKeyMapStats};
 #[cfg(target_os = "linux")]
 pub use uring_backend::{IoUringBackend, UringMode};
