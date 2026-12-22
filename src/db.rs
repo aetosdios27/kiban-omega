@@ -501,6 +501,11 @@ impl ShardVerifyState {
         }
     }
 
+    /// Progress of a sweep over generation `gen_id`, if one is under way.
+    fn progress(&self, gen_id: u64) -> Option<(usize, LtHash)> {
+        (self.active && self.gen_id == gen_id).then(|| (self.cursor, self.running_lt.clone()))
+    }
+
     fn reset(&mut self) {
         self.active = false;
         self.gen_id = 0;
@@ -948,6 +953,83 @@ struct ShardCompactStats {
     keys_rebuilt: usize,
     overwrites_absorbed: usize,
     deferred: bool,
+    /// Set when a full merge finished the in-progress rotating sweep of the
+    /// `base` it retired.
+    finished_sweep: Option<BaseRangeCheck>,
+}
+
+/// Recomputed proofs over a block-aligned range of a generation's entries.
+struct BaseRangeCheck {
+    lt: LtHash,
+    entries: usize,
+    crc_blocks: usize,
+    lt_ok: bool,
+    crc_ok: bool,
+}
+
+/// Rehashes `base.entries[start..end]` and checks key order and key block CRCs.
+/// `start` must be a multiple of `VERIFY_BLOCK_ENTRIES`. `lt_ok` is left `true`:
+/// only a caller that has covered the whole generation can compare `lt`.
+fn check_base_range(base: &OrderedGeneration, start: usize, end: usize) -> BaseRangeCheck {
+    use crate::integrity::crc32c_combine;
+    debug_assert!(start.is_multiple_of(VERIFY_BLOCK_ENTRIES));
+    let mut lt = LtHash::zero();
+    let mut crc_ok = true;
+    let mut expected_crc = 0u32;
+    let mut actual_crc = 0u32;
+    let mut crc_blocks = 0usize;
+    let mut scratch = Vec::with_capacity(16 * 1024);
+    let mut prev_key: Option<&[u8]> = start
+        .checked_sub(1)
+        .map(|prev| base.entries[prev].0.as_ref());
+    let first_block = start / VERIFY_BLOCK_ENTRIES;
+    for (rel, blk) in base.entries[start..end]
+        .chunks(VERIFY_BLOCK_ENTRIES)
+        .enumerate()
+    {
+        scratch.clear();
+        for (k, v) in blk {
+            if prev_key.is_some_and(|prev| prev >= k.as_ref()) {
+                crc_ok = false;
+            }
+            prev_key = Some(k.as_ref());
+            lt.insert_kv(k, v);
+            scratch.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            scratch.extend_from_slice(k);
+        }
+        actual_crc = crc32c_combine(actual_crc, fast_crc32(&scratch), scratch.len());
+        if let Some(&(exp_crc, exp_len)) = base.key_block_crcs.get(first_block + rel) {
+            expected_crc = crc32c_combine(expected_crc, exp_crc, exp_len);
+        } else {
+            crc_ok = false;
+        }
+        crc_blocks += 1;
+    }
+    BaseRangeCheck {
+        lt,
+        entries: end - start,
+        crc_blocks,
+        lt_ok: true,
+        crc_ok: crc_ok && expected_crc == actual_crc,
+    }
+}
+
+/// Finishes an in-progress rotating sweep of a `base` that a full merge is about
+/// to retire. A merge resets the sweep, so without this a shard merged on every
+/// compaction would never be fully verified and would hold up the rotation.
+///
+/// `sweep` is `(cursor, running_lt)` captured under the same lock as `base` and
+/// `carried_lt`; the held `Arc` keeps `base` unchanged since then.
+fn finish_sweep(
+    base: &OrderedGeneration,
+    carried_lt: &LtHash,
+    sweep: Option<(usize, LtHash)>,
+) -> Option<BaseRangeCheck> {
+    let (cursor, mut running_lt) = sweep?;
+    let mut check = check_base_range(base, cursor, base.len());
+    running_lt.add_assign(&check.lt);
+    check.lt_ok = running_lt == *carried_lt;
+    Some(check)
 }
 
 struct IncrementalVerifyStats {
@@ -1238,9 +1320,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
         in_lt,
         base_carried_lt,
         next_base_gen_id,
-        verify_active,
-        verify_gen_id,
-        verify_cursor,
+        sweep,
         gate_words,
         gate_shift,
     ) = {
@@ -1260,6 +1340,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
                 keys_rebuilt: 0,
                 overwrites_absorbed: 0,
                 deferred: false,
+                finished_sweep: None,
             };
         }
         shard.merge_in_flight = true;
@@ -1270,9 +1351,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
         let in_lt = shard.live_ordered_lthash.clone();
         let base_carried_lt = shard.base_carried_lthash.clone();
         let next_base_gen_id = shard.next_gen_id.wrapping_add(1);
-        let verify_active = shard.verify_state.active;
-        let verify_gen_id = shard.verify_state.gen_id;
-        let verify_cursor = shard.verify_state.cursor;
+        let sweep = shard.verify_state.progress(base_gen_id);
         let gate_words = shard.active_gate.target_words;
         let gate_shift = shard.active_gate.shift;
         drop(shard);
@@ -1288,9 +1367,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
             in_lt,
             base_carried_lt,
             next_base_gen_id,
-            verify_active,
-            verify_gen_id,
-            verify_cursor,
+            sweep,
             gate_words,
             gate_shift,
         )
@@ -1325,6 +1402,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
     if should_full_merge {
         drop(overwrites);
         drop(new_keys);
+        let finished_sweep = finish_sweep(&base_arc, &base_carried_lt, sweep);
         let input = MergeInput {
             base: base_arc,
             sealed_count,
@@ -1344,6 +1422,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
             keys_rebuilt: indexed_len,
             overwrites_absorbed: 0,
             deferred: false,
+            finished_sweep,
         };
     }
 
@@ -1353,7 +1432,8 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
     // Sort overwrites by base index for cache-friendly in-place updates.
     overwrites.sort_unstable_by_key(|(pos, _, _, _)| *pos);
 
-    let update_verify = verify_active && verify_gen_id == base_gen_id;
+    let update_verify = sweep.is_some();
+    let verify_cursor = sweep.as_ref().map_or(0, |(cursor, _)| *cursor);
     let total_delta_entries = overwrites.len() + new_keys.len();
 
     // Hash new keys (kept in a compact `SealedDelta` if any) off-lock.
@@ -1440,6 +1520,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
                     keys_rebuilt: 0,
                     overwrites_absorbed,
                     deferred: compact_new_delta.is_some(),
+                    finished_sweep: None,
                 };
             }
         } else {
@@ -1464,10 +1545,15 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
         // Delta layer hit its hard bound while `base` was shared; build a brand
         // new immutable generation off-lock so reads stay fast without mutating
         // the caller's held `Arc`.
-        let (base_arc_now, fresh_base_carried_lt) = {
+        let (base_arc_now, fresh_base_carried_lt, fresh_sweep) = {
             let shard = slot.state.read().unwrap();
-            (Arc::clone(&shard.base), shard.base_carried_lthash.clone())
+            (
+                Arc::clone(&shard.base),
+                shard.base_carried_lthash.clone(),
+                shard.verify_state.progress(shard.base.gen_id),
+            )
         };
+        let finished_sweep = finish_sweep(&base_arc_now, &fresh_base_carried_lt, fresh_sweep);
         let input = MergeInput {
             base: base_arc_now,
             sealed_count,
@@ -1490,6 +1576,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
             keys_rebuilt: indexed_len,
             overwrites_absorbed,
             deferred: false,
+            finished_sweep,
         };
     }
 
@@ -1526,6 +1613,7 @@ fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
         keys_rebuilt: 0,
         overwrites_absorbed,
         deferred,
+        finished_sweep: None,
     }
 }
 
@@ -1547,7 +1635,6 @@ fn incremental_verify_ordered_shards(
     ordered: &[OrderedShardSlot],
     cursor_shard: &mut usize,
 ) -> IncrementalVerifyStats {
-    use crate::integrity::crc32c_combine;
     let shard_count = ordered.len();
     if shard_count == 0 {
         return IncrementalVerifyStats {
@@ -1567,7 +1654,6 @@ fn incremental_verify_ordered_shards(
     let mut lt_ok = true;
     let mut crc_ok = true;
     let mut shards_rotated = 0usize;
-    let mut scratch = Vec::with_capacity(16 * 1024);
 
     while remaining > 0 && shards_rotated < shard_count {
         let slot = &ordered[cursor];
@@ -1613,46 +1699,9 @@ fn incremental_verify_ordered_shards(
         };
 
         // Hash and CRC-verify `base_snap.entries[start..end]` completely off-lock.
-        let mut chunk_lt = LtHash::zero();
-        let mut expected_crc = 0u32;
-        let mut actual_crc = 0u32;
-        let mut sort_ok = true;
-        let mut prev_key: Option<&[u8]> = if start > 0 {
-            Some(base_snap.entries[start - 1].0.as_ref())
-        } else {
-            None
-        };
-        let first_block = start / VERIFY_BLOCK_ENTRIES;
-        let mut blocks_here = 0usize;
-        for (rel_blk, blk) in base_snap.entries[start..end]
-            .chunks(VERIFY_BLOCK_ENTRIES)
-            .enumerate()
-        {
-            scratch.clear();
-            for (k, v) in blk {
-                if let Some(prev) = prev_key
-                    && prev >= k.as_ref()
-                {
-                    sort_ok = false;
-                }
-                prev_key = Some(k.as_ref());
-                chunk_lt.insert_kv(k, v);
-                scratch.extend_from_slice(&(k.len() as u32).to_le_bytes());
-                scratch.extend_from_slice(k);
-            }
-            let blk_actual = fast_crc32(&scratch);
-            actual_crc = crc32c_combine(actual_crc, blk_actual, scratch.len());
-            if let Some(&(exp_crc, exp_len)) = base_snap.key_block_crcs.get(first_block + rel_blk) {
-                expected_crc = crc32c_combine(expected_crc, exp_crc, exp_len);
-            } else {
-                crc_ok = false;
-            }
-            blocks_here += 1;
-        }
-        if !sort_ok || expected_crc != actual_crc {
-            crc_ok = false;
-        }
-        crc_blocks_verified += blocks_here;
+        let check = check_base_range(&base_snap, start, end);
+        crc_ok &= check.crc_ok;
+        crc_blocks_verified += check.crc_blocks;
 
         // Commit chunk progress back under `state.write()` BEFORE dropping `base_snap`.
         // Holding `base_snap` across the commit guarantees no writer can call
@@ -1663,7 +1712,7 @@ fn incremental_verify_ordered_shards(
             && shard.verify_state.gen_id == expected_gen_id
             && shard.verify_state.cursor == start;
         if committed {
-            shard.verify_state.running_lt.add_assign(&chunk_lt);
+            shard.verify_state.running_lt.add_assign(&check.lt);
             shard.verify_state.cursor = end;
             entries_verified += end - start;
             remaining = remaining.saturating_sub(end - start);
@@ -3303,7 +3352,14 @@ impl<B: StorageBackend> KibanOmega<B> {
 
             // 2. Run rotating incremental verification over unchanged `base` entries
             //    (bounded by `INCREMENTAL_VERIFY_BUDGET`, never pinning `base` across compactions).
-            let verify_stats = incremental_verify_ordered_shards(
+            //    A merge that already finished the current shard's sweep moves the rotation on.
+            if shard_results
+                .get(aux.verify_cursor_shard)
+                .is_some_and(|st| st.finished_sweep.is_some())
+            {
+                aux.verify_cursor_shard = (aux.verify_cursor_shard + 1) % self.ordered.len();
+            }
+            let mut verify_stats = incremental_verify_ordered_shards(
                 &self.ordered,
                 &mut aux.verify_cursor_shard,
             );
@@ -3347,6 +3403,13 @@ impl<B: StorageBackend> KibanOmega<B> {
                 ordered_overwrites_absorbed += st.overwrites_absorbed;
                 if st.deferred {
                     ordered_deltas_deferred += 1;
+                }
+                if let Some(sweep) = st.finished_sweep {
+                    verify_stats.entries_verified += sweep.entries;
+                    verify_stats.crc_blocks_verified += sweep.crc_blocks;
+                    verify_stats.shards_verified += 1;
+                    verify_stats.lt_ok &= sweep.lt_ok;
+                    verify_stats.crc_ok &= sweep.crc_ok;
                 }
             }
             let total_out_lt = out_ordered_lt.add(&cold_stats.out_lthash);
@@ -7386,6 +7449,51 @@ mod tests {
             !rep3.crc_combine_verified,
             "key_block_crcs crc32c_combine must detect single-bit key corruption"
         );
+    }
+
+    #[test]
+    fn insert_heavy_merges_cannot_starve_the_rotating_verifier() {
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let shards = db.ordered.len();
+        let n = 6_000usize; // needs two verifier steps
+        let rounds = 6usize;
+        let step = super::MAX_DELTA_NEW_KEYS;
+        let keys = keys_on_shard(shards, 0, n + rounds * step);
+        for k in &keys[..n] {
+            db.put_key(0, k, b"base").unwrap();
+        }
+        let other = keys_on_shard(shards, 1, 300);
+        for k in &other {
+            db.put_key(0, k, b"other").unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+        assert!(db.ordered[0].lock().unwrap().verify_state.active);
+
+        // Corrupt an entry the sweep has not reached, then force a full merge
+        // of the same shard before every verifier step.
+        {
+            let mut shard = db.ordered[0].lock().unwrap();
+            let base = Arc::make_mut(&mut shard.base);
+            base.entries[5_500].1 = Arc::from(b"bose".to_vec());
+        }
+        let mut caught = false;
+        let mut swept = 0usize;
+        for r in 0..rounds {
+            for k in &keys[n + r * step..n + (r + 1) * step] {
+                db.put_key(0, k, b"new").unwrap();
+            }
+            let rep = db.try_compact().unwrap();
+            assert_eq!(rep.ordered_shards_rebuilt, 1, "{rep:?}");
+            caught |= !rep.lthash_verified;
+            swept += rep.lthash_shards_verified;
+        }
+        assert!(caught, "a merge before every step hid the corrupted entry");
+        assert!(swept >= 2, "rotation must move past the busy shard, swept {swept}");
     }
 
     #[test]
