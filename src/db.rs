@@ -109,11 +109,54 @@ pub struct EngineSnapshot {
 /// Telemetry returned by `KibanOmega::compact()`.
 #[derive(Clone, Copy, Debug)]
 pub struct CompactReport {
+    /// Total ordered keys indexed across all shards' `TransportIndex` generations
+    /// (including shards whose `TransportIndex` was reused without rebuilding).
     pub transport_keys_indexed: usize,
     pub cold_compressed_records: usize,
     pub dedup_rebased_records: usize,
+    /// True iff:
+    /// 1. Every carried-proof delta check executed during this compaction matched
+    ///    (`base_carried_lthash + delta_lt == live_ordered_lthash`),
+    /// 2. The cold-tier WAL `CompactionProof` matched, AND
+    /// 3. Every shard whose rotating incremental `LtHash` scan completed during
+    ///    this compaction matched `base_carried_lthash`.
+    ///
+    /// Does NOT claim that unchanged entries outside the rotating scan window
+    /// were re-hashed in this compaction; see `lthash_entries_verified` and
+    /// `lthash_shards_verified` for exact coverage, or call
+    /// [`KibanOmega::verify_all_ordered_shards`] for an immediate full scan.
     pub lthash_verified: bool,
+    /// True iff `crc32c_combine` over the stored immutable `key_block_crcs`
+    /// matched the recomputed key CRC32C (and strict key sort order) for every
+    /// block scanned by the rotating incremental verifier during this compaction.
+    ///
+    /// Replaces the previous redundant double-pass CRC over the same merged array.
+    /// See `crc_blocks_verified` for how many blocks were actually checked.
     pub crc_combine_verified: bool,
+    /// Number of base entries whose `LtHash` was actually recomputed from raw
+    /// `(key, value)` bytes by the rotating incremental verifier during this
+    /// compaction (bounded by `INCREMENTAL_VERIFY_BUDGET`).
+    pub lthash_entries_verified: usize,
+    /// Number of ordered shards whose rotating incremental `LtHash` sweep
+    /// completed during this compaction.
+    pub lthash_shards_verified: usize,
+    /// Total number of ordered shards in the engine.
+    pub lthash_shards_total: usize,
+    /// Number of immutable `VERIFY_BLOCK_ENTRIES`-key blocks verified with
+    /// `crc32c_combine` and strict sort-order checking during this compaction.
+    pub crc_blocks_verified: usize,
+    /// Number of ordered shards that performed a full merge + `TransportIndex`
+    /// rebuild during this compaction.
+    pub ordered_shards_rebuilt: usize,
+    /// Total number of keys placed into rebuilt `TransportIndex` generations
+    /// during this compaction (0 for overwrite-only compaction).
+    pub ordered_keys_rebuilt: usize,
+    /// Number of overwrites folded into existing `base` slots in place during
+    /// this compaction without rebuilding `TransportIndex`.
+    pub ordered_overwrites_absorbed: usize,
+    /// Number of ordered shards whose small new-key delta was left deferred
+    /// (coalesced into a single compact `SealedDelta`) instead of rebuilding.
+    pub ordered_deltas_deferred: usize,
 }
 
 /// Cache-line-aligned per-lane hot shard (`RwLock`-protected) so concurrent threads
@@ -360,14 +403,123 @@ struct SealedDelta {
     gate: DeltaGate,
 }
 
+/// Number of sorted entries per immutable `key_block_crcs` verification block.
+const VERIFY_BLOCK_ENTRIES: usize = 1_024;
+/// Maximum base entries scanned per `try_compact()` by the rotating incremental
+/// verifier (aligned to `VERIFY_BLOCK_ENTRIES`; at least 1 block if any shard is
+/// non-empty). At ~540 ns/entry, 4,096 entries costs ~2.2 ms CPU per compaction
+/// instead of re-hashing millions of unchanged entries.
+const INCREMENTAL_VERIFY_BUDGET: usize = 4_096;
+/// Maximum number of overwrites applied per `state.write()` lock hold during
+/// in-place delta overwrite absorption. Keeps reader/writer tail latency flat.
+const OVERWRITE_ABSORB_BATCH: usize = 256;
+/// Cost-based merge threshold parameters:
+/// - Rebuilding a shard of size `B` copies `O(B)` `Arc` pairs and rebuilds
+///   `TransportIndex` (no unchanged entries are hashed).
+/// - Deferring `D_new` unindexed keys in a compact `SealedDelta` adds one
+///   word-local `DeltaGate` probe (~1-2 ns) per read. Each shard's gate has at
+///   least `W = 512` 64-bit words (32K bits, 3 probes/word).
+/// - Merging when `D_new >= B / MERGE_BASE_DIVISOR` (6.25% growth) bounds
+///   amortized rebuild work to `O(1)` per inserted key across exponential growth.
+/// - Tiny shards (`B <= MERGE_MIN_REBUILD_BASE`) merge immediately (`threshold = 1`)
+///   so small shards stay completely flat at microsecond cost.
+/// - Capping at `MAX_DELTA_NEW_KEYS` bounds `DeltaGate` load to `<= 4096 / 512 = 8`
+///   keys/word (`fill = 1 - e^(-24/64) ≈ 31%`, false-positive rate `0.31^3 ≈ 3.1%`)
+///   and bounds delta `HashMap` memory even when `B >> 65K`.
+const MERGE_BASE_DIVISOR: usize = 16;
+const MERGE_MIN_REBUILD_BASE: usize = 256;
+const MAX_DELTA_NEW_KEYS: usize = 4_096;
+/// Maximum number of sealed deltas before forcing a merge when `base` is shared
+/// (cannot be mutated in place).
+const MAX_SEALED_DELTAS: usize = 4;
+
+/// Returns the number of distinct new (unindexed) keys in a shard's delta layer
+/// at which compaction triggers a full merge + `TransportIndex` rebuild.
+#[inline]
+const fn ordered_merge_threshold(base_len: usize) -> usize {
+    if base_len <= MERGE_MIN_REBUILD_BASE {
+        1
+    } else {
+        let ratio = base_len / MERGE_BASE_DIVISOR;
+        if ratio < 1 {
+            1
+        } else if ratio > MAX_DELTA_NEW_KEYS {
+            MAX_DELTA_NEW_KEYS
+        } else {
+            ratio
+        }
+    }
+}
+
+/// Computes `(crc32c, byte_len)` for each `VERIFY_BLOCK_ENTRIES` slice of keys
+/// in a sorted `OrderedGeneration`.
+///
+/// Each key is prefixed by its 4-byte little-endian length so key-boundary
+/// shifts inside a block cannot collide. Keys and positions in an
+/// `OrderedGeneration` never change on in-place value overwrites, so these
+/// block CRCs stay valid across in-place overwrites and are verified via
+/// `crc32c_combine` during rotating incremental verification.
+fn compute_key_block_crcs(entries: &[(SharedBytes, SharedBytes)]) -> Box<[(u32, usize)]> {
+    if entries.is_empty() {
+        return Box::new([]);
+    }
+    let num_blocks = entries.len().div_ceil(VERIFY_BLOCK_ENTRIES);
+    let mut out = Vec::with_capacity(num_blocks);
+    let mut scratch = Vec::with_capacity(16 * 1024);
+    for chunk in entries.chunks(VERIFY_BLOCK_ENTRIES) {
+        scratch.clear();
+        for (k, _) in chunk {
+            scratch.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            scratch.extend_from_slice(k);
+        }
+        out.push((fast_crc32(&scratch), scratch.len()));
+    }
+    out.into_boxed_slice()
+}
+
+/// Tracks an in-progress rotating incremental `LtHash` scan over `shard.base`.
+///
+/// Never pins an `Arc<OrderedGeneration>` between compactions: concurrent
+/// in-place overwrites at `pos < cursor` add their `lt_delta` to `running_lt`,
+/// while overwrites at `pos >= cursor` will be read directly when the scan
+/// reaches `pos`. If a merge replaces `shard.base` (changing `gen_id`), the
+/// scan resets cleanly to cursor 0 on the next step.
+struct ShardVerifyState {
+    active: bool,
+    gen_id: u64,
+    cursor: usize,
+    running_lt: LtHash,
+}
+
+impl ShardVerifyState {
+    const fn idle() -> Self {
+        Self {
+            active: false,
+            gen_id: 0,
+            cursor: 0,
+            running_lt: LtHash::zero(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.gen_id = 0;
+        self.cursor = 0;
+        self.running_lt = LtHash::zero();
+    }
+}
+
 /// Immutable, sorted, deduplicated generation for a single `OrderedShard`.
 ///
-/// Every committed key and value lives in a single `Arc<[u8]>` allocation inside
-/// `entries`, indexed by a matching immutable `TransportIndex`.
+/// Keys, key order, `transport`, and `key_block_crcs` are strictly immutable
+/// for the lifetime of the generation. Value `Arc<[u8]>` pointers inside
+/// `entries` may be swapped in place via `Arc::get_mut` when no merge,
+/// snapshot, checkpoint, or verifier scan holds another `Arc` clone.
 #[derive(Clone, Debug)]
 struct OrderedGeneration {
     entries: Box<[(SharedBytes, SharedBytes)]>,
     transport: TransportIndex,
+    key_block_crcs: Box<[(u32, usize)]>,
     gen_id: u64,
 }
 
@@ -376,6 +528,7 @@ impl OrderedGeneration {
         Self {
             entries: Box::new([]),
             transport: TransportIndex::build::<&[u8]>(&[], 1),
+            key_block_crcs: Box::new([]),
             gen_id: 0,
         }
     }
@@ -441,6 +594,13 @@ struct OrderedShard {
     merge_in_flight: bool,
     syndrome: SyndromeSketch<64>,
     live_ordered_lthash: LtHash,
+    /// Carried `LtHash` of `base.entries` ONLY (updated on init, in-place base
+    /// overwrite, batched overwrite absorption, and merge). Allows compaction
+    /// to verify deltas in `O(|deltas|)` hashes while the rotating incremental
+    /// verifier independently checks unchanged `base` entries.
+    base_carried_lthash: LtHash,
+    /// Incremental rotating `LtHash` verification cursor over `base.entries`.
+    verify_state: ShardVerifyState,
 }
 
 impl OrderedShard {
@@ -475,7 +635,7 @@ impl OrderedShard {
         if let Some(idx) = in_base {
             let base_val = Arc::clone(&self.base.entries[idx].1);
             if removed_val.is_none() {
-                removed_val = Some(base_val);
+                removed_val = Some(Arc::clone(&base_val));
             }
             let mut entries = Vec::with_capacity(self.base.entries.len().saturating_sub(1));
             for (i, pair) in self.base.entries.iter().enumerate() {
@@ -490,12 +650,16 @@ impl OrderedShard {
                 .map(|(i, (k, _))| (k.as_ref(), i as u32))
                 .collect();
             let transport = TransportIndex::build(&items, 1);
+            let key_block_crcs = compute_key_block_crcs(&boxed);
             self.next_gen_id = self.next_gen_id.wrapping_add(1);
             self.base = Arc::new(OrderedGeneration {
                 entries: boxed,
                 transport,
+                key_block_crcs,
                 gen_id: self.next_gen_id,
             });
+            self.base_carried_lthash.remove_kv(key, &base_val);
+            self.verify_state.reset();
         }
         if let Some(old_val) = removed_val {
             self.live_count = self.live_count.saturating_sub(1);
@@ -520,6 +684,8 @@ impl OrderedShard {
             merge_in_flight: false,
             syndrome: SyndromeSketch::new(),
             live_ordered_lthash: LtHash::zero(),
+            base_carried_lthash: LtHash::zero(),
+            verify_state: ShardVerifyState::idle(),
         }
     }
 
@@ -538,6 +704,7 @@ impl OrderedShard {
             .map(|(i, (k, _))| (k.as_ref(), i as u32))
             .collect();
         let transport = TransportIndex::build(&items, 1);
+        let key_block_crcs = compute_key_block_crcs(&entries);
         self.active_gate.clear();
         self.sealed_gate.clear();
         self.next_gen_id = self.next_gen_id.wrapping_add(1);
@@ -545,8 +712,11 @@ impl OrderedShard {
         self.base = Arc::new(OrderedGeneration {
             entries,
             transport,
+            key_block_crcs,
             gen_id: self.next_gen_id,
         });
+        self.base_carried_lthash = self.live_ordered_lthash.clone();
+        self.verify_state.reset();
     }
 
     #[inline]
@@ -621,19 +791,18 @@ impl OrderedShard {
     }
 
     #[inline]
-    fn get_entry_hashed(&self, key: &[u8], hash: u64) -> Option<(&SharedBytes, &SharedBytes)> {
-        if self.has_deltas() {
-            if !self.active.is_empty()
-                && self.active_gate.may_contain_hash(hash)
-                && let Some(entry) = self.active.get_key_value(key)
-            {
-                return Some(entry);
-            }
-            if let Some(entry) = self.get_sealed_entry_hashed(key, hash) {
-                return Some(entry);
-            }
+    fn get_delta_entry_hashed(
+        &self,
+        key: &[u8],
+        hash: u64,
+    ) -> Option<(&SharedBytes, &SharedBytes)> {
+        if !self.active.is_empty()
+            && self.active_gate.may_contain_hash(hash)
+            && let Some(entry) = self.active.get_key_value(key)
+        {
+            return Some(entry);
         }
-        self.base.get_entry(key)
+        self.get_sealed_entry_hashed(key, hash)
     }
 
     fn rebuild_sealed_gate(&mut self) {
@@ -758,17 +927,35 @@ struct MergeInput {
     sealed_count: usize,
     deltas: Vec<Arc<SealedDelta>>,
     in_lt: LtHash,
+    base_carried_lt: LtHash,
     next_base_gen_id: u64,
 }
 
 struct MergeOutput {
-    /// `None` when `deltas` was empty and the immutable `base` was only verified.
+    /// `None` when `deltas` was empty (no rebuild needed).
     new_base: Option<Arc<OrderedGeneration>>,
     out_lt: LtHash,
-    before_crc: u32,
-    after_crc: u32,
+    new_base_carried_lt: LtHash,
     bytes: usize,
     indexed_len: usize,
+}
+
+struct ShardCompactStats {
+    in_lt: LtHash,
+    out_lt: LtHash,
+    base_len: usize,
+    rebuilt: bool,
+    keys_rebuilt: usize,
+    overwrites_absorbed: usize,
+    deferred: bool,
+}
+
+struct IncrementalVerifyStats {
+    entries_verified: usize,
+    shards_verified: usize,
+    crc_blocks_verified: usize,
+    lt_ok: bool,
+    crc_ok: bool,
 }
 
 fn merge_base_with_sorted<'a>(
@@ -811,12 +998,59 @@ fn merge_base_with_sorted<'a>(
     out.into_boxed_slice()
 }
 
+/// Merges `base` with sorted `delta` entries and computes the exact `LtHash`
+/// difference over ONLY the changed/inserted entries (`O(|delta|)` hashes).
+fn merge_base_with_sorted_and_delta_lt<'a>(
+    base: &'a [(SharedBytes, SharedBytes)],
+    delta: impl Iterator<Item = (&'a SharedBytes, &'a SharedBytes)>,
+    delta_len_hint: usize,
+) -> (Box<[(SharedBytes, SharedBytes)]>, LtHash) {
+    let mut out = Vec::with_capacity(base.len() + delta_len_hint);
+    let mut delta_lt = LtHash::zero();
+    let mut bi = base.iter().peekable();
+    let mut di = delta.peekable();
+    loop {
+        match (bi.peek(), di.peek()) {
+            (Some((bk, bv)), Some((dk, dv))) => match bk.as_ref().cmp(dk.as_ref()) {
+                std::cmp::Ordering::Less => {
+                    out.push((Arc::clone(bk), Arc::clone(bv)));
+                    bi.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    delta_lt.insert_kv(dk, dv);
+                    out.push((Arc::clone(dk), Arc::clone(dv)));
+                    di.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    // Newer delta shadows base; hash only the replaced pair.
+                    delta_lt.remove_kv(bk, bv);
+                    delta_lt.insert_kv(dk, dv);
+                    out.push((Arc::clone(dk), Arc::clone(dv)));
+                    bi.next();
+                    di.next();
+                }
+            },
+            (Some((bk, bv)), None) => {
+                out.push((Arc::clone(bk), Arc::clone(bv)));
+                bi.next();
+            }
+            (None, Some((dk, dv))) => {
+                delta_lt.insert_kv(dk, dv);
+                out.push((Arc::clone(dk), Arc::clone(dv)));
+                di.next();
+            }
+            (None, None) => break,
+        }
+    }
+    (out.into_boxed_slice(), delta_lt)
+}
+
 /// Merges `base` with immutable `deltas` (ordered oldest -> newest) without
-/// copying any key or value bytes.
-fn merge_generations(
+/// copying key/value bytes or hashing unchanged `base` entries.
+fn merge_generations_with_lt(
     base: &OrderedGeneration,
     deltas: &[Arc<SealedDelta>],
-) -> Box<[(SharedBytes, SharedBytes)]> {
+) -> (Box<[(SharedBytes, SharedBytes)]>, LtHash) {
     debug_assert!(!deltas.is_empty());
     if deltas.len() == 1 {
         let mut sorted: Vec<(&SharedBytes, &SharedBytes)> =
@@ -824,7 +1058,7 @@ fn merge_generations(
         sorted.extend(deltas[0].entries.iter());
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let len = sorted.len();
-        return merge_base_with_sorted(&base.entries, sorted.into_iter(), len);
+        return merge_base_with_sorted_and_delta_lt(&base.entries, sorted.into_iter(), len);
     }
     let cap: usize = deltas.iter().map(|d| d.entries.len()).sum();
     let mut combined: HashMap<&[u8], (&SharedBytes, &SharedBytes), FxBuildHasher> =
@@ -837,11 +1071,12 @@ fn merge_generations(
     let mut sorted: Vec<(&SharedBytes, &SharedBytes)> = combined.into_values().collect();
     sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let len = sorted.len();
-    merge_base_with_sorted(&base.entries, sorted.into_iter(), len)
+    merge_base_with_sorted_and_delta_lt(&base.entries, sorted.into_iter(), len)
 }
 
 /// Phase 1 (under `shard_lock`): cheap O(1) seal of `active` onto `sealed` and
-/// capture of immutable `Arc` references + point-in-time `live_ordered_lthash`.
+/// capture of immutable `Arc` references + point-in-time carried `LtHash`es.
+#[cfg(test)]
 fn begin_ordered_merge<'a>(shard_lock: &'a RwLock<OrderedShard>) -> (MergeGuard<'a>, MergeInput) {
     let mut shard = shard_lock.write().unwrap();
     assert!(
@@ -854,6 +1089,7 @@ fn begin_ordered_merge<'a>(shard_lock: &'a RwLock<OrderedShard>) -> (MergeGuard<
     let sealed_count = shard.sealed.len();
     let deltas: Vec<Arc<SealedDelta>> = shard.sealed.iter().map(Arc::clone).collect();
     let in_lt = shard.live_ordered_lthash.clone();
+    let base_carried_lt = shard.base_carried_lthash.clone();
     let next_base_gen_id = shard.next_gen_id.wrapping_add(1);
     if !deltas.is_empty() {
         shard.next_gen_id = next_base_gen_id;
@@ -868,54 +1104,30 @@ fn begin_ordered_merge<'a>(shard_lock: &'a RwLock<OrderedShard>) -> (MergeGuard<
         sealed_count,
         deltas,
         in_lt,
+        base_carried_lt,
         next_base_gen_id,
     };
     (guard, input)
 }
 
-/// Phase 2 (zero locks held): merges immutable `base` + `sealed` deltas (or verifies
-/// `base` directly when no deltas exist), builds the new `TransportIndex`, and
-/// computes chunked CRC32C and `LtHash`.
+/// Phase 2 (zero locks held): merges immutable `base` + `sealed` deltas using
+/// carried `LtHash` algebra so only changed/inserted entries are hashed, builds
+/// the new `TransportIndex`, and computes immutable `key_block_crcs`.
 fn build_ordered_merge(input: &MergeInput) -> MergeOutput {
-    use crate::integrity::crc32c_combine;
-    let mut scratch = Vec::with_capacity(65536);
-
     if input.deltas.is_empty() {
-        let mut out_lt = LtHash::zero();
-        let (mut crc_acc, mut bytes) = (0u32, 0usize);
-        for (k, v) in input.base.entries.iter() {
-            bytes += k.len() + v.len();
-            out_lt.insert_kv(k, v);
-            scratch.extend_from_slice(k);
-            scratch.extend_from_slice(v);
-            if scratch.len() >= 65536 {
-                crc_acc = crc32c_combine(crc_acc, fast_crc32(&scratch), scratch.len());
-                scratch.clear();
-            }
-        }
-        crc_acc = crc32c_combine(crc_acc, fast_crc32(&scratch), scratch.len());
         return MergeOutput {
             new_base: None,
-            out_lt,
-            before_crc: crc_acc,
-            after_crc: crc_acc,
-            bytes,
+            out_lt: input.in_lt.clone(),
+            new_base_carried_lt: input.base_carried_lt.clone(),
+            bytes: 0,
             indexed_len: input.base.len(),
         };
     }
 
-    let merged = merge_generations(&input.base, &input.deltas);
-    let (mut before_crc, mut after_crc, mut bytes) = (0u32, 0u32, 0usize);
-    for (k, v) in merged.iter() {
-        bytes += k.len() + v.len();
-        scratch.extend_from_slice(k);
-        scratch.extend_from_slice(v);
-        if scratch.len() >= 65536 {
-            before_crc = crc32c_combine(before_crc, fast_crc32(&scratch), scratch.len());
-            scratch.clear();
-        }
-    }
-    before_crc = crc32c_combine(before_crc, fast_crc32(&scratch), scratch.len());
+    let (merged, delta_lt) = merge_generations_with_lt(&input.base, &input.deltas);
+    let new_base_carried_lt = input.base_carried_lt.add(&delta_lt);
+    let out_lt = new_base_carried_lt.clone();
+    let bytes: usize = merged.iter().map(|(k, v)| k.len() + v.len()).sum();
 
     let items: Vec<_> = merged
         .iter()
@@ -923,38 +1135,27 @@ fn build_ordered_merge(input: &MergeInput) -> MergeOutput {
         .map(|(i, (k, _))| (k.as_ref(), i as u32))
         .collect();
     let transport = TransportIndex::build(&items, 1);
-
-    let mut out_lt = LtHash::zero();
-    scratch.clear();
-    for (k, v) in merged.iter() {
-        out_lt.insert_kv(k, v);
-        scratch.extend_from_slice(k);
-        scratch.extend_from_slice(v);
-        if scratch.len() >= 65536 {
-            after_crc = crc32c_combine(after_crc, fast_crc32(&scratch), scratch.len());
-            scratch.clear();
-        }
-    }
-    after_crc = crc32c_combine(after_crc, fast_crc32(&scratch), scratch.len());
+    let key_block_crcs = compute_key_block_crcs(&merged);
     let indexed_len = merged.len();
     let new_base = Arc::new(OrderedGeneration {
         entries: merged,
         transport,
+        key_block_crcs,
         gen_id: input.next_base_gen_id,
     });
     MergeOutput {
         new_base: Some(new_base),
         out_lt,
-        before_crc,
-        after_crc,
+        new_base_carried_lt,
         bytes,
         indexed_len,
     }
 }
 
-/// Phase 3 (under `shard_mutex`): atomically installs `new_base` and drains only
-/// the merged prefix of `sealed`. Any delta sealed after Phase 1 and all writes
-/// in `active` remain intact and continue to shadow `new_base`.
+/// Phase 3 (under `shard_lock`): atomically installs `new_base`, updates
+/// `base_carried_lthash`, resets the incremental verifier, and drains only the
+/// merged prefix of `sealed`. Any delta sealed after Phase 1 and all writes in
+/// `active` remain intact and continue to shadow `new_base`.
 fn publish_ordered_merge(
     shard_lock: &RwLock<OrderedShard>,
     mut guard: MergeGuard<'_>,
@@ -977,9 +1178,16 @@ fn publish_ordered_merge(
                     .all(|(a, b)| Arc::ptr_eq(a, b)),
             "ordered shard sealed deltas changed during merge"
         );
-        if let Some(new_base) = output.new_base {
+        if let Some(mut new_base) = output.new_base {
+            shard.next_gen_id = shard.next_gen_id.wrapping_add(1);
+            let next_id = shard.next_gen_id;
+            Arc::get_mut(&mut new_base)
+                .expect("freshly built OrderedGeneration must be uniquely owned")
+                .gen_id = next_id;
             debug_assert_ne!(new_base.gen_id, shard.base.gen_id);
             shard.base = new_base;
+            shard.base_carried_lthash = output.new_base_carried_lt;
+            shard.verify_state.reset();
             shard.sealed.drain(..input.sealed_count);
             shard.rebuild_sealed_gate();
         } else {
@@ -989,34 +1197,501 @@ fn publish_ordered_merge(
     (
         input.in_lt,
         output.out_lt,
-        output.before_crc,
-        output.after_crc,
+        0,
+        0,
         output.bytes,
         output.indexed_len,
     )
 }
 
-/// Rebuilds a single `OrderedShard`'s immutable generation without holding the
-/// shard lock across merge, `TransportIndex::build`, CRC32C, or `LtHash`.
+/// Builds a single compact `SealedDelta` from a slice of `(key, value)` pairs.
+fn build_sealed_delta(entries: Vec<(SharedBytes, SharedBytes)>, gate_words: usize, gate_shift: u32) -> Arc<SealedDelta> {
+    let mut map = OrderedDelta::with_capacity_and_hasher(entries.len(), FxBuildHasher);
+    let mut gate = DeltaGate::empty(gate_words, gate_shift);
+    for (k, v) in entries {
+        let h = hash_key_64(&k).max(1);
+        gate.insert_hash(h);
+        map.insert(k, v);
+    }
+    Arc::new(SealedDelta { entries: map, gate })
+}
+
+/// Compacts a single `OrderedShard` with work proportional to what changed:
+/// - No deltas: O(1) return, zero allocation, zero hashing.
+/// - Overwrite-only deltas: folds overwrites into `base` in place in batches of
+///   `OVERWRITE_ABSORB_BATCH` under short `state.write()` lock holds, hashing
+///   only the overwritten entries and NEVER rebuilding `TransportIndex`.
+/// - Small mixed deltas (below `ordered_merge_threshold(base.len())`): folds
+///   overwrites into `base` in place and coalesces only the new keys into a
+///   single compact `SealedDelta`.
+/// - Large new-key deltas (or shared `base` with oversized deltas): performs a
+///   full off-lock merge + `TransportIndex` rebuild using carried `LtHash`
+///   algebra so unchanged `base` entries are still not re-hashed.
+fn compact_ordered_shard(slot: &OrderedShardSlot) -> ShardCompactStats {
+    // Phase 1: seal active in O(1) and snapshot immutable Arcs + carried proofs.
+    let (
+        mut guard,
+        base_arc,
+        base_gen_id,
+        sealed_count,
+        deltas,
+        in_lt,
+        base_carried_lt,
+        next_base_gen_id,
+        verify_active,
+        verify_gen_id,
+        verify_cursor,
+        gate_words,
+        gate_shift,
+    ) = {
+        let mut shard = slot.state.write().unwrap();
+        assert!(
+            !shard.merge_in_flight,
+            "concurrent merge started on the same ordered shard"
+        );
+        shard.seal_active();
+        if shard.sealed.is_empty() {
+            let lt = shard.live_ordered_lthash.clone();
+            return ShardCompactStats {
+                in_lt: lt.clone(),
+                out_lt: lt,
+                base_len: shard.base.len(),
+                rebuilt: false,
+                keys_rebuilt: 0,
+                overwrites_absorbed: 0,
+                deferred: false,
+            };
+        }
+        shard.merge_in_flight = true;
+        let base_arc = Arc::clone(&shard.base);
+        let base_gen_id = base_arc.gen_id;
+        let sealed_count = shard.sealed.len();
+        let deltas: Vec<Arc<SealedDelta>> = shard.sealed[..sealed_count].iter().map(Arc::clone).collect();
+        let in_lt = shard.live_ordered_lthash.clone();
+        let base_carried_lt = shard.base_carried_lthash.clone();
+        let next_base_gen_id = shard.next_gen_id.wrapping_add(1);
+        let verify_active = shard.verify_state.active;
+        let verify_gen_id = shard.verify_state.gen_id;
+        let verify_cursor = shard.verify_state.cursor;
+        let gate_words = shard.active_gate.target_words;
+        let gate_shift = shard.active_gate.shift;
+        drop(shard);
+        (
+            MergeGuard {
+                shard: &slot.state,
+                active: true,
+            },
+            base_arc,
+            base_gen_id,
+            sealed_count,
+            deltas,
+            in_lt,
+            base_carried_lt,
+            next_base_gen_id,
+            verify_active,
+            verify_gen_id,
+            verify_cursor,
+            gate_words,
+            gate_shift,
+        )
+    };
+
+    // Phase 2 (zero locks held): collapse deltas (oldest -> newest) and classify
+    // each unique key as either an overwrite in `base` or a new unindexed key.
+    let cap: usize = deltas.iter().map(|d| d.entries.len()).sum();
+    let mut combined: HashMap<&[u8], (SharedBytes, SharedBytes), FxBuildHasher> =
+        HashMap::with_capacity_and_hasher(cap, FxBuildHasher);
+    for delta in &deltas {
+        for (k, v) in delta.entries.iter() {
+            combined.insert(k.as_ref(), (Arc::clone(k), Arc::clone(v)));
+        }
+    }
+
+    let base_len = base_arc.len();
+    let mut overwrites: Vec<(usize, SharedBytes, SharedBytes, SharedBytes)> = Vec::new();
+    let mut new_keys: Vec<(SharedBytes, SharedBytes)> = Vec::new();
+    for (_, (k, v_new)) in combined {
+        if let Some(pos) = base_arc.get_index(&k) {
+            let old_val = Arc::clone(&base_arc.entries[pos].1);
+            overwrites.push((pos, k, v_new, old_val));
+        } else {
+            new_keys.push((k, v_new));
+        }
+    }
+
+    let merge_thresh = ordered_merge_threshold(base_len);
+    let should_full_merge = !new_keys.is_empty() && new_keys.len() >= merge_thresh;
+
+    if should_full_merge {
+        drop(overwrites);
+        drop(new_keys);
+        let input = MergeInput {
+            base: base_arc,
+            sealed_count,
+            deltas,
+            in_lt,
+            base_carried_lt,
+            next_base_gen_id,
+        };
+        let output = build_ordered_merge(&input);
+        let (in_lt, out_lt, _, _, _, indexed_len) =
+            publish_ordered_merge(&slot.state, guard, input, output);
+        return ShardCompactStats {
+            in_lt,
+            out_lt,
+            base_len: indexed_len,
+            rebuilt: true,
+            keys_rebuilt: indexed_len,
+            overwrites_absorbed: 0,
+            deferred: false,
+        };
+    }
+
+    // Release our `base_arc` clone before attempting `Arc::get_mut` in Phase 3.
+    drop(base_arc);
+
+    // Sort overwrites by base index for cache-friendly in-place updates.
+    overwrites.sort_unstable_by_key(|(pos, _, _, _)| *pos);
+
+    let update_verify = verify_active && verify_gen_id == base_gen_id;
+    let total_delta_entries = overwrites.len() + new_keys.len();
+
+    // Hash new keys (kept in a compact `SealedDelta` if any) off-lock.
+    let mut new_keys_lt = LtHash::zero();
+    for (k, v) in &new_keys {
+        new_keys_lt.insert_kv(k, v);
+    }
+    let compact_new_delta = if new_keys.is_empty() {
+        None
+    } else {
+        Some(build_sealed_delta(new_keys, gate_words, gate_shift))
+    };
+
+    // Fold overwrites into `base` in place in small batches with short write locks.
+    let mut total_ow_delta_lt = LtHash::zero();
+    let mut overwrites_absorbed = 0usize;
+    let mut shared_base_blocked = false;
+    let batch_count = if overwrites.is_empty() {
+        0
+    } else {
+        overwrites.len().div_ceil(OVERWRITE_ABSORB_BATCH)
+    };
+
+    for batch_idx in 0..batch_count {
+        let start = batch_idx * OVERWRITE_ABSORB_BATCH;
+        let end = (start + OVERWRITE_ABSORB_BATCH).min(overwrites.len());
+        let batch = &overwrites[start..end];
+        let is_last_batch = batch_idx + 1 == batch_count;
+
+        let mut batch_delta_lt = LtHash::zero();
+        let mut batch_verify_lt = LtHash::zero();
+        for (pos, k, v_new, v_old) in batch {
+            let mut d = LtHash::from_kv(k, v_new);
+            let old = LtHash::from_kv(k, v_old);
+            d.sub_assign(&old);
+            batch_delta_lt.add_assign(&d);
+            if update_verify && *pos < verify_cursor {
+                batch_verify_lt.add_assign(&d);
+            }
+        }
+
+        let mut shard = slot.state.write().unwrap();
+        assert!(
+            shard.base.gen_id == base_gen_id,
+            "ordered shard base gen_id changed during overwrite absorption"
+        );
+        if let Some(base_mut) = Arc::get_mut(&mut shard.base) {
+            for (pos, k, v_new, _) in batch {
+                debug_assert_eq!(base_mut.entries[*pos].0.as_ref(), k.as_ref());
+                base_mut.entries[*pos].1 = Arc::clone(v_new);
+            }
+            shard.base_carried_lthash.add_assign(&batch_delta_lt);
+            if update_verify
+                && shard.verify_state.active
+                && shard.verify_state.gen_id == base_gen_id
+                && shard.verify_state.cursor == verify_cursor
+            {
+                shard.verify_state.running_lt.add_assign(&batch_verify_lt);
+            }
+            overwrites_absorbed += batch.len();
+            total_ow_delta_lt.add_assign(&batch_delta_lt);
+
+            if is_last_batch {
+                // Drain `sealed[..sealed_count]` (or replace with compact `new_keys` delta).
+                match compact_new_delta.as_ref() {
+                    None => {
+                        shard.sealed.drain(..sealed_count);
+                    }
+                    Some(new_delta) => {
+                        shard
+                            .sealed
+                            .splice(..sealed_count, std::iter::once(Arc::clone(new_delta)));
+                    }
+                }
+                shard.rebuild_sealed_gate();
+                guard.active = false;
+                shard.merge_in_flight = false;
+                let out_lt = base_carried_lt.add(&total_ow_delta_lt).add(&new_keys_lt);
+                return ShardCompactStats {
+                    in_lt,
+                    out_lt,
+                    base_len: shard.base.len(),
+                    rebuilt: false,
+                    keys_rebuilt: 0,
+                    overwrites_absorbed,
+                    deferred: compact_new_delta.is_some(),
+                };
+            }
+        } else {
+            // `base` is shared with a snapshot/checkpoint/verifier scan.
+            // Earlier batches (if any) already updated `base`, `base_carried_lthash`,
+            // and `verify_state.running_lt` atomically, and `sealed[..sealed_count]`
+            // still shadows `base`, so every invariant remains exact.
+            // Account for remaining unapplied overwrites in the carried proof check.
+            total_ow_delta_lt.add_assign(&batch_delta_lt);
+            for (_, k, v_new, v_old) in &overwrites[end..] {
+                total_ow_delta_lt.insert_kv(k, v_new);
+                total_ow_delta_lt.remove_kv(k, v_old);
+            }
+            shared_base_blocked = true;
+            break;
+        }
+    }
+
+    // Either there were zero overwrites (small new-keys-only delta) or `base` was
+    // shared while absorbing overwrites.
+    if shared_base_blocked && (total_delta_entries >= MAX_DELTA_NEW_KEYS || sealed_count >= MAX_SEALED_DELTAS) {
+        // Delta layer hit its hard bound while `base` was shared; build a brand
+        // new immutable generation off-lock so reads stay fast without mutating
+        // the caller's held `Arc`.
+        let (base_arc_now, fresh_base_carried_lt) = {
+            let shard = slot.state.read().unwrap();
+            (Arc::clone(&shard.base), shard.base_carried_lthash.clone())
+        };
+        let input = MergeInput {
+            base: base_arc_now,
+            sealed_count,
+            deltas,
+            in_lt,
+            base_carried_lt: fresh_base_carried_lt,
+            next_base_gen_id,
+        };
+        let output = build_ordered_merge(&input);
+        let (in_lt, _merge_out_lt, _, _, _, indexed_len) =
+            publish_ordered_merge(&slot.state, guard, input, output);
+        // Compare against the Phase 1 `base_carried_lt` snapshot (not `fresh_base_carried_lt`)
+        // so unrelated concurrent in-place overwrites on non-delta keys cannot cause a false mismatch.
+        let out_lt = base_carried_lt.add(&total_ow_delta_lt).add(&new_keys_lt);
+        return ShardCompactStats {
+            in_lt,
+            out_lt,
+            base_len: indexed_len,
+            rebuilt: true,
+            keys_rebuilt: indexed_len,
+            overwrites_absorbed,
+            deferred: false,
+        };
+    }
+
+    let out_lt = base_carried_lt.add(&total_ow_delta_lt).add(&new_keys_lt);
+    let mut deferred = compact_new_delta.is_some();
+    let final_base_len = {
+        let mut shard = slot.state.write().unwrap();
+        if !shared_base_blocked && batch_count == 0 {
+            // Zero overwrites and small `new_keys`: coalesce `sealed[..sealed_count]`
+            // into a single compact `SealedDelta` so `sealed.len()` stays bounded.
+            match compact_new_delta.as_ref() {
+                None => {
+                    shard.sealed.drain(..sealed_count);
+                }
+                Some(new_delta) => {
+                    shard
+                        .sealed
+                        .splice(..sealed_count, std::iter::once(Arc::clone(new_delta)));
+                }
+            }
+            shard.rebuild_sealed_gate();
+        } else {
+            deferred = true;
+        }
+        guard.active = false;
+        shard.merge_in_flight = false;
+        shard.base.len()
+    };
+    ShardCompactStats {
+        in_lt,
+        out_lt,
+        base_len: final_base_len,
+        rebuilt: false,
+        keys_rebuilt: 0,
+        overwrites_absorbed,
+        deferred,
+    }
+}
+
+/// Runs the rotating incremental verifier across `ordered`, scanning at most
+/// `INCREMENTAL_VERIFY_BUDGET` base entries per compaction (rounded to
+/// `VERIFY_BLOCK_ENTRIES`, at least 1 block if any shard is non-empty).
 ///
-/// Correctness proof:
-/// 1. Phase 1 (`begin_ordered_merge`) seals `active` into an immutable `Arc<OrderedDelta>`
-///    in O(1), captures immutable `Arc` references to `base` and `sealed`, and snapshots
-///    `live_ordered_lthash` (`in_lt`). `merge_in_flight` guarantees a single merge per shard.
-/// 2. Phase 2 (`build_ordered_merge`) runs outside ALL locks over immutable payloads,
-///    so `before_crc`, `after_crc`, and `out_lt` describe the exact same point-in-time
-///    shard state as `in_lt`. If no deltas exist, `base` is verified in place with zero
-///    allocation or `TransportIndex` rebuild.
-/// 3. Phase 3 (`publish_ordered_merge`) re-acquires `shard_mutex`, verifies `base` and
-///    the `sealed[..sealed_count]` pointers are unchanged, atomically swaps `shard.base`,
-///    and drains only `sealed[..sealed_count]`. Any later writes in `active` or deltas
-///    sealed after Phase 1 continue to shadow `new_base`. (There are no deletes on `OrderedShard`.)
-fn rebuild_shard_unlocked(
-    slot: &OrderedShardSlot,
-) -> (LtHash, LtHash, u32, u32, usize, usize) {
-    let (guard, input) = begin_ordered_merge(&slot.state);
-    let output = build_ordered_merge(&input);
-    publish_ordered_merge(&slot.state, guard, input, output)
+/// For every scanned block, checks:
+/// 1. Strict key sort order across entries (including block boundaries).
+/// 2. `crc32c_combine` over stored immutable `key_block_crcs` vs recomputed
+///    framed key CRC32C.
+/// 3. Running `LtHash` accumulated across blocks against `base_carried_lthash`
+///    once the shard's sweep completes.
+///
+/// Holds an `Arc` clone of `shard.base` only for the duration of a single
+/// off-lock chunk so concurrent in-place overwrites are never pinned between
+/// compactions and remain mathematically exact.
+fn incremental_verify_ordered_shards(
+    ordered: &[OrderedShardSlot],
+    cursor_shard: &mut usize,
+) -> IncrementalVerifyStats {
+    use crate::integrity::crc32c_combine;
+    let shard_count = ordered.len();
+    if shard_count == 0 {
+        return IncrementalVerifyStats {
+            entries_verified: 0,
+            shards_verified: 0,
+            crc_blocks_verified: 0,
+            lt_ok: true,
+            crc_ok: true,
+        };
+    }
+
+    let mut cursor = *cursor_shard % shard_count;
+    let mut remaining = INCREMENTAL_VERIFY_BUDGET;
+    let mut entries_verified = 0usize;
+    let mut shards_verified = 0usize;
+    let mut crc_blocks_verified = 0usize;
+    let mut lt_ok = true;
+    let mut crc_ok = true;
+    let mut shards_rotated = 0usize;
+    let mut scratch = Vec::with_capacity(16 * 1024);
+
+    while remaining > 0 && shards_rotated < shard_count {
+        let slot = &ordered[cursor];
+        let (base_snap, expected_gen_id, start, end, len) = {
+            let mut shard = slot.state.write().unwrap();
+            if !shard.verify_state.active || shard.verify_state.gen_id != shard.base.gen_id {
+                shard.verify_state.active = true;
+                shard.verify_state.gen_id = shard.base.gen_id;
+                shard.verify_state.cursor = 0;
+                shard.verify_state.running_lt = LtHash::zero();
+            }
+            let len = shard.base.entries.len();
+            if len == 0 {
+                if shard.verify_state.running_lt != shard.base_carried_lthash {
+                    lt_ok = false;
+                }
+                shard.verify_state.reset();
+                cursor = (cursor + 1) % shard_count;
+                shards_rotated += 1;
+                continue;
+            }
+            let start = shard.verify_state.cursor;
+            let blocks = (remaining / VERIFY_BLOCK_ENTRIES).max(1);
+            let end = (start + blocks * VERIFY_BLOCK_ENTRIES).min(len);
+            if start >= end {
+                let ok = shard.verify_state.running_lt == shard.base_carried_lthash;
+                if !ok {
+                    lt_ok = false;
+                }
+                shards_verified += 1;
+                shards_rotated += 1;
+                shard.verify_state.reset();
+                cursor = (cursor + 1) % shard_count;
+                continue;
+            }
+            (
+                Arc::clone(&shard.base),
+                shard.base.gen_id,
+                start,
+                end,
+                len,
+            )
+        };
+
+        // Hash and CRC-verify `base_snap.entries[start..end]` completely off-lock.
+        let mut chunk_lt = LtHash::zero();
+        let mut expected_crc = 0u32;
+        let mut actual_crc = 0u32;
+        let mut sort_ok = true;
+        let mut prev_key: Option<&[u8]> = if start > 0 {
+            Some(base_snap.entries[start - 1].0.as_ref())
+        } else {
+            None
+        };
+        let first_block = start / VERIFY_BLOCK_ENTRIES;
+        let mut blocks_here = 0usize;
+        for (rel_blk, blk) in base_snap.entries[start..end]
+            .chunks(VERIFY_BLOCK_ENTRIES)
+            .enumerate()
+        {
+            scratch.clear();
+            for (k, v) in blk {
+                if let Some(prev) = prev_key
+                    && prev >= k.as_ref()
+                {
+                    sort_ok = false;
+                }
+                prev_key = Some(k.as_ref());
+                chunk_lt.insert_kv(k, v);
+                scratch.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                scratch.extend_from_slice(k);
+            }
+            let blk_actual = fast_crc32(&scratch);
+            actual_crc = crc32c_combine(actual_crc, blk_actual, scratch.len());
+            if let Some(&(exp_crc, exp_len)) = base_snap.key_block_crcs.get(first_block + rel_blk) {
+                expected_crc = crc32c_combine(expected_crc, exp_crc, exp_len);
+            } else {
+                crc_ok = false;
+            }
+            blocks_here += 1;
+        }
+        if !sort_ok || expected_crc != actual_crc {
+            crc_ok = false;
+        }
+        crc_blocks_verified += blocks_here;
+
+        // Commit chunk progress back under `state.write()` BEFORE dropping `base_snap`.
+        // Holding `base_snap` across the commit guarantees no writer can call
+        // `Arc::get_mut(&mut shard.base)` and overwrite an index in `[start..end)`
+        // before `verify_state.cursor` advances to `end`.
+        let mut shard = slot.state.write().unwrap();
+        let committed = shard.verify_state.active
+            && shard.verify_state.gen_id == expected_gen_id
+            && shard.verify_state.cursor == start;
+        if committed {
+            shard.verify_state.running_lt.add_assign(&chunk_lt);
+            shard.verify_state.cursor = end;
+            entries_verified += end - start;
+            remaining = remaining.saturating_sub(end - start);
+            if end == len {
+                if shard.verify_state.running_lt != shard.base_carried_lthash {
+                    lt_ok = false;
+                }
+                shards_verified += 1;
+                shards_rotated += 1;
+                shard.verify_state.reset();
+                cursor = (cursor + 1) % shard_count;
+            }
+        }
+        drop(shard);
+        drop(base_snap);
+        if !committed {
+            break;
+        }
+    }
+
+    *cursor_shard = cursor;
+    IncrementalVerifyStats {
+        entries_verified,
+        shards_verified,
+        crc_blocks_verified,
+        lt_ok,
+        crc_ok,
+    }
 }
 
 struct ColdAuxiliaryState {
@@ -1024,6 +1699,7 @@ struct ColdAuxiliaryState {
     prefetcher: MarkovPrefetcher,
     governor: MirrorDescentGovernor,
     last_verified_lthash: LtHash,
+    verify_cursor_shard: usize,
 }
 
 /// Number of dense per-agent lock-free `AtomicSeqlock` fast-path slots (`agent_id < 8192`).
@@ -1232,6 +1908,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             prefetcher: MarkovPrefetcher::new(4096, 0.4),
             governor: MirrorDescentGovernor::new(0.25, 0.05),
             last_verified_lthash: live_ordered_lthash,
+            verify_cursor_shard: 0,
         };
 
         let ordered_mask = if shard_count.is_power_of_two() {
@@ -1708,6 +2385,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             prefetcher: MarkovPrefetcher::new(4096, 0.4),
             governor: MirrorDescentGovernor::new(0.25, 0.05),
             last_verified_lthash,
+            verify_cursor_shard: 0,
         };
         let ordered_mask = if ordered.len().is_power_of_two() {
             ordered.len() - 1
@@ -2035,36 +2713,80 @@ impl<B: StorageBackend> KibanOmega<B> {
         let _write_order = slot.write_order.lock().unwrap();
 
         // Peek existing entry under a shared read lock. Holding `write_order` guarantees
-        // no concurrent writer on this shard can alter `key`'s value before publish below
-        // (compaction may move entries from `sealed` to `base` without changing values).
-        let existing = {
+        // no concurrent writer on this shard can alter `key`'s value or delta membership
+        // before publish below (compaction only moves entries downward: active -> sealed -> base).
+        let (existing_key, old_val, base_hint) = {
             let shard = slot.state.read().unwrap();
-            shard
-                .get_entry_hashed(key, hash)
-                .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+            if shard.has_deltas() {
+                if let Some((k, v)) = shard.get_delta_entry_hashed(key, hash) {
+                    (Some(Arc::clone(k)), Some(Arc::clone(v)), None)
+                } else if let Some(pos) = shard.base.get_index(key) {
+                    let (k, v) = &shard.base.entries[pos];
+                    (
+                        Some(Arc::clone(k)),
+                        Some(Arc::clone(v)),
+                        Some((shard.base.gen_id, pos)),
+                    )
+                } else {
+                    (None, None, None)
+                }
+            } else if let Some(pos) = shard.base.get_index(key) {
+                let (k, v) = &shard.base.entries[pos];
+                (
+                    Some(Arc::clone(k)),
+                    Some(Arc::clone(v)),
+                    Some((shard.base.gen_id, pos)),
+                )
+            } else {
+                (None, None, None)
+            }
         };
 
         // Finish homomorphic LtHash delta completely outside `state` lock.
-        let (existing_key, is_overwrite) = match existing {
-            Some((k, old_val)) => {
-                let old_lt = LtHash::from_kv(key, &old_val);
-                lt_delta.sub_assign(&old_lt);
-                (Some(k), true)
-            }
-            None => (None, false),
-        };
+        let is_overwrite = old_val.is_some();
+        if let Some(prev) = old_val {
+            let old_lt = LtHash::from_kv(key, &prev);
+            lt_delta.sub_assign(&old_lt);
+        }
 
         // Append to WAL outside `state` lock so readers never stall during WAL I/O/locks.
         let (_, tok) = self.wal.put_hashed(lane_id, b"kv:", key, hash, value, None, None)?;
         let key_arc = existing_key.unwrap_or_else(|| Arc::from(key));
         let val_arc: SharedBytes = Arc::from(value);
 
-        // Brief exclusive update of active delta, gate, syndrome, and running LtHash.
+        // Brief exclusive update: when overwriting an unshadowed key in `base` and
+        // no merge/checkpoint/verifier scan holds another `Arc` clone of `base`,
+        // swap the value pointer in place with zero delta entry.
         {
             let mut shard = slot.state.write().unwrap();
-            shard.apply_active_hashed(key, hash, key_arc, val_arc, is_overwrite);
-            if !is_overwrite {
-                shard.syndrome.toggle(hash);
+            let mut wrote_in_place = false;
+            if let Some((base_gen_id, pos)) = base_hint
+                && let Some(base_mut) = Arc::get_mut(&mut shard.base)
+            {
+                let target_pos = if base_mut.gen_id == base_gen_id {
+                    debug_assert_eq!(base_mut.entries[pos].0.as_ref(), key);
+                    Some(pos)
+                } else {
+                    base_mut.get_index(key)
+                };
+                if let Some(p) = target_pos {
+                    let cur_gen_id = base_mut.gen_id;
+                    base_mut.entries[p].1 = Arc::clone(&val_arc);
+                    shard.base_carried_lthash.add_assign(&lt_delta);
+                    if shard.verify_state.active
+                        && shard.verify_state.gen_id == cur_gen_id
+                        && p < shard.verify_state.cursor
+                    {
+                        shard.verify_state.running_lt.add_assign(&lt_delta);
+                    }
+                    wrote_in_place = true;
+                }
+            }
+            if !wrote_in_place {
+                shard.apply_active_hashed(key, hash, key_arc, val_arc, is_overwrite);
+                if !is_overwrite {
+                    shard.syndrome.toggle(hash);
+                }
             }
             shard.live_ordered_lthash.add_assign(&lt_delta);
         }
@@ -2430,24 +3152,133 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.try_compact().expect("KibanOmega::compact failed")
     }
 
+    /// Returns the number of ordered shards in the engine.
+    pub fn ordered_shard_count(&self) -> usize {
+        self.ordered.len()
+    }
+
+    /// Recomputes `LtHash` over every live entry in ordered shard `shard_idx`
+    /// (checking both `base` against `base_carried_lthash` and the resolved
+    /// `active -> sealed -> base` view against `live_ordered_lthash`) and
+    /// verifies `key_block_crcs` + strict key sort order.
+    ///
+    /// Runs hashing off-lock over an immutable point-in-time snapshot of the
+    /// shard. Returns `(entries_checked, ok)`.
+    pub fn verify_ordered_shard(&self, shard_idx: usize) -> (usize, bool) {
+        use crate::integrity::crc32c_combine;
+        let slot = &self.ordered[shard_idx];
+        let (base_snap, sealed_snaps, active_snap, expected_base_lt, expected_live_lt) = {
+            let shard = slot.state.read().unwrap();
+            let active_snap = if shard.active.is_empty() {
+                None
+            } else {
+                Some(shard.active.clone())
+            };
+            (
+                Arc::clone(&shard.base),
+                shard.sealed.iter().map(Arc::clone).collect::<Vec<_>>(),
+                active_snap,
+                shard.base_carried_lthash.clone(),
+                shard.live_ordered_lthash.clone(),
+            )
+        };
+
+        // 1. Recompute `LtHash`, `key_block_crcs` CRC32C-combine, and sort order over `base`.
+        let mut actual_base_lt = LtHash::zero();
+        let mut expected_crc = 0u32;
+        let mut actual_crc = 0u32;
+        let mut ok = true;
+        let mut prev_key: Option<&[u8]> = None;
+        let mut scratch = Vec::with_capacity(16 * 1024);
+        for (blk_idx, blk) in base_snap.entries.chunks(VERIFY_BLOCK_ENTRIES).enumerate() {
+            scratch.clear();
+            for (k, v) in blk {
+                if let Some(prev) = prev_key
+                    && prev >= k.as_ref()
+                {
+                    ok = false;
+                }
+                prev_key = Some(k.as_ref());
+                actual_base_lt.insert_kv(k, v);
+                scratch.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                scratch.extend_from_slice(k);
+            }
+            actual_crc = crc32c_combine(actual_crc, fast_crc32(&scratch), scratch.len());
+            if let Some(&(exp_crc, exp_len)) = base_snap.key_block_crcs.get(blk_idx) {
+                expected_crc = crc32c_combine(expected_crc, exp_crc, exp_len);
+            } else {
+                ok = false;
+            }
+        }
+        if actual_base_lt != expected_base_lt || actual_crc != expected_crc {
+            ok = false;
+        }
+
+        // 2. Fold resolved deltas (oldest sealed -> newest sealed -> active) to verify `live_ordered_lthash`.
+        let mut resolved: HashMap<&[u8], (&SharedBytes, &SharedBytes), FxBuildHasher> =
+            HashMap::with_hasher(FxBuildHasher);
+        for d in &sealed_snaps {
+            for (k, v) in &d.entries {
+                resolved.insert(k.as_ref(), (k, v));
+            }
+        }
+        if let Some(ref active) = active_snap {
+            for (k, v) in active {
+                resolved.insert(k.as_ref(), (k, v));
+            }
+        }
+        let mut actual_live_lt = actual_base_lt;
+        let mut checked = base_snap.len();
+        for (_, (k, v_new)) in resolved {
+            actual_live_lt.insert_kv(k, v_new);
+            if let Some(v_base) = base_snap.get_value(k) {
+                actual_live_lt.remove_kv(k, v_base);
+            } else {
+                checked += 1;
+            }
+        }
+        if actual_live_lt != expected_live_lt {
+            ok = false;
+        }
+        (checked, ok)
+    }
+
+    /// Verifies every ordered shard in full via [`Self::verify_ordered_shard`].
+    /// Returns `(total_entries_checked, all_ok)`.
+    pub fn verify_all_ordered_shards(&self) -> (usize, bool) {
+        let mut total = 0usize;
+        let mut all_ok = true;
+        for i in 0..self.ordered.len() {
+            let (n, ok) = self.verify_ordered_shard(i);
+            total += n;
+            if !ok {
+                all_ok = false;
+            }
+        }
+        (total, all_ok)
+    }
+
     /// Fallible variant of [`Self::compact`].
     ///
     /// Propagates any error from cold-tier WAL compaction (sync or atomic lane replacement)
-    /// instead of swallowing it. Ordered shards are rebuilt independently using a
-    /// snapshot → unlock → build/hash → dirty-replay → install protocol so no ordered shard
-    /// lock is held across `TransportIndex::build`, cold WAL compaction, or proof verification.
+    /// instead of swallowing it. Ordered shards compact proportionally to what changed:
+    /// overwrite-only deltas fold into `base` in place in batches without rebuilding
+    /// `TransportIndex`; small new-key deltas stay deferred below the cost-based merge
+    /// threshold; carried `LtHash` proofs hash only changed entries; and a rotating
+    /// incremental verifier re-checks unchanged `base` entries (both `LtHash` and
+    /// `key_block_crcs` `crc32c_combine`) with a bounded budget per compaction.
     pub fn try_compact(&self) -> io::Result<CompactReport> {
         let (report, _) = self.pk_sched.run_background_slice(|| -> io::Result<CompactReport> {
             let mut aux = self.aux.lock().unwrap();
 
-            // 1. Rebuild each ordered shard independently without holding all shard locks
+            // 1. Compact each ordered shard independently without holding all shard locks
             //    or holding any shard lock across index construction / cold compaction.
             let total_keys: usize = self
                 .ordered
                 .iter()
                 .map(|s| s.state.read().unwrap().live_count)
                 .sum();
-            let shard_results: Vec<_> = if total_keys >= 8192 {
+            let shard_results: Vec<ShardCompactStats> = if total_keys >= 8192 {
                 let width = self.ordered.len().div_ceil(8);
                 std::thread::scope(|scope| {
                     let workers: Vec<_> = self
@@ -2456,7 +3287,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                         .map(|tile| {
                             scope.spawn(move || {
                                 tile.iter()
-                                    .map(rebuild_shard_unlocked)
+                                    .map(compact_ordered_shard)
                                     .collect::<Vec<_>>()
                             })
                         })
@@ -2467,10 +3298,17 @@ impl<B: StorageBackend> KibanOmega<B> {
                         .collect()
                 })
             } else {
-                self.ordered.iter().map(rebuild_shard_unlocked).collect()
+                self.ordered.iter().map(compact_ordered_shard).collect()
             };
 
-            // 2. Run verified cold-tier rANS and dedup compaction with ZERO ordered locks held.
+            // 2. Run rotating incremental verification over unchanged `base` entries
+            //    (bounded by `INCREMENTAL_VERIFY_BUDGET`, never pinning `base` across compactions).
+            let verify_stats = incremental_verify_ordered_shards(
+                &self.ordered,
+                &mut aux.verify_cursor_shard,
+            );
+
+            // 3. Run verified cold-tier rANS and dedup compaction with ZERO ordered locks held.
             //    The returned `LtHash` delta covers every record modified in place from the exact
             //    same snapshot under the WAL compaction barrier, avoiding false positives under
             //    concurrent `put_key` / `put_new` writes.
@@ -2490,18 +3328,26 @@ impl<B: StorageBackend> KibanOmega<B> {
             };
             let rebased = aux.dedup.compact_and_rebase();
 
-            // 3. Reduce shard results in canonical shard order even when workers finish out of order.
+            // 4. Reduce carried-proof shard results in canonical shard order.
             let mut in_ordered_lt = LtHash::zero();
             let mut out_ordered_lt = LtHash::zero();
-            let mut actual_out_crc = 0u32;
-            let mut pre_block_crcs = Vec::with_capacity(shard_results.len());
             let mut transport_keys_indexed = 0usize;
-            for (in_lt, out_lt, before, after, len, indexed_len) in shard_results {
-                in_ordered_lt.add_assign(&in_lt);
-                out_ordered_lt.add_assign(&out_lt);
-                pre_block_crcs.push((before, len));
-                actual_out_crc = crate::integrity::crc32c_combine(actual_out_crc, after, len);
-                transport_keys_indexed += indexed_len;
+            let mut ordered_shards_rebuilt = 0usize;
+            let mut ordered_keys_rebuilt = 0usize;
+            let mut ordered_overwrites_absorbed = 0usize;
+            let mut ordered_deltas_deferred = 0usize;
+            for st in shard_results {
+                in_ordered_lt.add_assign(&st.in_lt);
+                out_ordered_lt.add_assign(&st.out_lt);
+                transport_keys_indexed += st.base_len;
+                if st.rebuilt {
+                    ordered_shards_rebuilt += 1;
+                    ordered_keys_rebuilt += st.keys_rebuilt;
+                }
+                ordered_overwrites_absorbed += st.overwrites_absorbed;
+                if st.deferred {
+                    ordered_deltas_deferred += 1;
+                }
             }
             let total_out_lt = out_ordered_lt.add(&cold_stats.out_lthash);
             let zero = LtHash::zero();
@@ -2511,16 +3357,11 @@ impl<B: StorageBackend> KibanOmega<B> {
                 &cold_stats.in_lthash,
                 &zero,
                 &total_out_lt,
-                &pre_block_crcs,
-                actual_out_crc,
+                &[],
+                0,
             );
-            let (lthash_verified, crc_combine_verified) = match proof_res {
-                Ok(()) => (true, true),
-                Err(crate::integrity::CompactionFault::LogicalSetLtHashMismatch) => (false, true),
-                Err(crate::integrity::CompactionFault::ByteStreamCrcMismatch { .. }) => {
-                    (true, false)
-                }
-            };
+            let lthash_verified = proof_res.is_ok() && verify_stats.lt_ok;
+            let crc_combine_verified = verify_stats.crc_ok;
             aux.last_verified_lthash = total_out_lt.clone();
             aux.governor.step([-0.2, -0.3, -0.5]);
             drop(aux);
@@ -2536,6 +3377,14 @@ impl<B: StorageBackend> KibanOmega<B> {
                 dedup_rebased_records: rebased,
                 lthash_verified,
                 crc_combine_verified,
+                lthash_entries_verified: verify_stats.entries_verified,
+                lthash_shards_verified: verify_stats.shards_verified,
+                lthash_shards_total: self.ordered.len(),
+                crc_blocks_verified: verify_stats.crc_blocks_verified,
+                ordered_shards_rebuilt,
+                ordered_keys_rebuilt,
+                ordered_overwrites_absorbed,
+                ordered_deltas_deferred,
             })
         });
         report
@@ -3127,12 +3976,14 @@ fn decode_ordered_shard_snapshot(buf: &[u8], shard_count: usize) -> Option<Order
     if c != buf.len() {
         return None;
     }
+    let key_block_crcs = compute_key_block_crcs(&entries);
     let gate_words = delta_gate_words_for_shards(shard_count);
     let gate_shift = shard_hash_shift(shard_count);
     Some(OrderedShard {
         base: Arc::new(OrderedGeneration {
             entries,
             transport,
+            key_block_crcs,
             gen_id: next_gen_id.max(1),
         }),
         sealed: Vec::new(),
@@ -3143,7 +3994,9 @@ fn decode_ordered_shard_snapshot(buf: &[u8], shard_count: usize) -> Option<Order
         next_gen_id: next_gen_id.max(1),
         merge_in_flight: false,
         syndrome,
+        base_carried_lthash: live_ordered_lthash.clone(),
         live_ordered_lthash,
+        verify_state: ShardVerifyState::idle(),
     })
 }
 
@@ -6207,7 +7060,7 @@ mod tests {
         let compactor = std::thread::spawn(move || {
             while !stop_c.load(Ordering::Acquire) {
                 let rep = db_c.try_compact().unwrap();
-                assert!(rep.lthash_verified && rep.crc_combine_verified);
+                assert!(rep.lthash_verified && rep.crc_combine_verified, "{rep:?}");
                 std::thread::yield_now();
             }
         });
@@ -6237,6 +7090,651 @@ mod tests {
         for (k, v) in &expected {
             assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()));
             assert_eq!(reopened.get_key(k).as_deref(), Some(v.as_slice()));
+        }
+    }
+
+    #[test]
+    fn inplace_overwrite_updates_base_without_delta_and_preserves_index() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let n = 500usize;
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+
+        for (i, k) in keys.iter().enumerate() {
+            let v = format!("v0_{i:05}");
+            db.put_key(0, k, v.as_bytes()).unwrap();
+        }
+        let init_rep = db.try_compact().unwrap();
+        assert!(init_rep.lthash_verified && init_rep.crc_combine_verified);
+        assert_eq!(init_rep.ordered_shards_rebuilt, 1);
+
+        let (base_ptr_before, gen_id_before) = {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.base.len(), n);
+            (Arc::as_ptr(&shard.base), shard.base.gen_id)
+        };
+
+        // Overwrite every key directly in `base`: zero delta entries, zero base replacement.
+        for (i, k) in keys.iter().enumerate() {
+            let v = format!("v1_inplace_{i:05}");
+            db.put_key(1, k, v.as_bytes()).unwrap();
+        }
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty(), "in-place overwrites must not create active delta entries");
+            assert!(shard.sealed.is_empty(), "in-place overwrites must not create sealed deltas");
+            assert_eq!(Arc::as_ptr(&shard.base), base_ptr_before);
+            assert_eq!(shard.base.gen_id, gen_id_before);
+        }
+
+        // Subsequent compaction must NOT rebuild TransportIndex.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        assert_eq!(rep.ordered_shards_rebuilt, 0);
+        assert_eq!(rep.ordered_keys_rebuilt, 0);
+        assert_eq!(rep.ordered_overwrites_absorbed, 0);
+        assert_eq!(rep.ordered_deltas_deferred, 0);
+
+        let (checked, ok) = db.verify_all_ordered_shards();
+        assert_eq!(checked, n);
+        assert!(ok);
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0x1491_ACE0)), opts)
+                .unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            let expected = format!("v1_inplace_{i:05}");
+            assert_eq!(db.get_key(k).as_deref(), Some(expected.as_bytes()));
+            assert_eq!(reopened.get_key(k).as_deref(), Some(expected.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn overwrite_only_delta_compaction_does_not_rebuild_index() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let n = 600usize;
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+
+        for (i, k) in keys.iter().enumerate() {
+            db.put_key(0, k, format!("orig_{i:05}").as_bytes()).unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Hold `base` Arc so overwrites are forced into deltas across multiple batches (> 256).
+        let held_base = Arc::clone(&db.ordered[0].lock().unwrap().base);
+        let base_ptr_before = Arc::as_ptr(&held_base);
+        let gen_id_before = held_base.gen_id;
+        let num_ow = 320usize;
+        for (i, k) in keys.iter().take(num_ow).enumerate() {
+            db.put_key(0, k, format!("ow_{i:05}").as_bytes()).unwrap();
+            if i == 150 {
+                assert!(db.ordered[0].lock().unwrap().seal_active());
+            }
+        }
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(!shard.active.is_empty() && !shard.sealed.is_empty());
+        }
+        // Held base snapshot must still contain original values.
+        for (i, k) in keys.iter().take(num_ow).enumerate() {
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("orig_{i:05}").as_bytes())
+            );
+        }
+
+        // Release `held_base` so overwrite absorption can fold into `base` in place.
+        drop(held_base);
+
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        assert_eq!(rep.ordered_shards_rebuilt, 0, "overwrite-only compaction must not rebuild TransportIndex");
+        assert_eq!(rep.ordered_keys_rebuilt, 0);
+        assert_eq!(rep.ordered_overwrites_absorbed, num_ow);
+        assert_eq!(rep.ordered_deltas_deferred, 0);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty() && shard.sealed.is_empty());
+            assert!(shard.active_gate.is_empty() && shard.sealed_gate.is_empty());
+            assert_eq!(Arc::as_ptr(&shard.base), base_ptr_before);
+            assert_eq!(shard.base.gen_id, gen_id_before);
+        }
+
+        assert_eq!(db.verify_all_ordered_shards(), (n, true));
+        for (i, k) in keys.iter().enumerate() {
+            let expected = if i < num_ow {
+                format!("ow_{i:05}")
+            } else {
+                format!("orig_{i:05}")
+            };
+            assert_eq!(db.get_key(k).as_deref(), Some(expected.as_bytes()));
+        }
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0x0FF0_0001)), opts)
+                .unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            let expected = if i < num_ow {
+                format!("ow_{i:05}")
+            } else {
+                format!("orig_{i:05}")
+            };
+            assert_eq!(reopened.get_key(k).as_deref(), Some(expected.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn overwrite_racing_merge_with_held_base_arc() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 320);
+        for (i, k) in keys[..300].iter().enumerate() {
+            db.put_key(0, k, format!("base_{i:04}").as_bytes()).unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Hold an Arc clone of `base` across a merge AND concurrent overwrites.
+        let held_base = Arc::clone(&db.ordered[0].lock().unwrap().base);
+        for (i, k) in keys[300..320].iter().enumerate() {
+            db.put_key(0, k, format!("new_{i:04}").as_bytes()).unwrap();
+        }
+
+        // Start merge (seals new keys into sealed[0]).
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0].state);
+        assert_eq!(input.sealed_count, 1);
+
+        // Overwrite base keys while merge is in flight AND `held_base` is held.
+        for (i, k) in keys[..40].iter().enumerate() {
+            db.put_key(1, k, format!("race_ow_{i:04}").as_bytes()).unwrap();
+        }
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.active.len(), 40, "overwrites must land in active while base Arc is held");
+        }
+        // Readers see new values; `held_base` snapshot is completely untouched.
+        for (i, k) in keys[..40].iter().enumerate() {
+            assert_eq!(
+                db.get_key(k).as_deref(),
+                Some(format!("race_ow_{i:04}").as_bytes())
+            );
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("base_{i:04}").as_bytes())
+            );
+        }
+
+        // Finish merge and publish `new_base`.
+        let output = super::build_ordered_merge(&input);
+        let (in_lt, out_lt, _, _, _, indexed_len) =
+            super::publish_ordered_merge(&db.ordered[0].state, guard, input, output);
+        assert_eq!(in_lt, out_lt);
+        assert_eq!(indexed_len, 320);
+
+        // Even after publish, `held_base` is immutable and readers still see active overwrites.
+        for (i, k) in keys[..40].iter().enumerate() {
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("base_{i:04}").as_bytes())
+            );
+            assert_eq!(
+                db.get_key(k).as_deref(),
+                Some(format!("race_ow_{i:04}").as_bytes())
+            );
+        }
+
+        // Compact folds the 40 overwrites into the new `base` without mutating `held_base`.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        assert_eq!(rep.ordered_shards_rebuilt, 0);
+        assert_eq!(rep.ordered_overwrites_absorbed, 40);
+        assert_eq!(db.verify_all_ordered_shards(), (320, true));
+        for (i, k) in keys[..40].iter().enumerate() {
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("base_{i:04}").as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn corruption_of_unchanged_entry_detected_by_full_and_rotating_check() {
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let n = 6_000usize; // > INCREMENTAL_VERIFY_BUDGET (4096)
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+        for (i, k) in keys.iter().enumerate() {
+            db.put_key(0, k, format!("val_{i:05}").as_bytes()).unwrap();
+        }
+        // Compact until base is built and align verify cursor back to 0.
+        let r0 = db.try_compact().unwrap();
+        assert!(r0.lthash_verified && r0.crc_combine_verified);
+        // Drain any partial rotating sweep so cursor starts cleanly at 0 on shard 0.
+        for _ in 0..8 {
+            let r = db.try_compact().unwrap();
+            assert!(r.lthash_verified && r.crc_combine_verified);
+            if db.aux.lock().unwrap().verify_cursor_shard == 0
+                && !db.ordered[0].lock().unwrap().verify_state.active
+            {
+                break;
+            }
+        }
+
+        // Flip 1 bit in an UNCHANGED entry's value in the second half of shard 0 (index 5500).
+        let target_pos = 5_500usize;
+        {
+            let mut shard = db.ordered[0].lock().unwrap();
+            assert!(!shard.verify_state.active);
+            let base = Arc::make_mut(&mut shard.base);
+            let mut bad = base.entries[target_pos].1.to_vec();
+            bad[0] ^= 0x01;
+            base.entries[target_pos].1 = Arc::from(bad);
+        }
+
+        // On-demand full verification MUST catch it immediately.
+        let (checked, ok) = db.verify_ordered_shard(0);
+        assert_eq!(checked, n);
+        assert!(!ok, "full verification must detect single-bit value corruption in unchanged entry");
+
+        // Rotating incremental check:
+        // Compaction 1 scans [0..4096) — has NOT reached index 5500 yet.
+        let rep1 = db.try_compact().unwrap();
+        assert_eq!(rep1.lthash_entries_verified, super::INCREMENTAL_VERIFY_BUDGET);
+        assert_eq!(rep1.lthash_shards_verified, 0);
+        assert!(
+            rep1.lthash_verified,
+            "must not claim failure before the rotating scan reaches the corrupted range"
+        );
+        // Compaction 2 scans [4096..6000) — hits index 5500 and completes shard 0 sweep!
+        let rep2 = db.try_compact().unwrap();
+        assert_eq!(rep2.lthash_entries_verified, n - super::INCREMENTAL_VERIFY_BUDGET);
+        assert_eq!(rep2.lthash_shards_verified, 1);
+        assert!(
+            !rep2.lthash_verified,
+            "rotating incremental verification must catch corruption in unchanged entry"
+        );
+
+        // Also test a 1-bit flip in an UNCHANGED entry's key bytes -> caught by CRC32C-combine!
+        {
+            let mut shard = db.ordered[0].lock().unwrap();
+            let base = Arc::make_mut(&mut shard.base);
+            let mut bad_key = base.entries[10].0.to_vec();
+            let last = bad_key.len() - 1;
+            bad_key[last] ^= 0x01;
+            base.entries[10].0 = Arc::from(bad_key);
+        }
+        assert!(!db.verify_ordered_shard(0).1);
+        let rep3 = db.try_compact().unwrap();
+        assert!(
+            !rep3.crc_combine_verified,
+            "key_block_crcs crc32c_combine must detect single-bit key corruption"
+        );
+    }
+
+    #[test]
+    fn incremental_verifier_exact_under_concurrent_inplace_overwrites() {
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let n = 5_000usize;
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+        for (i, k) in keys.iter().enumerate() {
+            db.put_key(0, k, format!("init_{i:05}").as_bytes()).unwrap();
+        }
+        let r1 = db.try_compact().unwrap();
+        assert!(r1.lthash_verified && r1.crc_combine_verified);
+        assert_eq!(r1.lthash_entries_verified, super::INCREMENTAL_VERIFY_BUDGET);
+        assert_eq!(r1.lthash_shards_verified, 0);
+        let (below_key, above_key) = {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.verify_state.active);
+            let cur = shard.verify_state.cursor;
+            assert_eq!(cur, super::INCREMENTAL_VERIFY_BUDGET);
+            (
+                shard.base.entries[100].0.to_vec(),
+                shard.base.entries[cur + 200].0.to_vec(),
+            )
+        };
+
+        // Overwrite keys BOTH below cursor (already hashed) and above cursor (not yet hashed)
+        // directly in place while the shard's incremental scan is active!
+        db.put_key(0, &below_key, b"updated_below_cursor").unwrap();
+        db.put_key(0, &above_key, b"updated_above_cursor").unwrap();
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty() && shard.sealed.is_empty());
+            assert!(shard.verify_state.active);
+        }
+
+        // Complete the second half of the rotating scan: must match `base_carried_lthash` exactly.
+        let r2 = db.try_compact().unwrap();
+        assert!(
+            r2.lthash_verified && r2.crc_combine_verified,
+            "incremental verifier must stay exact under in-place writes: {r2:?}"
+        );
+        assert_eq!(r2.lthash_shards_verified, 1);
+        assert_eq!(db.verify_all_ordered_shards(), (n, true));
+    }
+
+    #[test]
+    fn deferred_merge_threshold_and_mixed_delta_coalescing() {
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let base_n = 4_000usize;
+        let thresh = super::ordered_merge_threshold(base_n); // 4000 / 16 = 250
+        assert_eq!(thresh, 250);
+        let keys = keys_on_shard(db.ordered.len(), 0, base_n + thresh);
+
+        for (i, k) in keys[..base_n].iter().enumerate() {
+            db.put_key(0, k, format!("b_{i:05}").as_bytes()).unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Hold `base` Arc to force overwrites + 10 new keys into deltas, then release.
+        let held = Arc::clone(&db.ordered[0].lock().unwrap().base);
+        for (i, k) in keys[..300].iter().enumerate() {
+            db.put_key(0, k, format!("ow_{i:05}").as_bytes()).unwrap();
+        }
+        for (i, k) in keys[base_n..base_n + 10].iter().enumerate() {
+            db.put_key(0, k, format!("new_{i:05}").as_bytes()).unwrap();
+        }
+        drop(held);
+
+        // Compaction absorbs 300 overwrites in place and keeps only 10 new keys in 1 compact delta.
+        let rep1 = db.try_compact().unwrap();
+        assert!(rep1.lthash_verified && rep1.crc_combine_verified);
+        assert_eq!(rep1.ordered_shards_rebuilt, 0);
+        assert_eq!(rep1.ordered_overwrites_absorbed, 300);
+        assert_eq!(rep1.ordered_deltas_deferred, 1);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.sealed.len(), 1);
+            assert_eq!(shard.sealed[0].entries.len(), 10);
+            assert!(shard.active.is_empty());
+            assert_eq!(shard.base.len(), base_n);
+        }
+
+        // Insert remaining new keys to reach `thresh` (250 total) -> triggers full rebuild.
+        for (i, k) in keys[base_n + 10..base_n + thresh].iter().enumerate() {
+            db.put_key(0, k, format!("new2_{i:05}").as_bytes()).unwrap();
+        }
+        let rep2 = db.try_compact().unwrap();
+        assert!(rep2.lthash_verified && rep2.crc_combine_verified);
+        assert_eq!(rep2.ordered_shards_rebuilt, 1);
+        assert_eq!(rep2.ordered_keys_rebuilt, base_n + thresh);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.sealed.is_empty() && shard.active.is_empty());
+            assert_eq!(shard.base.len(), base_n + thresh);
+        }
+        assert_eq!(db.verify_all_ordered_shards(), (base_n + thresh, true));
+    }
+
+    #[test]
+    fn workloads_insert_heavy_overwrite_only_and_mixed() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        let shards = db.ordered_shard_count();
+
+        // Phase 1: Insert-heavy (seed > 256 keys per shard so shards enter steady state).
+        let per_shard = 320usize;
+        let mut all_keys = Vec::new();
+        for s in 0..shards {
+            let ks = keys_on_shard(shards, s, per_shard + 30);
+            for (i, k) in ks[..per_shard].iter().enumerate() {
+                let v = format!("ins_{s}_{i:04}").into_bytes();
+                db.put_key((i % 2) as u16, k, &v).unwrap();
+                model.insert(k.clone(), v);
+            }
+            all_keys.push(ks);
+        }
+        let r_ins = db.try_compact().unwrap();
+        assert!(r_ins.lthash_verified && r_ins.crc_combine_verified);
+        assert_eq!(r_ins.ordered_shards_rebuilt, shards);
+
+        // Phase 2: Overwrite-only (must NEVER rebuild TransportIndex).
+        for round in 0..3usize {
+            for (s, ks) in all_keys.iter().enumerate() {
+                for (i, k) in ks[..per_shard].iter().enumerate().step_by(2) {
+                    let v = format!("ow_{round}_{s}_{i:04}").into_bytes();
+                    db.put_key((round % 2) as u16, k, &v).unwrap();
+                    model.insert(k.clone(), v);
+                }
+            }
+            let r_ow = db.try_compact().unwrap();
+            assert!(r_ow.lthash_verified && r_ow.crc_combine_verified);
+            assert_eq!(r_ow.ordered_shards_rebuilt, 0, "round {round}: overwrite-only rebuilt index");
+            assert_eq!(r_ow.ordered_keys_rebuilt, 0);
+        }
+
+        // Phase 3: Mixed (overwrites + small batch of new keys per shard).
+        for (s, ks) in all_keys.iter().enumerate() {
+            for (i, k) in ks[..50].iter().enumerate() {
+                let v = format!("mix_ow_{s}_{i:04}").into_bytes();
+                db.put_key(0, k, &v).unwrap();
+                model.insert(k.clone(), v);
+            }
+            for (i, k) in ks[per_shard..per_shard + 30].iter().enumerate() {
+                let v = format!("mix_new_{s}_{i:04}").into_bytes();
+                db.put_key(1, k, &v).unwrap();
+                model.insert(k.clone(), v);
+            }
+        }
+        let r_mix = db.try_compact().unwrap();
+        assert!(r_mix.lthash_verified && r_mix.crc_combine_verified);
+        assert_eq!(db.verify_all_ordered_shards(), (model.len(), true));
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xABCD_1234)), opts)
+                .unwrap();
+        for (k, v) in &model {
+            assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()));
+            assert_eq!(reopened.get_key(k).as_deref(), Some(v.as_slice()));
+        }
+    }
+
+    #[test]
+    fn randomized_concurrent_model_with_readers_writers_and_compaction() {
+        use crate::manifold::fast_crc32;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let encode = |key_id: u64, ver: u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(24);
+            out.extend_from_slice(&key_id.to_le_bytes());
+            out.extend_from_slice(&ver.to_le_bytes());
+            let tag = fast_crc32(&out);
+            out.extend_from_slice(&tag.to_le_bytes());
+            out
+        };
+        let decode_verify = |key_id: u64, bytes: &[u8]| -> u64 {
+            assert_eq!(bytes.len(), 20, "torn value length for key {key_id}");
+            let got_k = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let got_v = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let got_tag = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+            assert_eq!(got_k, key_id, "torn/mismatched key payload");
+            assert_eq!(got_tag, fast_crc32(&bytes[0..16]), "torn/corrupted value CRC for key {key_id}");
+            got_v
+        };
+
+        let num_lanes = 4usize;
+        let sim = Arc::new(SimBackend::new(num_lanes));
+        let opts = KibanOmegaOptions {
+            num_lanes,
+            ..KibanOmegaOptions::default()
+        };
+        let db = Arc::new(KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap());
+        let num_keys = 400usize;
+        let committed: Arc<Vec<AtomicU64>> =
+            Arc::new((0..num_keys).map(|_| AtomicU64::new(0)).collect());
+
+        // Pre-seed half the keys so writers mix in-place overwrites and new inserts.
+        for k in 0..200usize {
+            let kb = format!("rnd:{k:05}");
+            db.put_key((k % num_lanes) as u16, kb.as_bytes(), &encode(k as u64, 1))
+                .unwrap();
+            committed[k].store(1, Ordering::Release);
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for rid in 0..3usize {
+            let db_r = Arc::clone(&db);
+            let comm_r = Arc::clone(&committed);
+            let stop_r = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut seen = vec![0u64; num_keys];
+                let mut rng = 0x5EED_0001u64 ^ (rid as u64).wrapping_mul(0x9E37_79B9);
+                let mut next_u64 = || {
+                    rng ^= rng >> 12;
+                    rng ^= rng << 25;
+                    rng ^= rng >> 27;
+                    rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                };
+                while !stop_r.load(Ordering::Acquire) {
+                    let k = (next_u64() as usize) % num_keys;
+                    let pre = comm_r[k].load(Ordering::Acquire);
+                    let kb = format!("rnd:{k:05}");
+                    let val = db_r.get_key(kb.as_bytes());
+                    if pre > 0 {
+                        let bytes = val.expect("committed key vanished");
+                        let v = decode_verify(k as u64, &bytes);
+                        assert!(v >= pre, "stale read for key {k}: got {v} < pre-committed {pre}");
+                        assert!(v >= seen[k], "non-monotonic read for key {k}: got {v} < seen {}", seen[k]);
+                        seen[k] = v;
+                    } else if let Some(bytes) = val {
+                        let v = decode_verify(k as u64, &bytes);
+                        assert!(v >= seen[k]);
+                        seen[k] = v;
+                    }
+                    // Also exercise pipelined batch reads.
+                    if (next_u64() & 7) == 0 {
+                        let batch_ids: Vec<usize> =
+                            (0..12).map(|_| (next_u64() as usize) % num_keys).collect();
+                        let batch_keys: Vec<Vec<u8>> =
+                            batch_ids.iter().map(|i| format!("rnd:{i:05}").into_bytes()).collect();
+                        let batch_pres: Vec<u64> =
+                            batch_ids.iter().map(|&i| comm_r[i].load(Ordering::Acquire)).collect();
+                        let refs: Vec<&[u8]> = batch_keys.iter().map(Vec::as_slice).collect();
+                        let res = db_r.get_batch_pipelined(&refs);
+                        for ((&kid, &bpre), item) in batch_ids.iter().zip(&batch_pres).zip(res) {
+                            if bpre > 0 {
+                                let bytes = item.expect("committed key vanished in batch");
+                                let v = decode_verify(kid as u64, &bytes);
+                                assert!(v >= bpre, "stale batch read for key {kid}: {v} < {bpre}");
+                                assert!(v >= seen[kid]);
+                                seen[kid] = v;
+                            } else if let Some(bytes) = item {
+                                let v = decode_verify(kid as u64, &bytes);
+                                assert!(v >= seen[kid]);
+                                seen[kid] = v;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        let compactor = std::thread::spawn(move || {
+            let mut runs = 0usize;
+            loop {
+                let rep = db_c.try_compact().unwrap();
+                assert!(rep.lthash_verified && rep.crc_combine_verified, "{rep:?}");
+                if runs.is_multiple_of(4) {
+                    assert!(db_c.verify_all_ordered_shards().1);
+                }
+                runs += 1;
+                if stop_c.load(Ordering::Acquire) && runs >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let mut writers = Vec::new();
+        for wid in 0..4usize {
+            let db_w = Arc::clone(&db);
+            let comm_w = Arc::clone(&committed);
+            writers.push(std::thread::spawn(move || {
+                let mut rng = 0xCAFE_BABEu64 ^ (wid as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let mut next_u64 = || {
+                    rng ^= rng >> 12;
+                    rng ^= rng << 25;
+                    rng ^= rng >> 27;
+                    rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                };
+                for _ in 0..600usize {
+                    let k = wid + ((next_u64() as usize) % (num_keys / 4)) * 4;
+                    let next_v = comm_w[k].load(Ordering::Relaxed) + 1;
+                    let kb = format!("rnd:{k:05}");
+                    let lane = (next_u64() as u16) % (num_lanes as u16);
+                    db_w.put_key(lane, kb.as_bytes(), &encode(k as u64, next_v))
+                        .unwrap();
+                    comm_w[k].store(next_v, Ordering::Release);
+                }
+            }));
+        }
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        compactor.join().unwrap();
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        let final_rep = db.try_compact().unwrap();
+        assert!(final_rep.lthash_verified && final_rep.crc_combine_verified);
+        assert!(db.verify_all_ordered_shards().1);
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xC0DE_0042)), opts)
+                .unwrap();
+        for (k, slot) in committed.iter().enumerate() {
+            let expected_v = slot.load(Ordering::Acquire);
+            let kb = format!("rnd:{k:05}");
+            if expected_v == 0 {
+                assert_eq!(db.get_key(kb.as_bytes()), None);
+                assert_eq!(reopened.get_key(kb.as_bytes()), None);
+            } else {
+                let got_live = db.get_key(kb.as_bytes()).expect("missing live key");
+                let got_reopen = reopened.get_key(kb.as_bytes()).expect("missing reopened key");
+                assert_eq!(decode_verify(k as u64, &got_live), expected_v);
+                assert_eq!(decode_verify(k as u64, &got_reopen), expected_v);
+            }
         }
     }
 }
