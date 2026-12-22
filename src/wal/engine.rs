@@ -4168,7 +4168,9 @@ impl<B: StorageBackend> WalEngine<B> {
 
         let live_count = read_u64(&mut c)? as usize;
         let num_entries = read_u64(&mut c)? as usize;
-        let mut live_keys = LiveKeyMap::with_capacity(num_entries);
+        // Never size an allocation from a stored count alone: every entry takes at least one
+        // byte, so the buffer length bounds how many can really follow.
+        let mut live_keys = LiveKeyMap::with_capacity(num_entries.min(buf.len()));
         for _ in 0..num_entries {
             let flags = read_u8(&mut c)?;
             let is_delete = (flags & (1 << 0)) != 0;
