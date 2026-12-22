@@ -7093,4 +7093,648 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inplace_overwrite_updates_base_without_delta_and_preserves_index() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let n = 500usize;
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+
+        for (i, k) in keys.iter().enumerate() {
+            let v = format!("v0_{i:05}");
+            db.put_key(0, k, v.as_bytes()).unwrap();
+        }
+        let init_rep = db.try_compact().unwrap();
+        assert!(init_rep.lthash_verified && init_rep.crc_combine_verified);
+        assert_eq!(init_rep.ordered_shards_rebuilt, 1);
+
+        let (base_ptr_before, gen_id_before) = {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.base.len(), n);
+            (Arc::as_ptr(&shard.base), shard.base.gen_id)
+        };
+
+        // Overwrite every key directly in `base`: zero delta entries, zero base replacement.
+        for (i, k) in keys.iter().enumerate() {
+            let v = format!("v1_inplace_{i:05}");
+            db.put_key(1, k, v.as_bytes()).unwrap();
+        }
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty(), "in-place overwrites must not create active delta entries");
+            assert!(shard.sealed.is_empty(), "in-place overwrites must not create sealed deltas");
+            assert_eq!(Arc::as_ptr(&shard.base), base_ptr_before);
+            assert_eq!(shard.base.gen_id, gen_id_before);
+        }
+
+        // Subsequent compaction must NOT rebuild TransportIndex.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        assert_eq!(rep.ordered_shards_rebuilt, 0);
+        assert_eq!(rep.ordered_keys_rebuilt, 0);
+        assert_eq!(rep.ordered_overwrites_absorbed, 0);
+        assert_eq!(rep.ordered_deltas_deferred, 0);
+
+        let (checked, ok) = db.verify_all_ordered_shards();
+        assert_eq!(checked, n);
+        assert!(ok);
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0x1491_ACE0)), opts)
+                .unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            let expected = format!("v1_inplace_{i:05}");
+            assert_eq!(db.get_key(k).as_deref(), Some(expected.as_bytes()));
+            assert_eq!(reopened.get_key(k).as_deref(), Some(expected.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn overwrite_only_delta_compaction_does_not_rebuild_index() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let n = 600usize;
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+
+        for (i, k) in keys.iter().enumerate() {
+            db.put_key(0, k, format!("orig_{i:05}").as_bytes()).unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Hold `base` Arc so overwrites are forced into deltas across multiple batches (> 256).
+        let held_base = Arc::clone(&db.ordered[0].lock().unwrap().base);
+        let base_ptr_before = Arc::as_ptr(&held_base);
+        let gen_id_before = held_base.gen_id;
+        let num_ow = 320usize;
+        for (i, k) in keys.iter().take(num_ow).enumerate() {
+            db.put_key(0, k, format!("ow_{i:05}").as_bytes()).unwrap();
+            if i == 150 {
+                assert!(db.ordered[0].lock().unwrap().seal_active());
+            }
+        }
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(!shard.active.is_empty() && !shard.sealed.is_empty());
+        }
+        // Held base snapshot must still contain original values.
+        for (i, k) in keys.iter().take(num_ow).enumerate() {
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("orig_{i:05}").as_bytes())
+            );
+        }
+
+        // Release `held_base` so overwrite absorption can fold into `base` in place.
+        drop(held_base);
+
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        assert_eq!(rep.ordered_shards_rebuilt, 0, "overwrite-only compaction must not rebuild TransportIndex");
+        assert_eq!(rep.ordered_keys_rebuilt, 0);
+        assert_eq!(rep.ordered_overwrites_absorbed, num_ow);
+        assert_eq!(rep.ordered_deltas_deferred, 0);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty() && shard.sealed.is_empty());
+            assert!(shard.active_gate.is_empty() && shard.sealed_gate.is_empty());
+            assert_eq!(Arc::as_ptr(&shard.base), base_ptr_before);
+            assert_eq!(shard.base.gen_id, gen_id_before);
+        }
+
+        assert_eq!(db.verify_all_ordered_shards(), (n, true));
+        for (i, k) in keys.iter().enumerate() {
+            let expected = if i < num_ow {
+                format!("ow_{i:05}")
+            } else {
+                format!("orig_{i:05}")
+            };
+            assert_eq!(db.get_key(k).as_deref(), Some(expected.as_bytes()));
+        }
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0x0FF0_0001)), opts)
+                .unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            let expected = if i < num_ow {
+                format!("ow_{i:05}")
+            } else {
+                format!("orig_{i:05}")
+            };
+            assert_eq!(reopened.get_key(k).as_deref(), Some(expected.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn overwrite_racing_merge_with_held_base_arc() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let keys = keys_on_shard(db.ordered.len(), 0, 320);
+        for (i, k) in keys[..300].iter().enumerate() {
+            db.put_key(0, k, format!("base_{i:04}").as_bytes()).unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Hold an Arc clone of `base` across a merge AND concurrent overwrites.
+        let held_base = Arc::clone(&db.ordered[0].lock().unwrap().base);
+        for (i, k) in keys[300..320].iter().enumerate() {
+            db.put_key(0, k, format!("new_{i:04}").as_bytes()).unwrap();
+        }
+
+        // Start merge (seals new keys into sealed[0]).
+        let (guard, input) = super::begin_ordered_merge(&db.ordered[0].state);
+        assert_eq!(input.sealed_count, 1);
+
+        // Overwrite base keys while merge is in flight AND `held_base` is held.
+        for (i, k) in keys[..40].iter().enumerate() {
+            db.put_key(1, k, format!("race_ow_{i:04}").as_bytes()).unwrap();
+        }
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.active.len(), 40, "overwrites must land in active while base Arc is held");
+        }
+        // Readers see new values; `held_base` snapshot is completely untouched.
+        for (i, k) in keys[..40].iter().enumerate() {
+            assert_eq!(
+                db.get_key(k).as_deref(),
+                Some(format!("race_ow_{i:04}").as_bytes())
+            );
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("base_{i:04}").as_bytes())
+            );
+        }
+
+        // Finish merge and publish `new_base`.
+        let output = super::build_ordered_merge(&input);
+        let (in_lt, out_lt, _, _, _, indexed_len) =
+            super::publish_ordered_merge(&db.ordered[0].state, guard, input, output);
+        assert_eq!(in_lt, out_lt);
+        assert_eq!(indexed_len, 320);
+
+        // Even after publish, `held_base` is immutable and readers still see active overwrites.
+        for (i, k) in keys[..40].iter().enumerate() {
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("base_{i:04}").as_bytes())
+            );
+            assert_eq!(
+                db.get_key(k).as_deref(),
+                Some(format!("race_ow_{i:04}").as_bytes())
+            );
+        }
+
+        // Compact folds the 40 overwrites into the new `base` without mutating `held_base`.
+        let rep = db.try_compact().unwrap();
+        assert!(rep.lthash_verified && rep.crc_combine_verified);
+        assert_eq!(rep.ordered_shards_rebuilt, 0);
+        assert_eq!(rep.ordered_overwrites_absorbed, 40);
+        assert_eq!(db.verify_all_ordered_shards(), (320, true));
+        for (i, k) in keys[..40].iter().enumerate() {
+            assert_eq!(
+                held_base.get_value(k).map(|v| v.as_ref()),
+                Some(format!("base_{i:04}").as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn corruption_of_unchanged_entry_detected_by_full_and_rotating_check() {
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let n = 6_000usize; // > INCREMENTAL_VERIFY_BUDGET (4096)
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+        for (i, k) in keys.iter().enumerate() {
+            db.put_key(0, k, format!("val_{i:05}").as_bytes()).unwrap();
+        }
+        // Compact until base is built and align verify cursor back to 0.
+        let r0 = db.try_compact().unwrap();
+        assert!(r0.lthash_verified && r0.crc_combine_verified);
+        // Drain any partial rotating sweep so cursor starts cleanly at 0 on shard 0.
+        for _ in 0..8 {
+            let r = db.try_compact().unwrap();
+            assert!(r.lthash_verified && r.crc_combine_verified);
+            if db.aux.lock().unwrap().verify_cursor_shard == 0
+                && !db.ordered[0].lock().unwrap().verify_state.active
+            {
+                break;
+            }
+        }
+
+        // Flip 1 bit in an UNCHANGED entry's value in the second half of shard 0 (index 5500).
+        let target_pos = 5_500usize;
+        {
+            let mut shard = db.ordered[0].lock().unwrap();
+            assert!(!shard.verify_state.active);
+            let base = Arc::make_mut(&mut shard.base);
+            let mut bad = base.entries[target_pos].1.to_vec();
+            bad[0] ^= 0x01;
+            base.entries[target_pos].1 = Arc::from(bad);
+        }
+
+        // On-demand full verification MUST catch it immediately.
+        let (checked, ok) = db.verify_ordered_shard(0);
+        assert_eq!(checked, n);
+        assert!(!ok, "full verification must detect single-bit value corruption in unchanged entry");
+
+        // Rotating incremental check:
+        // Compaction 1 scans [0..4096) — has NOT reached index 5500 yet.
+        let rep1 = db.try_compact().unwrap();
+        assert_eq!(rep1.lthash_entries_verified, super::INCREMENTAL_VERIFY_BUDGET);
+        assert_eq!(rep1.lthash_shards_verified, 0);
+        assert!(
+            rep1.lthash_verified,
+            "must not claim failure before the rotating scan reaches the corrupted range"
+        );
+        // Compaction 2 scans [4096..6000) — hits index 5500 and completes shard 0 sweep!
+        let rep2 = db.try_compact().unwrap();
+        assert_eq!(rep2.lthash_entries_verified, n - super::INCREMENTAL_VERIFY_BUDGET);
+        assert_eq!(rep2.lthash_shards_verified, 1);
+        assert!(
+            !rep2.lthash_verified,
+            "rotating incremental verification must catch corruption in unchanged entry"
+        );
+
+        // Also test a 1-bit flip in an UNCHANGED entry's key bytes -> caught by CRC32C-combine!
+        {
+            let mut shard = db.ordered[0].lock().unwrap();
+            let base = Arc::make_mut(&mut shard.base);
+            let mut bad_key = base.entries[10].0.to_vec();
+            let last = bad_key.len() - 1;
+            bad_key[last] ^= 0x01;
+            base.entries[10].0 = Arc::from(bad_key);
+        }
+        assert!(!db.verify_ordered_shard(0).1);
+        let rep3 = db.try_compact().unwrap();
+        assert!(
+            !rep3.crc_combine_verified,
+            "key_block_crcs crc32c_combine must detect single-bit key corruption"
+        );
+    }
+
+    #[test]
+    fn incremental_verifier_exact_under_concurrent_inplace_overwrites() {
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let n = 5_000usize;
+        let keys = keys_on_shard(db.ordered.len(), 0, n);
+        for (i, k) in keys.iter().enumerate() {
+            db.put_key(0, k, format!("init_{i:05}").as_bytes()).unwrap();
+        }
+        let r1 = db.try_compact().unwrap();
+        assert!(r1.lthash_verified && r1.crc_combine_verified);
+        assert_eq!(r1.lthash_entries_verified, super::INCREMENTAL_VERIFY_BUDGET);
+        assert_eq!(r1.lthash_shards_verified, 0);
+        let (below_key, above_key) = {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.verify_state.active);
+            let cur = shard.verify_state.cursor;
+            assert_eq!(cur, super::INCREMENTAL_VERIFY_BUDGET);
+            (
+                shard.base.entries[100].0.to_vec(),
+                shard.base.entries[cur + 200].0.to_vec(),
+            )
+        };
+
+        // Overwrite keys BOTH below cursor (already hashed) and above cursor (not yet hashed)
+        // directly in place while the shard's incremental scan is active!
+        db.put_key(0, &below_key, b"updated_below_cursor").unwrap();
+        db.put_key(0, &above_key, b"updated_above_cursor").unwrap();
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.active.is_empty() && shard.sealed.is_empty());
+            assert!(shard.verify_state.active);
+        }
+
+        // Complete the second half of the rotating scan: must match `base_carried_lthash` exactly.
+        let r2 = db.try_compact().unwrap();
+        assert!(
+            r2.lthash_verified && r2.crc_combine_verified,
+            "incremental verifier must stay exact under in-place writes: {r2:?}"
+        );
+        assert_eq!(r2.lthash_shards_verified, 1);
+        assert_eq!(db.verify_all_ordered_shards(), (n, true));
+    }
+
+    #[test]
+    fn deferred_merge_threshold_and_mixed_delta_coalescing() {
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(sim, opts).unwrap();
+        let base_n = 4_000usize;
+        let thresh = super::ordered_merge_threshold(base_n); // 4000 / 16 = 250
+        assert_eq!(thresh, 250);
+        let keys = keys_on_shard(db.ordered.len(), 0, base_n + thresh);
+
+        for (i, k) in keys[..base_n].iter().enumerate() {
+            db.put_key(0, k, format!("b_{i:05}").as_bytes()).unwrap();
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        // Hold `base` Arc to force overwrites + 10 new keys into deltas, then release.
+        let held = Arc::clone(&db.ordered[0].lock().unwrap().base);
+        for (i, k) in keys[..300].iter().enumerate() {
+            db.put_key(0, k, format!("ow_{i:05}").as_bytes()).unwrap();
+        }
+        for (i, k) in keys[base_n..base_n + 10].iter().enumerate() {
+            db.put_key(0, k, format!("new_{i:05}").as_bytes()).unwrap();
+        }
+        drop(held);
+
+        // Compaction absorbs 300 overwrites in place and keeps only 10 new keys in 1 compact delta.
+        let rep1 = db.try_compact().unwrap();
+        assert!(rep1.lthash_verified && rep1.crc_combine_verified);
+        assert_eq!(rep1.ordered_shards_rebuilt, 0);
+        assert_eq!(rep1.ordered_overwrites_absorbed, 300);
+        assert_eq!(rep1.ordered_deltas_deferred, 1);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert_eq!(shard.sealed.len(), 1);
+            assert_eq!(shard.sealed[0].entries.len(), 10);
+            assert!(shard.active.is_empty());
+            assert_eq!(shard.base.len(), base_n);
+        }
+
+        // Insert remaining new keys to reach `thresh` (250 total) -> triggers full rebuild.
+        for (i, k) in keys[base_n + 10..base_n + thresh].iter().enumerate() {
+            db.put_key(0, k, format!("new2_{i:05}").as_bytes()).unwrap();
+        }
+        let rep2 = db.try_compact().unwrap();
+        assert!(rep2.lthash_verified && rep2.crc_combine_verified);
+        assert_eq!(rep2.ordered_shards_rebuilt, 1);
+        assert_eq!(rep2.ordered_keys_rebuilt, base_n + thresh);
+        {
+            let shard = db.ordered[0].lock().unwrap();
+            assert!(shard.sealed.is_empty() && shard.active.is_empty());
+            assert_eq!(shard.base.len(), base_n + thresh);
+        }
+        assert_eq!(db.verify_all_ordered_shards(), (base_n + thresh, true));
+    }
+
+    #[test]
+    fn workloads_insert_heavy_overwrite_only_and_mixed() {
+        let sim = Arc::new(SimBackend::new(2));
+        let opts = KibanOmegaOptions {
+            num_lanes: 2,
+            ..KibanOmegaOptions::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        let shards = db.ordered_shard_count();
+
+        // Phase 1: Insert-heavy (seed > 256 keys per shard so shards enter steady state).
+        let per_shard = 320usize;
+        let mut all_keys = Vec::new();
+        for s in 0..shards {
+            let ks = keys_on_shard(shards, s, per_shard + 30);
+            for (i, k) in ks[..per_shard].iter().enumerate() {
+                let v = format!("ins_{s}_{i:04}").into_bytes();
+                db.put_key((i % 2) as u16, k, &v).unwrap();
+                model.insert(k.clone(), v);
+            }
+            all_keys.push(ks);
+        }
+        let r_ins = db.try_compact().unwrap();
+        assert!(r_ins.lthash_verified && r_ins.crc_combine_verified);
+        assert_eq!(r_ins.ordered_shards_rebuilt, shards);
+
+        // Phase 2: Overwrite-only (must NEVER rebuild TransportIndex).
+        for round in 0..3usize {
+            for (s, ks) in all_keys.iter().enumerate() {
+                for (i, k) in ks[..per_shard].iter().enumerate().step_by(2) {
+                    let v = format!("ow_{round}_{s}_{i:04}").into_bytes();
+                    db.put_key((round % 2) as u16, k, &v).unwrap();
+                    model.insert(k.clone(), v);
+                }
+            }
+            let r_ow = db.try_compact().unwrap();
+            assert!(r_ow.lthash_verified && r_ow.crc_combine_verified);
+            assert_eq!(r_ow.ordered_shards_rebuilt, 0, "round {round}: overwrite-only rebuilt index");
+            assert_eq!(r_ow.ordered_keys_rebuilt, 0);
+        }
+
+        // Phase 3: Mixed (overwrites + small batch of new keys per shard).
+        for (s, ks) in all_keys.iter().enumerate() {
+            for (i, k) in ks[..50].iter().enumerate() {
+                let v = format!("mix_ow_{s}_{i:04}").into_bytes();
+                db.put_key(0, k, &v).unwrap();
+                model.insert(k.clone(), v);
+            }
+            for (i, k) in ks[per_shard..per_shard + 30].iter().enumerate() {
+                let v = format!("mix_new_{s}_{i:04}").into_bytes();
+                db.put_key(1, k, &v).unwrap();
+                model.insert(k.clone(), v);
+            }
+        }
+        let r_mix = db.try_compact().unwrap();
+        assert!(r_mix.lthash_verified && r_mix.crc_combine_verified);
+        assert_eq!(db.verify_all_ordered_shards(), (model.len(), true));
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xABCD_1234)), opts)
+                .unwrap();
+        for (k, v) in &model {
+            assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()));
+            assert_eq!(reopened.get_key(k).as_deref(), Some(v.as_slice()));
+        }
+    }
+
+    #[test]
+    fn randomized_concurrent_model_with_readers_writers_and_compaction() {
+        use crate::manifold::fast_crc32;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let encode = |key_id: u64, ver: u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(24);
+            out.extend_from_slice(&key_id.to_le_bytes());
+            out.extend_from_slice(&ver.to_le_bytes());
+            let tag = fast_crc32(&out);
+            out.extend_from_slice(&tag.to_le_bytes());
+            out
+        };
+        let decode_verify = |key_id: u64, bytes: &[u8]| -> u64 {
+            assert_eq!(bytes.len(), 20, "torn value length for key {key_id}");
+            let got_k = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let got_v = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let got_tag = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+            assert_eq!(got_k, key_id, "torn/mismatched key payload");
+            assert_eq!(got_tag, fast_crc32(&bytes[0..16]), "torn/corrupted value CRC for key {key_id}");
+            got_v
+        };
+
+        let num_lanes = 4usize;
+        let sim = Arc::new(SimBackend::new(num_lanes));
+        let opts = KibanOmegaOptions {
+            num_lanes,
+            ..KibanOmegaOptions::default()
+        };
+        let db = Arc::new(KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap());
+        let num_keys = 400usize;
+        let committed: Arc<Vec<AtomicU64>> =
+            Arc::new((0..num_keys).map(|_| AtomicU64::new(0)).collect());
+
+        // Pre-seed half the keys so writers mix in-place overwrites and new inserts.
+        for k in 0..200usize {
+            let kb = format!("rnd:{k:05}");
+            db.put_key((k % num_lanes) as u16, kb.as_bytes(), &encode(k as u64, 1))
+                .unwrap();
+            committed[k].store(1, Ordering::Release);
+        }
+        assert!(db.try_compact().unwrap().lthash_verified);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for rid in 0..3usize {
+            let db_r = Arc::clone(&db);
+            let comm_r = Arc::clone(&committed);
+            let stop_r = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut seen = vec![0u64; num_keys];
+                let mut rng = 0x5EED_0001u64 ^ (rid as u64).wrapping_mul(0x9E37_79B9);
+                let mut next_u64 = || {
+                    rng ^= rng >> 12;
+                    rng ^= rng << 25;
+                    rng ^= rng >> 27;
+                    rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                };
+                while !stop_r.load(Ordering::Acquire) {
+                    let k = (next_u64() as usize) % num_keys;
+                    let pre = comm_r[k].load(Ordering::Acquire);
+                    let kb = format!("rnd:{k:05}");
+                    let val = db_r.get_key(kb.as_bytes());
+                    if pre > 0 {
+                        let bytes = val.expect("committed key vanished");
+                        let v = decode_verify(k as u64, &bytes);
+                        assert!(v >= pre, "stale read for key {k}: got {v} < pre-committed {pre}");
+                        assert!(v >= seen[k], "non-monotonic read for key {k}: got {v} < seen {}", seen[k]);
+                        seen[k] = v;
+                    } else if let Some(bytes) = val {
+                        let v = decode_verify(k as u64, &bytes);
+                        assert!(v >= seen[k]);
+                        seen[k] = v;
+                    }
+                    // Also exercise pipelined batch reads.
+                    if (next_u64() & 7) == 0 {
+                        let batch_ids: Vec<usize> =
+                            (0..12).map(|_| (next_u64() as usize) % num_keys).collect();
+                        let batch_keys: Vec<Vec<u8>> =
+                            batch_ids.iter().map(|i| format!("rnd:{i:05}").into_bytes()).collect();
+                        let batch_pres: Vec<u64> =
+                            batch_ids.iter().map(|&i| comm_r[i].load(Ordering::Acquire)).collect();
+                        let refs: Vec<&[u8]> = batch_keys.iter().map(Vec::as_slice).collect();
+                        let res = db_r.get_batch_pipelined(&refs);
+                        for ((&kid, &bpre), item) in batch_ids.iter().zip(&batch_pres).zip(res) {
+                            if bpre > 0 {
+                                let bytes = item.expect("committed key vanished in batch");
+                                let v = decode_verify(kid as u64, &bytes);
+                                assert!(v >= bpre, "stale batch read for key {kid}: {v} < {bpre}");
+                                assert!(v >= seen[kid]);
+                                seen[kid] = v;
+                            } else if let Some(bytes) = item {
+                                let v = decode_verify(kid as u64, &bytes);
+                                assert!(v >= seen[kid]);
+                                seen[kid] = v;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        let compactor = std::thread::spawn(move || {
+            let mut runs = 0usize;
+            loop {
+                let rep = db_c.try_compact().unwrap();
+                assert!(rep.lthash_verified && rep.crc_combine_verified, "{rep:?}");
+                if runs.is_multiple_of(4) {
+                    assert!(db_c.verify_all_ordered_shards().1);
+                }
+                runs += 1;
+                if stop_c.load(Ordering::Acquire) && runs >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let mut writers = Vec::new();
+        for wid in 0..4usize {
+            let db_w = Arc::clone(&db);
+            let comm_w = Arc::clone(&committed);
+            writers.push(std::thread::spawn(move || {
+                let mut rng = 0xCAFE_BABEu64 ^ (wid as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let mut next_u64 = || {
+                    rng ^= rng >> 12;
+                    rng ^= rng << 25;
+                    rng ^= rng >> 27;
+                    rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                };
+                for _ in 0..600usize {
+                    let k = wid + ((next_u64() as usize) % (num_keys / 4)) * 4;
+                    let next_v = comm_w[k].load(Ordering::Relaxed) + 1;
+                    let kb = format!("rnd:{k:05}");
+                    let lane = (next_u64() as u16) % (num_lanes as u16);
+                    db_w.put_key(lane, kb.as_bytes(), &encode(k as u64, next_v))
+                        .unwrap();
+                    comm_w[k].store(next_v, Ordering::Release);
+                }
+            }));
+        }
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        compactor.join().unwrap();
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        let final_rep = db.try_compact().unwrap();
+        assert!(final_rep.lthash_verified && final_rep.crc_combine_verified);
+        assert!(db.verify_all_ordered_shards().1);
+
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(0xC0DE_0042)), opts)
+                .unwrap();
+        for (k, slot) in committed.iter().enumerate() {
+            let expected_v = slot.load(Ordering::Acquire);
+            let kb = format!("rnd:{k:05}");
+            if expected_v == 0 {
+                assert_eq!(db.get_key(kb.as_bytes()), None);
+                assert_eq!(reopened.get_key(kb.as_bytes()), None);
+            } else {
+                let got_live = db.get_key(kb.as_bytes()).expect("missing live key");
+                let got_reopen = reopened.get_key(kb.as_bytes()).expect("missing reopened key");
+                assert_eq!(decode_verify(k as u64, &got_live), expected_v);
+                assert_eq!(decode_verify(k as u64, &got_reopen), expected_v);
+            }
+        }
+    }
 }
