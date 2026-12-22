@@ -119,6 +119,11 @@ def load():
     employees = json.loads((DATA / "metadata" / "employee.json").read_text())
     customers = json.loads((DATA / "metadata" / "customers_data.json").read_text())
     companies = sorted({c["company"] for c in customers}, key=len, reverse=True)
+    global COMPANY_IDS, CUST_COMPANY
+    CUST_COMPANY = {c["id"]: c["company"] for c in customers}
+    COMPANY_IDS = collections.defaultdict(set)
+    for c in customers:
+        COMPANY_IDS[norm(c["company"])].add(norm(c["id"]))
     products = {}
     for f in sorted((DATA / "products").glob("*.json")):
         d = json.loads(f.read_text())
@@ -130,7 +135,10 @@ def load():
                 arts.append({"id": aid, "kind": kind, "text": text, "t": t})
                 for c in chunks_of(text):
                     chunks.append({"aid": aid, "text": c, "t": t})
-        products[f.stem] = {"artifacts": arts, "chunks": chunks, "questions": d["answerable_questions"]}
+        products[f.stem] = {
+            "artifacts": arts, "chunks": chunks, "questions": d["answerable_questions"],
+            "unanswerable": d.get("unanswerable_questions") or [], "customers": d.get("customers") or [],
+        }
     return products, employees, companies
 
 
@@ -218,25 +226,64 @@ def dedupe(chunk_ids, chunks, k):
     return out
 
 
-def arm_vector(p, D, qv, q, k):
-    return dedupe(np.argsort(-(D @ qv))[: k * 6], p["chunks"], k)
+def rank_vector(D, qv, n=400):
+    return list(np.argsort(-(D @ qv))[:n])
 
 
-def arm_hybrid(p, D, qv, q, k, bm25, rrf_k=60):
+def rank_hybrid(D, qv, text, bm25, rrf_k=60):
     sv = np.argsort(-(D @ qv))[:400]
-    sl = np.argsort(-bm25.scores(q["question"]))[:400]
+    sl = np.argsort(-bm25.scores(text))[:400]
     fused = collections.defaultdict(float)
     for rank, c in enumerate(sv):
         fused[c] += 1.0 / (rrf_k + rank)
     for rank, c in enumerate(sl):
         fused[c] += 1.0 / (rrf_k + rank)
-    order = sorted(fused, key=lambda c: -fused[c])
-    return dedupe(order, p["chunks"], k)
+    return sorted(fused, key=lambda c: -fused[c])
+
+
+def rank_kiban(kdb, mid2chunk, qv, text, n, weights=None):
+    hits = kdb.search_cognitive(1, text, query_embedding=qv.tolist(), now_t=2e9, k=n, weights=weights)
+    return [mid2chunk[h["memory_id"]] for h in hits]
+
+
+def build_kiban(p, D, kdir):
+    kdb = KibanOmega(Path(kdir), num_lanes=4)
+    mid2chunk = {}
+    for ci, c in enumerate(p["chunks"]):
+        mid, _ = kdb.put_memory_cognitive(
+            1, c["text"], embedding=D[ci].tolist(),
+            entities=[],  # zero external metadata: 100% identical raw text + embeddings across all 3 arms
+            decay_lambda=1e-12, importance=1.0, ts_secs=c["t"] or 1.0,
+            valid_from=c["t"] or 1.0, tx_time=c["t"] or 1.0,
+        )
+        mid2chunk[mid] = ci
+    return kdb, mid2chunk
+
+
+def arm_vector(p, D, qv, q, k):
+    return dedupe(rank_vector(D, qv, k * 6), p["chunks"], k)
+
+
+def arm_hybrid(p, D, qv, q, k, bm25, rrf_k=60):
+    return dedupe(rank_hybrid(D, qv, q["question"], bm25, rrf_k), p["chunks"], k)
 
 
 # ----------------------------------------------------------------------------- metrics
+COMPANY_IDS: dict = {}  # normalized company name -> normalized CUST ids (customers_data.json)
+CUST_COMPANY: dict = {}  # CUST id -> company name
+
+
 def norm(s: str) -> str:
     return re.sub(r"\s+", " ", s.strip().lower().rstrip("/"))
+
+
+def item_in(g: str, qtype: str, blob: str) -> bool:
+    """HERB artifacts refer to customers only by CUST-xxxx id; company names live in metadata.
+    A company counts as present if its name or any of its customer ids appears."""
+    n = norm(g)
+    if n in blob:
+        return True
+    return qtype == "company" and any(i in blob for i in COMPANY_IDS.get(n, ()))
 
 
 def score_question(q, retrieved: list[str], art_text: dict) -> dict:
@@ -245,7 +292,7 @@ def score_question(q, retrieved: list[str], art_text: dict) -> dict:
     gt = q["ground_truth"]
     if q["type"] in SET_TYPES and isinstance(gt, list) and gt:
         blob = norm("\n".join(art_text[a] for a in retrieved))
-        m["coverage"] = sum(norm(g) in blob for g in gt) / len(gt)
+        m["coverage"] = sum(item_in(g, q["type"], blob) for g in gt) / len(gt)
     return m
 
 
@@ -286,28 +333,17 @@ def main() -> None:
         kdb, mid2chunk, kdir = None, {}, None
         if "kiban" in arms:
             kdir = tempfile.TemporaryDirectory(prefix=f"herb_{name}_", dir=str(REPO / "target"))
-            kdb = KibanOmega(Path(kdir.name), num_lanes=4)
-            for ci, c in enumerate(p["chunks"]):
-                mid, _ = kdb.put_memory_cognitive(
-                    1, c["text"], embedding=D[ci].tolist(),
-                    entities=[],  # zero external metadata: 100% identical raw text + embeddings across all 3 arms
-                    decay_lambda=1e-12, importance=1.0, ts_secs=c["t"] or 1.0,
-                    valid_from=c["t"] or 1.0, tx_time=c["t"] or 1.0,
-                )
-                mid2chunk[mid] = ci
+            kdb, mid2chunk = build_kiban(p, D, kdir.name)
         split = "dev" if name in dev else "test"
         for qi, q in enumerate(p["questions"]):
             for k in KS:
                 if "vector" in arms:
-                    rows.append((name, split, q["type"], "vector", k, score_question(q, arm_vector(p, D, Q[qi], q, k), art_text)))
+                    rows.append((name, split, q["type"], "vector", k, score_question(q, arm_vector(p, D, Q[qi], q, k), art_text), qi))
                 if "hybrid" in arms:
-                    rows.append((name, split, q["type"], "hybrid", k, score_question(q, arm_hybrid(p, D, Q[qi], q, k, bm25), art_text)))
+                    rows.append((name, split, q["type"], "hybrid", k, score_question(q, arm_hybrid(p, D, Q[qi], q, k, bm25), art_text), qi))
                 if kdb is not None:
-                    hits = kdb.search_cognitive(
-                        1, q["question"], query_embedding=Q[qi].tolist(), now_t=2e9, k=k * 4, weights=kiban_weights
-                    )
-                    ret = dedupe([mid2chunk[h["memory_id"]] for h in hits], p["chunks"], k)
-                    rows.append((name, split, q["type"], "kiban", k, score_question(q, ret, art_text)))
+                    ret = dedupe(rank_kiban(kdb, mid2chunk, Q[qi], q["question"], k * 4, kiban_weights), p["chunks"], k)
+                    rows.append((name, split, q["type"], "kiban", k, score_question(q, ret, art_text), qi))
         if kdb is not None:
             kdb.close()
             kdir.cleanup()
@@ -338,6 +374,11 @@ def main() -> None:
                 line += f" {arm}={v:5.1f}"
             print(line + f"  (n={n})")
     Path(args.out).write_text(json.dumps(report, indent=2))
+    rows_path = Path(args.out).with_suffix(".rows.jsonl")
+    with rows_path.open("w") as fh:
+        for r in rows:
+            fh.write(json.dumps({"product": r[0], "split": r[1], "type": r[2], "arm": r[3], "k": r[4], "qi": r[6], **r[5]}) + "\n")
+    print(f"wrote {rows_path} ({len(rows)} per-question rows)")
     print(f"\nwrote {args.out}")
 
 
