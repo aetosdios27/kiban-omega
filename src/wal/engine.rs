@@ -38,6 +38,10 @@ const PARALLEL_PARITY_STRIPES: usize = 64;
 const PARALLEL_VERIFY_FRAMES: usize = 128;
 /// Minimum live record count on a lane to fan out compacted frame building across workers.
 const PARALLEL_BUILD_KEYS: usize = 8192;
+/// Maximum number of lanes compacted concurrently in the non-blocking rotation path.
+const MAX_COMPACT_LANE_WORKERS: usize = 4;
+/// Number of compressed records installed per brief shard write-lock slice.
+const INSTALL_SLICE_SIZE: usize = 64;
 
 /// Maximum lanes tracked in a fixed-size stack `CausalTokenVec`.
 pub const MAX_CAUSAL_LANES: usize = 16;
@@ -475,6 +479,8 @@ pub struct RecoveredState {
     pub repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
     /// Cold-extent chain frames rebuilt by parity healing: `(lane, position, frame)`.
     pub repaired_cold_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
+    /// Sealed hot-segment chain frames rebuilt by parity healing: `(lane, position, frame)`.
+    pub repaired_sealed_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
 }
 
 /// Result of verified cold-tier compaction over live `ValueManifold` records.
@@ -598,6 +604,17 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         for lane in repaired_cold_lanes {
             backend.fdatasync_cold_extent(lane)?;
+        }
+        // Persist parity-healed sealed hot-segment frames if a crash left one on disk.
+        let mut repaired_sealed_lanes: Vec<u16> = Vec::new();
+        for (lane, pos, frame) in &recovered.repaired_sealed_frames {
+            backend.write_sealed_frame(*lane, *pos, frame)?;
+            if !repaired_sealed_lanes.contains(lane) {
+                repaired_sealed_lanes.push(*lane);
+            }
+        }
+        for lane in repaired_sealed_lanes {
+            backend.fdatasync_sealed_hot(lane)?;
         }
         // Persist parity-healed chain frames before any append can overwrite a neighbouring slot.
         let mut repaired_lanes: Vec<u16> = Vec::new();
@@ -1885,6 +1902,81 @@ impl<B: StorageBackend> WalEngine<B> {
         // Serialize concurrent compactors without blocking foreground reads or writes.
         let compactor_guard = self.compaction_mu.lock().unwrap();
 
+        let num_lanes = self.config.num_lanes;
+        let use_rotating =
+            self.backend.supports_cold_extents() && self.backend.supports_hot_rotation();
+        if use_rotating {
+            let Some(c) = codec else {
+                drop(compactor_guard);
+                if let Some(d) = dedup {
+                    self.feed_dedup_read_only(d);
+                }
+                return Ok(ColdCompactStats::empty());
+            };
+            let workers = num_lanes.clamp(1, MAX_COMPACT_LANE_WORKERS);
+            let next_lane = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<io::Result<(usize, LtHash, LtHash)>> = if workers > 1 {
+                thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            let next_lane = &next_lane;
+                            scope.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let lane_idx = next_lane.fetch_add(1, Ordering::Relaxed);
+                                    if lane_idx >= num_lanes {
+                                        break;
+                                    }
+                                    local.push(self.compact_single_lane_rotating(lane_idx, c));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap())
+                        .collect()
+                })
+            } else {
+                (0..num_lanes)
+                    .map(|lane_idx| self.compact_single_lane_rotating(lane_idx, c))
+                    .collect()
+            };
+
+            drop(compactor_guard);
+
+            let mut compressed_count = 0usize;
+            let mut in_lthash = LtHash::zero();
+            let mut out_lthash = LtHash::zero();
+            let mut first_err: Option<io::Error> = None;
+            for res in results {
+                match res {
+                    Ok((cnt, li, lo)) => {
+                        compressed_count += cnt;
+                        in_lthash.add_assign(&li);
+                        out_lthash.add_assign(&lo);
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            if let Some(d) = dedup {
+                self.feed_dedup_read_only(d);
+            }
+            return Ok(ColdCompactStats {
+                compressed_records: compressed_count,
+                in_lthash,
+                out_lthash,
+            });
+        }
+
         // Phase 0: flush buffered frames outside all lane compaction write barriers.
         let _ = self.sync_all()?;
 
@@ -1896,7 +1988,6 @@ impl<B: StorageBackend> WalEngine<B> {
             return Ok(ColdCompactStats::empty());
         };
 
-        let num_lanes = self.config.num_lanes;
         let parallel = num_lanes > 1 && self.physical_record_count() >= 8192;
 
         // Phase 1: snapshot uncompressed live values under brief shared read locks,
@@ -2054,7 +2145,24 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         let Some(ticket) = scheduler.schedule_next(tick) else { return Ok(None) };
         let lane = ticket.lane_id();
+        let use_rotating =
+            self.backend.supports_cold_extents() && self.backend.supports_hot_rotation();
         let result = (|| {
+            if use_rotating {
+                let (compressed_records, in_lthash, out_lthash) =
+                    self.compact_single_lane_rotating(lane, codec)?;
+                if in_lthash != out_lthash {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cold install mismatch",
+                    ));
+                }
+                return Ok(ColdCompactStats {
+                    compressed_records,
+                    in_lthash,
+                    out_lthash,
+                });
+            }
             self.flush_and_sync_lane(lane as u16)?;
             let (mut enc, failed) = self.encode_cold_lane(lane, codec);
             if failed != LtHash::zero() {
@@ -2774,6 +2882,514 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok((compressed_count, in_lt, out_lt))
     }
 
+    /// Flushes `lane_id` outside foreground `put()` locks, briefly acquires
+    /// `io_states[lane_id] -> fronts[lane_id]` to seal any open frame cleanly,
+    /// releases `fronts[lane_id]` immediately, rotates the active hot WAL into
+    /// an immutable sealed segment, and resets `io_st` for fresh active appends.
+    ///
+    /// Returns `Ok(false)` when there is nothing to rotate and no existing sealed
+    /// segment is awaiting compaction.
+    fn rotate_lane_for_compaction(&self, lane_idx: usize) -> io::Result<bool> {
+        let lane_id = lane_idx as u16;
+        if self.backend.has_sealed_hot_segment(lane_id)? {
+            return Ok(true);
+        }
+
+        // Flush buffered records to the active hot segment outside any lock `put()` needs.
+        let _ = self.flush_and_sync_lane(lane_id)?;
+
+        let parity_dirty = {
+            let mut io_st = self.io_states[lane_idx].lock().unwrap();
+            if self.backend.has_sealed_hot_segment(lane_id)? {
+                return Ok(true);
+            }
+            let nothing_on_disk = io_st.next_frame_idx == 0 && io_st.open.is_none();
+            if nothing_on_disk {
+                return Ok(false);
+            }
+
+            // Hold `fronts[lane_idx]` only for pure-RAM open-frame finalization (<1 us).
+            {
+                let mut front = self.fronts[lane_idx].lock().unwrap();
+                if let Some(o) = io_st.open.take()
+                    && front.next_lsn == o.lsn
+                {
+                    if front.pending_records == o.records {
+                        // Every record in the open frame is already durable in the
+                        // segment we are about to seal.
+                        front.pending_payload.clear();
+                        front.pending_records = 0;
+                        front.pending_max_stamp = HlcStamp::ZERO;
+                        front.next_lsn = o.lsn + 1;
+                        front.buffered_lsn =
+                            front.buffered_lsn.max(token_pos(o.lsn, o.records));
+                    } else if front.pending_records > o.records {
+                        // New records arrived in `pending_payload` after our flush:
+                        // advance `next_lsn` past the sealed copy and seal the full
+                        // frame so it flushes cleanly into the new active segment.
+                        let pending_recs = front.pending_records;
+                        let next_frame_lsn = o.lsn + 1;
+                        front.next_lsn = next_frame_lsn;
+                        front.seal_pending();
+                        front.buffered_lsn = front
+                            .buffered_lsn
+                            .max(token_pos(next_frame_lsn, pending_recs));
+                    }
+                    // If `front.next_lsn > o.lsn`, `o` was already sealed into
+                    // `front.ready_batches` and will flush cleanly to the new segment.
+                }
+            }
+
+            if io_st.parity_dirty {
+                self.backend.fdatasync_parity(lane_id)?;
+                io_st.parity_dirty = false;
+            }
+            self.backend.rotate_hot_lane(lane_id)?;
+
+            // Reset active-segment I/O state for the fresh empty hot WAL.
+            // `io_st.cold` stays untouched until the cold-extent commit succeeds.
+            io_st.next_frame_idx = 0;
+            io_st.chain_hash = initial_lane_hash(lane_id);
+            io_st.anchor_pos = 0;
+            io_st.anchor_lsn = 0;
+            io_st.anchor_crc = 0;
+            io_st.open = None;
+            io_st.parity_dirty = false;
+            io_st.stripes.seed(0, &[]);
+            false
+        };
+        let _ = parity_dirty;
+        Ok(true)
+    }
+
+    /// Non-blocking cold-extent compaction for one lane on backends supporting
+    /// `supports_cold_extents() && supports_hot_rotation()`.
+    ///
+    /// Never acquires `lane_compaction_locks[lane_idx].write()`.
+    /// Builds, encodes, verifies, commits to the cold extent, and retires the sealed
+    /// segment with zero foreground write or commit-flush locks held, then installs
+    /// compressed payloads in memory in small slices (`INSTALL_SLICE_SIZE`).
+    fn compact_single_lane_rotating(
+        &self,
+        lane_idx: usize,
+        codec: &LangCodec,
+    ) -> io::Result<(usize, LtHash, LtHash)> {
+        struct PlannedInstall {
+            memory_id: MemoryId,
+            key: Vec<u8>,
+            raw_off: usize,
+            raw_len: u32,
+            enc_off: usize,
+            enc_len: u32,
+        }
+
+        let lane_id = lane_idx as u16;
+        if !self.rotate_lane_for_compaction(lane_idx)? {
+            return Ok((0, LtHash::zero(), LtHash::zero()));
+        }
+
+        // Snapshot cold-extent metadata under a brief `io_states` lock (~100 ns).
+        let cold_snap = self.io_states[lane_idx].lock().unwrap().cold.clone();
+
+        // Read & decode all records from the immutable sealed hot segment.
+        let mut latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
+        let mut tombstones: HashMap<Vec<u8>, WalRecord> = HashMap::new();
+        let mut delete_mem_ids: Vec<(HlcStamp, MemoryId)> = Vec::new();
+        let seal_out = Self::scan_hot_segment(
+            self.backend.as_ref(),
+            lane_id,
+            true,
+            self.config.enable_parity,
+            &mut latest,
+            &mut tombstones,
+            None,
+            &mut delete_mem_ids,
+        )?;
+        let _ = tombstones;
+        let _ = delete_mem_ids;
+
+        if latest.is_empty() {
+            if seal_out.frames_replayed == 0 && self.backend.sealed_frame_count(lane_id)? > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("sealed hot segment on lane {lane_id} is non-empty but unreadable"),
+                ));
+            }
+            self.backend.retire_sealed_hot_segment(lane_id)?;
+            return Ok((0, LtHash::zero(), LtHash::zero()));
+        }
+
+        let sealed_max_stamp_ns = latest
+            .values()
+            .map(|(r, _)| r.stamp.hlc_ns())
+            .max()
+            .unwrap_or(0);
+
+        // Brief shared read to estimate live keys for staggered GC threshold.
+        let live_est = {
+            let st = self.shards[lane_idx].read().unwrap();
+            (st.live_count + st.minted_log.len()) as u64
+        };
+        let num_lanes = self.config.num_lanes.max(1) as u64;
+        let gc_limit = live_est
+            .saturating_mul(2)
+            .saturating_add((lane_idx as u64).saturating_mul(live_est / num_lanes));
+        let use_delta = cold_snap.cut_stamp_ns > 0
+            && cold_snap.data_frames > 0
+            && cold_snap.total_records < gc_limit;
+
+        // For major GC, merge existing cold-extent records with the sealed segment
+        // by newest HLC stamp (preserving winning tombstones and avoiding resurrection).
+        if !use_delta && cold_snap.data_frames > 0 {
+            let mut raw_frames = self.backend.read_cold_frames_batch(
+                lane_id,
+                0,
+                cold_snap.data_frames as usize,
+            )?;
+            let mut headers: Vec<Option<crate::wal::frame::FrameHeader>> = raw_frames
+                .iter()
+                .map(validate_frame_header_and_body)
+                .collect();
+            let _ = Self::heal_stripe_frames(
+                self.backend.as_ref(),
+                lane_id,
+                &mut raw_frames,
+                &mut headers,
+                SegmentKind::Cold,
+                self.config.enable_parity,
+            )?;
+            let mut dummy_tombstones: HashMap<Vec<u8>, WalRecord> = HashMap::new();
+            let mut dummy_deletes: Vec<(HlcStamp, MemoryId)> = Vec::new();
+            let mut expected_hash = initial_lane_hash(lane_id);
+            let mut prev_lsn = 0u64;
+            let mut in_progress: Option<(usize, Vec<u8>)> = None;
+            let mut decoded_frames = 0u64;
+            for (pos, slot) in headers.into_iter().enumerate() {
+                let Some(hdr) = slot else { break };
+                if hdr.lane_id != lane_id
+                    || hdr.prev_chain_hash != expected_hash
+                    || hdr.lsn <= prev_lsn
+                {
+                    break;
+                }
+                expected_hash = chain_hash(expected_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
+                prev_lsn = hdr.lsn;
+                decoded_frames += 1;
+                let payload = &raw_frames[pos]
+                    [FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
+                match hdr.flags {
+                    FLAG_DATA => {
+                        if in_progress.is_some() {
+                            break;
+                        }
+                        apply_data_frame_dedup(
+                            payload,
+                            hdr.record_count,
+                            true,
+                            &mut latest,
+                            &mut dummy_tombstones,
+                            None,
+                            &mut dummy_deletes,
+                        );
+                    }
+                    FLAG_LARGE_START | FLAG_LARGE_CONT => {
+                        let total_len =
+                            u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                        let chunk_offset =
+                            u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                        let data = &payload[LARGE_CHUNK_HEADER_LEN..];
+                        if hdr.flags == FLAG_LARGE_START {
+                            if in_progress.is_some() || chunk_offset != 0 {
+                                break;
+                            }
+                            let mut buf = Vec::with_capacity(total_len);
+                            buf.extend_from_slice(data);
+                            if buf.len() == total_len {
+                                if !apply_single_record_dedup(
+                                    &buf,
+                                    true,
+                                    &mut latest,
+                                    &mut dummy_tombstones,
+                                    None,
+                                    &mut dummy_deletes,
+                                ) {
+                                    break;
+                                }
+                            } else {
+                                in_progress = Some((total_len, buf));
+                            }
+                        } else {
+                            let Some((exp_total, ref mut buf)) = in_progress else {
+                                break;
+                            };
+                            if exp_total != total_len
+                                || buf.len() != chunk_offset
+                                || buf.len() + data.len() > exp_total
+                            {
+                                break;
+                            }
+                            buf.extend_from_slice(data);
+                            if buf.len() == exp_total {
+                                let (_, completed) = in_progress.take().unwrap();
+                                if !apply_single_record_dedup(
+                                    &completed,
+                                    true,
+                                    &mut latest,
+                                    &mut dummy_tombstones,
+                                    None,
+                                    &mut dummy_deletes,
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if decoded_frames != cold_snap.data_frames || in_progress.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "corrupt cold extent on lane {lane_id} during major GC ({decoded_frames}/{})",
+                        cold_snap.data_frames
+                    ),
+                ));
+            }
+        }
+
+        // Encode raw records with `codec` and build compacted frames completely outside all locks.
+        let mut records: Vec<(WalRecord, bool)> = latest.into_values().collect();
+        records.sort_by_key(|(r, _)| r.stamp);
+
+        let mut builder = CompactedFrameBuilder::new();
+        let mut planned: Vec<PlannedInstall> = Vec::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut enc_buf: Vec<u8> = Vec::new();
+        let mut failed_in_lt = LtHash::zero();
+
+        for (rec, _from_cold) in &records {
+            if rec.op == WalOp::Put && !rec.compressed {
+                let enc = codec.encode(&rec.value);
+                if enc.len() < rec.value.len() {
+                    if codec.decode(&enc).is_some_and(|dec| dec == rec.value) {
+                        if fits_in_place_slack(rec.value.len(), enc.len()) {
+                            let raw_off = raw_buf.len();
+                            raw_buf.extend_from_slice(&rec.value);
+                            let enc_off = enc_buf.len();
+                            enc_buf.extend_from_slice(&enc);
+                            planned.push(PlannedInstall {
+                                memory_id: rec.memory_id,
+                                key: rec.key.clone(),
+                                raw_off,
+                                raw_len: rec.value.len() as u32,
+                                enc_off,
+                                enc_len: enc.len() as u32,
+                            });
+                            builder.push_slices(
+                                rec.op,
+                                rec.stamp,
+                                rec.memory_id,
+                                rec.rank_metric,
+                                rec.decay_meta,
+                                &rec.prefix,
+                                &rec.key,
+                                rec.field.as_deref(),
+                                &enc,
+                                true,
+                            );
+                            continue;
+                        }
+                    } else {
+                        failed_in_lt.insert_kv(&rec.memory_id.to_le_bytes(), &rec.value);
+                    }
+                }
+            }
+            builder.push_slices(
+                rec.op,
+                rec.stamp,
+                rec.memory_id,
+                rec.rank_metric,
+                rec.decay_meta,
+                &rec.prefix,
+                &rec.key,
+                rec.field.as_deref(),
+                &rec.value,
+                rec.compressed,
+            );
+        }
+
+        let (mut compacted_data, metas, expected_record_count) = builder.finish();
+        if compacted_data.is_empty() {
+            self.backend.retire_sealed_hot_segment(lane_id)?;
+            return Ok((0, failed_in_lt, LtHash::zero()));
+        }
+
+        let base_frames = if use_delta { cold_snap.data_frames } else { 0 };
+        let init_chain = if use_delta {
+            cold_snap.chain_hash
+        } else {
+            initial_lane_hash(lane_id)
+        };
+        let base_partial: &[[u8; FRAME_SIZE]] = if use_delta {
+            &cold_snap.partial_frames
+        } else {
+            &[]
+        };
+        let old_cold_lsn = cold_snap.last_lsn.max(seal_out.max_lsn);
+        let new_cut_stamp_ns = sealed_max_stamp_ns.max(cold_snap.cut_stamp_ns);
+
+        let (new_chain_hash, last_lsn, _last_count) = Self::finalize_compacted_lane_frames_from(
+            lane_id,
+            old_cold_lsn,
+            init_chain,
+            base_frames,
+            &mut compacted_data,
+            &metas,
+        )?;
+        let compacted_parity = if self.config.enable_parity {
+            Self::encode_delta_parity_frames(base_frames, base_partial, &compacted_data)
+        } else {
+            Vec::new()
+        };
+
+        // Full verification before committing to the cold extent.
+        Self::verify_compacted_lane_image_from(
+            lane_id,
+            old_cold_lsn,
+            init_chain,
+            base_frames,
+            base_partial,
+            expected_record_count,
+            &compacted_data,
+            &compacted_parity,
+            new_chain_hash,
+            self.config.enable_parity,
+        )?;
+
+        let new_total_frames = base_frames + compacted_data.len() as u64;
+        let new_parity_frames = if self.config.enable_parity {
+            new_total_frames.div_ceil(PARITY_STRIPE_K as u64)
+        } else {
+            0
+        };
+        let new_partial_rem = (new_total_frames % PARITY_STRIPE_K as u64) as usize;
+        let new_partial_frames: Vec<[u8; FRAME_SIZE]> = if new_partial_rem == 0 {
+            Vec::new()
+        } else if compacted_data.len() >= new_partial_rem {
+            compacted_data[compacted_data.len() - new_partial_rem..].to_vec()
+        } else {
+            let need_from_base = new_partial_rem - compacted_data.len();
+            let mut combined = Vec::with_capacity(new_partial_rem);
+            combined.extend_from_slice(&base_partial[base_partial.len() - need_from_base..]);
+            combined.extend_from_slice(&compacted_data);
+            combined
+        };
+        let new_tail_parity = if self.config.enable_parity && new_partial_rem > 0 {
+            compacted_parity.last().copied()
+        } else {
+            None
+        };
+        let new_total_records = if use_delta {
+            cold_snap.total_records + expected_record_count as u64
+        } else {
+            expected_record_count as u64
+        };
+        let new_gen = if use_delta {
+            cold_snap.generation
+        } else {
+            cold_snap.generation.wrapping_add(1)
+        };
+        let new_meta = ColdExtentMeta {
+            generation: new_gen,
+            data_frames: new_total_frames,
+            parity_frames: new_parity_frames,
+            cut_stamp_ns: new_cut_stamp_ns,
+            total_records: new_total_records,
+            tail_parity: new_tail_parity,
+        };
+
+        // Durable cold-extent commit WITHOUT touching the active hot WAL.
+        if use_delta {
+            self.backend.commit_cold_delta_no_truncate(
+                lane_id,
+                base_frames,
+                &compacted_data,
+                base_frames / PARITY_STRIPE_K as u64,
+                &compacted_parity,
+                &new_meta,
+            )?;
+        } else {
+            self.backend.replace_cold_extent_atomic_no_truncate(
+                lane_id,
+                &compacted_data,
+                &compacted_parity,
+                &new_meta,
+            )?;
+        }
+
+        // Publish updated cold metadata immediately after durable commit.
+        {
+            let mut io_st = self.io_states[lane_idx].lock().unwrap();
+            io_st.cold = ColdExtentState {
+                generation: new_gen,
+                data_frames: new_total_frames,
+                last_lsn,
+                chain_hash: new_chain_hash,
+                total_records: new_total_records,
+                cut_stamp_ns: new_cut_stamp_ns,
+                partial_frames: new_partial_frames,
+            };
+        }
+
+        // Only after the cold commit is durable, retire the sealed segment.
+        self.backend.retire_sealed_hot_segment(lane_id)?;
+
+        // Install compressed payloads in memory in small slices, skipping any
+        // record that has been superseded, deleted, or already compressed.
+        // Do NOT touch `dur.durable_lsn`: compaction never makes new active writes durable.
+        let mut compressed_count = 0usize;
+        let mut verified: Vec<(MemoryId, usize, u32, bool)> = Vec::with_capacity(planned.len());
+        for slice in planned.chunks(INSTALL_SLICE_SIZE) {
+            let mut st = self.shards[lane_idx].write().unwrap();
+            for item in slice {
+                let loc = ValueLocator::new(item.memory_id.arena_id(), item.memory_id.offset());
+                let superseded = st
+                    .live_keys
+                    .get(&item.key)
+                    .is_some_and(|e| e.is_delete || e.locator != loc);
+                if superseded {
+                    continue;
+                }
+                let live_and_raw = st
+                    .manifold
+                    .get_at_locator(item.memory_id.arena_id(), item.memory_id.offset())
+                    .is_some_and(|(sid, _, was_comp)| sid == item.memory_id && !was_comp);
+                if !live_and_raw {
+                    continue;
+                }
+                let enc_slice = &enc_buf[item.enc_off..item.enc_off + item.enc_len as usize];
+                if st
+                    .manifold
+                    .overwrite_compressed_in_place(item.memory_id, enc_slice)
+                {
+                    compressed_count += 1;
+                    let ok = st
+                        .manifold
+                        .get_at_locator(item.memory_id.arena_id(), item.memory_id.offset())
+                        .is_some_and(|(sid, b, comp)| {
+                            sid == item.memory_id && comp && b == enc_slice
+                        });
+                    verified.push((item.memory_id, item.raw_off, item.raw_len, ok));
+                }
+            }
+        }
+
+        let (mut in_lt, out_lt) = Self::reduce_verified_lthash(&verified, &raw_buf);
+        in_lt.add_assign(&failed_in_lt);
+        Ok((compressed_count, in_lt, out_lt))
+    }
+
     #[cfg(test)]
     fn finalize_compacted_lane_frames(
         lane_id: u16,
@@ -3256,6 +3872,304 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok(())
     }
 
+    fn heal_stripe_frames(
+        backend: &B,
+        lane_id: u16,
+        raw_frames: &mut [[u8; FRAME_SIZE]],
+        headers: &mut [Option<crate::wal::frame::FrameHeader>],
+        kind: SegmentKind,
+        enable_parity_healing: bool,
+    ) -> io::Result<Vec<usize>> {
+        let mut healed_pos = Vec::new();
+        if !enable_parity_healing {
+            return Ok(healed_pos);
+        }
+        let num_stripes = raw_frames.len().div_ceil(PARITY_STRIPE_K);
+        let zero_frame = [0u8; FRAME_SIZE];
+        for stripe_id in 0..num_stripes {
+            let start = stripe_id * PARITY_STRIPE_K;
+            let end = (start + PARITY_STRIPE_K).min(raw_frames.len());
+            let mut bad_count = 0usize;
+            let mut bad_global = 0usize;
+            for (i, hdr) in headers.iter().enumerate().take(end).skip(start) {
+                if hdr.is_none() {
+                    bad_count += 1;
+                    bad_global = i;
+                }
+            }
+            if bad_count != 1 {
+                continue;
+            }
+            let bad_local = bad_global - start;
+            let mut parity = [0u8; FRAME_SIZE];
+            let has_par = match kind {
+                SegmentKind::Cold => {
+                    backend.read_cold_parity_frame(lane_id, stripe_id as u64, &mut parity)?
+                }
+                SegmentKind::Sealed => {
+                    backend.read_sealed_parity_frame(lane_id, stripe_id as u64, &mut parity)?
+                }
+                SegmentKind::Active => {
+                    backend.read_parity_frame(lane_id, stripe_id as u64, &mut parity)?
+                }
+            };
+            if !has_par {
+                continue;
+            }
+            let mut surviving: Vec<(usize, &[u8])> = Vec::with_capacity(PARITY_STRIPE_K - 1);
+            for local in 0..PARITY_STRIPE_K {
+                if local == bad_local {
+                    continue;
+                }
+                let g = start + local;
+                if g < raw_frames.len() {
+                    surviving.push((local, raw_frames[g].as_slice()));
+                } else {
+                    surviving.push((local, zero_frame.as_slice()));
+                }
+            }
+            let mut healed = [0u8; FRAME_SIZE];
+            ldc_reconstruct_stripe(bad_local, &surviving, &parity, &mut healed);
+            if let Some(hdr) = validate_frame_header_and_body(&healed) {
+                raw_frames[bad_global] = healed;
+                headers[bad_global] = Some(hdr);
+                healed_pos.push(bad_global);
+            }
+        }
+        Ok(healed_pos)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_hot_segment(
+        backend: &B,
+        lane_id: u16,
+        is_sealed: bool,
+        enable_parity_healing: bool,
+        latest: &mut HashMap<Vec<u8>, (WalRecord, bool)>,
+        tombstones: &mut HashMap<Vec<u8>, WalRecord>,
+        mut hot_superseded_puts: Option<&mut Vec<(MemoryId, Vec<u8>, bool)>>,
+        delete_mem_ids: &mut Vec<(HlcStamp, MemoryId)>,
+    ) -> io::Result<HotSegmentScanOut> {
+        let mut out = HotSegmentScanOut {
+            durable_lsn: 0,
+            chain_hash: initial_lane_hash(lane_id),
+            frame_count: 0,
+            partial_stripe: Vec::new(),
+            max_lsn: 0,
+            frames_replayed: 0,
+            records_replayed: 0,
+            frames_healed: 0,
+            repaired_frames: Vec::new(),
+        };
+        let count = if is_sealed {
+            backend.sealed_frame_count(lane_id)?
+        } else {
+            backend.lane_frame_count(lane_id)?
+        };
+        if count == 0 {
+            return Ok(out);
+        }
+        let mut raw_frames = if is_sealed {
+            backend.read_sealed_frames_batch(lane_id, 0, count as usize)?
+        } else {
+            backend.read_frames_batch(lane_id, 0, count as usize)?
+        };
+        let mut headers: Vec<Option<crate::wal::frame::FrameHeader>> = raw_frames
+            .iter()
+            .map(validate_frame_header_and_body)
+            .collect();
+        let kind = if is_sealed {
+            SegmentKind::Sealed
+        } else {
+            SegmentKind::Active
+        };
+        let healed_pos = Self::heal_stripe_frames(
+            backend,
+            lane_id,
+            &mut raw_frames,
+            &mut headers,
+            kind,
+            enable_parity_healing,
+        )?;
+        out.frames_healed = healed_pos.len();
+
+        let mut expected_hash = initial_lane_hash(lane_id);
+        let mut expected_lsn: Option<u64> = None;
+        let mut pos = 0usize;
+        let mut next_pos = 0usize;
+        let mut in_progress: Option<(usize, Vec<u8>)> = None;
+        let mut committed_hash = expected_hash;
+        let mut committed_next_pos = 0usize;
+        let mut committed_durable_lsn = 0u64;
+        let mut committed_max_lsn = 0u64;
+        let mut committed_frames_replayed = 0usize;
+        let mut committed_repaired_len = 0usize;
+        let mut aborted_large = false;
+
+        let matches = |d: &Option<crate::wal::frame::FrameHeader>, lsn: Option<u64>, prev: u64| {
+            d.is_some_and(|h| {
+                h.lane_id == lane_id
+                    && h.prev_chain_hash == prev
+                    && match lsn {
+                        Some(exp) => h.lsn == exp,
+                        None => h.lsn >= 1,
+                    }
+            })
+        };
+        while pos < headers.len() {
+            if let Some(exp) = expected_lsn
+                && exp > 1
+                && headers[pos].is_some_and(|h| h.lane_id == lane_id && h.lsn == exp - 1)
+            {
+                pos += 1;
+                continue;
+            }
+            let here = matches(&headers[pos], expected_lsn, expected_hash);
+            let alt = pos + 1 < headers.len()
+                && matches(&headers[pos + 1], expected_lsn, expected_hash);
+            let sel = match (here, alt) {
+                (false, false) => break,
+                (true, false) => pos,
+                (false, true) => pos + 1,
+                (true, true) => {
+                    let c0 = headers[pos].map_or(0, |h| h.record_count);
+                    let c1 = headers[pos + 1].map_or(0, |h| h.record_count);
+                    if c1 > c0 { pos + 1 } else { pos }
+                }
+            };
+            if healed_pos.contains(&sel) {
+                out.repaired_frames
+                    .push((lane_id, sel as u64, raw_frames[sel]));
+            }
+            let hdr = headers[sel].take().expect("matched frame");
+            expected_hash = chain_hash(expected_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
+            expected_lsn = Some(hdr.lsn + 1);
+            out.max_lsn = out.max_lsn.max(hdr.lsn);
+            out.frames_replayed += 1;
+            next_pos = sel + 1;
+            pos = sel + 1;
+
+            let payload =
+                &raw_frames[sel][FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
+            match hdr.flags {
+                FLAG_DATA => {
+                    if in_progress.is_some() {
+                        aborted_large = true;
+                        break;
+                    }
+                    out.records_replayed += apply_data_frame_dedup(
+                        payload,
+                        hdr.record_count,
+                        false,
+                        latest,
+                        tombstones,
+                        hot_superseded_puts.as_deref_mut(),
+                        delete_mem_ids,
+                    );
+                    out.durable_lsn = token_pos(hdr.lsn, hdr.record_count);
+                    committed_hash = expected_hash;
+                    committed_next_pos = next_pos;
+                    committed_durable_lsn = out.durable_lsn;
+                    committed_max_lsn = out.max_lsn;
+                    committed_frames_replayed = out.frames_replayed;
+                    committed_repaired_len = out.repaired_frames.len();
+                }
+                FLAG_LARGE_START | FLAG_LARGE_CONT => {
+                    let total_len =
+                        u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                    let chunk_offset =
+                        u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                    let data = &payload[LARGE_CHUNK_HEADER_LEN..];
+                    let is_start = hdr.flags == FLAG_LARGE_START;
+                    if is_start {
+                        if in_progress.is_some() || chunk_offset != 0 {
+                            aborted_large = true;
+                            break;
+                        }
+                        let mut buf = Vec::with_capacity(total_len);
+                        buf.extend_from_slice(data);
+                        if buf.len() == total_len {
+                            if apply_single_record_dedup(
+                                &buf,
+                                false,
+                                latest,
+                                tombstones,
+                                hot_superseded_puts.as_deref_mut(),
+                                delete_mem_ids,
+                            ) {
+                                out.records_replayed += 1;
+                                out.durable_lsn = token_pos(hdr.lsn, hdr.record_count);
+                                committed_hash = expected_hash;
+                                committed_next_pos = next_pos;
+                                committed_durable_lsn = out.durable_lsn;
+                                committed_max_lsn = out.max_lsn;
+                                committed_frames_replayed = out.frames_replayed;
+                                committed_repaired_len = out.repaired_frames.len();
+                            } else {
+                                aborted_large = true;
+                                break;
+                            }
+                        } else {
+                            in_progress = Some((total_len, buf));
+                        }
+                    } else {
+                        let Some((exp_total, ref mut buf)) = in_progress else {
+                            aborted_large = true;
+                            break;
+                        };
+                        if exp_total != total_len
+                            || buf.len() != chunk_offset
+                            || buf.len() + data.len() > exp_total
+                        {
+                            aborted_large = true;
+                            break;
+                        }
+                        buf.extend_from_slice(data);
+                        if buf.len() == exp_total {
+                            let (_, completed) = in_progress.take().unwrap();
+                            if apply_single_record_dedup(
+                                &completed,
+                                false,
+                                latest,
+                                tombstones,
+                                hot_superseded_puts.as_deref_mut(),
+                                delete_mem_ids,
+                            ) {
+                                out.records_replayed += 1;
+                                out.durable_lsn = token_pos(hdr.lsn, hdr.record_count);
+                                committed_hash = expected_hash;
+                                committed_next_pos = next_pos;
+                                committed_durable_lsn = out.durable_lsn;
+                                committed_max_lsn = out.max_lsn;
+                                committed_frames_replayed = out.frames_replayed;
+                                committed_repaired_len = out.repaired_frames.len();
+                            } else {
+                                aborted_large = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if aborted_large || in_progress.is_some() {
+            expected_hash = committed_hash;
+            next_pos = committed_next_pos;
+            out.durable_lsn = committed_durable_lsn;
+            out.max_lsn = committed_max_lsn;
+            out.frames_replayed = committed_frames_replayed;
+            out.repaired_frames.truncate(committed_repaired_len);
+        }
+        out.chain_hash = expected_hash;
+        out.frame_count = next_pos as u64;
+        let partial_rem = next_pos % PARITY_STRIPE_K;
+        if partial_rem > 0 {
+            out.partial_stripe = raw_frames[next_pos - partial_rem..next_pos].to_vec();
+        }
+        Ok(out)
+    }
+
     pub fn recover(
         backend: &B,
         num_lanes: usize,
@@ -3274,6 +4188,7 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_healed: usize,
             repaired_hot: Vec<(u16, u64, [u8; FRAME_SIZE])>,
             repaired_cold: Vec<(u16, u64, [u8; FRAME_SIZE])>,
+            repaired_sealed: Vec<(u16, u64, [u8; FRAME_SIZE])>,
             latest: HashMap<Vec<u8>, (WalRecord, bool)>,
             tombstones: HashMap<Vec<u8>, WalRecord>,
             hot_superseded_puts: Vec<(MemoryId, Vec<u8>, bool)>,
@@ -3284,264 +4199,49 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut frames_replayed = 0usize;
             let mut records_replayed = 0usize;
             let mut frames_healed = 0usize;
-            let mut repaired_hot: Vec<(u16, u64, [u8; FRAME_SIZE])> = Vec::new();
             let mut repaired_cold: Vec<(u16, u64, [u8; FRAME_SIZE])> = Vec::new();
             let mut latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
             let mut tombstones: HashMap<Vec<u8>, WalRecord> = HashMap::new();
             let mut hot_superseded_puts: Vec<(MemoryId, Vec<u8>, bool)> = Vec::new();
             let mut delete_mem_ids: Vec<(HlcStamp, MemoryId)> = Vec::new();
 
-            // Helper to heal single corrupt frames in a stripe and validate header in place.
-            let heal_and_validate = |raw_frames: &mut [[u8; FRAME_SIZE]],
-                                     headers: &mut [Option<crate::wal::frame::FrameHeader>],
-                                     is_cold: bool|
-             -> io::Result<Vec<usize>> {
-                let mut healed_pos = Vec::new();
-                if !enable_parity_healing {
-                    return Ok(healed_pos);
-                }
-                let num_stripes = raw_frames.len().div_ceil(PARITY_STRIPE_K);
-                let zero_frame = [0u8; FRAME_SIZE];
-                for stripe_id in 0..num_stripes {
-                    let start = stripe_id * PARITY_STRIPE_K;
-                    let end = (start + PARITY_STRIPE_K).min(raw_frames.len());
-                    let mut bad_count = 0usize;
-                    let mut bad_global = 0usize;
-                    for (i, hdr) in headers.iter().enumerate().take(end).skip(start) {
-                        if hdr.is_none() {
-                            bad_count += 1;
-                            bad_global = i;
-                        }
-                    }
-                    if bad_count != 1 {
-                        continue;
-                    }
-                    let bad_local = bad_global - start;
-                    let mut parity = [0u8; FRAME_SIZE];
-                    let has_par = if is_cold {
-                        backend.read_cold_parity_frame(
-                            lane_id as u16,
-                            stripe_id as u64,
-                            &mut parity,
-                        )?
-                    } else {
-                        backend.read_parity_frame(lane_id as u16, stripe_id as u64, &mut parity)?
-                    };
-                    if !has_par {
-                        continue;
-                    }
-                    let mut surviving: Vec<(usize, &[u8])> =
-                        Vec::with_capacity(PARITY_STRIPE_K - 1);
-                    for local in 0..PARITY_STRIPE_K {
-                        if local == bad_local {
-                            continue;
-                        }
-                        let g = start + local;
-                        if g < raw_frames.len() {
-                            surviving.push((local, raw_frames[g].as_slice()));
-                        } else {
-                            surviving.push((local, zero_frame.as_slice()));
-                        }
-                    }
-                    let mut healed = [0u8; FRAME_SIZE];
-                    ldc_reconstruct_stripe(bad_local, &surviving, &parity, &mut healed);
-                    if let Some(hdr) = validate_frame_header_and_body(&healed) {
-                        raw_frames[bad_global] = healed;
-                        headers[bad_global] = Some(hdr);
-                        healed_pos.push(bad_global);
-                    }
-                }
-                Ok(healed_pos)
-            };
+            // 0. Recover any immutable sealed hot segment left by an interrupted compaction.
+            let sealed_out = Self::scan_hot_segment(
+                backend,
+                lane_id as u16,
+                true,
+                enable_parity_healing,
+                &mut latest,
+                &mut tombstones,
+                Some(&mut hot_superseded_puts),
+                &mut delete_mem_ids,
+            )?;
+            frames_replayed += sealed_out.frames_replayed;
+            records_replayed += sealed_out.records_replayed;
+            frames_healed += sealed_out.frames_healed;
+            let sealed_durable_lsn = sealed_out.durable_lsn;
+            let repaired_sealed = sealed_out.repaired_frames;
 
-            // 1. Recover active hot WAL first (`is_cold = false`) so cold records
+            // 1. Recover active hot WAL (`is_cold = false`) so cold records
             //    win equal-stamp ties while strictly newer hot writes always win.
-            let mut hot_durable_lsn = 0u64;
-            let mut hot_chain_hash = initial_lane_hash(lane_id as u16);
-            let mut hot_frame_count = 0u64;
-            let mut hot_partial_stripe = Vec::new();
-            let hot_count = backend.lane_frame_count(lane_id as u16)?;
-            if hot_count > 0 {
-                let mut raw_frames =
-                    backend.read_frames_batch(lane_id as u16, 0, hot_count as usize)?;
-                let mut headers: Vec<Option<crate::wal::frame::FrameHeader>> = raw_frames
-                    .iter()
-                    .map(validate_frame_header_and_body)
-                    .collect();
-                let healed_pos = heal_and_validate(&mut raw_frames, &mut headers, false)?;
-                frames_healed += healed_pos.len();
-
-                let mut expected_hash = initial_lane_hash(lane_id as u16);
-                let mut expected_lsn: Option<u64> = None;
-                let mut pos = 0usize;
-                let mut next_pos = 0usize;
-                let mut in_progress: Option<(usize, Vec<u8>)> = None;
-                let mut committed_hash = expected_hash;
-                let mut committed_next_pos = 0usize;
-                let mut committed_durable_lsn = 0u64;
-                let mut committed_frames_replayed = frames_replayed;
-                let mut committed_repaired_len = repaired_hot.len();
-                let mut aborted_large = false;
-
-                let matches = |d: &Option<crate::wal::frame::FrameHeader>,
-                               lsn: Option<u64>,
-                               prev: u64| {
-                    d.is_some_and(|h| {
-                        h.lane_id == lane_id as u16
-                            && h.prev_chain_hash == prev
-                            && match lsn {
-                                Some(exp) => h.lsn == exp,
-                                None => h.lsn >= 1,
-                            }
-                    })
-                };
-                while pos < headers.len() {
-                    if let Some(exp) = expected_lsn
-                        && exp > 1
-                        && headers[pos]
-                            .is_some_and(|h| h.lane_id == lane_id as u16 && h.lsn == exp - 1)
-                    {
-                        pos += 1;
-                        continue;
-                    }
-                    let here = matches(&headers[pos], expected_lsn, expected_hash);
-                    let alt = pos + 1 < headers.len()
-                        && matches(&headers[pos + 1], expected_lsn, expected_hash);
-                    let sel = match (here, alt) {
-                        (false, false) => break,
-                        (true, false) => pos,
-                        (false, true) => pos + 1,
-                        (true, true) => {
-                            let c0 = headers[pos].map_or(0, |h| h.record_count);
-                            let c1 = headers[pos + 1].map_or(0, |h| h.record_count);
-                            if c1 > c0 { pos + 1 } else { pos }
-                        }
-                    };
-                    if healed_pos.contains(&sel) {
-                        repaired_hot.push((lane_id as u16, sel as u64, raw_frames[sel]));
-                    }
-                    let hdr = headers[sel].take().expect("matched frame");
-                    expected_hash = chain_hash(expected_hash, hdr.lane_id, hdr.lsn, hdr.frame_crc);
-                    expected_lsn = Some(hdr.lsn + 1);
-                    frames_replayed += 1;
-                    next_pos = sel + 1;
-                    pos = sel + 1;
-
-                    let payload = &raw_frames[sel]
-                        [FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
-                    match hdr.flags {
-                        FLAG_DATA => {
-                            if in_progress.is_some() {
-                                aborted_large = true;
-                                break;
-                            }
-                            records_replayed += apply_data_frame_dedup(
-                                payload,
-                                hdr.record_count,
-                                false,
-                                &mut latest,
-                                &mut tombstones,
-                                Some(&mut hot_superseded_puts),
-                                &mut delete_mem_ids,
-                            );
-                            hot_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
-                            committed_hash = expected_hash;
-                            committed_next_pos = next_pos;
-                            committed_durable_lsn = hot_durable_lsn;
-                            committed_frames_replayed = frames_replayed;
-                            committed_repaired_len = repaired_hot.len();
-                        }
-                        FLAG_LARGE_START | FLAG_LARGE_CONT => {
-                            let total_len =
-                                u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-                            let chunk_offset =
-                                u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-                            let data = &payload[LARGE_CHUNK_HEADER_LEN..];
-                            let is_start = hdr.flags == FLAG_LARGE_START;
-                            if is_start {
-                                if in_progress.is_some() || chunk_offset != 0 {
-                                    aborted_large = true;
-                                    break;
-                                }
-                                let mut buf = Vec::with_capacity(total_len);
-                                buf.extend_from_slice(data);
-                                if buf.len() == total_len {
-                                    if apply_single_record_dedup(
-                                        &buf,
-                                        false,
-                                        &mut latest,
-                                        &mut tombstones,
-                                        Some(&mut hot_superseded_puts),
-                                        &mut delete_mem_ids,
-                                    ) {
-                                        records_replayed += 1;
-                                        hot_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
-                                        committed_hash = expected_hash;
-                                        committed_next_pos = next_pos;
-                                        committed_durable_lsn = hot_durable_lsn;
-                                        committed_frames_replayed = frames_replayed;
-                                        committed_repaired_len = repaired_hot.len();
-                                    } else {
-                                        aborted_large = true;
-                                        break;
-                                    }
-                                } else {
-                                    in_progress = Some((total_len, buf));
-                                }
-                            } else {
-                                let Some((exp_total, ref mut buf)) = in_progress else {
-                                    aborted_large = true;
-                                    break;
-                                };
-                                if exp_total != total_len
-                                    || buf.len() != chunk_offset
-                                    || buf.len() + data.len() > exp_total
-                                {
-                                    aborted_large = true;
-                                    break;
-                                }
-                                buf.extend_from_slice(data);
-                                if buf.len() == exp_total {
-                                    let (_, completed) = in_progress.take().unwrap();
-                                    if apply_single_record_dedup(
-                                        &completed,
-                                        false,
-                                        &mut latest,
-                                        &mut tombstones,
-                                        Some(&mut hot_superseded_puts),
-                                        &mut delete_mem_ids,
-                                    ) {
-                                        records_replayed += 1;
-                                        hot_durable_lsn = token_pos(hdr.lsn, hdr.record_count);
-                                        committed_hash = expected_hash;
-                                        committed_next_pos = next_pos;
-                                        committed_durable_lsn = hot_durable_lsn;
-                                        committed_frames_replayed = frames_replayed;
-                                        committed_repaired_len = repaired_hot.len();
-                                    } else {
-                                        aborted_large = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                if aborted_large || in_progress.is_some() {
-                    expected_hash = committed_hash;
-                    next_pos = committed_next_pos;
-                    hot_durable_lsn = committed_durable_lsn;
-                    frames_replayed = committed_frames_replayed;
-                    repaired_hot.truncate(committed_repaired_len);
-                }
-                hot_chain_hash = expected_hash;
-                hot_frame_count = next_pos as u64;
-                let partial_rem = next_pos % PARITY_STRIPE_K;
-                if partial_rem > 0 {
-                    hot_partial_stripe = raw_frames[next_pos - partial_rem..next_pos].to_vec();
-                }
-            }
+            let hot_out = Self::scan_hot_segment(
+                backend,
+                lane_id as u16,
+                false,
+                enable_parity_healing,
+                &mut latest,
+                &mut tombstones,
+                Some(&mut hot_superseded_puts),
+                &mut delete_mem_ids,
+            )?;
+            frames_replayed += hot_out.frames_replayed;
+            records_replayed += hot_out.records_replayed;
+            frames_healed += hot_out.frames_healed;
+            let hot_durable_lsn = hot_out.durable_lsn;
+            let hot_chain_hash = hot_out.chain_hash;
+            let hot_frame_count = hot_out.frame_count;
+            let hot_partial_stripe = hot_out.partial_stripe;
+            let repaired_hot = hot_out.repaired_frames;
 
             // 2. Recover committed immutable cold extent (`is_cold = true`), skipping
             //    heap allocations for any record already superseded by a newer timestamp.
@@ -3559,7 +4259,14 @@ impl<B: StorageBackend> WalEngine<B> {
                     .iter()
                     .map(validate_frame_header_and_body)
                     .collect();
-                let healed_pos = heal_and_validate(&mut raw_frames, &mut headers, true)?;
+                let healed_pos = Self::heal_stripe_frames(
+                    backend,
+                    lane_id as u16,
+                    &mut raw_frames,
+                    &mut headers,
+                    SegmentKind::Cold,
+                    enable_parity_healing,
+                )?;
                 frames_healed += healed_pos.len();
 
                 let mut expected_hash = initial_lane_hash(lane_id as u16);
@@ -3725,7 +4432,7 @@ impl<B: StorageBackend> WalEngine<B> {
 
             Ok(LaneRecoveryOut {
                 lane_id,
-                durable_lsn: hot_durable_lsn.max(cold_durable_lsn),
+                durable_lsn: sealed_durable_lsn.max(hot_durable_lsn).max(cold_durable_lsn),
                 chain_hash: hot_chain_hash,
                 frame_count: hot_frame_count,
                 partial_stripe: hot_partial_stripe,
@@ -3735,6 +4442,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 frames_healed,
                 repaired_hot,
                 repaired_cold,
+                repaired_sealed,
                 latest,
                 tombstones,
                 hot_superseded_puts,
@@ -3769,6 +4477,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut frames_healed_by_parity = 0usize;
         let mut repaired_frames = Vec::new();
         let mut repaired_cold_frames = Vec::new();
+        let mut repaired_sealed_frames = Vec::new();
         let mut global_latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
         let mut tombstones = BTreeMap::new();
         let mut all_hot_superseded_puts: Vec<(MemoryId, Vec<u8>, bool)> = Vec::new();
@@ -3787,6 +4496,7 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_healed_by_parity += out.frames_healed;
             repaired_frames.extend(out.repaired_hot);
             repaired_cold_frames.extend(out.repaired_cold);
+            repaired_sealed_frames.extend(out.repaired_sealed);
             all_hot_superseded_puts.extend(out.hot_superseded_puts);
             all_delete_mem_ids.extend(out.delete_mem_ids);
 
@@ -3925,6 +4635,7 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_healed_by_parity,
             repaired_frames,
             repaired_cold_frames,
+            repaired_sealed_frames,
         })
     }
 
@@ -3969,6 +4680,10 @@ impl<B: StorageBackend> WalEngine<B> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
+        let cold_meta = self
+            .backend
+            .read_cold_extent_meta(lane_id as u16)?
+            .map_or((0, 0), |m| (m.generation, m.data_frames));
         let meta = crate::wal::checkpoint::LaneCheckpointMeta {
             lane_id: lane_id as u16,
             durable_lsn,
@@ -3979,6 +4694,7 @@ impl<B: StorageBackend> WalEngine<B> {
             anchor_crc: io_st.anchor_crc,
             partial_stripe: io_st.stripes.partial_frames(io_st.next_frame_idx),
             tombstones,
+            cold_meta: Some(cold_meta),
         };
         let mut out = Vec::with_capacity(128 + meta.partial_stripe.len() * FRAME_SIZE);
         meta.encode_into(&mut out);
@@ -4901,6 +5617,25 @@ struct LaneTailResult {
     anchor: (u64, u64, u32),
     partial_stripe: Vec<[u8; FRAME_SIZE]>,
     frames_replayed: usize,
+    frames_healed: usize,
+    repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentKind {
+    Active,
+    Sealed,
+    Cold,
+}
+
+struct HotSegmentScanOut {
+    durable_lsn: u64,
+    chain_hash: u64,
+    frame_count: u64,
+    partial_stripe: Vec<[u8; FRAME_SIZE]>,
+    max_lsn: u64,
+    frames_replayed: usize,
+    records_replayed: usize,
     frames_healed: usize,
     repaired_frames: Vec<(u16, u64, [u8; FRAME_SIZE])>,
 }
@@ -6608,6 +7343,8 @@ mod tests {
         cold_meta: Vec<Option<ColdExtentMeta>>,
         cold_data: Vec<Vec<[u8; FRAME_SIZE]>>,
         cold_parity: Vec<Vec<[u8; FRAME_SIZE]>>,
+        sealed_data: Vec<Option<Vec<[u8; FRAME_SIZE]>>>,
+        sealed_parity: Vec<Option<Vec<[u8; FRAME_SIZE]>>>,
         hot_truncate_suppressed: bool,
         fail_delta_lane: Option<u16>,
         delta_commits: usize,
@@ -6628,6 +7365,8 @@ mod tests {
                     cold_meta: vec![None; num_lanes],
                     cold_data: vec![Vec::new(); num_lanes],
                     cold_parity: vec![Vec::new(); num_lanes],
+                    sealed_data: vec![None; num_lanes],
+                    sealed_parity: vec![None; num_lanes],
                     hot_truncate_suppressed: false,
                     fail_delta_lane: None,
                     delta_commits: 0,
@@ -6656,6 +7395,8 @@ mod tests {
                     cold_meta: g.cold_meta.clone(),
                     cold_data,
                     cold_parity,
+                    sealed_data: g.sealed_data.clone(),
+                    sealed_parity: g.sealed_parity.clone(),
                     hot_truncate_suppressed: false,
                     fail_delta_lane: None,
                     delta_commits: 0,
@@ -6809,6 +7550,140 @@ mod tests {
             if !suppress {
                 self.hot.truncate_lane(lane_id, 0, 0)?;
             }
+            Ok(())
+        }
+        fn supports_hot_rotation(&self) -> bool {
+            true
+        }
+        fn has_sealed_hot_segment(&self, lane_id: u16) -> io::Result<bool> {
+            Ok(self.inner.lock().unwrap().sealed_data[lane_id as usize].is_some())
+        }
+        fn rotate_hot_lane(&self, lane_id: u16) -> io::Result<()> {
+            let idx = lane_id as usize;
+            let count = self.hot.lane_frame_count(lane_id)?;
+            let data = self.hot.read_frames_batch(lane_id, 0, count as usize)?;
+            let num_par = count.div_ceil(super::PARITY_STRIPE_K as u64);
+            let mut par = Vec::with_capacity(num_par as usize);
+            for sid in 0..num_par {
+                let mut p = [0u8; FRAME_SIZE];
+                if self.hot.read_parity_frame(lane_id, sid, &mut p)? {
+                    par.push(p);
+                } else {
+                    break;
+                }
+            }
+            let mut g = self.inner.lock().unwrap();
+            if g.sealed_data[idx].is_some() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "sealed exists"));
+            }
+            g.sealed_data[idx] = Some(data);
+            g.sealed_parity[idx] = Some(par);
+            drop(g);
+            self.hot.truncate_lane(lane_id, 0, 0)
+        }
+        fn sealed_frame_count(&self, lane_id: u16) -> io::Result<u64> {
+            Ok(self.inner.lock().unwrap().sealed_data[lane_id as usize]
+                .as_ref()
+                .map_or(0, |v| v.len() as u64))
+        }
+        fn read_sealed_frames_batch(
+            &self,
+            lane_id: u16,
+            start_idx: u64,
+            count: usize,
+        ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+            let g = self.inner.lock().unwrap();
+            let Some(v) = g.sealed_data[lane_id as usize].as_ref() else {
+                return Ok(Vec::new());
+            };
+            let s = start_idx as usize;
+            if s >= v.len() {
+                return Ok(Vec::new());
+            }
+            let e = s.saturating_add(count).min(v.len());
+            Ok(v[s..e].to_vec())
+        }
+        fn read_sealed_parity_frame(
+            &self,
+            lane_id: u16,
+            stripe_id: u64,
+            out: &mut [u8; FRAME_SIZE],
+        ) -> io::Result<bool> {
+            let g = self.inner.lock().unwrap();
+            let Some(v) = g.sealed_parity[lane_id as usize].as_ref() else {
+                return Ok(false);
+            };
+            if let Some(f) = v.get(stripe_id as usize) {
+                *out = *f;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        fn write_sealed_frame(
+            &self,
+            lane_id: u16,
+            frame_idx: u64,
+            frame: &[u8; FRAME_SIZE],
+        ) -> io::Result<()> {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(v) = g.sealed_data[lane_id as usize].as_mut()
+                && let Some(slot) = v.get_mut(frame_idx as usize)
+            {
+                *slot = *frame;
+            }
+            Ok(())
+        }
+        fn retire_sealed_hot_segment(&self, lane_id: u16) -> io::Result<()> {
+            let mut g = self.inner.lock().unwrap();
+            if !g.hot_truncate_suppressed {
+                g.sealed_data[lane_id as usize] = None;
+                g.sealed_parity[lane_id as usize] = None;
+            }
+            Ok(())
+        }
+        fn commit_cold_delta_no_truncate(
+            &self,
+            lane_id: u16,
+            base_data_frames: u64,
+            delta_data_frames: &[[u8; FRAME_SIZE]],
+            delta_parity_start_stripe: u64,
+            delta_parity_frames: &[[u8; FRAME_SIZE]],
+            new_meta: &ColdExtentMeta,
+        ) -> io::Result<()> {
+            let mut g = self.inner.lock().unwrap();
+            if g.fail_delta_lane == Some(lane_id) {
+                return Err(io::Error::other(format!("injected delta failure on lane {lane_id}")));
+            }
+            let idx = lane_id as usize;
+            assert_eq!(g.cold_meta[idx].unwrap().data_frames, base_data_frames);
+            g.cold_data[idx].truncate(base_data_frames as usize);
+            g.cold_data[idx].extend_from_slice(delta_data_frames);
+            let p = &mut g.cold_parity[idx];
+            let end_s = delta_parity_start_stripe as usize + delta_parity_frames.len();
+            if p.len() < end_s {
+                p.resize(end_s, [0u8; FRAME_SIZE]);
+            }
+            p[delta_parity_start_stripe as usize..end_s].copy_from_slice(delta_parity_frames);
+            g.cold_meta[idx] = Some(*new_meta);
+            g.delta_commits += 1;
+            g.cold_bytes_written +=
+                (delta_data_frames.len() + delta_parity_frames.len()) * FRAME_SIZE;
+            Ok(())
+        }
+        fn replace_cold_extent_atomic_no_truncate(
+            &self,
+            lane_id: u16,
+            data_frames: &[[u8; FRAME_SIZE]],
+            parity_frames: &[[u8; FRAME_SIZE]],
+            new_meta: &ColdExtentMeta,
+        ) -> io::Result<()> {
+            let mut g = self.inner.lock().unwrap();
+            let idx = lane_id as usize;
+            g.cold_data[idx] = data_frames.to_vec();
+            g.cold_parity[idx] = parity_frames.to_vec();
+            g.cold_meta[idx] = Some(*new_meta);
+            g.gc_replaces += 1;
+            g.cold_bytes_written += (data_frames.len() + parity_frames.len()) * FRAME_SIZE;
             Ok(())
         }
     }

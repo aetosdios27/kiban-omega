@@ -129,6 +129,9 @@ pub struct LaneCheckpointMeta {
     pub partial_stripe: Vec<[u8; FRAME_SIZE]>,
     /// Active delete tombstones owned by this lane's `LaneFront`.
     pub tombstones: Vec<(Vec<u8>, WalRecord)>,
+    /// Optional cold-extent anchor `(generation, data_frames)` for this lane.
+    /// `None` only when decoding legacy checkpoints written before this field existed.
+    pub cold_meta: Option<(u64, u64)>,
 }
 
 impl LaneCheckpointMeta {
@@ -152,6 +155,10 @@ impl LaneCheckpointMeta {
             let enc_len = rec.encoded_len() as u32;
             out.extend_from_slice(&enc_len.to_le_bytes());
             rec.encode_into(out);
+        }
+        if let Some((cold_gen, cold_frames)) = self.cold_meta {
+            out.extend_from_slice(&cold_gen.to_le_bytes());
+            out.extend_from_slice(&cold_frames.to_le_bytes());
         }
     }
 
@@ -210,9 +217,15 @@ impl LaneCheckpointMeta {
             c += rlen;
             tombstones.push((key, rec));
         }
-        if c != buf.len() {
+        let cold_meta = if c == buf.len() {
+            None
+        } else if c.checked_add(16) == Some(buf.len()) {
+            let cold_gen = read_u64(&mut c)?;
+            let cold_frames = read_u64(&mut c)?;
+            Some((cold_gen, cold_frames))
+        } else {
             return None;
-        }
+        };
         if frame_count > 0 && anchor_pos >= frame_count {
             return None;
         }
@@ -226,6 +239,7 @@ impl LaneCheckpointMeta {
             anchor_crc,
             partial_stripe,
             tombstones,
+            cold_meta,
         })
     }
 }
@@ -444,6 +458,29 @@ pub fn save_checkpoint_atomic(
 /// Reads at most one 4 KiB frame per lane. Returns `false` if the WAL was truncated,
 /// replaced by compaction without updating the checkpoint, or has a mismatched anchor CRC/LSN/chain.
 pub fn verify_lane_anchor<B: StorageBackend>(backend: &B, meta: &LaneCheckpointMeta) -> bool {
+    if backend.has_sealed_hot_segment(meta.lane_id).unwrap_or(true) {
+        return false;
+    }
+    let cur_cold = match backend.read_cold_extent_meta(meta.lane_id) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    match meta.cold_meta {
+        Some((exp_gen, exp_frames)) => {
+            let (cur_gen, cur_frames) = cur_cold.map_or((0, 0), |m| (m.generation, m.data_frames));
+            if cur_gen != exp_gen || cur_frames != exp_frames {
+                return false;
+            }
+        }
+        None => {
+            // Backward compatibility with checkpoints written before `cold_meta` existed:
+            // when the active hot WAL is empty and a cold extent exists, fall back to full
+            // replay because we cannot prove compaction did not advance the cold extent.
+            if meta.frame_count == 0 && cur_cold.is_some() {
+                return false;
+            }
+        }
+    }
     let Ok(cur_frames) = backend.lane_frame_count(meta.lane_id) else {
         return false;
     };
