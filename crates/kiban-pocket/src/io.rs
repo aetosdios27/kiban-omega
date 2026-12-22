@@ -121,6 +121,10 @@ impl Writer {
         let _ = self.back.send(r.bufs);
     }
 
+    fn wrote(&self, bytes: usize) {
+        self.s.pace.wrote(bytes, self.s.queued.load(Relaxed), self.s.cfg.queue_bytes);
+    }
+
     /// Give a record its place and make sure there is space for it.
     fn place(&mut self, r: &mut Record) -> u64 {
         self.prev = r.stamp(self.seq, self.rec, &self.prev);
@@ -180,6 +184,7 @@ impl Writer {
                         let mut at = self.place(&mut r);
                         for b in &r.bufs {
                             self.file.write_all_at(b.bytes(), at)?;
+                            self.wrote(b.bytes().len());
                             at += b.bytes().len() as u64;
                         }
                         self.release(r);
@@ -347,6 +352,7 @@ impl Writer {
                             todo.push_front(w);
                         } else {
                             line[(w.of - front) as usize].left -= 1;
+                            self.wrote(w.len);
                         }
                     }
                 }

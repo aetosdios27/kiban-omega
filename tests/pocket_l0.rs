@@ -62,7 +62,13 @@ fn value(id: u64) -> Vec<u8> {
         _ => w.repeat(1 + (id / 5 % 40) as usize),
     }
 }
+/// All of this is to be run twice, with the cold tier in memory and on disk.
+fn on_disk() -> bool {
+    std::env::var_os("KIBAN_TEST_COLD_ON_DISK").is_some()
+}
 fn options(l0: Option<usize>) -> KibanOmegaOptions {
+    // With files on disk there is no going back to a store without the tier.
+    let l0 = l0.or(on_disk().then_some(8 * MIB));
     KibanOmegaOptions {
         num_lanes: 4,
         enable_dedup: false,
@@ -71,6 +77,7 @@ fn options(l0: Option<usize>) -> KibanOmegaOptions {
             memory_budget,
             huge_pages: false,
             commit_interval: Duration::from_micros(500),
+            cold_on_disk: on_disk(),
             ..Default::default()
         }),
         ..Default::default()
@@ -202,7 +209,7 @@ fn agrees_with_a_model() {
                             drop(db);
                             tier = [None, Some(4 * MIB), Some(8 * MIB)][r.below(3) as usize];
                             db = open(&d, tier);
-                            assert_eq!(d.0.join("pocket-l0").exists(), tier.is_some());
+                            assert_eq!(d.0.join("pocket-l0").exists(), tier.is_some() || on_disk());
                         }
                         _ => {}
                     }
@@ -414,6 +421,9 @@ fn writers_race_with_drains() {
 /// Stores made without the tier, and back again.
 #[test]
 fn switching_the_tier_on_and_off() {
+    if on_disk() {
+        return;
+    }
     let d = Dir::new("switch");
     let mut want = Map::new();
     let db = open(&d, None);
@@ -454,6 +464,52 @@ fn switching_the_tier_on_and_off() {
     drop(db);
     check(&open(&d, Some(4 * MIB)), &want, 3100);
     check(&open(&d, None), &want, 3100);
+}
+
+/// A store that was in memory moves to disk, and stays there.
+#[test]
+fn moving_to_disk() {
+    let d = Dir::new("to-disk");
+    let mut want = Map::new();
+    let small = |cold_on_disk| {
+        let l0 = PocketL0Config { cold_on_disk, ..options(Some(4 * MIB)).pocket_l0.unwrap() };
+        KibanOmegaOptions { pocket_l0: Some(l0), ..options(None) }
+    };
+    let db = KibanOmega::open(&d.0, KibanOmegaOptions { pocket_l0: None, ..options(None) }).unwrap();
+    for i in 0..5000 {
+        db.put_key((i % 4) as u16, &key(i), &value(i)).unwrap();
+        want.insert(key(i), value(i));
+        if i == 2500 {
+            db.try_compact().unwrap();
+        }
+    }
+    drop(db);
+    let db = KibanOmega::open(&d.0, small(true)).unwrap();
+    assert_eq!(db.disk_stats().unwrap().entries, 5000);
+    check(&db, &want, 5100);
+    for i in (0..5000).step_by(3) {
+        db.delete(&key(i)).unwrap();
+        want.remove(&key(i));
+        db.put(&key(i + 1), b"new").unwrap();
+        want.insert(key(i + 1), b"new".to_vec());
+    }
+    check(&db, &want, 5100);
+    db.drain_to_cold().unwrap();
+    check(&db, &want, 5100);
+    drop(db);
+    let e = KibanOmega::open(&d.0, KibanOmegaOptions { pocket_l0: None, ..options(None) }).err().unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+    // Whatever the option says from now on.
+    for on in [false, true] {
+        let db = KibanOmega::open(&d.0, small(on)).unwrap();
+        assert!(db.disk_stats().unwrap().runs > 0);
+        check(&db, &want, 5100);
+        for i in 0..20_000 {
+            db.put(&key(10_000 + i), &value(i)).unwrap();
+            want.insert(key(10_000 + i), value(i));
+        }
+        check(&db, &want, 5100);
+    }
 }
 
 /// More threads than the engine has sessions, short-lived ones, and several stores.
@@ -563,7 +619,7 @@ impl StorageBackend for Disk {
         Some(&self.dir)
     }
 }
-fn on_disk(sim: SimBackend, dir: &Path) -> (std::sync::Arc<Disk>, Generic<Disk>) {
+fn at_dir(sim: SimBackend, dir: &Path) -> (std::sync::Arc<Disk>, Generic<Disk>) {
     let disk = Disk { sim, dir: dir.into(), broken: AtomicBool::new(false), lost_syncs: AtomicU64::new(0) };
     let disk = std::sync::Arc::new(disk);
     let opts = KibanOmegaOptions { checkpoint_on_close: false, ..options(Some(4 * MIB)) };
@@ -572,10 +628,23 @@ fn on_disk(sim: SimBackend, dir: &Path) -> (std::sync::Arc<Disk>, Generic<Disk>)
 /// Lose power now, while nothing is running: the hot tier's files as they are, the cold
 /// tier's without what was not synced.
 fn lose_power(disk: &Disk, to: &Path, seed: u64) -> SimBackend {
-    let hot = to.join("pocket-l0");
-    std::fs::create_dir_all(&hot).unwrap();
-    for e in std::fs::read_dir(disk.dir.join("pocket-l0")).unwrap().map(|e| e.unwrap()) {
-        std::fs::copy(e.path(), hot.join(e.file_name())).unwrap();
+    for name in ["pocket-l0", "cold"].iter().filter(|n| disk.dir.join(n).exists()) {
+        let to = to.join(name);
+        std::fs::create_dir_all(&to).unwrap();
+        // The manifest first: files it names are not removed as long as nothing merges,
+        // so go again if one was.
+        'again: loop {
+            let mut all: Vec<_> = std::fs::read_dir(disk.dir.join(name)).unwrap().map(|e| e.unwrap()).collect();
+            all.sort_by_key(|e| e.file_name() != "MANIFEST");
+            for e in all {
+                if std::fs::copy(e.path(), to.join(e.file_name())).is_err() {
+                    std::fs::remove_dir_all(&to).unwrap();
+                    std::fs::create_dir_all(&to).unwrap();
+                    continue 'again;
+                }
+            }
+            break;
+        }
     }
     disk.sim.crash_and_reboot(seed)
 }
@@ -584,7 +653,7 @@ fn drained_entries_survive_power_failures() {
     let mut dirs = vec![Dir::new("power-0")];
     std::fs::create_dir_all(&dirs[0].0).unwrap();
     let (mut r, mut want) = (Rng(7), Map::new());
-    let (mut disk, mut db) = on_disk(SimBackend::new(4), &dirs[0].0);
+    let (mut disk, mut db) = at_dir(SimBackend::new(4), &dirs[0].0);
     for round in 1..=30u64 {
         for i in 0..500 {
             let k = key(r.below(900));
@@ -606,7 +675,7 @@ fn drained_entries_survive_power_failures() {
         let sim = lose_power(&disk, &dirs.last().unwrap().0, round);
         drop(db);
         dirs.remove(0);
-        (disk, db) = on_disk(sim, &dirs[0].0);
+        (disk, db) = at_dir(sim, &dirs[0].0);
         same(&everything(&db), &want);
     }
 }
@@ -615,7 +684,7 @@ fn drained_entries_survive_power_failures() {
 fn a_failed_drain_evicts_nothing() {
     let d = Dir::new("sync-fails");
     std::fs::create_dir_all(&d.0).unwrap();
-    let (disk, db) = on_disk(SimBackend::new(4), &d.0);
+    let (disk, db) = at_dir(SimBackend::new(4), &d.0);
     let mut want = Map::new();
     for i in 0..600 {
         db.put(&key(i), b"first").unwrap();
@@ -629,22 +698,30 @@ fn a_failed_drain_evicts_nothing() {
             want.insert(key(i), value(i));
         }
     }
-    disk.broken.store(true, SeqCst);
+    let break_it = |broken: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        disk.broken.store(broken, SeqCst);
+        if on_disk() {
+            let mode = if broken { 0o555 } else { 0o755 };
+            std::fs::set_permissions(d.0.join("cold"), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    break_it(true);
     db.drain_to_cold().unwrap_err();
-    assert!(disk.lost_syncs.load(SeqCst) > 0);
+    assert!(on_disk() || disk.lost_syncs.load(SeqCst) > 0);
     assert_eq!(db.pocket_l0_stats().unwrap().entries, 600);
     same(&everything(&db), &want);
     // Once the tier is full, writers get the error rather than wait for ever.
     let fill = |n: u64| (0..n).try_for_each(|i| db.put(format!("big {i}").as_bytes(), &[1; 1000]).map(drop));
     let e = fill(1 << 20).unwrap_err();
-    assert!(e.to_string().contains("injected"), "{e}");
+    assert!(e.to_string().contains(if on_disk() { "denied" } else { "injected" }), "{e}");
     same(&everything(&db).into_iter().filter(|(k, _)| !k.starts_with(b"big")).collect(), &want);
     let after = Dir::new("sync-fails-after");
     let sim = lose_power(&disk, &after.0, 1);
-    let (_disk, again) = on_disk(sim, &after.0);
+    let (_disk, again) = at_dir(sim, &after.0);
     same(&everything(&again).into_iter().filter(|(k, _)| !k.starts_with(b"big")).collect(), &want);
     // And it recovers by itself.
-    disk.broken.store(false, SeqCst);
+    break_it(false);
     let t0 = Instant::now();
     while fill(5000).is_err() {
         assert!(t0.elapsed().as_secs() < 20);

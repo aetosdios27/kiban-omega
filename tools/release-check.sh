@@ -117,6 +117,8 @@ run_tests() {
     # Run release tests sequentially (not alongside debug builds) to avoid the
     # scheduler timing contention noted in docs/crash-testing.md.
     cargo test "${CARGO_NET_ARGS[@]}" --release --workspace
+    section "The pocket L0 tier again, with the cold tier on disk"
+    KIBAN_TEST_COLD_ON_DISK=1 cargo test "${CARGO_NET_ARGS[@]}" --release --test pocket_l0
     echo "NOTE: Privileged kernel probes (dm-flakey, dm-log-writes) and physical power-loss tests are not run here."
 }
 

@@ -10,6 +10,35 @@ cognitive calls) do not go through it. The default is off. Needs x86-64 Linux wi
 An entry in the hot tier, live or buried (deleted), hides whatever the cold tier has. Only
 unknown keys are looked up there. Scans merge both by the same rule.
 
+## The cold tier on disk
+
+By default the cold tier is the ordered index and its value store, in memory. With
+`cold_on_disk` it is a list of runs in `cold/`, newest first. A run is an immutable, sorted
+file of 4 KiB blocks. Memory holds the first key and the hash of each block, and a Bloom
+filter of 12 bits per key. A lookup asks the hot tier, then the runs, then the ordered index,
+and reads one block from each run whose filter says yes.
+
+Each batch that is drained becomes a run. It is synced before `MANIFEST`, which lists the
+runs with the hash of each, is replaced by a rename. Files that are not listed are removed
+when the store is opened. Three threads merge neighbours of similar size, and one of them
+leaves merges of more than 256 MiB to the others. From 24 runs on writers are slowed down,
+more and more, and at 48 drains wait.
+
+The first open with `cold_on_disk` moves the ordered index to disk. There is no way back.
+
+## Order
+
+The hot tier is a hash table. The first `scan` starts a sorted list of its keys, and from
+then on sessions note each key they add. A scan sorts what was noted since the last one,
+walks the list, and looks each key up in the table. The list holds no values, and a
+background thread merges its parts and drops keys that are gone.
+
+## Slowing down
+
+Each write that enters an epoch's journal has a price once the disk falls behind: the time
+the disk takes to write it, as measured. Writers sleep it off in small portions. They also
+help to encode large epochs. Both replace a queue that filled up and stopped everyone.
+
 ## Draining
 
 At `drain_at` (75 %) of `memory_budget` a thread moves entries to the cold tier until
@@ -29,16 +58,18 @@ forgotten, and once the budget is used up, writers get the error.
 Writes return a token with `lane_id == L0_LANE`. Use `KibanOmega::wait_durable`,
 `is_durable`, `output_gate` or `sync_all`. **`db.wal().sync_all()` covers the cold tier
 only.** Without waiting, a write is durable after `commit_interval` (5 ms) plus the time
-the disk takes.
+the disk takes. While the disk cannot keep up, epochs that nobody waits for last 80 ms, so
+that more overwrites fall into the same one.
 
 ## Limits
 
-* The budget bounds the hot tier, **not the process**: the cold tier keeps every key and
-  value in memory too, in its index and its value store. Data larger than RAM needs a cold
-  tier that reads from disk.
+* The budget bounds the hot tier, **not the process**: without `cold_on_disk` the cold tier
+  keeps every key and value in memory too, in its index and its value store.
+* With `cold_on_disk`, reads panic if the disk fails or a block does not match its hash, as
+  `get` cannot return errors. Merging needs up to twice the space of the data.
 * "Cold" means not *written* recently. Reads leave no trace, and reading a cold key does
   not bring it back into the hot tier.
-* The hot tier has no order. Each `scan` and each `snapshot` reads its whole table.
+* The first `scan` reads the hot tier's whole table, and so does each `snapshot`.
 * A batch read is not atomic. Without the tier, keys of one index shard are read together;
   with it, even the same key twice in one batch can give two values.
 * Draining deletes rebuilds the affected index shards, once per batch of up to 16384

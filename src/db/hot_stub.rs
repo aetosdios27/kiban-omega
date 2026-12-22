@@ -50,6 +50,9 @@ impl Hot {
     pub fn find_batch(&self, keys: &[&[u8]], out: &mut Batch) {
         match self.0 {}
     }
+    pub fn keys_from(&self, start: &[u8], end: Option<&[u8]>, max: usize, out: &mut Vec<Vec<u8>>) -> bool {
+        match self.0 {}
+    }
     pub fn collect_if(&self, keep: impl FnMut(&[u8]) -> bool) -> Vec<Entry> {
         match self.0 {}
     }
@@ -60,6 +63,33 @@ impl Hot {
         match self.0 {}
     }
     pub fn durable(&self) -> u64 {
+        match self.0 {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiskStats {
+    pub runs: usize,
+    pub entries: u64,
+    pub bytes: u64,
+    pub memory_bytes: u64,
+}
+pub(super) struct Disk(Infallible);
+#[allow(unused_variables)]
+impl Disk {
+    pub fn add(&self, entries: &[Entry], oldest: bool, written: impl FnOnce()) -> io::Result<()> {
+        match self.0 {}
+    }
+    pub fn find(&self, key: &[u8], out: &mut Vec<u8>) -> Found {
+        match self.0 {}
+    }
+    pub fn get_batch(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        match self.0 {}
+    }
+    pub fn range(&self, start: &[u8], end: Option<&[u8]>, most: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        match self.0 {}
+    }
+    pub fn each(&self, f: impl FnMut(&[u8], &[u8])) {
         match self.0 {}
     }
 }

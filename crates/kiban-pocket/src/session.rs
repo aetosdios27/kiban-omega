@@ -8,11 +8,13 @@ use crate::arena::{Heap, MAX_BLOCK, footprint, len_of};
 use crate::engine::{Error, IDLE, Shared, View, live_add, pause};
 use crate::format::{Item, KeyRef, ValRef, pack_short, unpack};
 use crate::hash::{hash_long, mix, mix4, unmix};
+use crate::order::Keys;
 use crate::pocket::*;
 use crate::region::Region;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*, compiler_fence};
+use std::sync::Mutex;
 use std::thread;
 
 pub(crate) const MAX_SESSIONS: usize = 128;
@@ -20,6 +22,8 @@ pub(crate) const MAX_SESSIONS: usize = 128;
 pub const BATCH: usize = 16;
 /// Journal entries kept free so a whole batch always fits.
 pub(crate) const SLACK: usize = 4 * BATCH;
+/// First touches a session makes in an epoch before it helps with the epoch before.
+const ASSIST: usize = 8192;
 /// Inserts a session makes before it adds them to the shared count.
 const CREDIT: usize = 64;
 
@@ -62,6 +66,8 @@ pub(crate) struct Ctx {
     pub dead: AtomicI64,
     pub sides: [Side; 2],
     pub taken: AtomicBool,
+    /// Keys added since somebody last looked, see `order`.
+    pub noted: Mutex<Keys>,
     heap: UnsafeCell<Heap>,
     _mem: Region,
 }
@@ -85,6 +91,7 @@ impl Ctx {
             dead: AtomicI64::new(0),
             sides: [side(0), side(1)],
             taken: AtomicBool::new(true),
+            noted: Mutex::default(),
             heap: UnsafeCell::default(),
             _mem: mem,
         }
@@ -188,6 +195,8 @@ pub struct Session<'a> {
     /// The table is being replaced.
     moving: bool,
     logging: bool,
+    /// New keys are to be noted.
+    noting: bool,
     journal: *mut JEntry,
     jlen: usize,
     ops: u64,
@@ -196,7 +205,9 @@ pub struct Session<'a> {
     last_write: u64,
     /// Inserts not yet added to the shared count.
     fresh: usize,
-    /// Much memory is waiting for reclamation.
+    /// First touches not yet paid for, see [`Pace`](crate::pace::Pace).
+    owed: usize,
+    /// Something is owed, or much memory is waiting for reclamation.
     over: bool,
     _not_sync: PhantomData<*mut ()>,
 }
@@ -229,12 +240,14 @@ impl<'a> Session<'a> {
             t: view.new,
             moving: view.old.is_some(),
             logging: false,
+            noting: false,
             journal: std::ptr::null_mut(),
             jlen: 0,
             ops: 0,
             stall: IDLE,
             last_write: IDLE,
             fresh: 0,
+            owed: 0,
             over: false,
             _not_sync: PhantomData,
         })
@@ -281,6 +294,7 @@ impl<'a> Session<'a> {
             pause(&mut n);
         }
         self.e = e;
+        self.noting = s.order.on.load(Acquire);
         self.logging = e >= s.log_from.load(Acquire);
         if self.logging {
             self.tag = self.t.lay.tag_of_epoch(e);
@@ -299,7 +313,12 @@ impl<'a> Session<'a> {
     fn wait_epoch(&self, e: u64) {
         let mut n = 0u32;
         while self.s.cur.load(Acquire) == e {
-            self.s.request_seal();
+            if n.is_multiple_of(1024) {
+                self.s.request_seal();
+            }
+            if self.s.help_gather() {
+                continue;
+            }
             n += 1;
             if n < 100 { std::hint::spin_loop() } else { thread::yield_now() }
         }
@@ -335,6 +354,7 @@ impl<'a> Session<'a> {
     ) -> Step {
         let t = self.t;
         let (word, vk) = val;
+        let mut noted = false;
         // Set once the old table is known not to have the key.
         let mut settled = !self.moving;
         let (slot, old, ovk, new, first) = 'done: loop {
@@ -349,6 +369,10 @@ impl<'a> Session<'a> {
                         let ovk = t.lay.vk(m);
                         if vk | ovk == V_NONE || !ok(v, ovk) {
                             return Step::Done(NOTHING);
+                        }
+                        if ovk == V_NONE && self.noting && !noted {
+                            self.note(h, kk, key);
+                            noted = true;
                         }
                         // A deleted long key keeps its record: the slot is still its own.
                         let new = if LONG && vk == V_NONE { v } else { word };
@@ -376,6 +400,10 @@ impl<'a> Session<'a> {
                     if u.fresh.load(Relaxed) >= u.room.load(Relaxed) {
                         return Step::Full;
                     }
+                    if self.noting && !noted {
+                        self.note(h, kk, key);
+                        noted = true;
+                    }
                     if t.cas(slot, (0, 0), (word, t.lay.meta(ident, vk, self.tag))).is_ok() {
                         self.claimed();
                         break (slot, 0, V_NONE, word, true);
@@ -394,7 +422,7 @@ impl<'a> Session<'a> {
             self.heap().retire(e, old);
             // A long key that was dead had its record counted apart.
             live_add(if ovk == V_NONE { &self.ctx.dead } else { &self.ctx.bytes }, -footprint(old));
-            self.over = self.heap().waiting > self.s.cfg.retire_cap / 2;
+            self.over = self.owed > 0 || self.heap().waiting > self.s.cfg.retire_cap / 2;
         }
         if LONG && vk == V_NONE {
             live_add(&self.ctx.bytes, -footprint(old));
@@ -408,6 +436,14 @@ impl<'a> Session<'a> {
         Step::Done(Swapped { epoch: self.e, old: (old, ovk), new: (new, vk) })
     }
 
+    /// A key is about to be added.
+    #[cold]
+    fn note(&self, h: u64, kk: u64, key: &[u8]) {
+        let n = self.ctx.noted.lock().unwrap().note(kk, unmix(h) ^ self.seed, key);
+        if n.is_multiple_of(64) {
+            self.s.order.noted.fetch_add(64, Relaxed);
+        }
+    }
     #[inline(always)]
     fn claimed(&mut self) {
         self.fresh += 1;
@@ -431,11 +467,20 @@ impl<'a> Session<'a> {
     #[cold]
     fn journal_level(&mut self) {
         let cap = self.s.cfg.journal_cap;
+        if self.s.pace.limited() {
+            self.owed += 32;
+            self.over = true;
+        }
         if self.jlen + SLACK + 32 > cap {
             self.stall = self.e;
         }
         if self.jlen * 2 > cap {
             self.s.request_seal();
+        }
+        // The epoch before is still being encoded, and this one is getting large. Two
+        // entries of that for each of ours, and it cannot become any larger.
+        if self.jlen > ASSIST && self.jlen.is_multiple_of(128) {
+            self.s.help_gather();
         }
     }
 
@@ -563,7 +608,9 @@ impl<'a> Session<'a> {
             }
             s.want_room.store(v, Release);
             s.request_seal();
-            pause(&mut n);
+            if !s.help_gather() && !self.help_move() {
+                pause(&mut n);
+            }
         }
         Ok(())
     }
@@ -576,15 +623,19 @@ impl<'a> Session<'a> {
         *tries -= 1;
         let s = self.s;
         s.wait_gathered(s.cur.load(Acquire) + 2);
-        self.heap().reap(&s.arena, s.gathered.load(Acquire));
+        self.heap().reap(&s.arena, s.gathered.load(Acquire), usize::MAX);
         Ok(())
     }
-    /// Keep the memory waiting for reclamation bounded. Call while not announced.
+    /// Keep the log to be written and the memory waiting for reclamation bounded. Call
+    /// while not announced.
     #[cold]
     fn throttle(&mut self) {
+        if self.owed > 0 {
+            self.s.pace.pay(std::mem::take(&mut self.owed), self.s);
+        }
         let (s, mut n) = (self.s, 0);
         loop {
-            self.heap().reap(&s.arena, s.gathered.load(Acquire));
+            self.heap().reap(&s.arena, s.gathered.load(Acquire), usize::MAX);
             let w = self.heap().waiting;
             self.over = w > s.cfg.retire_cap / 2;
             if self.over {
@@ -593,7 +644,9 @@ impl<'a> Session<'a> {
             if w <= s.cfg.retire_cap {
                 return;
             }
-            pause(&mut n);
+            if !s.help_gather() {
+                pause(&mut n);
+            }
         }
     }
 
@@ -1102,6 +1155,13 @@ impl<'a> Session<'a> {
                     f(Item { h, word: v, kk: lay.kk(m) as u8, vk: lay.vk(m) as u8 }, m);
                 }
             }
+        }
+    }
+    pub(crate) unsafe fn item_key(&self, i: &Item) -> KeyRef<'_> {
+        if i.kk as u64 == K_LONG {
+            KeyRef::Long(self.s.arena.record(i.word).0)
+        } else {
+            KeyRef::Word(i.kk as u64, unmix(i.h) ^ self.seed)
         }
     }
     /// Bytes of an item read in the current announcement, if `keep` likes its key. No

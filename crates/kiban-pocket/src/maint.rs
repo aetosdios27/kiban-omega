@@ -41,7 +41,7 @@ use crate::pocket::{Table, V_NONE};
 use crate::session::{Entry, Session};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -72,24 +72,40 @@ pub(crate) fn start_movers(s: &Shared, v: &View) {
 }
 
 unsafe fn run_mover(s: &Shared, v: &View) {
-    let old = v.old.expect("a view that is moving");
-    let chunks = old.pockets().div_ceil(MOVE);
     let mut sess = Session::new(s);
-    while !s.stop.load(Relaxed) {
-        let c = v.job.next.fetch_add(1, Relaxed);
-        if c >= chunks {
-            break;
+    while !s.stop.load(Relaxed) && std::ptr::eq(s.view.load(Acquire), v) {
+        if !sess.help_move() {
+            return;
         }
-        sess.enter();
-        debug_assert!(std::ptr::eq(sess.view, v));
-        if !sess.move_pockets(&old, c * MOVE..((c + 1) * MOVE).min(old.pockets())) {
-            v.job.stuck.store(true, Release);
+    }
+}
+
+impl Session<'_> {
+    /// Move a few pockets, if the table is being replaced. False if there are none left.
+    /// Call while not announced.
+    pub(crate) fn help_move(&mut self) -> bool {
+        // SAFETY: views live as long as the engine.
+        let v = unsafe { &*self.s.view.load(Acquire) };
+        let Some(old) = v.old else { return false };
+        let chunks = old.pockets().div_ceil(MOVE);
+        if v.job.next.load(Relaxed) >= chunks {
+            return false;
         }
-        sess.leave();
-        if v.job.done.fetch_add(1, AcqRel) + 1 == chunks && !v.job.stuck.load(Acquire) {
+        self.enter();
+        // Else this replacement is over, and another may have begun.
+        let c = if std::ptr::eq(self.view, v) { v.job.next.fetch_add(1, Relaxed) } else { chunks };
+        if c < chunks {
+            // SAFETY: CPU features checked at open; announced.
+            if !unsafe { self.move_pockets(&old, c * MOVE..((c + 1) * MOVE).min(old.pockets())) } {
+                v.job.stuck.store(true, Release);
+            }
+        }
+        self.leave();
+        if c < chunks && v.job.done.fetch_add(1, AcqRel) + 1 == chunks && !v.job.stuck.load(Acquire) {
             v.job.finished.store(true, Release);
-            s.request_seal();
+            self.s.request_seal();
         }
+        c < chunks
     }
 }
 
@@ -97,13 +113,14 @@ unsafe fn run_mover(s: &Shared, v: &View) {
 
 /// Homes read under one epoch announcement.
 const STEP: usize = 512;
+/// Behind the last hash.
+pub(crate) const END: u128 = 1 << 64;
 
 impl Session<'_> {
     /// Read the next stretch of keys from hash `*at` on, move `at` past it, and call
-    /// `f` with the entries while they are still protected. False at the end.
-    fn scan_step(&mut self, at: &mut u128, items: &mut Vec<Item>, live: impl Fn(&Table, u64) -> bool, f: impl FnOnce(&Self, &[Item])) -> bool {
-        const END: u128 = 1 << 64;
-        if *at >= END {
+    /// `f` with the entries while they are still protected. False if it was at `end`.
+    pub(crate) fn scan_step(&mut self, at: &mut u128, end: u128, items: &mut Vec<Item>, live: impl Fn(&Table, u64) -> bool, f: impl FnOnce(&Self, &[Item])) -> bool {
+        if *at >= end {
             return false;
         }
         let mut n = 0;
@@ -120,7 +137,7 @@ impl Session<'_> {
             pause(&mut n);
         }
         let t = self.view.new;
-        let to = (((*at >> t.lay.rem_bits) + STEP as u128) << t.lay.rem_bits).min(END);
+        let to = (((*at >> t.lay.rem_bits) + STEP as u128) << t.lay.rem_bits).min(end);
         items.clear();
         // SAFETY: CPU features checked at open; announced.
         unsafe {
@@ -212,7 +229,7 @@ impl Session<'_> {
         let sinking = |yes| s.tee.lock().unwrap().as_mut().unwrap().sinking = yes;
         let (mut at, mut items, mut pairs) = (0, Vec::new(), Vec::new());
         // SAFETY: called back while announced.
-        while self.scan_step(&mut at, &mut items, |_, _| true, |me, items| {
+        while self.scan_step(&mut at, END, &mut items, |_, _| true, |me, items| {
             pairs.extend(items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) }));
         }) {
             // Pairs first: an epoch copied by now may be newer than they are. Where it
@@ -250,7 +267,7 @@ impl Session<'_> {
         mut sink: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> io::Result<()>,
     ) -> io::Result<u64> {
         let mut pairs = Vec::new();
-        self.drain(&mut Cursor::default(), min_idle, |v| v.is_some(), || true, |entries| {
+        self.drain(&mut Cursor::default(), min_idle, (16384, 16 << 20), |v| v.is_some(), || true, |entries| {
             pairs.clear();
             pairs.extend(entries.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))));
             sink(&pairs)
@@ -259,8 +276,8 @@ impl Session<'_> {
 
     /// The general form of [`drain_cold_epoch`](Self::drain_cold_epoch): goes on from
     /// `at` to the end of the table, hands over only entries that `want` approves
-    /// (`None` is a buried key), and stops early once `more` says so, which it is asked
-    /// after each batch. `at` is then where to go on, or back at the start.
+    /// (`None` is a buried key), and stops early once `more_wanted` says so, which it is asked
+    /// after each batch: some so many entries, or bytes, whichever comes first. `at` is then where to go on, or back at the start.
     ///
     /// Only one drain into the same store may run at a time. Of two, the slower could
     /// put an old value on top of a newer one that the other has handed over.
@@ -268,49 +285,94 @@ impl Session<'_> {
         &mut self,
         at: &mut Cursor,
         min_idle: u64,
-        want: impl Fn(Option<&[u8]>) -> bool,
+        batch: (usize, usize),
+        want: impl Fn(Option<&[u8]>) -> bool + Sync,
         mut more_wanted: impl FnMut() -> bool,
         mut sink: impl FnMut(&[Entry]) -> io::Result<()>,
     ) -> io::Result<u64> {
-        const BATCH: usize = 16384;
-        const BYTES: usize = 16 << 20;
-        let s = self.s;
-        let (mut items, mut pairs, mut bytes, mut gone) = (Vec::new(), Vec::<Entry>::new(), 0, 0);
+        let (s, mut gone) = (self.s, 0);
+        // What one thread takes at a time, in units of the hash.
+        let step = (STEP as u128) << self.view.new.lay.rem_bits;
         loop {
-            let e = s.cur.load(Acquire);
+            let (e, turn, from) = (s.cur.load(Acquire), at.turn, at.at);
             let cold = |t: &Table, m: u64| {
+                // The low bits of `m` are those of the hash. The high ones are the place.
+                if turn.is_some_and(|turn| m % TURNS != turn) {
+                    return false;
+                }
                 let (tag, lay) = (t.lay.tag(m), &t.lay);
                 // Beyond half a period it is no age but an epoch after `e`.
                 tag == 0 || (min_idle.min(lay.horizon())..=lay.period / 2).contains(&lay.age(tag, e))
             };
-            // SAFETY: called back while announced.
-            let more = self.scan_step(&mut at.0, &mut items, cold, |me, items| {
-                let all = items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) });
-                pairs.extend(all.filter(|e| want(e.1.as_deref())).inspect(|e| {
-                    bytes += e.0.len() + e.1.as_ref().map_or(0, |v| v.len());
-                }));
-            });
-            let mut stop = !more;
-            if pairs.len() >= BATCH || bytes >= BYTES || !more && !pairs.is_empty() {
+            let (next, count, bytes) = (AtomicU64::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            let collect = |sess: &mut Self| {
+                let (mut items, mut out) = (Vec::new(), Vec::<Entry>::new());
+                while count.load(Relaxed) < batch.0 && bytes.load(Relaxed) < batch.1 {
+                    let mut at = from + next.fetch_add(1, Relaxed) as u128 * step;
+                    let (to, before) = ((at + step).min(END), out.len());
+                    // SAFETY: called back while announced.
+                    while at < to && sess.scan_step(&mut at, to, &mut items, cold, |me, items| {
+                        let all = items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) });
+                        out.extend(all.filter(|e| want(e.1.as_deref())));
+                    }) {}
+                    if to == END {
+                        break;
+                    }
+                    let new = &out[before..];
+                    count.fetch_add(new.len(), Relaxed);
+                    bytes.fetch_add(new.iter().map(|e| e.0.len() + e.1.as_ref().map_or(0, |v| v.len())).sum(), Relaxed);
+                }
+                out
+            };
+            let mut entries = Vec::new();
+            for mut part in self.side_by_side(collect) {
+                entries.append(&mut part);
+            }
+            // Everything any of them took, they have also finished.
+            at.at = from + next.into_inner() as u128 * step;
+            let end = at.at >= END;
+            if end {
+                *at = Cursor { at: 0, turn: turn.map(|t| (t + 1) % TURNS) };
+            }
+            if !entries.is_empty() {
                 if s.cfg.path.is_some() {
                     // What the colder store shows after a crash must have been
                     // committed here.
                     s.wait_durable(s.cur.load(Acquire))?;
                 }
-                sink(&pairs)?;
-                for (k, v) in pairs.drain(..) {
-                    gone += self.forget_if(&k, v.as_deref())? as u64;
+                sink(&entries)?;
+                let next = AtomicUsize::new(0);
+                let chunks: Vec<&[Entry]> = entries.chunks(1024).collect();
+                let forget = |sess: &mut Self| -> Result<u64, Error> {
+                    let mut n = 0;
+                    while let Some(c) = chunks.get(next.fetch_add(1, Relaxed)) {
+                        for (k, v) in *c {
+                            n += sess.forget_if(k, v.as_deref())? as u64;
+                        }
+                    }
+                    Ok(n)
+                };
+                for n in if entries.len() < 4096 { vec![forget(self)] } else { self.side_by_side(forget) } {
+                    gone += n?;
                 }
-                bytes = 0;
-                stop |= !more_wanted();
             }
-            if !more {
-                *at = Cursor::default();
-            }
-            if stop {
+            if end || !entries.is_empty() && !more_wanted() {
                 return Ok(gone);
             }
         }
+    }
+    /// Run `f` on this session and on a few others at the same time.
+    fn side_by_side<R: Send>(&mut self, f: impl Fn(&mut Self) -> R + Sync) -> Vec<R> {
+        let s = self.s;
+        let f = &f;
+        std::thread::scope(|sc| {
+            let others: Vec<_> = (1..s.cfg.helpers)
+                .map(|_| sc.spawn(move || Session::try_new(s).map(|mut sess| f(&mut sess))))
+                .collect();
+            let mut out = vec![f(self)];
+            out.extend(others.into_iter().filter_map(|t| t.join().expect("a drain worker panicked")));
+            out
+        })
     }
 
     /// All live and buried entries whose keys `keep` approves, with the guarantees of
@@ -318,7 +380,7 @@ impl Session<'_> {
     pub fn collect_if(&mut self, mut keep: impl FnMut(&[u8]) -> bool) -> Vec<Entry> {
         let (mut at, mut items, mut out) = (0, Vec::new(), Vec::new());
         // SAFETY: called back while announced.
-        while self.scan_step(&mut at, &mut items, |_, _| true, |me, items| {
+        while self.scan_step(&mut at, END, &mut items, |_, _| true, |me, items| {
             out.extend(items.iter().filter_map(|i| unsafe { me.item_bytes(i, &mut keep) }));
         }) {}
         out
@@ -327,7 +389,25 @@ impl Session<'_> {
 
 /// Where a [`Session::drain`] goes on. The default is the start of the table.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Cursor(u128);
+pub struct Cursor {
+    at: u128,
+    /// Which keys this pass takes, if not all.
+    turn: Option<u64>,
+}
+/// Passes it takes until every key had its turn.
+const TURNS: u64 = 16;
+impl Cursor {
+    /// Take one of 16 keys per pass through the table, others each time.
+    ///
+    /// For drains that stop when there is enough room again. If those took all keys on
+    /// their way, there would always be a stretch of the table they have not been to for
+    /// long. With new keys coming in it fills up, twice as much as the rest, and then
+    /// these keys do not fit any table that would be large enough for their number.
+    pub fn in_turns() -> Self {
+        Self { at: 0, turn: Some(0) }
+    }
+    pub const PASSES: u64 = TURNS;
+}
 
 /// See [`Session::iter_live`].
 pub struct LiveIter<'s, S> {
@@ -342,7 +422,7 @@ impl Iterator for LiveIter<'_, Session<'_>> {
         while self.ready.is_empty() {
             let ready = &mut self.ready;
             // SAFETY: called back while announced.
-            let more = self.sess.scan_step(&mut self.at, &mut self.items, |_, _| true, |me, items| {
+            let more = self.sess.scan_step(&mut self.at, END, &mut self.items, |_, _| true, |me, items| {
                 let all = items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) });
                 ready.extend(all.filter_map(|(k, v)| Some((k, v?))));
             });
@@ -454,7 +534,7 @@ fn checkpoint(s: &Shared, tx: &Sender<Msg>, wake: &Wake) -> io::Result<()> {
     let (mut buf, mut entries, mut at, mut items) = (Buf::default(), 0, 0, Vec::new());
     CheckpointWriter::begin(&mut buf);
     // SAFETY: called back while announced.
-    while sess.scan_step(&mut at, &mut items, |_, _| true, |_, items| {
+    while sess.scan_step(&mut at, END, &mut items, |_, _| true, |_, items| {
         entries += items.len() as u64;
         items.chunks(RUN).for_each(|c| unsafe { emit_run(&mut buf, &s.arena, s.seed, c) });
     }) {

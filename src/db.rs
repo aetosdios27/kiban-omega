@@ -38,11 +38,17 @@ use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCovera
 use crate::sched::PkIoScheduler;
 use crate::transport::TransportIndex;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod disk;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod hot;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 #[path = "db/hot_stub.rs"]
 mod hot;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+use hot as disk;
 mod tiered;
+use disk::Disk;
+pub use disk::DiskStats;
 use hot::{Found, Hot};
 pub use tiered::{PocketL0Config, PocketL0Stats, ValueBatch};
 
@@ -629,6 +635,11 @@ struct OrderedShard {
     base_carried_lthash: LtHash,
     /// Incremental rotating `LtHash` verification cursor over `base.entries`.
     verify_state: ShardVerifyState,
+    /// Counts keys added to `active`.
+    added: u64,
+    /// The keys of all deltas in order, as of some `added`, for scans. Some may since
+    /// have gone to `base`, or altogether.
+    delta_order: Mutex<(u64, Arc<Vec<SharedBytes>>)>,
 }
 
 /// Keys to take out of an `OrderedShard`, with everything that takes long already done.
@@ -718,6 +729,8 @@ impl OrderedShard {
             sealed: Vec::new(),
             active: OrderedDelta::with_hasher(FxBuildHasher),
             active_gate: DeltaGate::empty(gate_words, gate_shift),
+            added: 0,
+            delta_order: Default::default(),
             sealed_gate: DeltaGate::empty(gate_words, gate_shift),
             live_count: 0,
             next_gen_id: 0,
@@ -856,6 +869,41 @@ impl OrderedShard {
         }
     }
 
+    /// Pairs with keys from `start` on and before `end`, in order: the first `most`.
+    fn range(&self, start: &[u8], end: Option<&[u8]>, most: usize, out: &mut Vec<(SharedBytes, SharedBytes)>) {
+        let names = {
+            let mut c = self.delta_order.lock().unwrap();
+            if c.0 != self.added {
+                let maps = self.sealed.iter().map(|d| &d.entries).chain([&self.active]);
+                let mut all: Vec<SharedBytes> = maps.flat_map(|m| m.keys().cloned()).collect();
+                all.sort_unstable();
+                all.dedup();
+                *c = (self.added, Arc::new(all));
+            }
+            c.1.clone()
+        };
+        let inside = |k: &[u8]| end.is_none_or(|e| k < e);
+        let base = &self.base.entries;
+        let mut base = base[base.partition_point(|e| e.0.as_ref() < start)..].iter().take_while(|e| inside(&e.0)).peekable();
+        let names = names[names.partition_point(|k| k.as_ref() < start)..].iter().take_while(|k| inside(k));
+        let mut names = names.peekable();
+        let full = out.len().saturating_add(most);
+        while out.len() < full {
+            let from_base = match (base.peek(), names.peek()) {
+                (None, None) => return,
+                (Some(b), Some(n)) => b.0 < **n,
+                (b, _) => b.is_some(),
+            };
+            if from_base {
+                out.extend(base.next().cloned());
+            } else {
+                let k = names.next().unwrap();
+                base.next_if(|b| b.0 == *k);
+                out.extend(self.get_shared_hashed(k, hash_key_64(k).max(1)).map(|v| (k.clone(), v.clone())));
+            }
+        }
+    }
+
     /// Cheap O(1) seal: moves `(active, active_gate)` into an immutable
     /// `Arc<SealedDelta>` on `sealed` without cloning any keys or values.
     /// Zero extra gate copy on the 0 -> 1 transition; updates the union gate
@@ -906,6 +954,7 @@ impl OrderedShard {
         if !is_overwrite {
             self.live_count += 1;
         }
+        self.added += 1;
         self.active.insert(key_arc, value);
     }
 
@@ -936,11 +985,13 @@ impl OrderedShard {
             let old_val = Arc::clone(existing_val);
             // Set gate bit before inserting into `active` so allocation happens first.
             self.active_gate.insert_hash(hash);
+            self.added += 1;
             self.active.insert(shared_key, value);
             return Some(old_val);
         }
         self.active_gate.insert_hash(hash);
         self.live_count += 1;
+        self.added += 1;
         self.active.insert(Arc::from(key), value);
         None
     }
@@ -1828,6 +1879,8 @@ pub struct KibanOmega<B: StorageBackend> {
     compactions: std::sync::atomic::AtomicU64,
     /// See `tiered`.
     hot: Option<Arc<Hot>>,
+    /// The cold tier for keys that come from the hot one, if it is not in memory.
+    disk: Option<Arc<Disk>>,
 }
 
 impl KibanOmega<FileBackend> {
@@ -2026,6 +2079,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             loaded_from_checkpoint: false,
             compactions: std::sync::atomic::AtomicU64::new(0),
             hot: None,
+            disk: None,
         };
 
         // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
@@ -2520,6 +2574,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             loaded_from_checkpoint: true,
             compactions: std::sync::atomic::AtomicU64::new(0),
             hot: None,
+            disk: None,
         };
         if !owners.is_empty() && Self::rebuild_cognitive_indexes(&db, &owners).is_err() {
             return Ok(None);
@@ -3000,6 +3055,19 @@ impl<B: StorageBackend> KibanOmega<B> {
         if let Some(hot) = &self.hot {
             let mut out = Vec::new();
             match hot.find(key, &mut out) {
+                Found::Live => return Some(out),
+                Found::Buried => return None,
+                Found::Absent => {}
+            }
+        }
+        self.get_below(key)
+    }
+
+    /// Value of a key the hot tier does not know.
+    fn get_below(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(disk) = &self.disk {
+            let mut out = Vec::new();
+            match disk.find(key, &mut out) {
                 Found::Live => return Some(out),
                 Found::Buried => return None,
                 Found::Absent => {}
@@ -4167,6 +4235,8 @@ fn decode_ordered_shard_snapshot(buf: &[u8], shard_count: usize) -> Option<Order
         sealed: Vec::new(),
         active: OrderedDelta::with_hasher(FxBuildHasher),
         active_gate: DeltaGate::empty(gate_words, gate_shift),
+        added: 0,
+        delta_order: Default::default(),
         sealed_gate: DeltaGate::empty(gate_words, gate_shift),
         live_count,
         next_gen_id: next_gen_id.max(1),

@@ -231,7 +231,7 @@ fn sessions_opened_during_growth_see_everything() {
                             }
                             i += 1;
                         }
-                        if i > 150_000 {
+                        if i > 150_000 && eng.stats().resizes >= 3 {
                             grown.store(true, Relaxed);
                         }
                     }
@@ -641,4 +641,24 @@ fn buried_is_not_absent() {
             }
         }
     }
+}
+
+/// Drains that stop half-way must not leave a part of the table so full that its keys do
+/// not fit the next one: here half of all slots are always in use, and tables are replaced
+/// again and again as the drained keys leave dead slots behind.
+#[test]
+fn drains_leave_no_crowded_corner() {
+    let eng = Engine::open(Config { interval: Duration::from_millis(1), ..Default::default() }).unwrap();
+    let (mut s, mut at) = (eng.session(), kiban_pocket::Cursor::in_turns());
+    let most = 4 << eng.pocket_bits() >> 1;
+    for i in 0..40 * most as u64 {
+        s.put_u64(i, i).unwrap();
+        if i % 1024 == 0 && eng.len() > most * 9 / 10 {
+            while eng.len() > most * 7 / 10 {
+                s.drain(&mut at, 0, (4096, 1 << 20), |_| true, || eng.len() > most * 7 / 10, |_| Ok(())).unwrap();
+            }
+        }
+    }
+    assert!(eng.stats().resizes > 10);
+    assert_eq!(eng.pocket_bits(), 16, "the table grew");
 }

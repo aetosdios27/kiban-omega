@@ -33,11 +33,14 @@
 mod arena;
 mod engine;
 pub mod format;
+mod gather;
 #[doc(hidden)]
 pub mod hash;
 mod io;
 pub mod log;
 mod maint;
+mod order;
+mod pace;
 mod pocket;
 mod region;
 mod session;

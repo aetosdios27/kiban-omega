@@ -32,6 +32,8 @@ use std::fs;
 const DIR: &str = "pocket-l0";
 /// A tier that has been emptied and is being removed.
 const DIR_GONE: &str = "pocket-l0.gone";
+/// The cold tier, if it is on disk.
+const DIR_COLD: &str = "cold";
 
 /// Settings of the pocket L0 tier, see [`KibanOmegaOptions::pocket_l0`].
 #[derive(Clone, Debug)]
@@ -40,10 +42,11 @@ pub struct PocketL0Config {
     /// the table, 32 bytes per key; the rest to keys and values of more than 8 bytes.
     /// While the table is rebuilt, a second one exists for a moment.
     ///
-    /// This bounds the hot tier only. The cold tier's index holds all its keys and values
-    /// in memory as well.
+    /// This bounds the hot tier only. The cold tier holds all its keys and values in
+    /// memory as well, unless `cold_on_disk` is set.
     pub memory_budget: usize,
-    /// Longest a write stays volatile if nobody waits for it, not counting the disk.
+    /// Longest a write stays volatile if nobody waits for it, not counting the disk. At
+    /// least 80 ms while the disk cannot keep up.
     pub commit_interval: Duration,
     /// Shares of the budget at which draining begins and ends. Writers have to wait only
     /// once all of it is used.
@@ -52,6 +55,17 @@ pub struct PocketL0Config {
     /// Size of the journal that triggers a checkpoint of the hot tier.
     pub journal_checkpoint_bytes: u64,
     pub huge_pages: bool,
+    /// Keep the cold tier on disk, in sorted files that are merged in the background, so
+    /// that a store can be larger than memory. What it needs there is some 2 bytes per
+    /// key. Reading a key that is neither in the hot tier nor in the page cache then takes
+    /// one read of the disk. The store needs up to twice the size of its data.
+    ///
+    /// Opening a store with this for the first time moves what the ordered index holds to
+    /// disk. There is no way back: from then on the store is opened like that whatever
+    /// this says, and cannot be opened without the pocket L0 tier.
+    ///
+    /// Reads panic if the disk fails or a file is damaged, as `get` cannot return errors.
+    pub cold_on_disk: bool,
 }
 impl Default for PocketL0Config {
     fn default() -> Self {
@@ -62,6 +76,7 @@ impl Default for PocketL0Config {
             drain_to: 0.5,
             journal_checkpoint_bytes: 4 << 30,
             huge_pages: true,
+            cold_on_disk: false,
         }
     }
 }
@@ -126,6 +141,7 @@ struct Cold<B: StorageBackend> {
     wal: Arc<WalEngine<B>>,
     ordered: Arc<[OrderedShardSlot]>,
     aux: Arc<Mutex<ColdAuxiliaryState>>,
+    disk: Option<Arc<Disk>>,
 }
 
 impl<B: StorageBackend> Cold<B> {
@@ -178,6 +194,11 @@ impl<B: StorageBackend> Cold<B> {
 
     /// Make the cold tier agree with `entries` (no duplicate keys), durably.
     fn apply(&self, no_merge: Option<&ColdAuxiliaryState>, entries: &[Entry]) -> io::Result<()> {
+        if let Some(disk) = &self.disk {
+            disk.add(entries, false, || crash_point("drain-written"))?;
+            crash_point("drain-synced");
+            return Ok(());
+        }
         type Work<'a> = (Vec<(&'a [u8], &'a [u8])>, Vec<(&'a [u8], u64)>);
         let mut work: Vec<Work> = vec![Default::default(); self.ordered.len()];
         for (k, v) in entries {
@@ -228,35 +249,24 @@ impl<B: StorageBackend> Cold<B> {
         })
     }
 
-    /// Entries with keys from `start` on and before `end`: the first `most` of each shard
-    /// at least, in no order.
-    fn range(&self, start: &[u8], end: Option<&[u8]>, most: usize) -> Vec<(SharedBytes, SharedBytes)> {
-        let mut out = Vec::new();
-        for slot in self.ordered.iter() {
-            let shard = slot.state.read().unwrap();
-            let inside = |k: &[u8]| k >= start && end.is_none_or(|e| k < e);
-            // Newest first, so the first version seen of a key counts.
-            let mut newer: HashMap<&[u8], &SharedBytes> = HashMap::new();
-            for map in std::iter::once(&shard.active).chain(shard.sealed.iter().rev().map(|d| &d.entries)) {
-                for (k, v) in map.iter().filter(|(k, _)| inside(k)) {
-                    if let std::collections::hash_map::Entry::Vacant(e) = newer.entry(k) {
-                        e.insert(v);
-                        out.push((k.clone(), v.clone()));
-                    }
-                }
-            }
-            let base = &shard.base.entries;
-            let from = base.partition_point(|e| e.0.as_ref() < start);
-            let rest = base[from..].iter().take_while(|e| inside(&e.0));
-            out.extend(rest.filter(|e| !newer.contains_key(e.0.as_ref())).take(most).cloned());
+    /// The first `most` pairs with keys from `start` on and before `end`, in order.
+    fn range(&self, start: &[u8], end: Option<&[u8]>, most: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if let Some(disk) = &self.disk {
+            return disk.range(start, end, most);
         }
-        out
+        let mut all = Vec::new();
+        for slot in self.ordered.iter() {
+            slot.state.read().unwrap().range(start, end, most, &mut all);
+        }
+        all.sort_unstable();
+        all.into_iter().take(most).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod drain {
     use super::*;
+    use kiban_pocket::Cursor;
     use std::sync::atomic::Ordering::*;
 
     impl<B: StorageBackend> Cold<B> {
@@ -265,10 +275,14 @@ mod drain {
         pub fn drain(&self, hot: &Hot, target: Option<f64>) -> io::Result<u64> {
             let mut at = hot.drain.lock().unwrap();
             let mut s = hot.eng.session();
+            // A batch becomes a file, so on disk they should not be too small.
+            let batch = match self.disk {
+                Some(_) => (1 << 18, hot.max_bytes.div_ceil(16).clamp(1 << 20, 32 << 20) as usize),
+                None => (16384, 16 << 20),
+            };
             let Some(target) = target else {
                 let aux = self.aux.lock().unwrap();
-                *at = Default::default();
-                return s.drain(&mut at, 0, |_| true, || true, |e| self.apply(Some(&aux), e));
+                return s.drain(&mut Default::default(), 0, batch, |_| true, || true, |e| self.apply(Some(&aux), e));
             };
             let mut moved = 0;
             let old = hot.eng.idle_horizon();
@@ -276,21 +290,33 @@ mod drain {
                 // Deletes need index merges to pause. Rather than wait for a running one,
                 // leave them, unless there is nothing else.
                 let aux = if idle == 0 { Some(self.aux.lock().unwrap()) } else { self.aux.try_lock().ok() };
-                // Twice, as the first time may start anywhere.
-                for _ in 0..2 {
+                let deletes = aux.is_some();
+                // Once more than it has parts, as the first pass may start anywhere.
+                for _ in 0..=Cursor::PASSES {
                     if hot.refresh() <= target || hot.stop.load(Relaxed) {
                         return Ok(moved);
                     }
                     moved += s.drain(
                         &mut at,
                         idle,
-                        |v| v.is_some() || aux.is_some(),
-                        || hot.refresh() > target && !hot.stop.load(Relaxed),
+                        batch,
+                        |v| v.is_some() || deletes,
+                        || {
+                            self.tell_behind(hot);
+                            hot.refresh() > target && !hot.stop.load(Relaxed)
+                        },
                         |e| self.apply(aux.as_deref(), e),
                     )?;
                 }
             }
             Ok(moved)
+        }
+
+        /// Writers slow down when the disk tier cannot keep up.
+        fn tell_behind(&self, hot: &Hot) {
+            if let Some(d) = &self.disk {
+                hot.behind.store((d.behind() * 1e3) as u32, Relaxed);
+            }
         }
 
         /// Body of the thread that keeps the hot tier within its budget.
@@ -306,6 +332,7 @@ mod drain {
             }
             let _gone = Gone(hot);
             while !hot.stop.load(Acquire) {
+                self.tell_behind(hot);
                 if hot.refresh() < hot.drain_at {
                     std::thread::park_timeout(Duration::from_millis(1));
                     continue;
@@ -333,7 +360,18 @@ mod drain {
                     )),
                 };
             };
-            let (path, gone) = (dir.join(DIR), dir.join(DIR_GONE));
+            let (path, gone, on_disk) = (dir.join(DIR), dir.join(DIR_GONE), dir.join(DIR_COLD));
+            if on_disk.exists() || self.opts.pocket_l0.as_ref().is_some_and(|c| c.cold_on_disk) {
+                if self.opts.pocket_l0.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the store has a cold tier on disk, and needs the pocket L0 tier to be opened",
+                    ));
+                }
+                let disk = Disk::open(&on_disk)?;
+                self.move_to_disk(&disk)?;
+                self.disk = Some(Arc::new(disk));
+            }
             if gone.exists() {
                 fs::remove_dir_all(&gone)?;
             }
@@ -354,6 +392,28 @@ mod drain {
                 fs::remove_dir_all(&gone)?;
             }
             Ok(())
+        }
+
+        /// Move what the ordered index holds to the disk. All of it is older than what the
+        /// disk has. A crash in between is no problem: the next open goes on.
+        fn move_to_disk(&self, disk: &Disk) -> io::Result<()> {
+            let aux = self.aux.lock().unwrap();
+            let cold = self.cold();
+            for at in 0..self.ordered.len() {
+                let mut pairs = Vec::new();
+                self.ordered[at].state.read().unwrap().range(&[], None, usize::MAX, &mut pairs);
+                pairs.retain(|(k, _)| !k.starts_with(COGNITIVE_WAL_PREFIX));
+                if pairs.is_empty() {
+                    continue;
+                }
+                let mut v = Vec::new();
+                let new = pairs.iter().filter(|(k, _)| disk.find(k, &mut v) == Found::Absent);
+                let new: Vec<Entry> = new.map(|(k, v)| (k.to_vec(), Some(v.to_vec()))).collect();
+                disk.add(&new, true, || ())?;
+                cold.delete(&aux, at, pairs.iter().map(|(k, _)| (&k[..], hash_of(k))).collect())?;
+            }
+            let lanes = self.wal.num_lanes();
+            cold.each(lanes, lanes, |l| self.wal.flush_lane_for_commit(l as u16).map(drop))
         }
 
         pub(in crate::db) fn close_hot(&mut self) {
@@ -396,6 +456,10 @@ mod drain {
             let h = self.hot.as_ref()?;
             Some(PocketL0Stats { entries: h.eng.len(), memory_bytes: h.memory(), usage: h.usage() })
         }
+        /// `None` if the cold tier is in memory, see [`PocketL0Config::cold_on_disk`].
+        pub fn disk_stats(&self) -> Option<DiskStats> {
+            Some(self.disk.as_ref()?.stats())
+        }
     }
 }
 
@@ -425,13 +489,16 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn pocket_l0_stats(&self) -> Option<PocketL0Stats> {
         None
     }
+    pub fn disk_stats(&self) -> Option<DiskStats> {
+        None
+    }
 }
 
 /// Keys and values as bytes, with deletes. All of this works with and without the pocket
 /// L0 tier; with it, `put` and `delete` are far cheaper.
 impl<B: StorageBackend> KibanOmega<B> {
     fn cold(&self) -> Cold<B> {
-        Cold { wal: self.wal.clone(), ordered: self.ordered.clone(), aux: self.aux.clone() }
+        Cold { wal: self.wal.clone(), ordered: self.ordered.clone(), aux: self.aux.clone(), disk: self.disk.clone() }
     }
 
     #[inline]
@@ -477,6 +544,13 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
         if let Some(hot) = &self.hot {
             match hot.find(key, out) {
+                Found::Live => return true,
+                Found::Buried => return false,
+                Found::Absent => {}
+            }
+        }
+        if let Some(disk) = &self.disk {
+            match disk.find(key, out) {
                 Found::Live => return true,
                 Found::Buried => return false,
                 Found::Absent => {}
@@ -538,7 +612,11 @@ impl<B: StorageBackend> KibanOmega<B> {
         if !missing.is_empty() {
             let ask: Vec<&[u8]> = missing.iter().map(|&i| keys[i]).collect();
             out.cold.resize(keys.len(), None);
-            for (i, v) in missing.into_iter().zip(self.get_batch_cold(&ask)) {
+            let found = match &self.disk {
+                Some(disk) => disk.get_batch(&ask),
+                None => self.get_batch_cold(&ask),
+            };
+            for (i, v) in missing.into_iter().zip(found) {
                 out.cold[i] = v;
             }
         }
@@ -548,6 +626,16 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// `hold_drains`, so that no entry is counted in both or neither.
     pub(super) fn overlay_hot(&self, snap: &mut EngineSnapshot) {
         let Some(hot) = &self.hot else { return };
+        if let Some(disk) = &self.disk {
+            let mut buf = Vec::new();
+            disk.each(|k, v| {
+                if hot.find(k, &mut buf) == Found::Absent {
+                    snap.lthash.insert_kv(k, v);
+                    snap.syndrome.toggle(hash_of(k));
+                    snap.live_keys += 1;
+                }
+            });
+        }
         for (key, new) in hot.collect_if(|_| true) {
             let hash = hash_of(&key);
             let shard = self.ordered[self.ordered_idx(hash)].state.read().unwrap();
@@ -570,34 +658,50 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// The first `limit` pairs, in key order, from `start` on and before `end`.
     ///
     /// Sees every write that had returned before the call. Writes during the scan may or may
-    /// not be seen, each on its own: this is not a snapshot. The hot tier has no order, so
-    /// each call reads its whole table, however short the range.
+    /// not be seen, each on its own: this is not a snapshot. The first scan with a pocket L0
+    /// tier reads its whole table, and from then on the tier keeps its keys in order, for
+    /// some 16 bytes each.
     pub fn scan(&self, start: &[u8], end: Option<&[u8]>, limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        // First hot, then cold, see the module's documentation.
-        let inside = |k: &[u8]| k >= start && end.is_none_or(|e| k < e);
-        let mut hot = self.hot.as_ref().map_or(Vec::new(), |h| h.collect_if(inside));
-        hot.sort_unstable();
-        // Each hot entry can hide one cold one. Neither tier has more than `limit` to give
-        // beyond that, so the first `limit` results are complete.
-        let mut cold = self.cold().range(start, end, limit.saturating_add(hot.len()));
-        cold.sort_unstable();
-        let mut out = Vec::new();
-        let mut cold = cold.into_iter().filter(|(k, _)| !k.starts_with(COGNITIVE_WAL_PREFIX)).peekable();
-        let mut hot = hot.into_iter().peekable();
+        let (mut from, mut out) = (start.to_vec(), Vec::new());
+        let (mut keys, mut values, mut most) = (Vec::new(), Batch::default(), 4096);
         while out.len() < limit {
-            let from_hot = match (hot.peek(), cold.peek()) {
-                (None, None) => break,
-                (Some(h), Some(c)) => h.0.as_slice() <= c.0.as_ref(),
-                (h, _) => h.is_some(),
-            };
-            if from_hot {
-                let (k, v) = hot.next().unwrap();
-                cold.next_if(|c| c.0.as_ref() == k.as_slice());
-                out.extend(v.map(|v| (k, v)));
-            } else {
-                let (k, v) = cold.next().unwrap();
-                out.push((k.to_vec(), v.to_vec()));
+            // First hot, then cold, see the module's documentation.
+            let want = limit - out.len();
+            let mut done = true;
+            if let Some(hot) = &self.hot {
+                done = hot.keys_from(&from, end, want.saturating_add(16).min(most), &mut keys);
+                hot.find_batch(&keys.iter().map(|k| &k[..]).collect::<Vec<_>>(), &mut values);
             }
+            // Up to here we know all hot keys.
+            let next = (!done).then(|| [keys.last().expect("else there is no end"), &[0][..]].concat());
+            // Each hot entry can hide one cold one, so this is enough for `want` results.
+            let cold = self.cold().range(&from, next.as_deref().or(end), want.saturating_add(keys.len()));
+            let cold = cold.into_iter().filter(|(k, _)| !k.starts_with(COGNITIVE_WAL_PREFIX));
+            let mut cold = cold.peekable();
+            for (i, k) in keys.drain(..).enumerate() {
+                let found = values.found(i);
+                if found == Found::Absent {
+                    // It has moved to the cold tier, or is gone.
+                    continue;
+                }
+                while out.len() < limit
+                    && let Some(c) = cold.next_if(|c| c.0 < k)
+                {
+                    out.push(c);
+                }
+                if out.len() == limit {
+                    return out;
+                }
+                cold.next_if(|c| c.0 == k);
+                out.extend(values.get(i).map(|v| (k, v.to_vec())));
+            }
+            let room = limit - out.len();
+            out.extend(cold.take(room));
+            match next {
+                Some(n) => from = n,
+                None => break,
+            }
+            most = (most * 2).min(1 << 18);
         }
         out
     }

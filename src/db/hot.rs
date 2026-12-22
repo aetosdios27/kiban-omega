@@ -8,7 +8,7 @@ pub(super) use kiban_pocket::{Batch, Entry, Found};
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -19,6 +19,11 @@ const LEASES: usize = 96;
 const SHARED: usize = 4;
 /// A thread looks at the budget itself after this many writes (or bytes / 256).
 const CHECK_EVERY: usize = 1024;
+/// And after this many while the tier is nearly full.
+const CHECK_NEARLY_FULL: usize = 64;
+/// From this usage on writers are slowed down, more and more towards 1. Draining is then
+/// the limit, and it is better if everybody waits a little than if all wait long.
+const NEARLY_FULL: f64 = 0.85;
 
 const OPEN: u8 = 0;
 const FULL: u8 = 1;
@@ -74,7 +79,7 @@ pub(super) struct Hot {
     gate: Gate,
     /// Limits of the budget: keys, and bytes outside the table.
     max_keys: usize,
-    max_bytes: u64,
+    pub max_bytes: u64,
     pub drain_at: f64,
     pub drain_to: f64,
     /// Held while entries move to the cold tier; see `Session::drain` for why there
@@ -82,6 +87,8 @@ pub(super) struct Hot {
     pub drain: Mutex<Cursor>,
     /// Why the last drain failed.
     pub error: Mutex<Option<String>>,
+    /// In thousandths, how far the cold tier is behind with merging.
+    pub behind: AtomicU32,
     pub stop: AtomicBool,
     pub drainer: Mutex<Option<JoinHandle<()>>>,
     free: Arc<FreeList>,
@@ -137,8 +144,9 @@ impl Hot {
             max_bytes,
             drain_at: cfg.drain_at.clamp(0.05, 0.95),
             drain_to: cfg.drain_to.clamp(0.0, 0.9).min(cfg.drain_at),
-            drain: Default::default(),
+            drain: Mutex::new(Cursor::in_turns()),
             error: Default::default(),
+            behind: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             drainer: Default::default(),
             free: Default::default(),
@@ -262,13 +270,25 @@ impl Hot {
             f(&mut slot.s)?;
             let cost = 1 + size / 256;
             if slot.credit <= cost {
-                slot.credit = CHECK_EVERY;
-                self.refresh();
+                slot.credit = self.look();
             } else {
                 slot.credit -= cost;
             }
             Ok(DurabilityToken { lane_id: L0_LANE, lsn: slot.s.last_write() })
         })
+    }
+    /// How much a thread may write before it looks again. Waits first if there is a reason.
+    #[cold]
+    #[inline(never)]
+    fn look(&self) -> usize {
+        let full = (self.refresh() - NEARLY_FULL) / (1.0 - NEARLY_FULL);
+        let x = full.max(self.behind.load(Relaxed) as f64 / 1e3);
+        if x <= 0.0 {
+            return CHECK_EVERY;
+        }
+        let x = x.min(1.0);
+        thread::sleep(Duration::from_micros((300.0 * x / (1.05 - x)) as u64));
+        CHECK_NEARLY_FULL
     }
     #[inline]
     pub fn put(&self, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
@@ -289,6 +309,10 @@ impl Hot {
     }
     pub fn find_batch(&self, keys: &[&[u8]], out: &mut Batch) {
         self.with(|slot| slot.s.find_batch(keys, out))
+    }
+    /// See `Session::keys_from`.
+    pub fn keys_from(&self, start: &[u8], end: Option<&[u8]>, max: usize, out: &mut Vec<Vec<u8>>) -> bool {
+        self.with(|slot| slot.s.keys_from(start, end, max, out))
     }
     pub fn collect_if(&self, keep: impl FnMut(&[u8]) -> bool) -> Vec<Entry> {
         self.with(|slot| slot.s.collect_if(keep))

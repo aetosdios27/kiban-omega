@@ -1,10 +1,13 @@
 //! Shared state, opening and closing, and the committer (seal, gather, hand over).
 
 use crate::arena::Arena;
-use crate::format::{Buf, HEADER, Item, PART, RUN, Record, emit_run};
+use crate::format::{Buf, HEADER, PART, RUN, Record, emit_run};
+use crate::gather::{Gather, slot_item};
 use crate::io::{Msg, Wake, Writer};
 use crate::log::{self, Tail};
 use crate::maint;
+use crate::order::Order;
+use crate::pace::Pace;
 use crate::pocket::{MAX_POCKET_BITS, MIN_POCKET_BITS, Table};
 use crate::region::{Pool, Region};
 use crate::session::{Ctx, JEntry, MAX_SESSIONS, SLACK, Session};
@@ -41,9 +44,11 @@ pub struct Config {
     /// Overwritten bytes one session may have waiting for reclamation before its
     /// writes wait for the epochs to catch up.
     pub retire_cap: u64,
-    /// Threads that encode a large epoch side by side (and that move a table).
+    /// Threads that encode a large epoch side by side (and that move a table). Sessions
+    /// that would have to wait for them help out.
     pub helpers: usize,
-    /// Encoded epochs waiting for the disk may take this much memory.
+    /// Encoded epochs waiting for the disk may take this much memory. Writers are slowed
+    /// down to the speed of the disk well before that.
     pub queue_bytes: usize,
     /// Take a checkpoint once the log is this long *and* longer than the last
     /// checkpoint. `None` = only when [`Engine::checkpoint`] is called.
@@ -227,6 +232,7 @@ pub(crate) struct Shared {
     /// View in which somebody ran out of room, and view known to be beyond help.
     pub want_room: AtomicPtr<View>,
     pub no_room: AtomicPtr<View>,
+    /// Threads that move tables, and the one that keeps the keys in order.
     pub movers: Mutex<Vec<JoinHandle<()>>>,
     seal: AtomicBool,
     pub stop: AtomicBool,
@@ -234,8 +240,13 @@ pub(crate) struct Shared {
     ctxs: [OnceLock<Box<Ctx>>; MAX_SESSIONS],
     n_ctx: AtomicUsize,
     wait: (Mutex<()>, Condvar),
+    /// The epoch being encoded, if it is large. `gathering` is a cheap look at it.
+    pub gather: Mutex<Option<Arc<Gather>>>,
+    pub gathering: AtomicBool,
     /// Bytes of records not yet written.
     pub queued: AtomicUsize,
+    pub pace: Pace,
+    pub order: Order,
     pub tee: Mutex<Option<Tee>>,
     pub closed_bytes: AtomicU64,
     pub ckpt: maint::Request,
@@ -301,12 +312,19 @@ impl Shared {
         if self.cfg.path.is_none() {
             return Err(Error::Volatile);
         }
+        let mut asked = IDLE;
         while self.durable.load(Acquire) < e {
             if self.failed.load(Acquire) {
                 return Err(Error::Log);
             }
-            if self.cur.load(Acquire) <= e {
+            // Once is enough. A second time, just as the epoch ends, would end the next one.
+            let cur = self.cur.load(Acquire);
+            if cur <= e && cur != asked {
                 self.request_seal();
+                asked = cur;
+            }
+            if self.gathered.load(Acquire) < e && self.help_gather() {
+                continue;
             }
             let g = self.wait.0.lock().unwrap();
             if self.durable.load(Acquire) < e && !self.failed.load(Acquire) {
@@ -314,6 +332,14 @@ impl Shared {
             }
         }
         Ok(())
+    }
+    /// Take part in encoding a large epoch, for one task. False if there is nothing to do.
+    pub fn help_gather(&self) -> bool {
+        if !self.gathering.load(Acquire) {
+            return false;
+        }
+        let g = self.gather.lock().unwrap().clone();
+        g.is_some_and(|g| g.work(self))
     }
     /// Block until epoch `e` is quiescent and gathered.
     pub fn wait_gathered(&self, e: u64) {
@@ -423,7 +449,11 @@ impl Engine {
             ctxs: [const { OnceLock::new() }; MAX_SESSIONS],
             n_ctx: AtomicUsize::new(0),
             wait: Default::default(),
+            gather: Default::default(),
+            gathering: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
+            pace: Pace::default(),
+            order: Order::default(),
             tee: Default::default(),
             closed_bytes: AtomicU64::new(0),
             ckpt: Default::default(),
@@ -623,6 +653,7 @@ impl Drop for Engine {
             let _ = t.join();
         }
         for t in std::mem::take(&mut *self.s.movers.lock().unwrap()) {
+            t.thread().unpark();
             let _ = t.join();
         }
         // Closing alone would leave the lock with any child that has forked but not
@@ -668,12 +699,10 @@ impl Hasher for SlotHash {
 }
 type SlotSet = HashMap<u64, (), BuildHasherDefault<SlotHash>>;
 
-/// Journal entries one helper takes at a time, and from how many on helpers are
-/// worth waking.
-const TASK: usize = 8192;
-const MANY: usize = 4 * TASK;
-/// How far ahead slots and blocks are prefetched.
-const AHEAD: usize = 24;
+/// From how many journal entries on helpers are worth waking.
+const MANY: usize = 32768;
+/// Shortest time between epochs nobody asked for while the disk cannot keep up.
+const SLOW: Duration = Duration::from_millis(80);
 
 struct Committer<'a> {
     s: &'a Shared,
@@ -692,7 +721,11 @@ impl Committer<'_> {
         loop {
             let stop = s.stop.load(Acquire);
             if !stop && !s.seal.load(Acquire) {
-                let left = s.cfg.interval.saturating_sub(last.elapsed());
+                // With the disk as the limit, epochs wait in line for longer than this
+                // anyway. Longer ones say the same with fewer bytes: overwritten values
+                // are not logged.
+                let slow = if s.pace.limited() { SLOW } else { Duration::ZERO };
+                let left = s.cfg.interval.max(slow).saturating_sub(last.elapsed());
                 if !left.is_zero() {
                     thread::park_timeout(left);
                     continue;
@@ -817,7 +850,8 @@ impl Committer<'_> {
             let ops = s.ctxs().map(|c| c.sides[par].ops.load(Relaxed)).sum::<u64>();
             let rec = (entries > 0).then(|| self.collect(e, ops, entries, now, then));
             if let Some(r) = &rec {
-                s.queued.fetch_add(r.size(), Relaxed);
+                let before = s.queued.fetch_add(r.size(), Relaxed);
+                s.pace.queued(r.size(), entries, before, s.cfg.queue_bytes);
             }
             let _ = self.tx.send(Msg::Epoch(e, rec));
             self.wake.notify();
@@ -841,7 +875,8 @@ impl Committer<'_> {
         }
         s.gathered.store(e, Release);
         s.arena.reap_orphans(e);
-        // Too much on its way to the disk: hold the next epoch back.
+        s.order.poke();
+        // Far too much on its way to the disk: hold the next epoch back.
         let mut n = 0;
         while s.queued.load(Acquire) > s.cfg.queue_bytes && !s.failed.load(Relaxed) {
             pause(&mut n);
@@ -852,16 +887,18 @@ impl Committer<'_> {
         }
     }
 
-    fn buf(&mut self) -> Buf {
+    /// Empty buffers for the next record.
+    fn spare_bufs(&mut self) -> Vec<Buf> {
         self.spare.extend(self.back.try_iter().flatten());
         // Keep no more memory around than the queue may use anyway.
         let mut total = 0;
         let cap = self.s.cfg.queue_bytes;
-        self.spare.retain(|b| {
+        self.spare.retain_mut(|b| {
+            b.clear();
             total += b.capacity();
             total <= cap
         });
-        self.spare.pop().unwrap_or_default()
+        std::mem::take(&mut self.spare)
     }
 
     /// Turn frozen epoch `e` into a record.
@@ -877,46 +914,43 @@ impl Committer<'_> {
         let par = (e & 1) as usize;
         let table = now.new;
         let chase = std::ptr::eq(table.ptr(), then.new.ptr());
-        let mut tasks = Vec::new();
-        for c in s.ctxs() {
-            let j = std::slice::from_raw_parts(c.sides[par].journal, c.sides[par].jlen.load(Acquire) as usize);
-            tasks.extend(j.chunks(TASK).map(Work));
-        }
-        let helpers = if entries >= MANY { s.cfg.helpers.min(tasks.len()) } else { 0 };
-        let mut bufs: Vec<Buf> = (0..=helpers).map(|_| self.buf()).collect();
-        let mut table_of_parts = vec![[0; PART]; helpers + 1];
-        let mut open = Vec::new();
-        Record::begin(&mut bufs[0], helpers + 1);
-        if helpers == 0 {
-            for w in &tasks {
-                gather(s, table, chase, e, w.0, &mut bufs[0], &mut open);
-            }
+        let journals: Vec<&[JEntry]> = s
+            .ctxs()
+            .map(|c| std::slice::from_raw_parts(c.sides[par].journal, c.sides[par].jlen.load(Acquire) as usize))
+            .collect();
+        let mut spare = self.spare_bufs();
+        let mut first = spare.pop().unwrap_or_default();
+        let g = Arc::new(Gather::new(e, table, chase, &journals, spare));
+        if entries <= 2 * RUN {
+            while g.work(s) {}
         } else {
-            let next = AtomicUsize::new(0);
-            let all = Mutex::new(&mut open);
+            *s.gather.lock().unwrap() = Some(g.clone());
+            s.gathering.store(true, Release);
             thread::scope(|sc| {
-                for (buf, part) in bufs[1..].iter_mut().zip(&mut table_of_parts[1..]) {
-                    let (tasks, next, all) = (&tasks, &next, &all);
-                    sc.spawn(move || {
-                        buf.clear();
-                        let mut open = Vec::new();
-                        while let Some(w) = tasks.get(next.fetch_add(1, Relaxed)) {
-                            gather(s, table, chase, e, w.0, buf, &mut open);
-                        }
-                        *part = Record::seal_part(buf, 0);
-                        all.lock().unwrap().append(&mut open);
-                    });
+                // Else sessions that wait for this epoch are all the help it needs.
+                let more = if entries < MANY { 1 } else { s.cfg.helpers };
+                for _ in 1..more {
+                    sc.spawn(|| while g.work(s) {});
                 }
+                while g.work(s) {}
             });
+            s.gathering.store(false, Relaxed);
+            *s.gather.lock().unwrap() = None;
         }
+        // Sessions may still be busy with the last tasks.
+        let (mut parts, open) = g.finish(&mut self.spare);
+        Record::begin(&mut first, parts.len() + 1);
         let t1 = Instant::now();
-        self.chase(e, table, &open, &mut bufs[0]);
+        self.chase(e, table, &open, &mut first);
         s.n.chase_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
-        table_of_parts[0] = Record::seal_part(&mut bufs[0], HEADER + (helpers + 1) * PART);
+        let head = HEADER + (parts.len() + 1) * PART;
+        let sealed = Record::seal_part(&mut first, head);
+        parts.insert(0, (first, sealed));
+        let (bufs, table_of_parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
         if let Some(tee) = &mut *s.tee.lock().unwrap() {
             let mut parts: Vec<Vec<u8>> = Vec::new();
             for (i, (b, p)) in bufs.iter().zip(&table_of_parts).enumerate() {
-                let from = if i == 0 { HEADER + (helpers + 1) * PART } else { 0 };
+                let from = if i == 0 { head } else { 0 };
                 parts.push(b.bytes()[from..from + crate::format::word(p, 0) as usize].to_vec());
             }
             tee.bytes += parts.iter().map(|p| p.len()).sum::<usize>();
@@ -944,7 +978,7 @@ impl Committer<'_> {
                 for x in std::slice::from_raw_parts(side.journal.add(*seen), n - *seen) {
                     if left.remove(&x.slot()).is_some() {
                         let m = table.load(x.slot() as usize).1;
-                        items.push(item(&table, x.slot() as usize, x.old, m, x.vk()));
+                        items.push(slot_item(&table, x.slot() as usize, x.old, m, x.vk()));
                         if items.len() == RUN {
                             emit_run(buf, &s.arena, s.seed, &items);
                             items.clear();
@@ -954,42 +988,6 @@ impl Committer<'_> {
                 *seen = n;
             }
             std::hint::spin_loop();
-        }
-        emit_run(buf, &s.arena, s.seed, &items);
-    }
-}
-
-struct Work<'a>(&'a [JEntry]);
-// SAFETY: a frozen journal is read-only.
-unsafe impl Sync for Work<'_> {}
-
-#[inline(always)]
-fn item(t: &Table, slot: usize, word: u64, meta: u64, vk: u64) -> Item {
-    Item { h: t.lay.hash_at(slot / 4, meta), word, kk: t.lay.kk(meta) as u8, vk: vk as u8 }
-}
-
-/// Encode the final state of the slots in `j`; slots already overwritten in the next
-/// epoch go to `open` instead.
-#[target_feature(enable = "avx2")]
-unsafe fn gather(s: &Shared, t: Table, chase: bool, e: u64, j: &[JEntry], buf: &mut Buf, open: &mut Vec<u64>) {
-    let next = t.lay.tag_of_epoch(e + 1);
-    let mut items = Vec::with_capacity(RUN);
-    for (n, part) in j.chunks(RUN).enumerate() {
-        items.clear();
-        for (i, x) in part.iter().enumerate() {
-            if let Some(a) = j.get(n * RUN + i + AHEAD) {
-                t.prefetch_slot(a.slot() as usize);
-            }
-            let slot = x.slot() as usize;
-            let (v, m) = t.load(slot);
-            if chase && t.lay.tag(m) == next {
-                open.push(slot as u64);
-                continue;
-            }
-            let it = item(&t, slot, v, m, t.lay.vk(m));
-            // Final values of e stay in place until e+1 has been gathered too.
-            it.prefetch(&s.arena);
-            items.push(it);
         }
         emit_run(buf, &s.arena, s.seed, &items);
     }

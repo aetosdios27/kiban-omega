@@ -142,17 +142,17 @@ def logo():
 
 def chart(theme, ink, quiet):
     rows = [
-        ("kiban-omega, sync every 5 ms", 108.7, ORANGE, BOLD),
-        ("FASTER, memory only", 85.0, quiet, REGULAR),
-        ("FASTER, checkpoint every 1 s", 36.0, quiet, REGULAR),
+        ("kiban-omega, sync every 5 ms", 110.8, ORANGE, BOLD),
+        ("FASTER, memory only", 85.3, quiet, REGULAR),
+        ("FASTER, checkpoint every 1 s", 30.9, quiet, REGULAR),
     ]
-    b, left, scale = [], 262, 420 / 108.7
+    b, left, scale = [], 262, 420 / 110.8
     for i, (name, mops, color, font) in enumerate(rows):
         y = 12 + i * 38
         b.append(text(name, left - 14, y + 18, 15.5, font, 0, "end", ink)[0])
         b.append(f'<rect x="{left}" y="{y}" width="{mops * scale:.1f}" height="25" fill="{color}"/>')
         b.append(text(f"{mops:.0f}M", left + mops * scale + 9, y + 18, 15.5, font, 0, "start", ink)[0])
-    save(f"bench-{theme}", 760, 126, b, "Operations per second. kiban-omega syncing every 5 ms: 109 million. FASTER in memory only: 85 million. FASTER with a checkpoint every second: 36 million.")
+    save(f"bench-{theme}", 760, 126, b, "Operations per second. kiban-omega syncing every 5 ms: 111 million. FASTER in memory only: 85 million. FASTER with a checkpoint every second: 31 million.")
 
 
 logo()

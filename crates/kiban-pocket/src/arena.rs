@@ -47,6 +47,9 @@ fn block(class: usize) -> u64 {
 pub fn footprint(loc: u64) -> i64 {
     block(class(len_of(loc))) as i64
 }
+/// Blocks a session frees when it needs one: all at once could take milliseconds.
+const SOME: usize = 512;
+
 /// Blocks of class `c` a session may hoard before it shares them.
 fn hoard(c: usize) -> usize {
     ((1 << 20) / block(c) as usize).clamp(4, 4096)
@@ -158,7 +161,7 @@ impl Heap {
     }
     #[cold]
     fn refill(&mut self, a: &Arena, c: usize, gathered: u64) -> Option<u64> {
-        self.reap(a, gathered);
+        self.reap(a, gathered, SOME);
         if let Some(o) = self.free[c].pop() {
             return Some(o);
         }
@@ -182,9 +185,10 @@ impl Heap {
         Some((*at - block(c)) >> 4)
     }
     /// Free every retired block whose readers are gone: retired in `r`, a reader in
-    /// `r + 1` may still hold it, so `r + 1` must be gathered.
-    pub fn reap(&mut self, a: &Arena, gathered: u64) {
-        while let Some(&(_, loc)) = self.retired.front().filter(|r| r.0 < gathered) {
+    /// `r + 1` may still hold it, so `r + 1` must be gathered. At most `max` at a time.
+    pub fn reap(&mut self, a: &Arena, gathered: u64, max: usize) {
+        for _ in 0..max {
+            let Some(&(_, loc)) = self.retired.front().filter(|r| r.0 < gathered) else { return };
             self.retired.pop_front();
             self.waiting -= block(class(len_of(loc)));
             self.release(a, loc);
