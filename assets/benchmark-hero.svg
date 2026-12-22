@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 436" fill="none">
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#FFFFFF" stroke-opacity="0.03" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="kibanBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="kibanBarBright" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E4E4E7"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="880" height="436" rx="12" fill="#09090B"/>
+  <rect width="880" height="436" rx="12" fill="url(#grid)"/>
+  <rect x="0.5" y="0.5" width="879" height="435" rx="11.5" stroke="#27272A" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="38" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="-0.02em">Durable Throughput vs. Microsoft FASTER</text>
+  <text x="32" y="56" fill="#71717A" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11">16 THREADS · 5M KEYS · MEDIAN M OPS/S (3 INTERLEAVED REPS, REAL NVME)</text>
+
+  <!-- Legend -->
+  <g transform="translate(520, 26)">
+    <rect x="0" y="2" width="10" height="10" rx="2" fill="url(#kibanBar)"/>
+    <text x="16" y="11" fill="#E4E4E7" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">Kiban-Ω (5 ms fdatasync)</text>
+    <rect x="196" y="2" width="10" height="10" rx="2" fill="#3F3F46"/>
+    <text x="212" y="11" fill="#A1A1AA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">FASTER (1s unsynced)</text>
+  </g>
+
+  <line x1="32" y1="74" x2="848" y2="74" stroke="#18181B" stroke-width="1"/>
+
+  <!-- Chart area: x=176 to x=756 (width = 580px, max = 270M => ~2.148 px per M ops/s) -->
+
+  <!-- Row 1: z5 8B (208.3 vs 63.1 -> 3.3x) -->
+  <g transform="translate(0, 92)">
+    <text x="32" y="14" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12.5" font-weight="600">z5 · 8B</text>
+    <text x="32" y="30" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">95% read / 5% write</text>
+    <rect x="184" y="2" width="447" height="14" rx="3" fill="url(#kibanBar)"/>
+    <text x="641" y="13" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12" font-weight="700">208.3M</text>
+    <text x="848" y="13" fill="#34D399" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" font-weight="600" text-anchor="end">3.3×</text>
+    <rect x="184" y="20" width="136" height="11" rx="2.5" fill="#3F3F46"/>
+    <text x="328" y="29" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">63.1M</text>
+  </g>
+
+  <!-- Row 2: z50 8B (108.7 vs 36.0 -> 3.0x) -->
+  <g transform="translate(0, 142)">
+    <text x="32" y="14" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12.5" font-weight="600">z50 · 8B</text>
+    <text x="32" y="30" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">50/50 Zipf</text>
+    <rect x="184" y="2" width="234" height="14" rx="3" fill="url(#kibanBar)"/>
+    <text x="428" y="13" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12" font-weight="700">108.7M</text>
+    <text x="848" y="13" fill="#34D399" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" font-weight="600" text-anchor="end">3.0×</text>
+    <rect x="184" y="20" width="77" height="11" rx="2.5" fill="#3F3F46"/>
+    <text x="269" y="29" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">36.0M</text>
+  </g>
+
+  <!-- Row 3: u50 8B (83.4 vs 16.0 -> 5.2x) -->
+  <g transform="translate(0, 192)">
+    <text x="32" y="14" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12.5" font-weight="600">u50 · 8B</text>
+    <text x="32" y="30" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">50/50 Uniform</text>
+    <rect x="184" y="2" width="179" height="14" rx="3" fill="url(#kibanBar)"/>
+    <text x="373" y="13" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12" font-weight="700">83.4M</text>
+    <text x="848" y="13" fill="#34D399" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" font-weight="600" text-anchor="end">5.2×</text>
+    <rect x="184" y="20" width="34" height="11" rx="2.5" fill="#3F3F46"/>
+    <text x="226" y="29" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">16.0M</text>
+  </g>
+
+  <!-- Row 4: z5 64B (98.1 vs 52.7 -> 1.9x) -->
+  <g transform="translate(0, 242)">
+    <text x="32" y="14" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12.5" font-weight="600">z5 · 64B</text>
+    <text x="32" y="30" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">95% read / 5% write</text>
+    <rect x="184" y="2" width="211" height="14" rx="3" fill="url(#kibanBar)"/>
+    <text x="405" y="13" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12" font-weight="700">98.1M</text>
+    <text x="848" y="13" fill="#34D399" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" font-weight="600" text-anchor="end">1.9×</text>
+    <rect x="184" y="20" width="113" height="11" rx="2.5" fill="#3F3F46"/>
+    <text x="305" y="29" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">52.7M</text>
+  </g>
+
+  <!-- Row 5: z50 64B (65.5 vs 36.3 -> 1.8x) -->
+  <g transform="translate(0, 292)">
+    <text x="32" y="14" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12.5" font-weight="600">z50 · 64B</text>
+    <text x="32" y="30" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">50/50 Zipf</text>
+    <rect x="184" y="2" width="141" height="14" rx="3" fill="url(#kibanBar)"/>
+    <text x="335" y="13" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12" font-weight="700">65.5M</text>
+    <text x="848" y="13" fill="#34D399" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" font-weight="600" text-anchor="end">1.8×</text>
+    <rect x="184" y="20" width="78" height="11" rx="2.5" fill="#3F3F46"/>
+    <text x="270" y="29" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">36.3M</text>
+  </g>
+
+  <!-- Row 6: z0 64B batch 32 (265.7 vs 93.5 mem-only -> 2.8x) -->
+  <g transform="translate(0, 342)">
+    <text x="32" y="14" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12.5" font-weight="600">z0 · 64B</text>
+    <text x="32" y="30" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">100% read (batch 32)</text>
+    <rect x="184" y="2" width="571" height="14" rx="3" fill="url(#kibanBarBright)"/>
+    <text x="765" y="13" fill="#FAFAFA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="12" font-weight="700">265.7M</text>
+    <text x="848" y="13" fill="#E4E4E7" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" font-weight="600" text-anchor="end">2.8×</text>
+    <rect x="184" y="20" width="201" height="11" rx="2.5" fill="#3F3F46"/>
+    <text x="393" y="29" fill="#71717A" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">93.5M (FASTER ck0, single-op)</text>
+  </g>
+
+  <!-- Footer Strip -->
+  <line x1="32" y1="394" x2="848" y2="394" stroke="#18181B" stroke-width="1"/>
+  <text x="32" y="418" fill="#A1A1AA" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">HOT PUT 16 ns  ·  HOT GET 8 ns  ·  COLD REOPEN 0.57 s (42× FASTER)  ·  2.96 B/WRITE ON DISK</text>
+  <text x="848" y="418" text-anchor="end" fill="#52525B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">276 / 276 VALID</text>
+</svg>
