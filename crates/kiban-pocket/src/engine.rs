@@ -514,8 +514,10 @@ impl Engine {
         log::sync_dir(&dir)?;
         s.closed_bytes.store(tail.log_bytes - tail.valid_bytes, Relaxed);
         s.start_log.store(tail.epoch + 1, Release);
+        // Until that epoch has begun, and not only been announced: what is written in the one
+        // before is not logged.
         let mut n = 0;
-        while s.log_from.load(Acquire) == u64::MAX {
+        while s.cur.load(Acquire) < s.log_from.load(Acquire) {
             s.request_seal();
             pause(&mut n);
         }

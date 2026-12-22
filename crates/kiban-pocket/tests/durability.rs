@@ -98,7 +98,12 @@ fn a_torn_tail_leaves_an_exact_epoch() {
 fn damage_is_cut_off_or_refused() {
     let d = Dir::new("damage");
     let eng = Engine::open(small(&d.0)).unwrap();
-    let seen = hammer(&eng, 8, 6000, 1000, 1000, 2);
+    let mut seen = hammer(&eng, 8, 6000, 1000, 1000, 2);
+    // However busy the machine is, there are enough epochs for a middle.
+    for round in 3..63 {
+        seen.extend(hammer(&eng, 8, 60, 1000, 0, round));
+        eng.wait_durable(eng.epoch()).unwrap();
+    }
     drop(eng);
     let oracle = Oracle::new(&seen);
     let all = log::recover(&d.0, 4).unwrap().epochs();
@@ -108,7 +113,7 @@ fn damage_is_cut_off_or_refused() {
     for i in 0..200 {
         let mut b = bytes.clone();
         // Half of the time in the last few records, where nothing vouches for it yet.
-        let n = if i % 2 == 0 { all.len() - 1 - r.below(3) as usize } else { r.below(all.len() as u64) as usize };
+        let n = if i % 2 == 0 { all.len() - 1 - r.below(all.len().min(3) as u64) as usize } else { r.below(all.len() as u64) as usize };
         let from = 4096 + all[..n].iter().map(|e| e.3).sum::<usize>();
         let at = from + r.below(all[n].3 as u64) as usize;
         match i % 3 {
@@ -169,7 +174,11 @@ fn checkpoints_under_load() {
                 n
             });
             let mut seen = Vec::new();
-            for round in 0..8 {
+            // On a slow disk a checkpoint can take longer than all eight rounds.
+            for round in 0..200 {
+                if round >= 8 && eng.stats().checkpoints >= 3 {
+                    break;
+                }
                 seen.extend(hammer(&eng, 16, 6000, 3000, 6000, round));
             }
             done.store(true, Relaxed);
@@ -334,11 +343,18 @@ fn reopening_beside_forks() {
                 }
             });
         }
+        // Also after a failure, or the scope waits for ever.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        let _stop = Stop(&stop);
         for i in 0..100u64 {
             let eng = Engine::open(small(&d.0)).expect("reopen");
             assert_eq!(eng.len() as u64, i);
             eng.session().put_u64(i, i).unwrap();
         }
-        stop.store(true, Relaxed);
     });
 }
