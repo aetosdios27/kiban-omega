@@ -28,13 +28,15 @@ kiban-omega logs the *final value* of each key once per 5 ms window, however man
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/bench-light.svg">
-    <img src="assets/bench-light.svg" width="760" alt="Operations per second. kiban-omega syncing every 5 ms: 139 million. FASTER in memory only: 111 million. FASTER with a checkpoint every second: 36 million.">
+    <img src="assets/bench-light.svg" width="760" alt="Operations per second. kiban-omega syncing every 5 ms: 139 million. FASTER in memory only: 111 million. Tsavorite in memory only: 50 million. FASTER with a checkpoint every second: 36 million. Tsavorite with a checkpoint every second: 33 million.">
   </picture>
 </p>
 
 <p align="center">
-  <i>Operations per second against <a href="https://github.com/microsoft/FASTER">Microsoft FASTER</a>. Half reads, half writes, 8-byte values, 16 threads. <a href="#performance">Details</a>.</i>
+  <i>Operations per second against Microsoft's <a href="https://github.com/microsoft/FASTER">FASTER</a> and its successor <a href="https://github.com/microsoft/garnet/tree/main/libs/storage/Tsavorite">Tsavorite</a>. Half reads, half writes, 8-byte values, 16 threads. <a href="#in-memory">Details</a>.</i>
 </p>
+
+Data can also be larger than memory. With 4.3 GB of it and 1 GB of RAM, kiban-omega loads 1.5 times as fast as a tuned RocksDB and does 1.4 to 1.5 times as many mixed reads and writes. RocksDB is 7% ahead at plain reads from 16 threads, and uses less memory. [All results](#larger-than-memory).
 
 ## Getting started
 
@@ -179,6 +181,7 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 
 ## Limits
 
+* **It is young.** All results come from one laptop, and there are no known production users. If you run [`tools/hotrace`](tools/hotrace) or [`tools/diskrace`](tools/diskrace) on other hardware, please [open an issue](https://github.com/aetosdios27/kiban-omega/issues) with what you get, whoever wins.
 * **Data larger than RAM is opt-in.** By default the ordered tier keeps its keys and values in memory. `cold_on_disk: true` keeps them on disk instead, at about 2.4 bytes of memory per key. There is no way back, merging needs up to twice the space, and a read panics if the disk fails or a file is damaged.
 * **Nothing outruns the disk.** When data arrives faster than the disk takes it, writers are slowed down. Most waits are short, but while loading the 1 GB test above the longest was between 0.13 and 0.35 s, depending on the run.
 * **Waiting for every sync costs one sync.** Calling `wait_durable` after every 256 writes holds a 50% write load to about 7M operations per second. Waiting for the token from four batches earlier gives about 35M, with up to 1,280 writes per thread unconfirmed.
