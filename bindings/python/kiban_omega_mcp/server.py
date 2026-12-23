@@ -23,10 +23,11 @@ MAX_RESULTS = 100
 
 # Clients show this to the model at the start of a session.
 INSTRUCTIONS = (
-    "This is your memory of the user from earlier sessions: preferences, rules, decisions, "
-    "projects. `search` it before you start on a request, also when the user does not mention "
-    "it: they expect you to know. When they tell you something that will matter in later "
-    "sessions, `remember` it. Memories can be out of date."
+    "Call `search` before you answer the first message of a session, and again when the topic "
+    "changes. It holds what the user told you in earlier sessions: preferences, rules, things "
+    "not to touch, decisions. They expect you to know these and will not mention them, and "
+    "without looking you cannot tell that you are missing one. When they tell you something "
+    "that will matter in later sessions, `remember` it. Memories can be out of date."
 )
 
 # Importance and age decide between memories that match equally well. With the default weight,
@@ -85,9 +86,9 @@ TOOLS = [
     ),
     _tool(
         "search",
-        "Find memories by what they say. Returns their text, best match first; the last ones may "
-        "have little to do with the query. `superseded` means a newer version of that fact "
-        "exists.",
+        "Look here before the first answer of a session. Finds what the user told you in earlier "
+        "ones, by what it says. Best match first; the last ones may have little to do with the "
+        "query. `superseded` means a newer version of that fact exists.",
         ["query"],
         query={"type": "string"},
         agent_id=_AGENT,
@@ -127,6 +128,8 @@ TOOLS = [
     _tool("sync", "Wait until everything written so far is on disk.", []),
     _tool("stats", "Storage statistics.", []),
 ]
+# Claude Code only shows the names of most tools until it looks them up. Not of this one.
+next(t for t in TOOLS if t["name"] == "search")["_meta"] = {"anthropic/alwaysLoad": True}
 
 
 class ToolError(Exception):
