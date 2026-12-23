@@ -17,18 +17,26 @@ use std::time::{Duration, Instant};
 const GOAL: f64 = 0.1;
 /// A queue this short says nothing about the speed of the disk, and is never a problem.
 const FEW: usize = 8 << 20;
+/// Longest one write waits for pacing while the session's backlog stays small.
+const SLICE: u64 = 2_500;
+/// Above this much unpaid pacing debt, wait it down instead of deferring more.
+const MAX_DEBT: u64 = 500_000;
+
+/// Separate cache line for the contended pacing clock.
+#[repr(align(128))]
+struct Due(AtomicU64);
 
 pub(crate) struct Pace {
     base: Instant,
     /// What one first touch costs, in 1/1024 ns. 0 while the disk keeps up.
     price: AtomicU64,
-    /// Everything sold so far is paid for at this time, in ns since `base`.
-    due: AtomicU64,
     /// What the disk takes, in bytes per second.
     rate: AtomicU64,
     /// Bytes of log per first touch.
     each: AtomicU64,
     window: Mutex<Window>,
+    /// Everything sold so far is paid for at this time, in ns since `base`.
+    due: Due,
 }
 /// A measurement of the disk.
 struct Window {
@@ -44,10 +52,10 @@ impl Default for Pace {
         Self {
             base: now,
             price: AtomicU64::new(0),
-            due: AtomicU64::new(0),
             rate: AtomicU64::new(1 << 30),
             each: AtomicU64::new(32),
             window: Mutex::new(Window { since: now, bytes: 0, busy: false }),
+            due: Due(AtomicU64::new(0)),
         }
     }
 }
@@ -96,32 +104,57 @@ impl Pace {
         (self.each.load(Relaxed) as f64 / sell * 1e9 * 1024.0) as u64 + 1
     }
 
-    /// Pay for `n` first touches. Call while not announced.
+    /// Pay for `n` first touches, spreading the wait across writes in `SLICE` portions
+    /// while debt stays below `MAX_DEBT`. Call while not announced.
     #[cold]
-    pub fn pay(&self, n: usize, s: &Shared) {
+    pub fn pay(&self, n: usize, until: &mut u64, s: &Shared) {
+        let price = self.price.load(Relaxed);
+        if price == 0 {
+            *until = 0;
+            return;
+        }
         let now = || self.base.elapsed().as_nanos() as u64;
-        let cost = (n as u64).saturating_mul(self.price.load(Relaxed)) >> 10;
-        let mut due = self.due.load(Relaxed);
-        let mine = loop {
-            let next = due.max(now()) + cost;
-            match self.due.compare_exchange_weak(due, next, Relaxed, Relaxed) {
-                Ok(_) => break next,
-                Err(d) => due = d,
-            }
-        };
+        let t = now();
+        if n > 0 {
+            let cost = (n as u64).saturating_mul(price) >> 10;
+            let mut due = self.due.0.load(Relaxed);
+            let mine = loop {
+                let next = due.max(t) + cost;
+                match self.due.0.compare_exchange_weak(due, next, Relaxed, Relaxed) {
+                    Ok(_) => break next,
+                    Err(d) => due = d,
+                }
+            };
+            *until = (*until).max(mine);
+        }
+        let target = (*until).min(t + SLICE);
         while self.limited() && !s.failed() {
-            let left = mine.saturating_sub(now());
+            let cur = now();
+            let left = (*until).saturating_sub(cur);
             if left == 0 {
+                *until = 0;
                 return;
             }
-            if s.help_gather() {
+            if left <= MAX_DEBT && cur >= target {
+                return;
+            }
+            // Only help encode when debt is already large, so we do not overshoot.
+            if left > MAX_DEBT && s.help_gather(false) {
                 continue;
             }
-            // Sleeping takes some 50 microseconds more than asked for.
-            match left {
-                0..60_000 => thread::yield_now(),
-                _ => thread::sleep(Duration::from_nanos((left - 50_000).min(1_000_000))),
+            let wait = if left > MAX_DEBT { left - MAX_DEBT } else { target.saturating_sub(cur) };
+            // Spin for short waits: yielding can stall for tens of microseconds under
+            // load, and sleeping takes some 50 microseconds more than asked for.
+            match wait {
+                0..5_000 => {
+                    for _ in 0..8 {
+                        std::hint::spin_loop();
+                    }
+                }
+                5_000..60_000 => thread::yield_now(),
+                _ => thread::sleep(Duration::from_nanos((wait - 50_000).min(1_000_000))),
             }
         }
+        *until = 0;
     }
 }

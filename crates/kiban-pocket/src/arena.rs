@@ -35,25 +35,41 @@ fn class(len: usize) -> usize {
     2 * p + 1 - (p > 0 && units <= 3 << (p - 1)) as usize
 }
 #[inline(always)]
-fn block(class: usize) -> u64 {
+const fn block(class: usize) -> u64 {
     match class {
         0 => 16,
         c if c % 2 == 1 => 32 << (c / 2),
         c => 24 << (c / 2),
     }
 }
+const BLOCK: [u64; CLASSES] = {
+    let mut a = [0; CLASSES];
+    let mut i = 0;
+    while i < CLASSES {
+        a[i] = block(i);
+        i += 1;
+    }
+    a
+};
 /// Memory taken by the block behind `loc`.
 #[inline(always)]
 pub fn footprint(loc: u64) -> i64 {
-    block(class(len_of(loc))) as i64
+    BLOCK[class(len_of(loc))] as i64
 }
 /// Blocks a session frees when it needs one: all at once could take milliseconds.
 const SOME: usize = 512;
 
 /// Blocks of class `c` a session may hoard before it shares them.
-fn hoard(c: usize) -> usize {
-    ((1 << 20) / block(c) as usize).clamp(4, 4096)
-}
+const HOARD: [usize; CLASSES] = {
+    let mut a = [0; CLASSES];
+    let mut i = 0;
+    while i < CLASSES {
+        let n = (1 << 20) / BLOCK[i] as usize;
+        a[i] = if n < 4 { 4 } else if n > 1024 { 1024 } else { n };
+        i += 1;
+    }
+    a
+};
 
 pub struct Arena {
     mem: Region,
@@ -153,6 +169,14 @@ impl Heap {
     pub fn alloc(&mut self, a: &Arena, len: usize, gathered: u64) -> Option<u64> {
         debug_assert!(len <= MAX_BLOCK);
         let c = class(len);
+        if let Some(&(e, loc)) = self.retired.front()
+            && e < gathered
+            && class(len_of(loc)) == c
+        {
+            self.retired.pop_front();
+            self.waiting -= BLOCK[c];
+            return Some((loc >> LEN_BITS) << LEN_BITS | len as u64);
+        }
         let off = match self.free[c].pop() {
             Some(o) => o,
             None => self.refill(a, c, gathered)?,
@@ -168,7 +192,7 @@ impl Heap {
         let (n, pool) = &a.pool[c];
         if n.load(Relaxed) > 0 {
             let mut p = pool.lock().unwrap();
-            let keep = p.len().saturating_sub(hoard(c) / 2);
+            let keep = p.len().saturating_sub(HOARD[c] / 2);
             self.free[c].extend(p.drain(keep..));
             n.store(p.len(), Relaxed);
             if let Some(o) = self.free[c].pop() {
@@ -176,38 +200,61 @@ impl Heap {
             }
         }
         let (at, end, step) = &mut self.bump[c];
-        if *at + block(c) > *end {
-            *step = (*step * 2).clamp(MIN_CHUNK, MAX_CHUNK).max(block(c)).next_multiple_of(64);
-            *at = a.grab(*step)?;
+        if *at + BLOCK[c] > *end {
+            *step = (*step * 2).clamp(MIN_CHUNK, MAX_CHUNK).max(BLOCK[c]).next_multiple_of(64);
+            let Some(got) = a.grab(*step) else {
+                // Arena is at its limit: drain every eligible retired block before failing.
+                self.reap(a, gathered, usize::MAX);
+                if let Some(o) = self.free[c].pop() {
+                    return Some(o);
+                }
+                let (n, pool) = &a.pool[c];
+                if n.load(Relaxed) > 0 {
+                    let mut p = pool.lock().unwrap();
+                    let keep = p.len().saturating_sub(HOARD[c] / 2);
+                    self.free[c].extend(p.drain(keep..));
+                    n.store(p.len(), Relaxed);
+                    return self.free[c].pop();
+                }
+                return None;
+            };
+            *at = got;
             *end = *at + *step;
         }
-        *at += block(c);
-        Some((*at - block(c)) >> 4)
+        *at += BLOCK[c];
+        Some((*at - BLOCK[c]) >> 4)
     }
     /// Free every retired block whose readers are gone: retired in `r`, a reader in
     /// `r + 1` may still hold it, so `r + 1` must be gathered. At most `max` at a time.
-    pub fn reap(&mut self, a: &Arena, gathered: u64, max: usize) {
-        for _ in 0..max {
-            let Some(&(_, loc)) = self.retired.front().filter(|r| r.0 < gathered) else { return };
+    pub fn reap(&mut self, a: &Arena, gathered: u64, max: usize) -> usize {
+        let mut done = 0;
+        while done < max {
+            let Some(&(_, loc)) = self.retired.front().filter(|r| r.0 < gathered) else { break };
             self.retired.pop_front();
-            self.waiting -= block(class(len_of(loc)));
-            self.release(a, loc);
+            let c = class(len_of(loc));
+            self.waiting -= BLOCK[c];
+            self.release_class(a, c, loc >> LEN_BITS);
+            done += 1;
+        }
+        done
+    }
+    #[inline(always)]
+    fn release_class(&mut self, a: &Arena, c: usize, off: u64) {
+        self.free[c].push(off);
+        // A session that frees more than it allocates must not starve the others.
+        if self.free[c].len() > HOARD[c] {
+            let keep = HOARD[c] / 2;
+            a.share(c, self.free[c].drain(keep..));
         }
     }
     /// Give back a block no other thread can reach.
     #[inline]
     pub fn release(&mut self, a: &Arena, loc: u64) {
-        let c = class(len_of(loc));
-        self.free[c].push(loc >> LEN_BITS);
-        // A session that frees more than it allocates must not starve the others.
-        if self.free[c].len() > hoard(c) {
-            let keep = hoard(c) / 2;
-            a.share(c, self.free[c].drain(keep..));
-        }
+        self.release_class(a, class(len_of(loc)), loc >> LEN_BITS);
     }
     #[inline]
     pub fn retire(&mut self, epoch: u64, loc: u64) {
-        self.waiting += block(class(len_of(loc)));
+        self.waiting += BLOCK[class(len_of(loc))];
         self.retired.push_back((epoch, loc));
     }
     /// The session is over: hand everything to the others.

@@ -325,7 +325,7 @@ impl Shared {
                 self.request_seal();
                 asked = cur;
             }
-            if self.gathered.load(Acquire) < e && self.help_gather() {
+            if self.gathered.load(Acquire) < e && self.help_gather(true) {
                 continue;
             }
             let g = self.wait.0.lock().unwrap();
@@ -336,12 +336,12 @@ impl Shared {
         Ok(())
     }
     /// Take part in encoding a large epoch, for one task. False if there is nothing to do.
-    pub fn help_gather(&self) -> bool {
+    pub fn help_gather(&self, helper: bool) -> bool {
         if !self.gathering.load(Acquire) {
             return false;
         }
         let g = self.gather.lock().unwrap().clone();
-        g.is_some_and(|g| g.work(self))
+        g.is_some_and(|g| g.work(self, helper))
     }
     /// Block until epoch `e` is quiescent and gathered.
     pub fn wait_gathered(&self, e: u64) {
@@ -941,7 +941,7 @@ impl Committer<'_> {
         let mut first = spare.pop().unwrap_or_default();
         let g = Arc::new(Gather::new(e, table, chase, &journals, spare));
         if entries <= 2 * RUN {
-            while g.work(s) {}
+            while g.work(s, true) {}
         } else {
             *s.gather.lock().unwrap() = Some(g.clone());
             s.gathering.store(true, Release);
@@ -949,9 +949,9 @@ impl Committer<'_> {
                 // Else sessions that wait for this epoch are all the help it needs.
                 let more = if entries < MANY { 1 } else { s.cfg.helpers };
                 for _ in 1..more {
-                    sc.spawn(|| while g.work(s) {});
+                    sc.spawn(|| g.run_helper(s));
                 }
-                while g.work(s) {}
+                g.run_helper(s);
             });
             s.gathering.store(false, Relaxed);
             *s.gather.lock().unwrap() = None;

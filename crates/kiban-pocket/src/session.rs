@@ -207,6 +207,8 @@ pub struct Session<'a> {
     fresh: usize,
     /// First touches not yet paid for, see [`Pace`](crate::pace::Pace).
     owed: usize,
+    /// Pacing deadline deferred across writes, in ns since `pace.base`.
+    pay_until: u64,
     /// Something is owed, or much memory is waiting for reclamation.
     over: bool,
     _not_sync: PhantomData<*mut ()>,
@@ -248,6 +250,7 @@ impl<'a> Session<'a> {
             last_write: IDLE,
             fresh: 0,
             owed: 0,
+            pay_until: 0,
             over: false,
             _not_sync: PhantomData,
         })
@@ -308,6 +311,9 @@ impl<'a> Session<'a> {
         if self.logging && self.jlen + SLACK > s.cfg.journal_cap {
             self.stall = e;
         }
+        if self.heap().waiting > (2 << 20) {
+            self.heap().reap(&s.arena, s.gathered.load(Acquire), 512);
+        }
     }
     #[cold]
     fn wait_epoch(&self, e: u64) {
@@ -316,7 +322,7 @@ impl<'a> Session<'a> {
             if n.is_multiple_of(1024) {
                 self.s.request_seal();
             }
-            if self.s.help_gather() {
+            if self.s.help_gather(true) {
                 continue;
             }
             n += 1;
@@ -422,7 +428,7 @@ impl<'a> Session<'a> {
             self.heap().retire(e, old);
             // A long key that was dead had its record counted apart.
             live_add(if ovk == V_NONE { &self.ctx.dead } else { &self.ctx.bytes }, -footprint(old));
-            self.over = self.owed > 0 || self.heap().waiting > self.s.cfg.retire_cap / 2;
+            self.over = self.owed > 0 || self.pay_until > 0 || self.heap().waiting > self.s.cfg.retire_cap / 2;
         }
         if LONG && vk == V_NONE {
             live_add(&self.ctx.bytes, -footprint(old));
@@ -461,11 +467,11 @@ impl<'a> Session<'a> {
         self.jlen += 1;
         self.ctx.sides[(self.e & 1) as usize].jlen.store(self.jlen as u64, Release);
         if self.jlen.is_multiple_of(32) {
-            self.journal_level();
+            self.journal_check();
         }
     }
     #[cold]
-    fn journal_level(&mut self) {
+    fn journal_check(&mut self) {
         let cap = self.s.cfg.journal_cap;
         if self.s.pace.limited() {
             self.owed += 32;
@@ -480,7 +486,7 @@ impl<'a> Session<'a> {
         // The epoch before is still being encoded, and this one is getting large. Two
         // entries of that for each of ours, and it cannot become any larger.
         if self.jlen > ASSIST && self.jlen.is_multiple_of(128) {
-            self.s.help_gather();
+            self.s.help_gather(false);
         }
     }
 
@@ -608,7 +614,7 @@ impl<'a> Session<'a> {
             }
             s.want_room.store(v, Release);
             s.request_seal();
-            if !s.help_gather() && !self.help_move() {
+            if !s.help_gather(true) && !self.help_move() {
                 pause(&mut n);
             }
         }
@@ -630,21 +636,32 @@ impl<'a> Session<'a> {
     /// while not announced.
     #[cold]
     fn throttle(&mut self) {
-        if self.owed > 0 {
-            self.s.pace.pay(std::mem::take(&mut self.owed), self.s);
+        let owed = std::mem::take(&mut self.owed);
+        if owed > 0 || self.pay_until > 0 {
+            self.s.pace.pay(owed, &mut self.pay_until, self.s);
         }
         let (s, mut n) = (self.s, 0);
+        if self.heap().waiting <= s.cfg.retire_cap / 2 {
+            if owed > 0 && self.heap().waiting > (2 << 20) {
+                self.heap().reap(&s.arena, s.gathered.load(Acquire), 64);
+            }
+            self.over = self.pay_until > 0 || self.heap().waiting > s.cfg.retire_cap / 2;
+            return;
+        }
         loop {
-            self.heap().reap(&s.arena, s.gathered.load(Acquire), usize::MAX);
+            let reaped = self.heap().reap(&s.arena, s.gathered.load(Acquire), 256);
             let w = self.heap().waiting;
-            self.over = w > s.cfg.retire_cap / 2;
-            if self.over {
+            self.over = self.pay_until > 0 || w > s.cfg.retire_cap / 2;
+            if w > s.cfg.retire_cap / 2 {
                 s.request_seal();
             }
             if w <= s.cfg.retire_cap {
                 return;
             }
-            if !s.help_gather() {
+            if reaped > 0 {
+                continue;
+            }
+            if !s.help_gather(true) {
                 pause(&mut n);
             }
         }
