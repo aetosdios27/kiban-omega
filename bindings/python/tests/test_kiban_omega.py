@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,6 +138,127 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                 srch_hits = json.loads(srch["result"]["content"][0]["text"])["hits"]
                 self.assertEqual(srch_hits[0]["memory_id"], c1_id)
                 self.assertFalse(srch_hits[0]["superseded"])
+
+    def test_mcp_session_over_stdio(self) -> None:
+        """What a client like Claude does: the real process, text only, no embeddings."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with McpClient(tmp) as c:
+                c.request("initialize", protocolVersion="2025-06-18")
+                c.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                names = {t["name"] for t in c.request("tools/list")["result"]["tools"]}
+                self.assertLessEqual({"remember", "search", "recent", "forget"}, names)
+
+                old = c.tool("remember", content="Jonas lives in Berlin.", fact_key="jonas:city")
+                new = c.tool("remember", content="Jonas moved to Oslo. \u2603", fact_key="jonas:city")
+                c.tool("remember", content="The build uses cargo nextest.", entities=["cargo"])
+                c.tool("remember", content="Somebody else's secret.", agent_id=1)
+
+                hits = c.tool("search", query="where does Jonas live")["hits"]
+                self.assertEqual(hits[0]["content"], "Jonas moved to Oslo. \u2603")
+                self.assertEqual({h["memory_id"]: h["superseded"] for h in hits}[old["memory_id"]], True)
+                self.assertFalse(any("secret" in h["content"] for h in hits))
+                self.assertEqual(
+                    c.tool("search", query="cargo")["hits"][0]["content"],
+                    "The build uses cargo nextest.",
+                )
+                recent = c.tool("recent", k=2)["entries"]
+                self.assertEqual(recent[1]["content"], "Jonas moved to Oslo. \u2603")
+
+                # Another agent's memory, and one that does not exist.
+                self.assertEqual(
+                    c.tool("forget", memory_ids=[new["memory_id"]], agent_id=1)["forgotten"], []
+                )
+                gone = c.tool("forget", memory_ids=[new["memory_id"], "0" * 32])
+                self.assertEqual(gone["forgotten"], [new["memory_id"]])
+                self.assertEqual(gone["not_found"], ["0" * 32])
+                files = [p for p in Path(tmp).rglob("*") if p.is_file()]
+                self.assertFalse([p for p in files if b"moved to Oslo" in p.read_bytes()])
+                self.assertTrue([p for p in files if b"lives in Berlin" in p.read_bytes()])
+
+            # A new session.
+            with McpClient(tmp) as c:
+                hits = c.tool("search", query="where does Jonas live")["hits"]
+                self.assertEqual(hits[0]["content"], "Jonas lives in Berlin.")
+                self.assertFalse(hits[0]["superseded"])
+                self.assertFalse(c.tool("recall_by_id", memory_id=new["memory_id"])["found"])
+
+    def test_mcp_servers_do_not_share_a_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as c:
+            c.request("ping")
+            second = subprocess.run(
+                [sys.executable, "-m", "kiban_omega_mcp"],
+                env={**os.environ, "KIBAN_OMEGA_DIR": tmp},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("in use", second.stderr)
+
+    def test_mcp_mistakes_get_an_answer_and_do_not_end_the_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as c:
+            for name, args in [
+                ("remember", {}),
+                ("remember", {"content": "x", "agent_id": 2**32}),
+                ("remember", {"content": "x", "agent_id": -1}),
+                ("remember", {"content": "x", "entities": "not a list"}),
+                ("recall_by_id", {"memory_id": "nonsense"}),
+                ("search", {"query": "x", "k": "many"}),
+                ("forget", {}),
+                ("forget", {"memory_ids": ["nonsense"]}),
+            ]:
+                result = c.request("tools/call", name=name, arguments=args)["result"]
+                self.assertTrue(result.get("isError"), (name, args, result))
+            self.assertEqual(c.request("tools/call", name="nope")["error"]["code"], -32602)
+            self.assertEqual(c.request("nope")["error"]["code"], -32601)
+            c.write("{broken")
+            self.assertEqual(c.read()["error"]["code"], -32700)
+            c.send([1, 2])
+            self.assertEqual(c.read()["error"]["code"], -32600)
+            self.assertEqual(c.request("ping")["result"], {})
+            self.assertEqual(c.tool("search", query="anything")["hits"], [])
+
+
+class McpClient:
+    """Talks to `python -m kiban_omega_mcp`."""
+
+    def __init__(self, directory: str) -> None:
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "kiban_omega_mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "KIBAN_OMEGA_DIR": directory},
+            encoding="utf-8",
+        )
+        self.last_id = 0
+
+    def __enter__(self) -> "McpClient":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.proc.communicate(timeout=30)
+
+    def write(self, line: str) -> None:
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def send(self, message: object) -> None:
+        self.write(json.dumps(message))
+
+    def read(self) -> dict:
+        return json.loads(self.proc.stdout.readline())
+
+    def request(self, method: str, **params: object) -> dict:
+        self.last_id += 1
+        self.send({"jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params})
+        reply = self.read()
+        assert reply["id"] == self.last_id, reply
+        return reply
+
+    def tool(self, name: str, **arguments: object) -> dict:
+        result = self.request("tools/call", name=name, arguments=arguments)["result"]
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
 
 
 if __name__ == "__main__":

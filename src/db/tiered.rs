@@ -155,9 +155,20 @@ impl<B: StorageBackend> Cold<B> {
     /// index merge is running.
     fn delete(
         &self,
+        no_merge: &ColdAuxiliaryState,
+        at: usize,
+        keys: Vec<(&[u8], u64)>,
+    ) -> io::Result<DurabilityToken> {
+        self.remove(no_merge, at, keys, false)
+    }
+
+    /// [`Self::delete`], optionally with the values erased from disk by the next compaction.
+    fn remove(
+        &self,
         _no_merge: &ColdAuxiliaryState,
         at: usize,
         keys: Vec<(&[u8], u64)>,
+        erase: bool,
     ) -> io::Result<DurabilityToken> {
         let (slot, home) = (&self.ordered[at], self.lane(at));
         let _write_order = slot.write_order.lock().unwrap();
@@ -180,7 +191,11 @@ impl<B: StorageBackend> Cold<B> {
                     let id = id.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "a live key has no record")
                     })?;
-                    self.wal.delete(lane as u16, b"kv:", key, id, None)?;
+                    if erase {
+                        self.wal.erase(lane as u16, b"kv:", key, id, None)?;
+                    } else {
+                        self.wal.delete(lane as u16, b"kv:", key, id, None)?;
+                    }
                     any = true;
                 }
             }
@@ -527,6 +542,19 @@ impl<B: StorageBackend> KibanOmega<B> {
         }
         let shard = shard_of(self.ordered.len(), hash_of(key));
         self.put_ordered((shard % self.opts.num_lanes) as u16, key, value)
+    }
+
+    /// Remove the search record of a memory, if there is one.
+    pub(super) fn erase_sidecar(
+        &self,
+        no_merge: &ColdAuxiliaryState,
+        agent_id: u32,
+        id: MemoryId,
+    ) -> io::Result<()> {
+        let key = CognitiveRecord::wal_key(agent_id, id);
+        let hash = hash_of(&key);
+        let at = shard_of(self.ordered.len(), hash);
+        self.cold().remove(no_merge, at, vec![(&key, hash)], true).map(drop)
     }
 
     /// Remove `key`. Without the pocket L0 tier this rebuilds one of the index's shards,

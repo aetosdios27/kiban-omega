@@ -113,6 +113,15 @@ KoStatus ko_output_gate(
 
 KoStatus ko_sync_all(KoDb *db);
 KoStatus ko_compact(KoDb *db, int *out_proof_ok);
+
+/* Deletes a memory of agent_id from reads and search. KO_NOT_FOUND if the agent has none with
+ * this id. Call ko_purge_deleted to also take the text off the disk. */
+KoStatus ko_delete_memory(KoDb *db, uint32_t agent_id, KoMemoryId id, KoDurabilityToken *out_token);
+/* Removes the text of all memories deleted so far from the store's files. */
+KoStatus ko_purge_deleted(KoDb *db);
+/* The id of the memory a KoTopEntry points to. KO_NOT_FOUND if it has been deleted since. */
+KoStatus ko_memory_id_at(KoDb *db, uint64_t locator, KoMemoryId *out_id);
+
 KoStatus ko_on_llm_wait_hint(KoDb *db, uint32_t agent_id);
 KoStatus ko_stats(KoDb *db, KoStats *out_stats);
 

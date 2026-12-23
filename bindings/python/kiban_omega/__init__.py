@@ -225,6 +225,24 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.ko_compact.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
     lib.ko_compact.restype = ctypes.c_int
 
+    lib.ko_delete_memory.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        _KoMemoryId,
+        ctypes.POINTER(_KoDurabilityToken),
+    ]
+    lib.ko_delete_memory.restype = ctypes.c_int
+
+    lib.ko_purge_deleted.argtypes = [ctypes.c_void_p]
+    lib.ko_purge_deleted.restype = ctypes.c_int
+
+    lib.ko_memory_id_at.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(_KoMemoryId),
+    ]
+    lib.ko_memory_id_at.restype = ctypes.c_int
+
     lib.ko_on_llm_wait_hint.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.ko_on_llm_wait_hint.restype = ctypes.c_int
 
@@ -555,6 +573,38 @@ class KibanOmega:
         if rc != 0:
             raise KibanOmegaError(f"ko_compact failed: {rc}")
         return bool(proof_ok.value)
+
+    def delete_memory(self, agent_id: int, mem_id: MemoryId) -> Optional[DurabilityToken]:
+        """Delete a memory from reads and search. ``None`` if the agent has none with this id.
+        Call :meth:`purge_deleted` to also take the text off the disk."""
+        out_tok = _KoDurabilityToken()
+        rc = self._lib.ko_delete_memory(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            _KoMemoryId(mem_id.lo, mem_id.hi),
+            ctypes.byref(out_tok),
+        )
+        if rc == 1:
+            return None
+        if rc != 0:
+            raise KibanOmegaError(f"ko_delete_memory failed: {rc}")
+        return DurabilityToken(out_tok.lane_id, out_tok.lsn)
+
+    def purge_deleted(self) -> None:
+        """Remove the text of all memories deleted so far from the store's files."""
+        rc = self._lib.ko_purge_deleted(self._ptr)
+        if rc != 0:
+            raise KibanOmegaError(f"ko_purge_deleted failed: {rc}")
+
+    def memory_id_at(self, locator: int) -> Optional[MemoryId]:
+        """The id of the memory a :class:`TopEntry` points to, unless deleted since."""
+        out_id = _KoMemoryId()
+        rc = self._lib.ko_memory_id_at(self._ptr, ctypes.c_uint64(locator), ctypes.byref(out_id))
+        if rc == 1:
+            return None
+        if rc != 0:
+            raise KibanOmegaError(f"ko_memory_id_at failed: {rc}")
+        return MemoryId(out_id.lo, out_id.hi)
 
     def on_llm_wait_hint(self, agent_id: int) -> None:
         self._lib.ko_on_llm_wait_hint(self._ptr, ctypes.c_uint32(agent_id))

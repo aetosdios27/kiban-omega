@@ -150,6 +150,12 @@ impl ColdManifest {
         Ok(m)
     }
 
+    /// Every segment that may hold the `Put` with `stamp`.
+    pub fn segments_spanning(&self, stamp: u64) -> impl Iterator<Item = usize> {
+        (0..self.segments.len())
+            .filter(move |&i| (self.segments[i].min_stamp..=self.segments[i].max_stamp).contains(&stamp))
+    }
+
     /// Index of the segment whose stamp range contains `stamp`. Looks back over a few
     /// segments because ranges of delete-only segments can lie inside others; good enough for
     /// estimating live data, which is its only use.

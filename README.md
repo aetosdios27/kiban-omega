@@ -93,6 +93,7 @@ The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 
 * **One search, four signals.** Meaning (vectors), words (BM25), connections (a graph of the people and things mentioned, walked with PageRank) and age are ranked together. The weights are yours to change.
 * **Facts can change.** A new version of a fact replaces the old one in the ranking without erasing it. Every memory records when it was true and when it was learned, so you can ask what held in March, or what the agent believed back then.
+* **Forgetting is real.** `delete_memory` takes a memory out of search and out of every list, and if it was the latest version of a fact, the one before it counts again. `purge_deleted` then removes the text from the store's files. The tests delete memories and search every byte of every file for them.
 * **It can say it doesn't know.** Set a threshold, and a search with too little evidence returns nothing instead of the least bad guess.
 * **Replies wait for the disk, but you won't notice.** A write returns at once, and `output_gate` holds the reply until the memories behind it are durable. With a small local model, they already were in 20 of 20 turns: thinking takes longer than a sync.
 * **The 10 most recent and most important memories are always ready.** Listing them takes less than 0.1 µs.
@@ -127,13 +128,17 @@ $ cargo build --release -p kiban-omega-ffi
 $ PYTHONPATH=bindings/python KIBAN_OMEGA_DIR=./agent python3 -m kiban_omega_mcp
 ```
 
-[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server offers storing memories and recalling them by id, importance and time.
+[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server gives an agent tools to remember, search, list and forget. It needs no embedding model: without vectors, search goes by words and by the people and things the agent names. To add it to Claude Code, from this directory:
+
+```console
+$ claude mcp add memory -e PYTHONPATH=$PWD/bindings/python -e KIBAN_OMEGA_DIR=$HOME/.kiban-memory -- python3 -m kiban_omega_mcp
+```
 
 ### Not there yet
 
 * You bring the embedding model, and you or your model decide what is worth remembering.
 * The search indexes live in memory and are rebuilt when the store is opened.
-* A memory that has been indexed for search cannot be deleted yet.
+* Purging deleted text rewrites the checkpoint, so its cost grows with the store. Delete in batches.
 * Memories do not go through the hot tier, so the speeds in the chart above are not theirs.
 
 ## Design

@@ -23,7 +23,7 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 | Namespace isolation | Distinct `agent_id`s stay isolated across `search_cognitive` (semantic, lexical, PPR), `fact_key` supersession, feedback receipts, static offsets, constraint schemas, hyperbolic search, and unknown-agent abstention. | `format_agent_prefix` wraps `agent_id % 1_000_000`, colliding decay recovery on reopen; `put_key` accepts reserved `\x00cog:` prefix and `open_with_backend` skips `MemoryId` ownership checks, allowing cross-agent injection. |
 | Persistence after reopen | Core cognitive records (1,536-dim embeddings, zero-dim embeddings, empty text, entities, decay params, `fact_key`, bitemporal coordinates) survive `compact()` (`LtHash` + CRC32C-combine verified), crash/reboot, and reopen with auto-seal. | Five in-memory-only APIs are lost on reopen: feedback receipts, static query offset, session/context metadata (`is_external`, `channel`, `kind`, `typed_entities`, `speakers`), `ConstraintSchema`, and `HyperbolicIndex`. Malformed `\x00cog:` records are silently skipped. |
 | Near duplicates | Exact duplicates without `fact_key` are preserved and tie-broken by ascending `MemoryId`; `RECENTER_FIRST = 64` boundary preserves `Rec@5 >= 0.90` before and after reopen; identical cited/ignored feedback stays finite. | `f16` exact rerank collapses sub-ULP `f32` near-duplicate ordering; no diversity/MMR deduplication allows near-duplicate spam to crowd out distinct relevant hits. |
-| Deletion (where supported) | `TurboQuantIndex::delete`, `HyperbolicIndex::delete`, `SeismicIndex::delete`, and `HippoRagGraph::delete_memory` all exclude tombstones, return `false` on double/unknown delete, and support re-upsert revival. `SeismicIndex::search(..., exact=true)` stays exact vs `search_exact_bm25` after deletion + `seal()`. `HippoRagGraph::delete_memory` blocks PPR bridging through deleted nodes. | `KibanOmega` and `AgentCognitiveIndex` expose **no public delete API**. Deleting `\x00cog:` via `db.wal().delete(...)` leaves the live in-memory index stale until reopen. Deleting the underlying `MemoryId` via `db.wal().delete(...)` causes `get_id(mem_id)` to return `Err(ManifoldError::InvalidMagic)` after reopen, which `open_with_backend` swallows into empty text while keeping embedding and entity-graph hits live. |
+| Deletion (where supported) | `TurboQuantIndex::delete`, `HyperbolicIndex::delete`, `SeismicIndex::delete`, and `HippoRagGraph::delete_memory` all exclude tombstones, return `false` on double/unknown delete, and support re-upsert revival. `SeismicIndex::search(..., exact=true)` stays exact vs `search_exact_bm25` after deletion + `seal()`. `HippoRagGraph::delete_memory` blocks PPR bridging through deleted nodes. | Raw `db.wal().delete(...)` of a `\x00cog:` key bypasses `KibanOmega::delete_memory` and leaves the live in-memory index stale until reopen. |
 
 ## Detailed Gap Findings
 
@@ -82,10 +82,11 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 
 ### 5. Deletion
 
-15. **No cognitive delete API on `KibanOmega` or `AgentCognitiveIndex`**
-    - Deletion exists only on lower-level modules (`TurboQuantIndex::delete`, `HyperbolicIndex::delete`, `SeismicIndex::delete`, `HippoRagGraph::delete_memory`, `WalEngine::delete`).
-    - Using `db.wal().delete(...)` directly on a `\x00cog:` key leaves the live in-memory cognitive index stale until reopen (`gap_wal_delete_of_cog_sidecar_leaves_live_index_stale_and_reopen_drops_it`).
-    - Recovery now rejects orphaned cognitive sidecars with InvalidData. Raw WAL deletion is not a supported cognitive deletion API.
+15. **`KibanOmega::delete_memory` and `purge_deleted`** (`tests/memory_delete.rs`)
+    - A deleted memory is gone from `get_id`, every search including time travel and sessions, and the top and recent lists, which refill. An earlier version of the fact becomes current. This holds after a reopen from a checkpoint, from a checkpoint and log, and from the log alone, and after 900 simulated power cuts.
+    - After `purge_deleted`, no file of the store contains the text, its compressed form, its entities or its embedding, for records in the log and in cold segments, with and without a codec.
+    - Not covered: copies the store does not own (backups, file system snapshots, flash blocks not yet reused), and process memory. The deduplication cache and recorded feedback may hold copies until the store is closed.
+    - Raw WAL deletion of a `\x00cog:` key is not a supported way to delete a memory (`gap_wal_delete_of_cog_sidecar_leaves_live_index_stale_and_reopen_drops_it`).
 
 ## Not Tested Here
 

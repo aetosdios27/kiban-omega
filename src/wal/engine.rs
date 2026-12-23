@@ -462,6 +462,25 @@ pub struct MintedMeta {
     pub t0_bits: u64,
 }
 
+/// Everything live under `prefix`, as input for rebuilding its crystals. Fresh memories are only
+/// in `minted_log`; the index gets them on a full replay.
+fn live_entries(live_keys: &LiveKeyMap, minted_log: &[MintedMeta], prefix: &[u8]) -> Vec<BaseEntry> {
+    let indexed = live_keys.values().filter(|e| e.key.starts_with(prefix)).cloned();
+    let minted = minted_log.iter().filter_map(|m| {
+        let own = crate::db::format_agent_prefix(m.agent_id);
+        (own == prefix).then(|| BaseEntry {
+            key: crate::db::format_agent_key(&own, m.global_seq).to_vec(),
+            stamp: m.stamp,
+            locator: ValueLocator::new(m.memory_id.arena_id(), m.memory_id.offset()),
+            is_delete: false,
+            rank_metric: Some(m.rank_metric),
+            field: Some(b"mem".to_vec()),
+            decay_meta: Some((m.s0_bits, m.t0_bits)),
+        })
+    });
+    indexed.chain(minted).collect()
+}
+
 /// In-memory engine state wired directly to the WAL (rebuilt identically on recovery).
 pub struct WiredState {
     pub manifold: ValueManifold,
@@ -561,6 +580,9 @@ pub struct WalEngine<B: StorageBackend> {
     /// sleeping waiters, which otherwise stalls a put for the whole install.
     shard_writers_waiting: Box<[AtomicUsize]>,
     segment_accounting: Box<[Mutex<SegmentAccounting>]>,
+    /// Lanes whose hot log has a delete that must still erase its payload from disk. Set for
+    /// longer than needed after a reopen, which costs one more compaction.
+    erase_pending: Box<[AtomicBool]>,
     stop_flag: Arc<AtomicBool>,
     bg_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -600,6 +622,7 @@ impl<B: StorageBackend> WalEngine<B> {
             config,
             epoch_start: Instant::now(),
             last_tick: AtomicU64::new(0),
+            erase_pending: (0..config.num_lanes).map(|_| AtomicBool::new(false)).collect(),
             fronts,
             io_states,
             durability,
@@ -690,7 +713,11 @@ impl<B: StorageBackend> WalEngine<B> {
             })
             .collect();
         let mut fronts: Vec<Mutex<LaneFront>> = fronts;
+        let mut erased = Vec::new();
         for (key, rec) in recovered.tombstones {
+            if rec.erases().is_some() {
+                erased.push(rec.memory_id);
+            }
             let lane = rec.stamp.core_id() as usize;
             let front = fronts.get_mut(lane).ok_or_else(|| io::Error::new(
                 io::ErrorKind::InvalidData, "invalid tombstone lane"))?;
@@ -847,6 +874,11 @@ impl<B: StorageBackend> WalEngine<B> {
                 .collect()
         };
 
+        // Ids of erased memories read as deleted and are never given out again.
+        for id in erased {
+            shard_states[id.arena_id() as usize % num_lanes].manifold.replay_tombstone_with_id(id);
+        }
+
         // Seal recovered manifolds so new writes after crash/reopen strictly advance
         // epoch and arena_id and never collide with previously minted MemoryIds.
         if recovered.records_replayed > 0 {
@@ -861,6 +893,7 @@ impl<B: StorageBackend> WalEngine<B> {
             config,
             epoch_start: Instant::now(),
             last_tick: AtomicU64::new(floor),
+            erase_pending: Self::erases_in(&fronts),
             fronts,
             io_states,
             durability,
@@ -891,6 +924,59 @@ impl<B: StorageBackend> WalEngine<B> {
 
     /// Acquires a shared read lock on the exact shard owning `id` (zero global lock).
     #[inline]
+    /// Which lanes have erasing deletes among their tombstones.
+    fn erases_in(fronts: &[Mutex<LaneFront>]) -> Box<[AtomicBool]> {
+        fronts
+            .iter()
+            .map(|f| {
+                let front = f.lock().unwrap();
+                AtomicBool::new(front.tombstones.values().any(|t| t.erases().is_some()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_pending_erase(&self) -> bool {
+        self.erase_pending.iter().any(|p| p.load(Ordering::Acquire))
+    }
+
+    /// The key and rank data of a live memory of `agent_id`, if `id` is one.
+    pub(crate) fn find_memory(&self, agent_id: u32, id: MemoryId) -> Option<Vec<u8>> {
+        let prefix = crate::db::format_agent_prefix(agent_id);
+        self.with_id_shard(id, |st| {
+            if !matches!(st.manifold.get_with_flags(id), Ok(Some(_))) {
+                return None;
+            }
+            if let Ok(i) = st.minted_log.binary_search_by_key(&id, |m| m.memory_id) {
+                let m = &st.minted_log[i];
+                return (m.agent_id == agent_id)
+                    .then(|| crate::db::format_agent_key(&prefix, m.global_seq).to_vec());
+            }
+            let loc = ValueLocator::new(id.arena_id(), id.offset());
+            st.live_keys
+                .values()
+                .find(|e| e.locator == loc && !e.is_delete)
+                .filter(|e| e.rank_metric.is_some() && e.key.starts_with(&prefix))
+                .map(|e| e.key.clone())
+        })
+    }
+
+    /// Everything live of one agent.
+    pub(crate) fn agent_memories(&self, agent_id: u32) -> Vec<BaseEntry> {
+        let prefix = crate::db::format_agent_prefix(agent_id);
+        let mut all = self.with_shard(agent_id as usize % self.config.num_lanes, |st| {
+            live_entries(&st.live_keys, &st.minted_log, &prefix)
+        });
+        all.retain(|e| !e.is_delete && e.rank_metric.is_some());
+        all
+    }
+
+    /// Whether a delete of `id` is on record that also erases it.
+    pub(crate) fn is_erased(&self, id: MemoryId) -> bool {
+        self.fronts.iter().any(|f| {
+            f.lock().unwrap().tombstones.values().any(|t| t.memory_id == id && t.erases().is_some())
+        })
+    }
+
     pub fn with_id_shard<R>(&self, id: MemoryId, f: impl FnOnce(&WiredState) -> R) -> R {
         let shard = (id.arena_id() as usize) % self.config.num_lanes;
         let guard = self.shards[shard].read().unwrap();
@@ -1186,14 +1272,11 @@ impl<B: StorageBackend> WalEngine<B> {
             let WiredState {
                 ref mut crystals,
                 ref live_keys,
+                ref minted_log,
                 ..
             } = *st;
             crystals.apply_write(&cw, existed, live_after, || {
-                live_keys
-                    .values()
-                    .filter(|e| e.key.starts_with(prefix))
-                    .cloned()
-                    .collect()
+                live_entries(live_keys, minted_log, prefix)
             });
 
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
@@ -1311,7 +1394,33 @@ impl<B: StorageBackend> WalEngine<B> {
         memory_id: MemoryId,
         field: Option<&[u8]>,
     ) -> io::Result<DurabilityToken> {
-        let enc_len = WalRecord::validate_slices(None, prefix, key, field, &[])?;
+        self.delete_record(lane_id, prefix, key, memory_id, field, false)
+    }
+
+    /// Like [`Self::delete`], and has the next compaction remove the payload from disk, not
+    /// just hide it. Costs that compaction a rewrite of the cold segment holding it.
+    pub fn erase(
+        &self,
+        lane_id: u16,
+        prefix: &[u8],
+        key: &[u8],
+        memory_id: MemoryId,
+        field: Option<&[u8]>,
+    ) -> io::Result<DurabilityToken> {
+        self.delete_record(lane_id, prefix, key, memory_id, field, true)
+    }
+
+    fn delete_record(
+        &self,
+        lane_id: u16,
+        prefix: &[u8],
+        key: &[u8],
+        memory_id: MemoryId,
+        field: Option<&[u8]>,
+        erase: bool,
+    ) -> io::Result<DurabilityToken> {
+        let enc_len =
+            WalRecord::validate_slices(erase.then_some((0, 0)), prefix, key, field, &[])?;
         let lane = lane_id as usize;
         let shard = (memory_id.arena_id() as usize) % self.config.num_lanes;
         let (first_lock, second_lock) = if lane <= shard {
@@ -1330,16 +1439,21 @@ impl<B: StorageBackend> WalEngine<B> {
         // on a shard's records reaching the log in stamp order.
         let mut st = self.lock_shard_foreground(shard);
         let stamp = self.next_stamp(lane_id)?;
+        let mut old_stamp = HlcStamp::ZERO;
         {
-            let _ = st.manifold.delete(memory_id);
+            let _ = if erase {
+                st.manifold.erase(memory_id)
+            } else {
+                st.manifold.delete(memory_id)
+            };
             let WiredState {
                 ref mut live_keys,
                 ref mut superseded,
-                ref minted_log,
+                ref mut minted_log,
                 ..
             } = *st;
             let mut in_index = false;
-            let existed = live_keys
+            let mut existed = live_keys
                 .upsert_hashed(
                     key,
                     crate::filter::monkey::hash_key_64(key).max(1),
@@ -1347,6 +1461,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         let was_live = !slot.is_delete;
                         in_index = true;
                         superseded.push(slot.stamp, shard);
+                        old_stamp = slot.stamp;
                         slot.stamp = stamp;
                         slot.locator = ValueLocator::NONE;
                         slot.is_delete = true;
@@ -1376,7 +1491,9 @@ impl<B: StorageBackend> WalEngine<B> {
             if !in_index
                 && let Ok(i) = minted_log.binary_search_by_key(&memory_id, |m| m.memory_id)
             {
-                superseded.push(minted_log[i].stamp, shard);
+                old_stamp = minted_log.remove(i).stamp;
+                superseded.push(old_stamp, shard);
+                existed = true;
             }
             if existed {
                 st.live_count = st.live_count.saturating_sub(1);
@@ -1396,24 +1513,22 @@ impl<B: StorageBackend> WalEngine<B> {
             let WiredState {
                 ref mut crystals,
                 ref live_keys,
+                ref minted_log,
                 ..
             } = *st;
             crystals.apply_write(&cw, existed, live_after, || {
-                live_keys
-                    .values()
-                    .filter(|e| e.key.starts_with(prefix))
-                    .cloned()
-                    .collect()
+                live_entries(live_keys, minted_log, prefix)
             });
         }
 
+        let erases = erase.then_some((old_stamp.as_u64(), 0));
         let key_vec = key.to_vec();
         let rec = WalRecord {
             op: WalOp::Delete,
             stamp,
             memory_id,
             rank_metric: None,
-            decay_meta: None,
+            decay_meta: erases,
             prefix: prefix.to_vec(),
             key: key_vec.clone(),
             field: field.map(|f| f.to_vec()),
@@ -1428,7 +1543,7 @@ impl<B: StorageBackend> WalEngine<B> {
             stamp,
             memory_id,
             None,
-            None,
+            erases,
             prefix,
             key,
             field,
@@ -1437,6 +1552,9 @@ impl<B: StorageBackend> WalEngine<B> {
         );
         // Retain deletes until a generation-wide cut can retire older lane copies.
         front.tombstones.insert(key_vec, rec);
+        if erase {
+            self.erase_pending[lane].store(true, Ordering::Release);
+        }
         drop(front);
         drop(st);
         Ok(token)
@@ -1985,13 +2103,21 @@ impl<B: StorageBackend> WalEngine<B> {
         let use_rotating =
             self.backend.supports_cold_extents() && self.backend.supports_hot_rotation();
         if use_rotating {
-            let Some(c) = codec else {
+            // Without a codec there is nothing to compress, but deletes may have to erase.
+            if codec.is_none() && !self.has_pending_erase() {
                 drop(compactor_guard);
                 let _ = self.sync_all()?;
                 if let Some(d) = dedup {
                     self.feed_dedup_read_only(d);
                 }
                 return Ok(ColdCompactStats::empty());
+            }
+            let compact_lane = |lane_idx: usize| {
+                if codec.is_none() && !self.erase_pending[lane_idx].load(Ordering::Acquire) {
+                    self.flush_and_sync_lane(lane_idx as u16)?;
+                    return Ok((0, LtHash::zero(), LtHash::zero()));
+                }
+                self.compact_single_lane_rotating(lane_idx, codec)
             };
             // Leave at least half of the hardware threads to foreground work.
             let workers = thread::available_parallelism()
@@ -2002,7 +2128,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 thread::scope(|scope| {
                     let handles: Vec<_> = (0..workers)
                         .map(|_| {
-                            let next_lane = &next_lane;
+                            let (next_lane, compact_lane) = (&next_lane, &compact_lane);
                             scope.spawn(move || {
                                 let mut local = Vec::new();
                                 loop {
@@ -2010,7 +2136,7 @@ impl<B: StorageBackend> WalEngine<B> {
                                     if lane_idx >= num_lanes {
                                         break;
                                     }
-                                    local.push(self.compact_single_lane_rotating(lane_idx, c));
+                                    local.push(compact_lane(lane_idx));
                                 }
                                 local
                             })
@@ -2023,7 +2149,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 })
             } else {
                 (0..num_lanes)
-                    .map(|lane_idx| self.compact_single_lane_rotating(lane_idx, c))
+                    .map(compact_lane)
                     .collect()
             };
 
@@ -2233,7 +2359,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let result = (|| {
             if use_rotating {
                 let (compressed_records, in_lthash, out_lthash) =
-                    self.compact_single_lane_rotating(lane, codec)?;
+                    self.compact_single_lane_rotating(lane, Some(codec))?;
                 if in_lthash != out_lthash {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -3064,7 +3190,32 @@ impl<B: StorageBackend> WalEngine<B> {
     fn compact_single_lane_rotating(
         &self,
         lane_idx: usize,
-        codec: &LangCodec,
+        codec: Option<&LangCodec>,
+    ) -> io::Result<(usize, LtHash, LtHash)> {
+        // Cleared first: a delete that comes later may miss this compaction.
+        let erasing = self.erase_pending[lane_idx].swap(false, Ordering::AcqRel);
+        let result = (|| {
+            // A segment left behind by a failed compaction goes first and does not include
+            // what was logged since.
+            if erasing && self.backend.has_sealed_hot_segment(lane_idx as u16)? {
+                self.fold_hot_lane(lane_idx, codec)?;
+            }
+            let done = self.fold_hot_lane(lane_idx, codec)?;
+            if erasing {
+                self.backend.wipe_free_cold_space(lane_idx as u16)?;
+            }
+            Ok(done)
+        })();
+        if erasing && result.is_err() {
+            self.erase_pending[lane_idx].store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn fold_hot_lane(
+        &self,
+        lane_idx: usize,
+        codec: Option<&LangCodec>,
     ) -> io::Result<(usize, LtHash, LtHash)> {
         let lane_id = lane_idx as u16;
         if !self.rotate_lane_for_compaction(lane_idx)? {
@@ -5547,14 +5698,11 @@ impl<B: StorageBackend> WalEngine<B> {
                     let WiredState {
                         ref mut crystals,
                         ref live_keys,
+                        ref minted_log,
                         ..
                     } = *st;
                     crystals.apply_write(&cw, existed, live_after, || {
-                        live_keys
-                            .values()
-                            .filter(|e| e.key.starts_with(&rec.prefix))
-                            .cloned()
-                            .collect()
+                        live_entries(live_keys, minted_log, &rec.prefix)
                     });
                 }
                 WalOp::Delete => {
@@ -5562,7 +5710,11 @@ impl<B: StorageBackend> WalEngine<B> {
                     if let Some(front) = fronts.get_mut(lane) {
                         front.get_mut().unwrap().tombstones.insert(rec.key.clone(), rec.clone());
                     }
-                    let _ = st.manifold.delete(rec.memory_id);
+                    let _ = if rec.erases().is_some() {
+                        st.manifold.erase(rec.memory_id)
+                    } else {
+                        st.manifold.delete(rec.memory_id)
+                    };
                     st.manifold.replay_tombstone_with_id(rec.memory_id);
                     // Remove from minted_log if a minted record was deleted after checkpoint.
                     let removed_minted = {
@@ -5611,14 +5763,11 @@ impl<B: StorageBackend> WalEngine<B> {
                     let WiredState {
                         ref mut crystals,
                         ref live_keys,
+                        ref minted_log,
                         ..
                     } = *st;
                     crystals.apply_write(&cw, existed, live_after, || {
-                        live_keys
-                            .values()
-                            .filter(|e| e.key.starts_with(&rec.prefix))
-                            .cloned()
-                            .collect()
+                        live_entries(live_keys, minted_log, &rec.prefix)
                     });
                 }
             }
@@ -5637,6 +5786,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 config,
                 epoch_start: Instant::now(),
                 last_tick: AtomicU64::new(floor),
+                erase_pending: Self::erases_in(&fronts),
                 fronts,
                 io_states,
                 durability,
@@ -5687,7 +5837,8 @@ struct ColdEncoder {
 
 impl ColdEncoder {
     /// Returns the compressed value, or `None` if the record should be stored as it is.
-    fn encode(&mut self, codec: &LangCodec, rec: &WalRecord) -> Option<Vec<u8>> {
+    fn encode(&mut self, codec: Option<&LangCodec>, rec: &WalRecord) -> Option<Vec<u8>> {
+        let codec = codec?;
         if rec.op != WalOp::Put || rec.compressed {
             return None;
         }

@@ -1965,6 +1965,13 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Rebuild sharded crystals, ordered map, syndrome sketch, and LtHash from recovered WAL state.
         for (k, entry) in &recovered.state.live_keys {
             if entry.is_delete {
+                // The key of a deleted memory must not be used again either.
+                if entry.field.as_deref() == Some(b"mem")
+                    && let (Some(agent), Some(seq)) = (parse_agent_id(k), parse_agent_seq(k))
+                {
+                    let shard = &mut shard_states[agent as usize % num_lanes];
+                    shard.seq = shard.seq.max(seq / num_lanes as u64);
+                }
                 continue;
             }
             let loc = entry.locator;
@@ -2093,59 +2100,37 @@ impl<B: StorageBackend> KibanOmega<B> {
         owners: &HashMap<u128, Option<u32>>,
     ) -> io::Result<()> {
         let mut cog_records: Vec<CognitiveRecord> = Vec::new();
+        let mut orphans: Vec<(u32, MemoryId)> = Vec::new();
+        let mut add = |k: &[u8], v: &[u8]| -> io::Result<()> {
+            if !k.starts_with(COGNITIVE_WAL_PREFIX) {
+                return Ok(());
+            }
+            let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
+            let rec = CognitiveRecord::decode(v).ok_or_else(|| invalid("invalid cognitive record"))?;
+            if k == CognitiveRecord::wal_key(rec.agent_id, rec.memory_id) {
+                if owners.get(&rec.memory_id.0) == Some(&Some(rec.agent_id)) {
+                    cog_records.push(rec);
+                    return Ok(());
+                }
+                // A crash can hit the writer of a memory that was being deleted by another.
+                if db.wal.is_erased(rec.memory_id) {
+                    orphans.push((rec.agent_id, rec.memory_id));
+                    return Ok(());
+                }
+            }
+            Err(invalid("cognitive memory ownership mismatch"))
+        };
         for shard in db.ordered.iter() {
-            let aux_guard = shard.state.read().unwrap();
-            debug_assert!(!aux_guard.has_deltas());
-            for (k, v) in aux_guard.base.entries.iter() {
-                if k.starts_with(COGNITIVE_WAL_PREFIX) {
-                    let rec = CognitiveRecord::decode(v).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record")
-                    })?;
-                    if k.as_ref() != CognitiveRecord::wal_key(rec.agent_id, rec.memory_id)
-                        || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id))
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "cognitive memory ownership mismatch",
-                        ));
-                    }
-                    cog_records.push(rec);
-                }
+            let state = shard.state.read().unwrap();
+            debug_assert!(!state.has_deltas());
+            state.base.entries.iter().try_for_each(|(k, v)| add(k, v))?;
+            for delta in &state.sealed {
+                delta.entries.iter().try_for_each(|(k, v)| add(k, v))?;
             }
-            for delta in &aux_guard.sealed {
-                for (k, v) in &delta.entries {
-                    if k.starts_with(COGNITIVE_WAL_PREFIX) {
-                        let rec = CognitiveRecord::decode(v).ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record")
-                        })?;
-                        if k.as_ref() != CognitiveRecord::wal_key(rec.agent_id, rec.memory_id)
-                            || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id))
-                        {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "cognitive memory ownership mismatch",
-                            ));
-                        }
-                        cog_records.push(rec);
-                    }
-                }
-            }
-            for (k, v) in &aux_guard.active {
-                if k.starts_with(COGNITIVE_WAL_PREFIX) {
-                    let rec = CognitiveRecord::decode(v).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive record")
-                    })?;
-                    if k.as_ref() != CognitiveRecord::wal_key(rec.agent_id, rec.memory_id)
-                        || owners.get(&rec.memory_id.0) != Some(&Some(rec.agent_id))
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "cognitive memory ownership mismatch",
-                        ));
-                    }
-                    cog_records.push(rec);
-                }
-            }
+            state.active.iter().try_for_each(|(k, v)| add(k, v))?;
+        }
+        for (agent_id, id) in orphans {
+            db.erase_sidecar(&db.aux.lock().unwrap(), agent_id, id)?;
         }
         if !cog_records.is_empty() {
             // Keep the latest entry of a memory that is present in both base and delta.
@@ -2400,6 +2385,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         for (i, rec) in applied_tail.iter().enumerate() {
             last.insert(&rec.key, i);
         }
+        let mut lost_memories: std::collections::BTreeSet<u32> = Default::default();
         for (i, rec) in applied_tail.iter().enumerate() {
             let is_last = last[rec.key.as_slice()] == i;
             let kh = hash_key_64(&rec.key).max(1);
@@ -2451,6 +2437,12 @@ impl<B: StorageBackend> KibanOmega<B> {
                     }
                 }
                 WalOp::Delete => {
+                    if rec.field.as_deref() == Some(b"mem")
+                        && let Some(agent_id) = parse_agent_id(&rec.key)
+                    {
+                        shard_states[agent_id as usize % num_lanes].syndrome.toggle(kh);
+                        lost_memories.insert(agent_id);
+                    }
                     if is_last {
                         doomed[kh as usize % shard_count].insert(&rec.key, kh);
                     }
@@ -2460,6 +2452,11 @@ impl<B: StorageBackend> KibanOmega<B> {
         for (shard, keys) in ordered.iter_mut().zip(&mut doomed) {
             let plan = shard.plan_removal(keys.drain());
             shard.apply_removal(plan);
+        }
+
+        for agent_id in lost_memories {
+            let top = Self::rebuild_top(&wal, decay_ns, agent_id);
+            shard_states[agent_id as usize % num_lanes].decay_crystals.insert(agent_id, top);
         }
 
         // Rebuild `decay_fast_slots` from `hot_shards`.
@@ -2593,7 +2590,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         let _ = self.wal.sync_all()?;
 
         // Linearizable cut in strict DAG lock order:
-        // `ordered[0..M]` -> `wal.lane_compaction_locks[0..N]` -> `hot_shards[0..N]`.
+        // `ordered[0..M]` -> `hot_shards[0..N]` -> `wal.lane_compaction_locks[0..N]`.
         let ord_snaps: Vec<OrderedShardSnapshot>;
         let hot_snaps: Vec<HotShardSnapshot>;
         let lane_blobs: Vec<io::Result<Vec<u8>>>;
@@ -2606,8 +2603,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             let _ord_order: Vec<_> =
                 self.ordered.iter().map(|m| m.write_order.lock().unwrap()).collect();
             let ord_guards: Vec<_> = self.ordered.iter().map(|m| m.state.read().unwrap()).collect();
-            let _wal_write_guards = self.wal.lock_all_compaction_write();
             let hot_guards: Vec<_> = self.hot_shards.iter().map(|m| m.read().unwrap()).collect();
+            let _wal_write_guards = self.wal.lock_all_compaction_write();
 
             // Seal open frames and encode LaneMeta + WalShard snapshots in parallel.
             let (lb, wb) = std::thread::scope(|scope| {
@@ -2799,6 +2796,10 @@ impl<B: StorageBackend> KibanOmega<B> {
             payload_ref,
         )?;
 
+        // Before the agent lock: deletes hold `aux` when they take that one.
+        if inline_rans && self.opts.enable_dedup {
+            let _ = self.aux.lock().unwrap().dedup.put(payload_ref);
+        }
         let rank_key = self.decay_ns.rank_key(boosted_s0, ts_secs);
         let mut shard = self.hot_shards[shard_idx].write().unwrap();
         shard.seq += 1;
@@ -2807,10 +2808,6 @@ impl<B: StorageBackend> KibanOmega<B> {
         let stamp = shard.hlc.next(global_seq);
         let key = format_agent_key(&prefix, global_seq);
         shard.syndrome.toggle(hash_key_64(&key).max(1));
-        if inline_rans && self.opts.enable_dedup {
-            let _ = self.aux.lock().unwrap().dedup.put(payload_ref);
-        }
-
         let (mem_id, tok) = self.wal.put_minted_zero_alloc(
             lane_id,
             agent_id,
@@ -2836,6 +2833,14 @@ impl<B: StorageBackend> KibanOmega<B> {
             stamp,
             ValueLocator::new(mem_id.arena_id(), mem_id.offset()),
         );
+        self.publish_top(agent_id, dt);
+
+        Ok((mem_id, tok))
+    }
+
+    /// Makes an agent's top memories visible to the lock-free readers.
+    #[inline]
+    fn publish_top(&self, agent_id: u32, dt: &DecayTopK<10>) {
         if (agent_id as usize) < FAST_AGENT_SLOTS {
             let mut snap = DecaySlot10::default();
             let top = dt.top_k();
@@ -2844,8 +2849,85 @@ impl<B: StorageBackend> KibanOmega<B> {
             snap.len = n as u64;
             self.decay_fast_slots[agent_id as usize].store(snap);
         }
+    }
 
-        Ok((mem_id, tok))
+    /// Deletes a memory of `agent_id`: from reads, search (time travel included) and the top
+    /// and recent lists. If it was the current version of a fact, the one before it is current
+    /// again. Returns `None` if the agent has no such memory.
+    ///
+    /// Like a write, this survives a crash once the token is durable. The text itself leaves
+    /// the disk with the next [`Self::purge_deleted`]. Waits for a running compaction.
+    pub fn delete_memory(
+        &self,
+        agent_id: u32,
+        id: MemoryId,
+    ) -> io::Result<Option<DurabilityToken>> {
+        let lane = agent_id as usize % self.opts.num_lanes;
+        if id.arena_id() as usize % self.opts.num_lanes != lane {
+            return Ok(None);
+        }
+        let aux = self.aux.lock().unwrap();
+        let Some(key) = self.wal.find_memory(agent_id, id) else {
+            return Ok(None);
+        };
+        // The search record first, so that no crash leaves one without its text.
+        self.erase_sidecar(&aux, agent_id, id)?;
+        let tok = {
+            let mut shard = self.hot_shards[lane].write().unwrap();
+            let prefix = format_agent_prefix(agent_id);
+            let tok = self.wal.erase(lane as u16, &prefix, &key, id, Some(b"mem"))?;
+            shard.syndrome.toggle(hash_key_64(&key).max(1));
+            let loc = ValueLocator::new(id.arena_id(), id.offset());
+            if let Some(dt) = shard.decay_crystals.get_mut(&agent_id)
+                && dt.top_k().iter().any(|e| e.locator == loc)
+            {
+                *dt = Self::rebuild_top(&self.wal, self.decay_ns, agent_id);
+                self.publish_top(agent_id, dt);
+            }
+            tok
+        };
+        // Again, for a memory whose writer was between its two records.
+        self.erase_sidecar(&aux, agent_id, id)?;
+        drop(aux);
+        self.cold_sieve_cache.write().unwrap().remove(&id);
+        if let Some(idx) = self.cognitive.write().unwrap().get_mut(&agent_id) {
+            idx.delete(id);
+        }
+        Ok(Some(tok))
+    }
+
+    fn rebuild_top(wal: &WalEngine<B>, ns: DecayNamespace, agent_id: u32) -> DecayTopK<10> {
+        let mut dt = DecayTopK::<10>::new(ns);
+        for e in wal.agent_memories(agent_id) {
+            let (s0, t0) = e.decay_meta.unwrap_or((1f64.to_bits(), 0f64.to_bits()));
+            let rank = crate::crystal::RankKey(e.rank_metric.expect("a memory has a rank"));
+            dt.insert_ranked(rank, f64::from_bits(s0), f64::from_bits(t0), e.stamp, e.locator);
+        }
+        dt
+    }
+
+    /// Removes the text of deleted memories from the store's files: compacts, which rewrites
+    /// the parts of the log holding it, and replaces the checkpoint if there is one.
+    ///
+    /// Covers every [`Self::delete_memory`] that returned before the call. Other copies are out
+    /// of its reach: backups, file system snapshots, and blocks the drive has not reused yet.
+    pub fn purge_deleted(&self) -> io::Result<CompactReport> {
+        let report = self.try_compact()?;
+        if let Some(dir) = self.wal.backend().checkpoint_dir()
+            && dir.join(crate::wal::checkpoint::CHECKPOINT_FILENAME).exists()
+        {
+            self.flush_checkpoint()?;
+        }
+        Ok(report)
+    }
+
+    /// The id of the memory at `locator`, as found in [`Self::top_important`] and
+    /// [`Self::recent_for_agent`]. `None` if it has been deleted since.
+    pub fn memory_id_at(&self, locator: ValueLocator) -> Option<MemoryId> {
+        let lane = locator.arena_id() as usize % self.opts.num_lanes;
+        self.wal.with_shard(lane, |st| {
+            st.manifold.get_at_locator(locator.arena_id(), locator.offset()).map(|r| r.0)
+        })
     }
 
     #[inline(always)]
@@ -3541,17 +3623,19 @@ impl<B: StorageBackend> KibanOmega<B> {
             //    The returned `LtHash` delta covers every record modified in place from the exact
             //    same snapshot under the WAL compaction barrier, avoiding false positives under
             //    concurrent `put_key` / `put_new` writes.
-            let cold_stats = if self.opts.compression_policy
-                == CompressionPolicy::HotRawColdRans
-                && (self.opts.lang_codec.is_some() || self.opts.enable_dedup)
+            let compress = self.opts.compression_policy == CompressionPolicy::HotRawColdRans;
+            let cold_stats = if (compress
+                && (self.opts.lang_codec.is_some() || self.opts.enable_dedup))
+                || self.wal.has_pending_erase()
             {
-                let dedup_opt = if self.opts.enable_dedup {
+                let codec = self.opts.lang_codec.as_ref().filter(|_| compress);
+                let dedup_opt = if compress && self.opts.enable_dedup {
                     Some(&mut aux.dedup)
                 } else {
                     None
                 };
                 self.wal
-                    .compact_cold_records_verified(self.opts.lang_codec.as_ref(), dedup_opt)?
+                    .compact_cold_records_verified(codec, dedup_opt)?
             } else {
                 ColdCompactStats::empty()
             };
@@ -3737,6 +3821,12 @@ impl<B: StorageBackend> KibanOmega<B> {
         let tok2 = self.put_ordered(lane as u16, &wal_key, &payload)?;
 
         let mut cog = self.cognitive.write().unwrap();
+        if self.wal.with_id_shard(mem_id, |st| !matches!(st.manifold.get_with_flags(mem_id), Ok(Some(_)))) {
+            // Somebody found it in the recent list and has deleted it already.
+            drop(cog);
+            self.erase_sidecar(&self.aux.lock().unwrap(), agent_id, mem_id)?;
+            return Ok((mem_id, tok2));
+        }
         cog.entry(agent_id).or_default().insert_bitemporal(
             mem_id, text, embedding, entities, lambda, s0, t0, fact_key, bt,
         );
@@ -4006,7 +4096,7 @@ pub(crate) fn format_agent_prefix(agent_id: u32) -> [u8; 10] {
 }
 
 #[inline]
-fn format_agent_key(prefix: &[u8; 10], seq: u64) -> [u8; 21] {
+pub(crate) fn format_agent_key(prefix: &[u8; 10], seq: u64) -> [u8; 21] {
     let mut buf = [b'0'; 21];
     buf[..10].copy_from_slice(prefix);
     buf[10] = b'm';

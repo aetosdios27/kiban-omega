@@ -9,6 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::slice;
 
+use kiban_omega::algebra::ValueLocator;
 use kiban_omega::db::{KibanOmega, KibanOmegaOptions};
 use kiban_omega::manifold::MemoryId;
 use kiban_omega::retrieval::anchor_verify::{
@@ -414,6 +415,66 @@ pub unsafe extern "C" fn ko_compact(db: *mut KoDb, out_proof_ok: *mut c_int) -> 
             }
         }
         KoStatus::Ok
+    })
+}
+
+/// Deletes a memory of `agent_id` from reads and search. `NotFound` if the agent has none with
+/// this id. Call `ko_purge_deleted` to also take the text off the disk.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_delete_memory(
+    db: *mut KoDb,
+    agent_id: u32,
+    id: KoMemoryId,
+    out_token: *mut KoDurabilityToken,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_token.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        match db.inner.delete_memory(agent_id, id.into()) {
+            Ok(Some(tok)) => {
+                unsafe { *out_token = KoDurabilityToken { lane_id: tok.lane_id, lsn: tok.lsn } };
+                KoStatus::Ok
+            }
+            Ok(None) => KoStatus::NotFound,
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+/// Removes the text of all memories deleted so far from the store's files.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_purge_deleted(db: *mut KoDb) -> KoStatus {
+    guard(|| {
+        if db.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        match unsafe { &*db }.inner.purge_deleted() {
+            Ok(_) => KoStatus::Ok,
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+/// The id of the memory a `KoTopEntry` points to. `NotFound` if it has been deleted since.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_memory_id_at(
+    db: *mut KoDb,
+    locator: u64,
+    out_id: *mut KoMemoryId,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_id.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        match unsafe { &*db }.inner.memory_id_at(ValueLocator(locator)) {
+            Some(id) => {
+                unsafe { *out_id = id.into() };
+                KoStatus::Ok
+            }
+            None => KoStatus::NotFound,
+        }
     })
 }
 

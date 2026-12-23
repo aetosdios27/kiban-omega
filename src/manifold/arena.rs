@@ -681,6 +681,21 @@ impl ValueManifold {
         Ok(true)
     }
 
+    /// Like [`Self::delete`], and overwrites the payload with zeros.
+    pub fn erase(&mut self, id: MemoryId) -> Result<bool, ManifoldError> {
+        let deleted = self.delete(id)?;
+        if deleted && let Some((aid, off)) = self.resolve_location(id.arena_id(), id.offset()) {
+            let (data, off) = (&mut self.arenas[aid].data, off as usize);
+            let len = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+            let slack = (u16::from_le_bytes([data[off + 2], data[off + 3]]) >> FLAG_SLACK_SHIFT) as usize;
+            // Compressing in place leaves the end of the longer payload in the slack.
+            let end = off + align_up_granule(RECORD_HEADER_LEN + len) + slack * GRANULE_SIZE;
+            let end = end.min(data.len());
+            data[off + RECORD_HEADER_LEN..end].fill(0);
+        }
+        Ok(deleted)
+    }
+
     /// Order-preserving GC relocation using a granule-level live bitmap + rank1 directory.
     ///
     /// Copies all live records in order into a fresh arena starting at `base_offset`,

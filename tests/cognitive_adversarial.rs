@@ -1814,9 +1814,8 @@ fn low_level_hipporag_delete_blocks_ppr_bridge_and_reupsert_restores() {
 
 #[test]
 fn gap_wal_delete_of_cog_sidecar_leaves_live_index_stale_and_reopen_drops_it() {
-    // GAP: `KibanOmega` and `AgentCognitiveIndex` expose NO public delete API. The only reachable
-    // delete method is the low-level `db.wal().delete(...)`. Deleting a `\x00cog:` key via WAL
-    // does NOT remove it from the live in-memory cognitive index; it only disappears on reopen.
+    // GAP: deleting a `\x00cog:` key with the low-level `db.wal().delete(...)` instead of
+    // `delete_memory` does NOT remove it from the live in-memory cognitive index; it only disappears on reopen.
     let backend = Arc::new(SimBackend::new(2));
     let db = open_sim(Arc::clone(&backend));
     let agent = 50u32;

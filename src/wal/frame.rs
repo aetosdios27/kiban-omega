@@ -42,7 +42,8 @@ pub struct WalRecord {
     pub stamp: HlcStamp,
     pub memory_id: MemoryId,
     pub rank_metric: Option<u64>,
-    /// Exact `(s0.to_bits(), t0.to_bits())` decay metadata for ranked entries.
+    /// Exact `(s0.to_bits(), t0.to_bits())` decay metadata for ranked entries. An erasing
+    /// delete keeps the stamp of the record it erases here instead (see [`Self::erases`]).
     pub decay_meta: Option<(u64, u64)>,
     pub prefix: Vec<u8>,
     pub key: Vec<u8>,
@@ -53,6 +54,13 @@ pub struct WalRecord {
 }
 
 impl WalRecord {
+    /// For a delete that must also remove the old payload from disk: the stamp of the record
+    /// holding it. Compaction rewrites the cold segment with that stamp when it folds this in.
+    #[inline]
+    pub fn erases(&self) -> Option<u64> {
+        if self.op == WalOp::Delete { self.decay_meta.map(|(stamp, _)| stamp) } else { None }
+    }
+
     /// Serialized byte length of this record inside a WAL frame.
     #[inline]
     pub fn encoded_len(&self) -> usize {

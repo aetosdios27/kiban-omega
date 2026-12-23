@@ -206,7 +206,7 @@ impl<B: StorageBackend> WalEngine<B> {
     pub(super) fn compact_into_segments(
         &self,
         lane_idx: usize,
-        codec: &LangCodec,
+        codec: Option<&LangCodec>,
         mut latest: HashMap<Vec<u8>, (WalRecord, bool)>,
         seal_out: &HotSegmentScanOut,
     ) -> io::Result<(usize, LtHash, LtHash)> {
@@ -268,7 +268,13 @@ impl<B: StorageBackend> WalEngine<B> {
         } else {
             (latest.len() as u64 * manifest.data_frames()).div_ceil(old_records)
         };
-        let victims = choose_victims(&manifest.segments, &live, ingest_frames);
+        let mut victims = choose_victims(&manifest.segments, &live, ingest_frames);
+        // Payloads to erase go out together with the deletes coming in: the rewrite below merges
+        // the segments holding them with `latest`, where the delete wins.
+        let erased = latest.values().filter(|(_, from_cold)| !from_cold).filter_map(|(r, _)| r.erases());
+        victims.extend(erased.flat_map(|stamp| manifest.segments_spanning(stamp)));
+        victims.sort_unstable();
+        victims.dedup();
         for &i in &victims {
             replay_segment(
                 self.backend.as_ref(),

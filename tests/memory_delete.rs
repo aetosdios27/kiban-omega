@@ -1,0 +1,431 @@
+//! Deleting memories: gone from every read, from search, across crashes, and from the disk.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use kiban_omega::cognitive::{HybridWeights, TimeTravel};
+use kiban_omega::compress::LangCodec;
+use kiban_omega::db::{CompressionPolicy, KibanOmega, KibanOmegaOptions};
+use kiban_omega::manifold::MemoryId;
+use kiban_omega::retrieval::TypedCoverageConfig;
+use kiban_omega::sim::SimBackend;
+use kiban_omega::wal::StorageBackend;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("kiban_delete_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn opts() -> KibanOmegaOptions {
+    KibanOmegaOptions { num_lanes: 2, ..KibanOmegaOptions::default() }
+}
+
+/// `put_new` and the checkpoint used to take the agent and lane locks in opposite orders.
+#[test]
+fn checkpoints_during_puts_do_not_deadlock() {
+    let dir = TempDir::new("race");
+    let db = Arc::new(KibanOmega::open(&dir.0, opts()).unwrap());
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::spawn({
+        let (db, stop) = (db.clone(), stop.clone());
+        move || {
+            std::thread::scope(|s| {
+                for agent in 0..4 {
+                    let (db, stop) = (&db, &stop);
+                    s.spawn(move || {
+                        for _ in 0..200_000 {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            db.put_new(agent, 1.0, 1.0, b"some text").unwrap();
+                        }
+                    });
+                }
+                for _ in 0..30 {
+                    db.flush_checkpoint().unwrap();
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            tx.send(()).unwrap();
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(60)).expect("deadlock between put_new and flush_checkpoint");
+}
+
+const DIM: usize = 16;
+
+fn embedding(i: usize) -> Vec<f32> {
+    (0..DIM).map(|d| if d == i % DIM { 1.0 } else { 0.001 * (i as f32 + 1.0) }).collect()
+}
+
+/// Varied text, so that it does not vanish from the disk merely by compressing well.
+fn text(i: usize) -> String {
+    format!("memory{i:04} likes zebra{} and quartz{} in town{}", i * 7919, i * 104_729, i * 31)
+}
+
+fn remember<B: StorageBackend>(db: &KibanOmega<B>, agent: u32, i: usize) -> MemoryId {
+    let entity = format!("Entity{i:04}");
+    let e = embedding(i);
+    db.put_memory_cognitive(agent, &text(i), &e, &[&entity], 0.0, 1.0 + i as f64, i as f64, None)
+        .unwrap()
+        .0
+}
+
+fn forget<B: StorageBackend>(db: &KibanOmega<B>, agent: u32, id: MemoryId) {
+    let tok = db.delete_memory(agent, id).unwrap().expect("it was there");
+    db.wait_durable(tok).unwrap();
+}
+
+fn found<B: StorageBackend>(db: &KibanOmega<B>, agent: u32, i: usize) -> Vec<MemoryId> {
+    let mut ids = Vec::new();
+    let e = embedding(i);
+    for tt in [TimeTravel::default(), TimeTravel { as_of_valid: Some(1e9), ..Default::default() }] {
+        let w = HybridWeights::default();
+        ids.extend(db.search_cognitive_time_travel(agent, &text(i), &e, 1e9, 1000, w, tt));
+    }
+    let w = HybridWeights::default();
+    let cfg = TypedCoverageConfig::default();
+    ids.extend(db.search_cognitive_sessions(agent, &text(i), &e, 1e9, 1000, w, &cfg, true, 1e12));
+    ids.into_iter().map(|h| h.memory_id).collect()
+}
+
+fn listed<B: StorageBackend>(db: &KibanOmega<B>, agent: u32) -> (Vec<MemoryId>, Vec<MemoryId>) {
+    let id = |loc| db.memory_id_at(loc).expect("lists only hold live memories");
+    let top = db.top_important(agent, 10).iter().map(|e| id(e.locator)).collect();
+    let recent = db.recent_for_agent(agent, 10).iter().map(|e| id(e.locator)).collect();
+    (top, recent)
+}
+
+/// Everything the database says about `agent` matches `live` (in order of insertion, which is
+/// also the order of importance).
+fn check<B: StorageBackend>(db: &KibanOmega<B>, agent: u32, live: &[(usize, MemoryId)], dead: &[(usize, MemoryId)]) {
+    check_ranked(db, agent, live, dead, true);
+}
+
+fn check_ranked<B: StorageBackend>(
+    db: &KibanOmega<B>,
+    agent: u32,
+    live: &[(usize, MemoryId)],
+    dead: &[(usize, MemoryId)],
+    ranked: bool,
+) {
+    for (i, id) in live {
+        assert_eq!(db.get_id(*id).unwrap().as_deref(), Some(text(*i).as_bytes()));
+        assert!(found(db, agent, *i).contains(id), "lost memory {i}");
+    }
+    for (i, id) in dead {
+        assert_eq!(db.get_id(*id), Ok(None), "memory {i}");
+        assert!(!found(db, agent, *i).contains(id), "found deleted memory {i}");
+        assert!(db.delete_memory(agent, *id).unwrap().is_none(), "deleted {i} twice");
+    }
+    let newest: Vec<_> = live.iter().rev().take(10).map(|m| m.1).collect();
+    let (top, recent) = listed(db, agent);
+    assert_eq!(recent, newest, "recent list");
+    assert_eq!(top.len(), newest.len(), "top list");
+    if ranked {
+        assert_eq!(top, newest, "top list");
+    }
+}
+
+/// Names of the files under `dir` that contain `needle`.
+fn files_with(dir: &Path, needle: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files_with(&path, needle));
+        } else if std::fs::read(&path).unwrap().windows(needle.len()).any(|w| w == needle) {
+            out.push(path.display().to_string());
+        }
+    }
+    out
+}
+
+fn traces(codec: Option<&LangCodec>, dir: &Path, i: usize) -> Vec<String> {
+    let t = text(i);
+    let mut out = files_with(dir, &t.as_bytes()[..10]);
+    out.extend(files_with(dir, format!("Entity{i:04}").as_bytes()));
+    // The embedding, as stored in the search record.
+    let e: Vec<u8> = embedding(i).iter().flat_map(|x| x.to_le_bytes()).collect();
+    out.extend(files_with(dir, &e));
+    if let Some(c) = codec {
+        out.extend(files_with(dir, &c.encode(t.as_bytes())));
+    }
+    out
+}
+
+#[test]
+fn deleted_memories_are_gone_from_everything_and_stay_gone() {
+    let dir = TempDir::new("gone");
+    let mut live = Vec::new();
+    let mut dead = Vec::new();
+    {
+        let db = KibanOmega::open(&dir.0, opts()).unwrap();
+        live.extend((0..40).map(|i| (i, remember(&db, 3, i))));
+        let other = remember(&db, 4, 0);
+        assert!(db.delete_memory(4, live[0].1).unwrap().is_none(), "not agent 4's memory");
+        assert!(db.delete_memory(5, live[0].1).unwrap().is_none(), "same lane, wrong agent");
+        assert!(db.delete_memory(3, MemoryId(12345)).unwrap().is_none());
+        // Newest, oldest and one in the middle, enough to empty the lists' reserves.
+        for at in [39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 0, 14] {
+            let m = live.remove(live.iter().position(|m| m.0 == at).unwrap());
+            forget(&db, 3, m.1);
+            dead.push(m);
+            check(&db, 3, &live, &dead);
+        }
+        check(&db, 4, &[(0, other)], &[]);
+    }
+    // From a checkpoint.
+    let db = KibanOmega::open(&dir.0, opts()).unwrap();
+    assert!(db.loaded_from_checkpoint());
+    check(&db, 3, &live, &dead);
+    // A delete in the log after that checkpoint.
+    let m = live.pop().unwrap();
+    forget(&db, 3, m.1);
+    dead.push(m);
+    let copy = TempDir::new("gone_copy");
+    copy_dir(&dir.0, &copy.0);
+    let crashed = KibanOmega::open(&copy.0, opts()).unwrap();
+    assert!(crashed.loaded_from_checkpoint());
+    check(&crashed, 3, &live, &dead);
+    drop(crashed);
+    // And from the log alone.
+    std::fs::remove_file(copy.0.join("kiban_omega.ckpt")).unwrap();
+    let replayed = KibanOmega::open(&copy.0, opts()).unwrap();
+    assert!(!replayed.loaded_from_checkpoint());
+    check(&replayed, 3, &live, &dead);
+    // Deleting still works on a store that was replayed.
+    let m = live.remove(5);
+    forget(&replayed, 3, m.1);
+    dead.push(m);
+    let m = live.pop().unwrap();
+    forget(&replayed, 3, m.1);
+    dead.push(m);
+    check(&replayed, 3, &live, &dead);
+    // Nothing reuses the place of a deleted memory.
+    live.push((50, remember(&replayed, 3, 50)));
+    check(&replayed, 3, &live, &dead);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let to = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_dir(&path, &to);
+        } else {
+            std::fs::copy(&path, &to).unwrap();
+        }
+    }
+}
+
+#[test]
+fn deleting_the_current_version_of_a_fact_brings_back_the_one_before() {
+    let dir = TempDir::new("fact");
+    let version = |db: &KibanOmega<_>, i: usize| {
+        let (t, key) = (i as f64, Some("ceo"));
+        db.put_memory_cognitive(1, &text(i), &embedding(i), &[], 0.0, 1.0, t, key).unwrap().0
+    };
+    let current = |db: &KibanOmega<_>| {
+        let hits = db.search_cognitive(1, "likes", &embedding(0), 9.0, 10, HybridWeights::default());
+        let now: Vec<_> = hits.iter().filter(|h| !h.superseded).map(|h| h.memory_id).collect();
+        assert_eq!(now.len(), 1, "one version is current");
+        now[0]
+    };
+    let db = KibanOmega::open(&dir.0, opts()).unwrap();
+    let ids: Vec<_> = (0..4).map(|i| version(&db, i)).collect();
+    assert_eq!(current(&db), ids[3]);
+    forget(&db, 1, ids[1]);
+    assert_eq!(current(&db), ids[3]);
+    forget(&db, 1, ids[3]);
+    assert_eq!(current(&db), ids[2]);
+    drop(db);
+    let db = KibanOmega::open(&dir.0, opts()).unwrap();
+    assert_eq!(current(&db), ids[2]);
+    forget(&db, 1, ids[2]);
+    assert_eq!(current(&db), ids[0]);
+}
+
+#[test]
+fn purging_removes_the_text_from_every_file() {
+    let corpus: Vec<String> = (0..200).map(text).collect();
+    let corpus: Vec<&[u8]> = corpus.iter().map(|t| t.as_bytes()).collect();
+    for (name, codec, policy) in [
+        ("plain", None, CompressionPolicy::HotRawColdRans),
+        ("codec", Some(LangCodec::train(corpus.iter().copied())), CompressionPolicy::HotRawColdRans),
+        ("inline", Some(LangCodec::train(corpus.iter().copied())), CompressionPolicy::InlineRans),
+    ] {
+        let dir = TempDir::new(&format!("purge_{name}"));
+        let c = codec.as_ref();
+        // Compressing inline adds to the importance of unusual text.
+        let ranked = policy != CompressionPolicy::InlineRans;
+        let opts = KibanOmegaOptions { lang_codec: codec.clone(), compression_policy: policy, ..opts() };
+        let mut live: Vec<_> = Vec::new();
+        let mut dead = Vec::new();
+        let mut db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
+        for round in 0..6 {
+            live.extend((round * 100..(round + 1) * 100).map(|i| (i, remember(&db, 1, i))));
+            db.sync_all().unwrap();
+            if round % 2 == 1 {
+                db.flush_checkpoint().unwrap();
+            }
+            // One from every age, so some are in the log and some in old segments.
+            for at in (0..=round).rev().map(|r| r * 93 + 3) {
+                let m = live.remove(at);
+                assert!(!traces(c, &dir.0, m.0).is_empty(), "{name}: the search must work");
+                forget(&db, 1, m.1);
+                dead.push(m);
+            }
+            if round % 3 == 2 {
+                // The delete must be enough on its own, without anything kept in memory.
+                drop(db);
+                db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
+            }
+            db.purge_deleted().unwrap();
+            for m in &dead {
+                assert_eq!(traces(c, &dir.0, m.0), Vec::<String>::new(), "{name}: round {round}");
+            }
+            check_ranked(&db, 1, &live, &dead, ranked);
+        }
+        drop(db);
+        for m in &dead {
+            assert_eq!(traces(c, &dir.0, m.0), Vec::<String>::new(), "{name}: after closing");
+        }
+        let _ = std::fs::remove_file(dir.0.join("kiban_omega.ckpt"));
+        let db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
+        check_ranked(&db, 1, &live, &dead, ranked);
+    }
+}
+
+#[test]
+fn deletes_race_with_writes_searches_compactions_and_checkpoints() {
+    let dir = TempDir::new("stress");
+    let kept: Vec<Vec<(usize, MemoryId)>>;
+    {
+        let db = KibanOmega::open(&dir.0, opts()).unwrap();
+        let stop = AtomicBool::new(false);
+        kept = std::thread::scope(|s| {
+            let (db, stop) = (&db, &stop);
+            s.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    db.purge_deleted().unwrap();
+                }
+            });
+            s.spawn(move || {
+                // Deletes whatever agent 9 wrote last, possibly before its writer is done.
+                while !stop.load(Ordering::Relaxed) {
+                    for e in db.recent_for_agent(9, 10) {
+                        if let Some(id) = db.memory_id_at(e.locator) {
+                            db.delete_memory(9, id).unwrap();
+                        }
+                    }
+                }
+            });
+            let writers: Vec<_> = (0..3u32)
+                .map(|agent| {
+                    s.spawn(move || {
+                        let mut kept = Vec::new();
+                        for i in 0..150 {
+                            let id = remember(db, agent, i);
+                            if i % 3 == 0 {
+                                forget(db, agent, id);
+                                assert!(!found(db, agent, i).contains(&id));
+                            } else {
+                                kept.push((i, id));
+                            }
+                            remember(db, 9, i);
+                        }
+                        kept
+                    })
+                })
+                .collect();
+            let kept = writers.into_iter().map(|w| w.join().unwrap()).collect();
+            stop.store(true, Ordering::Relaxed);
+            kept
+        });
+        db.sync_all().unwrap();
+        for (agent, kept) in kept.iter().enumerate() {
+            check(&db, agent as u32, kept, &[]);
+        }
+    }
+    for checkpoint in [true, false] {
+        if !checkpoint {
+            std::fs::remove_file(dir.0.join("kiban_omega.ckpt")).unwrap();
+        }
+        let db = KibanOmega::open(&dir.0, opts()).unwrap();
+        for (agent, kept) in kept.iter().enumerate() {
+            check(&db, agent as u32, kept, &[]);
+        }
+    }
+}
+
+/// Cuts the power at random points, up to and including between the two records of a delete.
+#[test]
+fn acknowledged_deletes_survive_crashes_and_the_store_always_opens() {
+    for seed in 0..300u64 {
+        let mut backend = Arc::new(SimBackend::new(2));
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        // Durable, and so certain to be there; deleted durably, and so certain to be gone.
+        let (mut live, mut dead) = (Vec::new(), Vec::new());
+        let mut n = 0;
+        for reboot in 0..4 {
+            let db = KibanOmega::open_with_backend(backend.clone(), opts()).unwrap();
+            for (i, id) in &live {
+                assert_eq!(db.get_id(*id).unwrap().as_deref(), Some(text(*i).as_bytes()));
+                assert!(found(&db, 1, *i).contains(id), "seed {seed}: lost {i}");
+            }
+            for (i, id) in &dead {
+                assert_eq!(db.get_id(*id), Ok(None), "seed {seed}, reboot {reboot}: memory {i}");
+                assert!(!found(&db, 1, *i).contains(id), "seed {seed}: found {i}");
+            }
+            listed(&db, 1);
+            let mut unsure = Vec::new();
+            for _ in 0..next(30) {
+                match next(5) {
+                    0 | 1 => {
+                        let id = remember(&db, 1, n);
+                        assert!(!dead.iter().any(|d| d.1 == id), "an id was used twice");
+                        unsure.push((n, id, true));
+                        n += 1;
+                    }
+                    2 if !live.is_empty() => {
+                        let m = live.swap_remove(next(live.len() as u64) as usize);
+                        db.delete_memory(1, m.1).unwrap().unwrap();
+                        unsure.push((m.0, m.1, false));
+                    }
+                    3 => {
+                        db.sync_all().unwrap();
+                        for (i, id, alive) in unsure.drain(..) {
+                            if alive { live.push((i, id)) } else { dead.push((i, id)) }
+                        }
+                    }
+                    _ => drop(db.purge_deleted().unwrap()),
+                }
+            }
+            let crashed = backend.crash_and_reboot(next(u64::MAX));
+            backend = Arc::new(crashed);
+        }
+    }
+}

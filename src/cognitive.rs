@@ -355,6 +355,8 @@ struct MemMeta {
     speakers: Vec<String>,
     /// Raw text retained for session-level BM25 and anchor-then-verify constraint checks.
     text_raw: String,
+    /// Deleted. The slot stays, emptied, because slots are positions.
+    deleted: bool,
 }
 
 /// Per-agent hybrid cognitive index (TurboQuant+QJL + Seismic + HippoRAG-2 PPR + Decay +
@@ -489,6 +491,7 @@ impl AgentCognitiveIndex {
             typed_entities: HashMap::new(),
             speakers: Vec::new(),
             text_raw: text.to_string(),
+            deleted: false,
         });
         self.id_to_slot.insert(memory_id, slot);
 
@@ -589,6 +592,51 @@ impl AgentCognitiveIndex {
             meta.typed_entities = typed_entities;
             meta.speakers = speakers;
         }
+    }
+
+    /// Removes a memory from every index. If it was the current version of a fact, the newest
+    /// remaining version becomes current again. Returns `false` if it is not here.
+    pub fn delete(&mut self, memory_id: MemoryId) -> bool {
+        let Some(slot) = self.id_to_slot.remove(&memory_id) else {
+            return false;
+        };
+        let id = slot as u64;
+        if let Some(v) = &mut self.vector {
+            v.delete(id);
+        }
+        if let Some(h) = &mut self.hyperbolic {
+            h.delete(id);
+        }
+        self.seismic.delete(id);
+        self.graph.delete_memory(id);
+        let off = std::mem::replace(&mut self.exact_off[slot], u32::MAX);
+        if off != u32::MAX {
+            let start = off as usize * self.exact_dim;
+            self.exact[start..start + self.exact_dim].fill(0);
+        }
+
+        let m = &mut self.slots[slot];
+        m.deleted = true;
+        m.text_raw = String::new();
+        m.channel = String::new();
+        m.typed_entities = HashMap::new();
+        m.speakers = Vec::new();
+        if let Some(key) = m.fact_key.take()
+            && let Some(versions) = self.fact_versions.get_mut(&key)
+        {
+            versions.retain(|&v| v != slot);
+            let newest = versions.iter().copied().reduce(|a, b| {
+                let key = |v: usize| version_key(&self.slots[v], v);
+                if version_newer(key(b), key(a)) { b } else { a }
+            });
+            for &v in versions.iter() {
+                self.slots[v].superseded = Some(v) != newest;
+            }
+            if newest.is_none() {
+                self.fact_versions.remove(&key);
+            }
+        }
+        true
     }
 
     /// Records a gated kernel online feedback receipt from cited vs. ignored memory IDs.
@@ -760,7 +808,7 @@ impl AgentCognitiveIndex {
             .into_iter()
             .filter_map(|h| {
                 let slot = h.id as usize;
-                let meta = self.slots.get(slot)?;
+                let meta = self.slots.get(slot).filter(|m| !m.deleted)?;
                 Some(CognitiveHyperbolicHit {
                     memory_id: meta.memory_id,
                     distance: h.distance,
@@ -778,6 +826,9 @@ impl AgentCognitiveIndex {
     /// Is this memory part of the world as seen through `tt`?
     #[inline]
     fn visible(&self, slot: usize, tt: &TimeTravel) -> bool {
+        if self.slots[slot].deleted {
+            return false;
+        }
         let bt = &self.slots[slot].bt;
         if let Some(t) = tt.as_of_tx
             && bt.tx_time > t
@@ -850,9 +901,11 @@ impl AgentCognitiveIndex {
     /// Recomputes the mean from the f16 copies and rebuilds the quantized index on centred vectors.
     fn recenter(&mut self) {
         let d = self.exact_dim;
-        let rows = self.exact.len() / d;
+        let mut rows = 0;
         let mut mean = vec![0.0f64; d];
-        for row in self.exact.chunks_exact(d) {
+        for &off in self.exact_off.iter().filter(|&&off| off != u32::MAX) {
+            rows += 1;
+            let row = &self.exact[off as usize * d..(off as usize + 1) * d];
             for (m, &h) in mean.iter_mut().zip(row) {
                 *m += f16_bits_to_f32(h) as f64;
             }
@@ -1213,7 +1266,7 @@ impl AgentCognitiveIndex {
 
         let mut artifacts: Vec<ArtifactMeta> = Vec::with_capacity(self.slots.len());
         let mut artifacts_map: HashMap<u64, ArtifactMeta> = HashMap::with_capacity(self.slots.len());
-        for (slot, meta) in self.slots.iter().enumerate() {
+        for (slot, meta) in self.slots.iter().enumerate().filter(|(_, m)| !m.deleted) {
             let art = ArtifactMeta {
                 id: slot as u64,
                 channel: meta.channel.clone(),
@@ -1428,7 +1481,7 @@ fn build_anchor_sessions(slots: &[MemMeta]) -> Vec<AnchorSession> {
     let mut by_channel_kind: BTreeMap<(&str, &str), Vec<(usize, &MemMeta)>> = BTreeMap::new();
     let mut singletons: Vec<(usize, &MemMeta)> = Vec::new();
 
-    for (slot, meta) in slots.iter().enumerate() {
+    for (slot, meta) in slots.iter().enumerate().filter(|(_, m)| !m.deleted) {
         if meta.channel.is_empty() {
             singletons.push((slot, meta));
         } else {

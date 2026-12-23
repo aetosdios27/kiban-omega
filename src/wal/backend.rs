@@ -517,6 +517,12 @@ pub trait StorageBackend: Send + Sync + 'static {
         ))
     }
 
+    /// Durably clears all space of `lane_id`'s cold file that no segment uses. It can hold old
+    /// copies of any record that was ever moved by a compaction.
+    fn wipe_free_cold_space(&self, _lane_id: u16) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Identifies the committed cold data of `lane_id` as `(generation, data_frames)`.
     fn cold_version(&self, lane_id: u16) -> io::Result<Option<(u64, u64)>> {
         if let Some(m) = self.read_cold_manifest(lane_id)? {
@@ -526,6 +532,28 @@ pub trait StorageBackend: Send + Sync + 'static {
             .read_cold_extent_meta(lane_id)?
             .map(|m| (m.generation, m.data_frames)))
     }
+}
+
+/// Makes `start..end` of `file` read as zeros, giving the space back where possible.
+fn clear_range(file: &File, start: u64, end: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        // SAFETY: takes an open descriptor and plain numbers.
+        if unsafe { libc::fallocate(file.as_raw_fd(), mode, start as _, (end - start) as _) } == 0 {
+            return Ok(());
+        }
+    }
+    // Not every file system can punch holes.
+    let zeros = [0u8; 16 * FRAME_SIZE];
+    let mut at = start;
+    while at < end {
+        let n = (end - at).min(zeros.len() as u64);
+        file.write_all_at(&zeros[..n as usize], at)?;
+        at += n;
+    }
+    Ok(())
 }
 
 /// Replaces `.ext` once a lane has moved to segments, so that a build that does not know
@@ -1573,6 +1601,29 @@ impl StorageBackend for FileBackend {
             let _ = Self::retire_legacy_cold_files(&self.dir, lane_id);
         }
         Ok(new)
+    }
+
+    fn wipe_free_cold_space(&self, lane_id: u16) -> io::Result<()> {
+        let slot = self.segments[lane_id as usize].lock().unwrap();
+        let (Some(file), Some(manifest)) = (&slot.file, &slot.manifest) else {
+            return Ok(());
+        };
+        let mut used: Vec<(u64, u64)> = std::iter::once(manifest)
+            .chain(&slot.uncertain)
+            .flat_map(|m| m.segments.iter().map(|s| (s.offset, s.end())))
+            .collect();
+        let size = FRAME_SIZE as u64;
+        let len = file.metadata()?.len();
+        used.push((len.div_ceil(size), u64::MAX));
+        used.sort_unstable();
+        let mut at = 0;
+        for (start, end) in used {
+            if start > at {
+                clear_range(file, at * size, len.min(start * size))?;
+            }
+            at = at.max(end);
+        }
+        file.sync_data()
     }
 }
 
