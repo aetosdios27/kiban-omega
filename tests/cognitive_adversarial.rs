@@ -766,73 +766,42 @@ fn supersession_ppr_blocks_superseded_and_future_bridges_across_reopen() {
 }
 
 #[test]
-fn gap_equal_tx_valid_t0_tie_break_differs_after_reopen() {
-    // GAP: `db.rs` sorts recovered `CognitiveRecord`s by `(tx_time, t0)` only (not `slot` or
-    // `MemoryId`), and iterates ordered shards in hash order. When multiple versions of the same
-    // `fact_key` share identical `(valid_from, tx_time, t0)`, the winning version can flip on reopen.
-    let backend = Arc::new(SimBackend::new(2));
-    let db = open_sim(Arc::clone(&backend));
-    let agent = 9;
-    let emb = one_hot(16, 4);
-    let bt = Bitemporal {
-        valid_from: 50.0,
-        valid_to: f64::INFINITY,
-        tx_time: 50.0,
-    };
-
-    let mut ids = Vec::new();
-    for i in 0..24 {
-        let (id, _) = db
-            .put_memory_bitemporal(
-                agent,
-                &format!("tied fact version {i}"),
-                &emb,
-                &[],
-                1e-9,
-                1.0,
-                50.0,
-                Some("tie"),
-                bt,
-            )
-            .unwrap();
-        ids.push(id);
+fn last_insert_wins_among_tied_fact_versions_after_reopen() {
+    // `t0` does not decide between versions, so it goes backwards here in one of the two cases.
+    for t0_step in [0.0, -1.0] {
+        let backend = Arc::new(SimBackend::new(2));
+        let mut db = open_sim(Arc::clone(&backend));
+        let agent = 9;
+        let emb = one_hot(16, 4);
+        let bt = Bitemporal {
+            valid_from: 50.0,
+            valid_to: f64::INFINITY,
+            tx_time: 50.0,
+        };
+        // Some versions are written before a reopen and some after it.
+        for round in 0..3 {
+            let mut last = None;
+            for i in 0..24 {
+                let t0 = 90.0 + t0_step * (round * 24 + i) as f64;
+                let text = format!("tied fact version {round} {i}");
+                let (id, _) = db
+                    .put_memory_bitemporal(agent, &text, &emb, &[], 1e-9, 1.0, t0, Some("tie"), bt)
+                    .unwrap();
+                last = Some(id);
+            }
+            let winner = |db: &KibanOmega<SimBackend>| {
+                db.search_cognitive(agent, "tied fact", &emb, 100.0, 100, HybridWeights::default())
+                    .into_iter()
+                    .find(|h| !h.superseded)
+                    .map(|h| h.memory_id)
+            };
+            assert_eq!(winner(&db), last);
+            db.sync_all().unwrap();
+            drop(db);
+            db = open_sim(Arc::clone(&backend));
+            assert_eq!(winner(&db), last, "round {round}, t0 step {t0_step}");
+        }
     }
-    db.sync_all().unwrap();
-
-    let winner_before = db
-        .search_cognitive(
-            agent,
-            "tied fact",
-            &emb,
-            100.0,
-            30,
-            HybridWeights::default(),
-        )
-        .into_iter()
-        .find(|h| !h.superseded)
-        .unwrap()
-        .memory_id;
-    assert_eq!(winner_before, *ids.last().unwrap());
-
-    drop(db);
-    let reopened = open_sim(backend);
-    let winner_after = reopened
-        .search_cognitive(
-            agent,
-            "tied fact",
-            &emb,
-            100.0,
-            30,
-            HybridWeights::default(),
-        )
-        .into_iter()
-        .find(|h| !h.superseded)
-        .unwrap()
-        .memory_id;
-    assert_ne!(
-        winner_before, winner_after,
-        "expected gap: shard-hash replay order flips winner among equal (valid_from, tx_time, t0) versions"
-    );
 }
 
 // ============================================================================

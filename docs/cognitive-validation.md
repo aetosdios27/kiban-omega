@@ -19,7 +19,7 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 
 | Area | Passed invariants | Documented gaps (`gap_` tests) |
 | --- | --- | --- |
-| Supersession & bitemporal | `fact_key` case/whitespace normalization; blank key -> `None`; distinct punctuation stays separate; out-of-order & retroactive chains across default, `as_of_valid`, `as_of_tx`, and `valid_between` survive reopen; `NaN` and `valid_from > valid_to` rejected; PPR blocks future and superseded bridges before and after reopen. | Empty/expired intervals supersede open-ended facts in default view; `valid_between` includes exclusive `valid_to` boundary; lexical time-travel filters after `cand_k`; supersession flood evicts active version from lexical `cand_k`; equal `(valid_from, tx_time, t0)` tie-break flips across reopen. |
+| Supersession & bitemporal | `fact_key` case/whitespace normalization; blank key -> `None`; distinct punctuation stays separate; out-of-order & retroactive chains across default, `as_of_valid`, `as_of_tx`, and `valid_between` survive reopen; `NaN` and `valid_from > valid_to` rejected; PPR blocks future and superseded bridges before and after reopen. | Empty/expired intervals supersede open-ended facts in default view; `valid_between` includes exclusive `valid_to` boundary; lexical time-travel filters after `cand_k`; supersession flood evicts active version from lexical `cand_k`. |
 | Namespace isolation | Distinct `agent_id`s stay isolated across `search_cognitive` (semantic, lexical, PPR), `fact_key` supersession, feedback receipts, static offsets, constraint schemas, hyperbolic search, and unknown-agent abstention. | `format_agent_prefix` wraps `agent_id % 1_000_000`, colliding decay recovery on reopen; `put_key` accepts reserved `\x00cog:` prefix and `open_with_backend` skips `MemoryId` ownership checks, allowing cross-agent injection. |
 | Persistence after reopen | Core cognitive records (1,536-dim embeddings, zero-dim embeddings, empty text, entities, decay params, `fact_key`, bitemporal coordinates) survive `compact()` (`LtHash` + CRC32C-combine verified), crash/reboot, and reopen with auto-seal. | Five in-memory-only APIs are lost on reopen: feedback receipts, static query offset, session/context metadata (`is_external`, `channel`, `kind`, `typed_entities`, `speakers`), `ConstraintSchema`, and `HyperbolicIndex`. Malformed `\x00cog:` records are silently skipped. |
 | Near duplicates | Exact duplicates without `fact_key` are preserved and tie-broken by ascending `MemoryId`; `RECENTER_FIRST = 64` boundary preserves `Rec@5 >= 0.90` before and after reopen; identical cited/ignored feedback stays finite. | `f16` exact rerank collapses sub-ULP `f32` near-duplicate ordering; no diversity/MMR deduplication allows near-duplicate spam to crowd out distinct relevant hits. |
@@ -44,9 +44,8 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
    - Under default view, `superseded_under` is enforced inside `graph_visible` (`src/cognitive.rs:1034`), not inside semantic or lexical candidate generation.
    - Impact: 80 superseded versions with repeated matching terms fill the entire lexical-only `cand_k = 32` pool for `k = 5`, returning 5 superseded hits and evicting the active version.
 
-5. **Non-deterministic tie-break across reopen for equal `(valid_from, tx_time, t0)`** (`gap_equal_tx_valid_t0_tie_break_differs_after_reopen`)
-   - `src/db.rs:394` sorts recovered `CognitiveRecord`s by `(tx_time, t0)` only, after iterating ordered shards in hash order.
-   - Impact: when 24 versions of one `fact_key` share identical `(valid_from, tx_time, t0)`, the winning `MemoryId` flips after reopen.
+5. **Fixed: tie-break across reopen for equal `(valid_from, tx_time)`** (`last_insert_wins_among_tied_fact_versions_after_reopen`)
+   - Recovery now replays memories in the order they were inserted. Before, tied versions of a fact came back in hash order, and any of them could win.
 
 ### 2. Namespace Isolation
 

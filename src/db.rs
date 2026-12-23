@@ -2148,25 +2148,15 @@ impl<B: StorageBackend> KibanOmega<B> {
             }
         }
         if !cog_records.is_empty() {
-            // Replay in transaction-time order so version chains rebuild exactly as recorded.
-            cog_records.sort_by(|a, b| {
-                a.bitemporal
-                    .tx_time
-                    .total_cmp(&b.bitemporal.tx_time)
-                    .then(a.t0.total_cmp(&b.t0))
-            });
-            // Deduplicate by memory_id keeping the latest entry if present in base and delta.
+            // Keep the latest entry of a memory that is present in both base and delta.
             let mut latest: HashMap<u128, CognitiveRecord> = HashMap::new();
             for rec in cog_records {
                 latest.insert(rec.memory_id.0, rec);
             }
+            // Replay in the order of insertion, which decides between versions of a fact with
+            // the same times. Ids are positions in a log that only grows, one per agent.
             let mut unique: Vec<CognitiveRecord> = latest.into_values().collect();
-            unique.sort_by(|a, b| {
-                a.bitemporal
-                    .tx_time
-                    .total_cmp(&b.bitemporal.tx_time)
-                    .then(a.t0.total_cmp(&b.t0))
-            });
+            unique.sort_unstable_by_key(|r| r.memory_id);
             let mut cog_map = db.cognitive.write().unwrap();
             for rec in unique {
                 let text = db
