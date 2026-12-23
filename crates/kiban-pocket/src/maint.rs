@@ -41,7 +41,7 @@ use crate::pocket::{Table, V_NONE};
 use crate::session::{Entry, Session};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -441,6 +441,8 @@ impl Iterator for LiveIter<'_, Session<'_>> {
 pub(crate) struct Request {
     state: Mutex<State>,
     cv: Condvar,
+    /// The engine is closing: stop after any in-flight step and do not start new ones.
+    closing: AtomicBool,
     /// Size of the newest checkpoint.
     pub last_size: AtomicU64,
 }
@@ -453,9 +455,13 @@ struct State {
     error: Option<String>,
 }
 impl Request {
-    pub fn wake(&self) {
+    pub fn stop(&self) {
+        self.closing.store(true, Release);
         let _g = self.state.lock().unwrap();
         self.cv.notify_all();
+    }
+    pub fn stopping(&self) -> bool {
+        self.closing.load(Acquire)
     }
     /// Start a run (after the current one, whose scan may be past us) and wait for it.
     pub fn run(&self, s: &Shared) -> io::Result<()> {
@@ -492,17 +498,17 @@ pub(crate) fn checkpointer(s: &Shared, tx: Sender<Msg>, wake: Arc<Wake>) {
     loop {
         {
             let mut g = s.ckpt.state.lock().unwrap();
-            while g.begun >= g.asked && !s.stop.load(Acquire) {
+            while g.begun >= g.asked && !s.ckpt.stopping() {
                 g = s.ckpt.cv.wait(g).unwrap();
             }
-            if s.stop.load(Acquire) {
+            if s.ckpt.stopping() {
                 return;
             }
             g.begun += 1;
         }
         let r = checkpoint(s, &tx, &wake);
         if let Err(e) = &r
-            && !s.stop.load(Acquire) {
+            && !s.ckpt.stopping() {
                 // The old checkpoint and the whole log are still there.
                 eprintln!("kiban-pocket: checkpoint failed: {e}");
                 // Do not try again before the log has grown by as much once more.
@@ -543,11 +549,14 @@ fn checkpoint(s: &Shared, tx: &Sender<Msg>, wake: &Wake) -> io::Result<()> {
             CheckpointWriter::begin(&mut buf);
             entries = 0;
         }
-        if s.stop.load(Relaxed) {
+        if s.ckpt.stopping() {
             return Err(io::Error::other("the engine is closing"));
         }
     }
     drop(sess);
+    if s.ckpt.stopping() {
+        return Err(io::Error::other("the engine is closing"));
+    }
     if entries > 0 {
         out.chunk(&mut buf, entries)?;
     }

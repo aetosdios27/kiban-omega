@@ -402,3 +402,32 @@ fn a_storm_of_epochs_does_not_hold_up_the_sync() {
         assert!(longest < Duration::from_secs(5), "a write was not durable after 5 s, io_uring: {io_uring}");
     }
 }
+
+/// Closing the store while an automatic checkpoint is running must not deadlock.
+#[test]
+fn drop_during_automatic_checkpoint() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let d = Dir::new("drop-ckpt");
+        for round in 0..300u64 {
+            let cfg = Config {
+                checkpoint_log_bytes: Some(256 << 10),
+                interval: Duration::from_micros(50),
+                ..small(&d.0)
+            };
+            let eng = Engine::open(cfg).unwrap();
+            let mut s = eng.session();
+            for i in 0..(12_000 + (round % 37) * 200) {
+                s.put(&key(i % 2000), &content(round * 20_000 + i)).unwrap();
+            }
+            drop(s);
+            drop(eng);
+        }
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_secs(20)).is_ok(),
+        "Engine::drop hung during automatic checkpoint"
+    );
+    h.join().unwrap();
+}

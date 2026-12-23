@@ -365,6 +365,9 @@ pub(crate) fn pause(n: &mut u32) {
 
 pub struct Engine {
     s: Arc<Shared>,
+    /// Background checkpoint thread, stopped before `threads` so the committer and log
+    /// writer stay alive while an in-flight checkpoint finishes or aborts.
+    ckpt: Option<JoinHandle<()>>,
     /// In the order in which they must stop.
     threads: Vec<JoinHandle<()>>,
     recovered: Tail,
@@ -475,7 +478,7 @@ impl Engine {
             let _ = s2.committer.set(thread::current());
             Committer { s: &s2, tx: tx2, wake: wake2, back, spare: Vec::new(), scrub_at: 0 }.run();
         })?;
-        let mut eng = Self { s, threads: vec![committer], recovered: Tail::default(), uring: false, lock };
+        let mut eng = Self { s, ckpt: None, threads: vec![committer], recovered: Tail::default(), uring: false, lock };
         if let Some(found) = found {
             eng.start(found, cores, tx, rx, back_tx, wake)?;
         }
@@ -542,7 +545,7 @@ impl Engine {
         };
         self.threads.push(spawn("pocket-io", move || w.run(ring))?);
         let s2 = s.clone();
-        self.threads.insert(0, spawn("pocket-ckpt", move || maint::checkpointer(&s2, tx, wake))?);
+        self.ckpt = Some(spawn("pocket-ckpt", move || maint::checkpointer(&s2, tx, wake))?);
         self.recovered = tail;
         Ok(())
     }
@@ -651,8 +654,13 @@ impl Engine {
 impl Drop for Engine {
     /// Commits what is left, then stops. Sessions borrow the engine, so none are live.
     fn drop(&mut self) {
+        // Stop the checkpointer while the committer and log writer are still running,
+        // or a checkpoint waiting for durability could wait for an epoch nobody commits.
+        self.s.ckpt.stop();
+        if let Some(t) = self.ckpt.take() {
+            let _ = t.join();
+        }
         self.s.stop.store(true, Release);
-        self.s.ckpt.wake();
         for t in self.threads.drain(..) {
             t.thread().unpark();
             let _ = t.join();
