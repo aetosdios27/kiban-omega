@@ -128,7 +128,7 @@ $ cargo build --release -p kiban-omega-ffi
 $ PYTHONPATH=bindings/python KIBAN_OMEGA_DIR=./agent python3 -m kiban_omega_mcp
 ```
 
-[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server gives an agent tools to remember, search, list and forget. It needs no embedding model: without vectors, search goes by words and by the people and things the agent names. To add it to Claude Code, from this directory:
+[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server gives an agent tools to remember, search, list and forget. It needs no embedding model: without vectors, search goes by words and by the people and things the agent names. Any number of sessions can share a store. To add it to Claude Code, from this directory:
 
 ```console
 $ claude mcp add memory -e PYTHONPATH=$PWD/bindings/python -e KIBAN_OMEGA_DIR=$HOME/.kiban-memory -- python3 -m kiban_omega_mcp

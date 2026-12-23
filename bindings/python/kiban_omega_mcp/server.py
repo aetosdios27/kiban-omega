@@ -1,17 +1,20 @@
 """MCP server for Kiban-Omega: JSON-RPC 2.0 over stdio, no dependencies.
 
-No reply leaves before the writes behind it are on disk (`output_gate()`).
+No reply leaves before the writes behind it are on disk (`output_gate()`). Any number of servers
+can use the same directory (see `shared`).
 """
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sys
+import traceback
 from typing import Any, Callable, Dict, List, Optional
 
 from kiban_omega import CausalTokenVec, KibanOmega, KibanOmegaError, MemoryId
+
+from . import shared
 
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-06-18")
 MAX_RESULTS = 100
@@ -285,29 +288,27 @@ def _error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-def main() -> None:
-    db_dir = os.environ.get("KIBAN_OMEGA_DIR", "./kiban_omega_mcp_data")
-    for stream in (sys.stdin, sys.stdout):
-        stream.reconfigure(encoding="utf-8", errors="replace")
-    os.makedirs(db_dir, exist_ok=True)
-    # Two servers writing to one directory would destroy it.
-    lock = open(os.path.join(db_dir, "mcp.lock"), "w", encoding="utf-8")
+def answer(srv: KibanOmegaMcpServer, line: bytes) -> bytes:
+    """The reply to one line of input, empty if there is none."""
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        sys.exit(f"{db_dir} is in use by another server. Set KIBAN_OMEGA_DIR to use another one.")
-    with lock, KibanOmega(db_dir) as db:
-        srv = KibanOmegaMcpServer(db)
-        for line in sys.stdin:
-            if not line.strip():
-                continue
-            try:
-                resp = srv.handle_request(json.loads(line))
-            except ValueError as e:
-                resp = _error(None, -32700, f"Parse error: {e}")
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp) + "\n")
-                sys.stdout.flush()
+        resp = srv.handle_request(json.loads(line))
+    except (ValueError, RecursionError) as e:
+        resp = _error(None, -32700, f"Parse error: {e}")
+    except Exception as e:  # A bug here must not take the other sessions down.
+        traceback.print_exc()
+        resp = _error(None, -32603, f"Internal error: {type(e).__name__}")
+    return b"" if resp is None else json.dumps(resp).encode()
+
+
+def main() -> None:
+    if sys.argv[1:2] == ["--host"]:
+        sys.exit(shared.host(sys.argv[2]))
+    db_dir = os.path.abspath(os.environ.get("KIBAN_OMEGA_DIR", "./kiban_omega_mcp_data"))
+    os.makedirs(db_dir, mode=0o700, exist_ok=True)
+    try:
+        shared.relay(db_dir, sys.stdin.buffer, sys.stdout.buffer)
+    except shared.HostError as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

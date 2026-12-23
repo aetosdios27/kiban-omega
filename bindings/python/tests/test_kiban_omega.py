@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from kiban_omega import CausalTokenVec, KibanOmega, MemoryId
@@ -182,18 +188,84 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                 self.assertFalse(hits[0]["superseded"])
                 self.assertFalse(c.tool("recall_by_id", memory_id=new["memory_id"])["found"])
 
-    def test_mcp_servers_do_not_share_a_directory(self) -> None:
+    def test_mcp_sessions_share_a_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.path.join(tmp, "long" * 40)  # Too long for a socket's address.
+            sessions, rounds = 8, 25
+            start = threading.Barrier(sessions)
+
+            def session(n: int) -> None:
+                start.wait()  # All of them find no host, and only one may start.
+                with McpClient(directory, wait=False) as c:
+                    for i in range(rounds):
+                        c.tool("remember", content=f"session{n} note{i}")
+                        c.tool("search", query=f"note{i}")
+
+            with ThreadPoolExecutor(sessions) as pool:
+                list(pool.map(session, range(sessions)))
+            with McpClient(directory) as a, McpClient(directory) as b:
+                hits = a.tool("search", query="session3", k=100)["hits"]
+                self.assertEqual(
+                    {h["content"] for h in hits if h["content"].startswith("session3 ")},
+                    {f"session3 note{i}" for i in range(rounds)},
+                )
+                new = a.tool("remember", content="Seen by the other window at once.")
+                self.assertEqual(
+                    b.tool("recent", k=1)["entries"][0]["memory_id"], new["memory_id"]
+                )
+                b.tool("forget", memory_ids=[new["memory_id"]])
+                self.assertFalse(a.tool("recall_by_id", memory_id=new["memory_id"])["found"])
+
+    def test_mcp_session_survives_the_death_of_the_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as a, McpClient(tmp) as b:
+            a.request("ping")
+            b.request("ping")
+            for sig in (signal.SIGKILL, signal.SIGTERM):
+                kept = a.tool("remember", content=f"Written before {sig.name}.")["memory_id"]
+                os.kill(host_of(tmp), sig)
+                wait_until_free(tmp)
+                for c in (a, b):
+                    self.assertTrue(c.tool("recall_by_id", memory_id=kept)["found"])
+
+    def test_mcp_requests_during_a_restart_are_done_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as c:
             c.request("ping")
-            second = subprocess.run(
+            done = threading.Event()
+
+            def restart() -> None:
+                while not done.wait(0.15):
+                    with contextlib.suppress(ValueError, ProcessLookupError):
+                        os.kill(host_of(tmp), signal.SIGTERM)
+
+            killer = threading.Thread(target=restart)
+            killer.start()
+            try:
+                end, n = time.monotonic() + 3, 0
+                while time.monotonic() < end:
+                    c.tool("remember", content=f"note number{n}")
+                    n += 1
+            finally:
+                done.set()
+                killer.join()
+            hits = c.tool("search", query="note", k=100)["hits"] if n <= 100 else []
+            recent = [e["content"] for e in c.tool("recent")["entries"]]
+            self.assertEqual(recent, [f"note number{n - 1 - i}" for i in range(min(n, 10))])
+            if hits:
+                self.assertEqual(len(hits), n)
+
+    def test_mcp_says_why_a_store_does_not_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "kiban_omega.meta").write_bytes(b"not a store, really")
+            done = subprocess.run(
                 [sys.executable, "-m", "kiban_omega_mcp"],
                 env={**os.environ, "KIBAN_OMEGA_DIR": tmp},
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
-            self.assertNotEqual(second.returncode, 0)
-            self.assertIn("in use", second.stderr)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("could not open the store", done.stderr)
 
     def test_mcp_mistakes_get_an_answer_and_do_not_end_the_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as c:
@@ -219,15 +291,34 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
             self.assertEqual(c.tool("search", query="anything")["hits"], [])
 
 
+def wait_until_free(directory: str, secs: float = 30.0) -> None:
+    """Waits until no process has the store open."""
+    end = time.monotonic() + secs
+    with open(os.path.join(directory, "mcp.lock"), "a", encoding="utf-8") as lock:
+        while True:
+            try:
+                return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if time.monotonic() > end:
+                    raise TimeoutError("the store stays in use") from None
+                time.sleep(0.02)
+
+
+def host_of(directory: str) -> int:
+    """The process that has the store open."""
+    return int(Path(directory, "mcp.lock").read_text(encoding="utf-8"))
+
+
 class McpClient:
     """Talks to `python -m kiban_omega_mcp`."""
 
-    def __init__(self, directory: str) -> None:
+    def __init__(self, directory: str, wait: bool = True) -> None:
+        self.directory, self.wait = directory, wait
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "kiban_omega_mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            env={**os.environ, "KIBAN_OMEGA_DIR": directory},
+            env={**os.environ, "KIBAN_OMEGA_DIR": directory, "KIBAN_OMEGA_MCP_IDLE_SECS": "0.2"},
             encoding="utf-8",
         )
         self.last_id = 0
@@ -237,6 +328,10 @@ class McpClient:
 
     def __exit__(self, *exc: object) -> None:
         self.proc.communicate(timeout=30)
+        if self.wait and not exc[0]:
+            self.wait = False
+            with contextlib.suppress(TimeoutError):
+                wait_until_free(self.directory, 2.0)  # Unless another session keeps it.
 
     def write(self, line: str) -> None:
         self.proc.stdin.write(line + "\n")
