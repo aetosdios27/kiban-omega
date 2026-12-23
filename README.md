@@ -28,7 +28,7 @@ kiban-omega logs the *final value* of each key once per 5 ms window, however man
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/bench-light.svg">
-    <img src="assets/bench-light.svg" width="760" alt="Operations per second. kiban-omega syncing every 5 ms: 111 million. FASTER in memory only: 85 million. FASTER with a checkpoint every second: 31 million.">
+    <img src="assets/bench-light.svg" width="760" alt="Operations per second. kiban-omega syncing every 5 ms: 139 million. FASTER in memory only: 111 million. FASTER with a checkpoint every second: 36 million.">
   </picture>
 </p>
 
@@ -93,7 +93,7 @@ The invariants that make this safe are written down at the top of [`kiban-pocket
 
 The tests kill a loaded process with `SIGKILL` over and over, including during recovery, between the steps of publishing a checkpoint, and while keys move between tiers. After each kill they check the entire store. Others cut and corrupt the log, and simulate power loss and failing syncs.
 
-[`tools/powercut`](tools/powercut) goes further. It runs the store in a virtual machine on ext4 or btrfs, cuts the power at random moments, and lets the simulated drive lose, keep or tear every write it had not yet flushed. More than 4,000 cuts so far lost no confirmed write. A drive that lies about flushing, and a build that skips one kind of sync, both fail the test, as they should. Nobody has pulled the plug on a real machine yet.
+[`tools/powercut`](tools/powercut) goes further. It runs the store in a virtual machine on ext4 or btrfs, cuts the power at random moments, and lets the simulated drive lose, keep or tear every write it had not yet flushed. More than 11,000 cuts so far lost no confirmed write. A drive that lies about flushing, and a build that skips one kind of sync, both fail the test, as they should. Nobody has pulled the plug on a real machine yet.
 
 To try it yourself:
 
@@ -106,33 +106,72 @@ kill -9 #3     1275000 writes confirmed   back in 204.1 ms   0 lost
 
 ## Performance
 
-Millions of operations per second. 5 million keys, 16 threads, one operation at a time, median of 3 runs. kiban-omega syncs every 5 ms throughout. FASTER runs once with a checkpoint every second and once without saving anything.
+### In memory
 
-| Value | Workload | kiban-omega | FASTER, 1 s checkpoints | FASTER, memory only |
+Millions of operations per second. 5 million keys, 16 threads, one operation at a time, median of 5 runs. [FASTER](https://github.com/microsoft/FASTER) is the C++ version. [Tsavorite](https://github.com/microsoft/garnet/tree/main/libs/storage/Tsavorite) is its successor in C#, the store inside Microsoft Garnet.
+
+While saving, kiban-omega syncs every 5 ms and the other two take a checkpoint every second:
+
+| Value | Workload | kiban-omega | FASTER | Tsavorite |
 | --- | --- | ---: | ---: | ---: |
-| 8 B | reads only | **199.8** | | 107.0 |
-| 8 B | 5% writes | **203.5** | 59.8 | 102.7 |
-| 8 B | 50% writes | **110.8** | 30.9 | 85.3 |
-| 8 B | 50% writes, uniform | **78.5** | 16.6 | 60.5 |
-| 64 B | reads only | **116.0** | | 90.7 |
-| 64 B | 5% writes | **99.7** | 48.6 | 85.3 |
-| 64 B | 50% writes | **64.2** | 26.4 | 62.8 |
-| 64 B | 50% writes, uniform | 36.9 | 15.6 | **47.8** |
+| 8 B | 5% writes | **259.1** | 75.3 | 53.7 |
+| 8 B | 50% writes | **139.0** | 36.3 | 33.1 |
+| 8 B | 50% writes, uniform | **107.8** | 19.7 | 20.0 |
+| 64 B | 5% writes | **115.1** | 62.2 | 46.5 |
+| 64 B | 50% writes | **76.3** | 31.5 | 34.8 |
+| 64 B | 50% writes, uniform | **52.7** | 17.8 | 18.7 |
+
+With nothing saved by anyone, where kiban-omega is its hot tier [`kiban-pocket`](crates/kiban-pocket) on its own:
+
+| Value | Workload | kiban-omega | FASTER | Tsavorite |
+| --- | --- | ---: | ---: | ---: |
+| 8 B | reads only | **280.9** | 131.9 | 61.5 |
+| 8 B | 5% writes | **316.9** | 128.3 | 56.7 |
+| 8 B | 50% writes | **160.8** | 110.8 | 49.7 |
+| 8 B | 50% writes, uniform | **161.8** | 69.5 | 38.4 |
+| 64 B | reads only | **158.3** | 107.6 | 54.7 |
+| 64 B | 5% writes | **136.6** | 101.8 | 53.8 |
+| 64 B | 50% writes | **107.7** | 80.0 | 46.2 |
+| 64 B | 50% writes, uniform | **81.6** | 55.9 | 33.3 |
 
 Keys are Zipf-distributed unless marked uniform. The engines took turns within each round.
 
-Latency under full load, with 64-byte values and 50% writes:
+Latency under full load while saving, with 64-byte values and 50% writes:
 
 | | p50 | p99 | p99.9 |
 | --- | ---: | ---: | ---: |
-| kiban-omega read | 248 ns | 680 ns | 1.0 µs |
-| kiban-omega write | 250 ns | 704 ns | 10.8 µs |
-| FASTER read, 1 s checkpoints | 540 ns | 2.4 µs | 5.4 µs |
-| FASTER write, 1 s checkpoints | 519 ns | 3.3 µs | 6.3 µs |
+| kiban-omega read | 216 ns | 608 ns | 0.9 µs |
+| kiban-omega write | 210 ns | 592 ns | 1.8 µs |
+| FASTER read | 497 ns | 2.1 µs | 4.7 µs |
+| FASTER write | 475 ns | 2.9 µs | 5.8 µs |
+| Tsavorite read | 396 ns | 1.8 µs | 5.6 µs |
+| Tsavorite write | 392 ns | 3.6 µs | 7.6 µs |
 
-The p99.9 of writes is higher than FASTER's on purpose: writers help to encode large epochs and slow down a little when the disk falls behind, instead of all stopping for 100 ms.
+If the writes are uniform, the disk cannot keep up and writers are slowed down: the p99.9 of writes is then 9.2 µs, against 8.3 µs for FASTER.
 
-With `cold_on_disk`, 40 million 108-byte entries (4.6 GB) in a container limited to 1 GB of memory, page cache included: loading runs at 0.43 million writes per second, a random read takes 120 µs (p50), and 16 threads read 70,000 keys per second.
+### Larger than memory
+
+With `cold_on_disk`, against RocksDB (crate 0.25.0) tuned once for reads and once for writes. 40 million entries of 108 bytes (4.3 GB), in a container limited to 1 GB of memory, page cache included. Both sync every 5 ms. Thousands of operations per second, median of 3 runs:
+
+| | kiban-omega | RocksDB, for reads | RocksDB, for writes |
+| --- | ---: | ---: | ---: |
+| load, 8 threads | **1,452** | 859 | 937 |
+| read, 1 thread | **12.4** | 11.1 | 11.0 |
+| read, 16 threads | 141 | **151** | **151** |
+| read keys that don't exist, 1 thread | **481** | 326 | 179 |
+| read keys that don't exist, 16 threads | **5,390** | 4,990 | 2,912 |
+| scan of 100 keys, 1 thread | **5.0** | 3.4 | 1.8 |
+| 50% writes, uniform, 16 threads | **292** | 143 | 214 |
+| 50% writes, Zipf, 16 threads | **789** | 482 | 524 |
+| longest stall of a write while loading | 181 ms | 56 ms | **15 ms** |
+| reopen | **143 ms** | 468 ms | 323 ms |
+| peak memory of the process | 450 MB | 409 MB | **390 MB** |
+
+RocksDB is faster at reading with 16 threads, stalls for less time and uses less memory. In a smaller test, 5 million entries with 256 MB of memory, kiban-omega clearly won only at loading and at single-threaded reads. RocksDB used less memory again (78 to 89 MB against 142), and the rest was too close to call.
+
+Both races are in the repository: [`tools/hotrace`](tools/hotrace) and [`tools/diskrace`](tools/diskrace).
+
+### Reopening
 
 Reopening 5 million 64-byte values after an unclean exit, with a cold page cache, takes 0.57 s right after loading and 1.34 s after another 5 s of writes.
 
@@ -140,8 +179,8 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 
 ## Limits
 
-* **Data larger than RAM is opt-in.** By default the ordered tier keeps its keys and values in memory. `cold_on_disk: true` keeps them on disk instead, at about 2 bytes of memory per key. There is no way back, merging needs up to twice the space, and a read panics if the disk fails or a file is damaged.
-* **Nothing outruns the disk.** When data arrives faster than the disk takes it, writers are slowed down. Most waits are short, but in the 1 GB test above the longest was 0.8 s.
+* **Data larger than RAM is opt-in.** By default the ordered tier keeps its keys and values in memory. `cold_on_disk: true` keeps them on disk instead, at about 2.4 bytes of memory per key. There is no way back, merging needs up to twice the space, and a read panics if the disk fails or a file is damaged.
+* **Nothing outruns the disk.** When data arrives faster than the disk takes it, writers are slowed down. Most waits are short, but while loading the 1 GB test above the longest was between 0.13 and 0.35 s, depending on the run.
 * **Waiting for every sync costs one sync.** Calling `wait_durable` after every 256 writes holds a 50% write load to about 7M operations per second. Waiting for the token from four batches earlier gives about 35M, with up to 1,280 writes per thread unconfirmed.
 * **The first `scan` sorts the hot tier's keys**, 0.3 s for 5 million. From then on, a scan of 100 keys takes 12 µs, or about 1 ms while 8 threads write at full speed.
 
