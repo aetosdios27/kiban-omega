@@ -5,8 +5,9 @@
 <h1 align="center">kiban-omega</h1>
 
 <p align="center">
-  An embedded database in Rust: a key-value store that runs at memory speed and syncs to disk every 5 ms,
-  and a long-term memory for AI agents.
+  <b>259 million operations a second, synced to disk every 5 ms.</b>
+  <br>
+  An embedded database in Rust: a key-value store, and a long-term memory for AI agents.
   <br><br>
   <a href="#getting-started">Getting started</a>
   ·
@@ -31,12 +32,12 @@ kiban-omega logs the *final value* of each key once per 5 ms window, however man
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/bench-light.svg">
-    <img src="assets/bench-light.svg" width="760" alt="Operations per second. kiban-omega syncing every 5 ms: 139 million. FASTER in memory only: 111 million. Tsavorite in memory only: 50 million. FASTER with a checkpoint every second: 36 million. Tsavorite with a checkpoint every second: 33 million.">
+    <img src="assets/bench-light.svg" width="760" alt="Operations per second with 5% writes. kiban-omega syncing every 5 ms: 259 million. FASTER in memory only: 128 million. FASTER with a checkpoint every second: 75 million. Tsavorite in memory only: 57 million. Tsavorite with a checkpoint every second: 54 million.">
   </picture>
 </p>
 
 <p align="center">
-  <i>Operations per second against Microsoft's <a href="https://github.com/microsoft/FASTER">FASTER</a> and its successor <a href="https://github.com/microsoft/garnet/tree/main/libs/storage/Tsavorite">Tsavorite</a>. Half reads, half writes, 8-byte values, 16 threads. <a href="#in-memory">Details</a>.</i>
+  <i>Operations per second against Microsoft's <a href="https://github.com/microsoft/FASTER">FASTER</a> and its successor <a href="https://github.com/microsoft/garnet/tree/main/libs/storage/Tsavorite">Tsavorite</a>. 95% reads, 5% writes, 8-byte values, 16 threads on a laptop. With half writes it is 139 million, against 111 for FASTER in memory only and 36 with checkpoints. <a href="#in-memory">Details</a>.</i>
 </p>
 
 Data can also be larger than memory. With 4.3 GB of it and 1 GB of RAM, kiban-omega loads 1.5 times as fast as a tuned RocksDB and does 1.4 to 1.5 times as many mixed reads and writes. RocksDB is 7% ahead at plain reads from 16 threads, and uses less memory. [All results](#larger-than-memory).

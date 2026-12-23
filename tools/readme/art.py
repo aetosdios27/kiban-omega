@@ -142,19 +142,19 @@ def logo():
 
 def chart(theme, ink, quiet):
     rows = [
-        ("kiban-omega, sync every 5 ms", 139.0, ORANGE, BOLD),
-        ("FASTER, memory only", 110.8, quiet, REGULAR),
-        ("Tsavorite, memory only", 49.7, quiet, REGULAR),
-        ("FASTER, checkpoint every 1 s", 36.3, quiet, REGULAR),
-        ("Tsavorite, checkpoint every 1 s", 33.1, quiet, REGULAR),
+        ("kiban-omega, sync every 5 ms", 259.1, ORANGE, BOLD),
+        ("FASTER, memory only", 128.3, quiet, REGULAR),
+        ("FASTER, checkpoint every 1 s", 75.3, quiet, REGULAR),
+        ("Tsavorite, memory only", 56.7, quiet, REGULAR),
+        ("Tsavorite, checkpoint every 1 s", 53.7, quiet, REGULAR),
     ]
-    b, left, scale = [], 262, 420 / 139.0
+    b, left, scale = [], 262, 420 / 259.1
     for i, (name, mops, color, font) in enumerate(rows):
         y = 12 + i * 38
         b.append(text(name, left - 14, y + 18, 15.5, font, 0, "end", ink)[0])
         b.append(f'<rect x="{left}" y="{y}" width="{mops * scale:.1f}" height="25" fill="{color}"/>')
         b.append(text(f"{mops:.0f}M", left + mops * scale + 9, y + 18, 15.5, font, 0, "start", ink)[0])
-    save(f"bench-{theme}", 760, 202, b, "Operations per second. kiban-omega syncing every 5 ms: 139 million. FASTER in memory only: 111 million. Tsavorite in memory only: 50 million. FASTER with a checkpoint every second: 36 million. Tsavorite with a checkpoint every second: 33 million.")
+    save(f"bench-{theme}", 760, 202, b, "Operations per second with 5% writes. kiban-omega syncing every 5 ms: 259 million. FASTER in memory only: 128 million. FASTER with a checkpoint every second: 75 million. Tsavorite in memory only: 57 million. Tsavorite with a checkpoint every second: 54 million.")
 
 
 logo()
