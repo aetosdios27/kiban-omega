@@ -4,7 +4,7 @@ use common::*;
 use kiban_pocket::{Config, Engine, Session};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU64, Ordering::*};
 use std::time::Duration;
 
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -126,20 +126,24 @@ fn draining_loses_nothing() {
         };
         let look = |s: &mut Session, k: &[u8]| s.get(k).or_else(|| cold.lock().unwrap().get(k).cloned()).filter(|v| v != GONE);
         let done = AtomicBool::new(false);
-        let (models, drained) = std::thread::scope(|sc| {
-            let x = sc.spawn(|| {
-                let (mut s, mut n) = (eng.session(), 0);
+        let drained = AtomicUsize::new(0);
+        let models = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let mut s = eng.session();
                 while !done.load(Relaxed) {
-                    n += drain(&mut s, 2);
+                    drained.fetch_add(drain(&mut s, 2) as usize, Relaxed);
                 }
-                n
             });
             let hs: Vec<_> = (0..8u64)
                 .map(|t| {
-                    let (eng, look) = (&eng, &look);
+                    let (eng, look, drained) = (&eng, &look, &drained);
                     sc.spawn(move || {
                         let (mut s, mut r, mut m) = (eng.session(), Rng(t), Map::new());
-                        for i in 0..40_000u64 {
+                        // On a busy machine the drain may get its turn late: keep writing until it did.
+                        for i in 0..4_000_000u64 {
+                            if i >= 40_000 && drained.load(Relaxed) > 10_000 {
+                                break;
+                            }
                             let k = key(t << 32 | r.skewed(5000));
                             match r.below(8) {
                                 0..=3 => {
@@ -160,8 +164,9 @@ fn draining_loses_nothing() {
                 .collect();
             let models: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
             done.store(true, Relaxed);
-            (models, x.join().unwrap())
+            models
         });
+        let drained = drained.into_inner();
         assert!(drained > 10_000, "only {drained} drained");
         let mut s = eng.session();
         let want: Map = models.into_iter().flatten().collect();
