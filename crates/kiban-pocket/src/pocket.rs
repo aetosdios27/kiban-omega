@@ -177,7 +177,7 @@ impl Table {
     #[inline]
     #[target_feature(enable = "avx2")]
     pub unsafe fn load(&self, slot: usize) -> (u64, u64) {
-        let v = (self.slot(slot) as *const __m128i).read_volatile();
+        let v = load16(self.slot(slot).cast());
         (_mm_cvtsi128_si64(v) as u64, _mm_extract_epi64::<1>(v) as u64)
     }
 
@@ -206,7 +206,7 @@ impl Table {
             let base = self.pocket(p) as *const __m256i;
             // Slots 0,1 then 2,3. Each 16-byte lane is read atomically; lanes may be
             // from different instants, which the claim CAS tolerates.
-            let (a, b) = (base.read_volatile(), base.add(1).read_volatile());
+            let (a, b) = (load32(base), load32(base.add(1)));
             let metas = _mm256_unpackhi_epi64(a, b);
             let keys = _mm256_and_si256(metas, _mm256_set1_epi64x(self.lay.key_mask as i64));
             let hit = _mm256_cmpeq_epi64(keys, _mm256_set1_epi64x(ident as i64));
@@ -238,7 +238,8 @@ impl Table {
         let rem_bits = self.lay.rem_bits;
         let base = self.ptr.add((h >> rem_bits) as usize * 64);
         let want = h & !(!0 << rem_bits) | (K_WORD << DISP_BITS | V_WORD << (DISP_BITS + 2)) << rem_bits;
-        let (a, b) = (base.cast::<__m256i>().read_volatile(), base.cast::<__m256i>().add(1).read_volatile());
+        let base = base.cast::<__m256i>();
+        let (a, b) = (load32(base), load32(base.add(1)));
         // Shifting the tag out leaves exactly the bits of `want`.
         let shift = _mm_cvtsi32_si128((64 - self.lay.tag_shift) as i32);
         let metas = _mm256_sll_epi64(_mm256_unpackhi_epi64(a, b), shift);
@@ -271,6 +272,36 @@ impl Table {
         }
         n
     }
+}
+
+// Each slot has to be read by one instruction, or a write can come between its halves. With
+// optimizations, a volatile read is one. Without them, it can be a `mov` for each half.
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+unsafe fn load16(at: *const __m128i) -> __m128i {
+    at.read_volatile()
+}
+#[cfg(not(debug_assertions))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load32(at: *const __m256i) -> __m256i {
+    at.read_volatile()
+}
+#[cfg(debug_assertions)]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load16(at: *const __m128i) -> __m128i {
+    let v;
+    std::arch::asm!("vmovdqa {}, [{}]", out(xmm_reg) v, in(reg) at, options(nostack, readonly, preserves_flags));
+    v
+}
+#[cfg(debug_assertions)]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load32(at: *const __m256i) -> __m256i {
+    let v;
+    std::arch::asm!("vmovdqa {}, [{}]", out(ymm_reg) v, in(reg) at, options(nostack, readonly, preserves_flags));
+    v
 }
 
 #[cfg(not(debug_assertions))]
