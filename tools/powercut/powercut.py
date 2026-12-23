@@ -100,7 +100,7 @@ def qemu(kernel_args, drives, cpus, memory):
     return cmd
 
 
-async def run_and_cut(image, a, rng, load, early, cold):
+async def run_and_cut(image, a, rng, load, early, cold, old):
     """Let the machine write, kill it at a random moment, and return the drive's log."""
     drive = Drive(image, rng)
     servers = []
@@ -111,7 +111,7 @@ async def run_and_cut(image, a, rng, load, early, cold):
         servers.append(await asyncio.start_unix_server(lambda r, w, k=acks: drive.serve(r, w, k), path, limit=64 * MB))
     drives = [f"file=nbd+unix:///?socket=/w/{n}.sock,cache={c}" for n, c in (("disk", "none"), ("acks", "none"))]
     vm = await asyncio.create_subprocess_exec(
-        *qemu(["mode=write", f"fs={a.fs}", f"load={load}", f"cold={cold}"], drives, a.cpus, 640), stdout=open("/w/serial", "wb")
+        *qemu(["mode=write", f"fs={a.fs}", f"load={load}", f"cold={cold}", f"old={old:d}"], drives, a.cpus, 640), stdout=open("/w/serial", "wb")
     )
     start, serial = time.time(), lambda: open("/w/serial", errors="replace").read()
     wait_for = "opening" if early else None
@@ -226,6 +226,7 @@ def main():
     p.add_argument("--seconds", type=float, default=2.0, help="longest time to write before the kill")
     p.add_argument("--cpus", type=int, default=3)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--old", type=int, default=0, help="rounds that the version in $OLD writes, before this one takes over")
     p.add_argument("--lie", action="store_true", help="a drive that ignores flushes: this must fail")
     a = p.parse_args()
     rng = random.Random(a.seed)
@@ -239,7 +240,8 @@ def main():
         base, load, early = bytes(image), ("explicit", "budget")[round % 2], round % 4 == 3
         # `move` starts in RAM, and cuts the power for the first time while it moves to disk.
         cold = a.cold if a.cold != "move" else "ram" if round < 3 else "disk"
-        log = asyncio.run(run_and_cut(image, a, rng, load, early, cold))
+        old = round < a.old
+        log = asyncio.run(run_and_cut(image, a, rng, load, early, cold, old))
         kinds.update(e[0] for e in log)
         now = list(acked)
         for e in log:
@@ -264,7 +266,7 @@ def main():
                 if not ok:
                     failures.append(f"round {round} ({load}, {cold}{', early' if early else ''}), {how}: {result}")
             batch = []
-        print(f"{a.fs} round {round}: {load}, cold tier in {cold}{', killed while opening' if early else ''}, {len(log)} events, "
+        print(f"{a.fs} round {round}: {load}, cold tier in {cold}{', killed while opening' if early else ''}{', old version' if old else ''}, {len(log)} events, "
               f"recovered up to step {max(steps, default=0)}, {tally['ok']} ok, {tally['failed']} failed, "
               f"{time.time() - t0:.0f} s", flush=True)
     print(f"{a.fs}: {sum(tally.values())} power cuts, {tally['failed']} failed; "

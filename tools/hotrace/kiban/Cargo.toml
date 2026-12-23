@@ -1,0 +1,16 @@
+[package]
+name = "hotrace"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+kiban-omega = { path = "../../.." }
+kiban-pocket = { path = "../../../crates/kiban-pocket" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

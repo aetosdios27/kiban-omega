@@ -5,7 +5,7 @@ mkdir -p /m /tmp
 for a in $(cat /proc/cmdline); do case $a in pc.*) eval "${a#pc.}";; esac; done
 export RUST_BACKTRACE=0
 if [ "$mode" = write ]; then
-    mount -t $fs /dev/vda /m && /power_cut write /m/db /dev/vdb $load $cold
+    mount -t $fs /dev/vda /m && $([ "$old" = 1 ] && echo /power_cut_old || echo /power_cut) write /m/db /dev/vdb $load $cold
     echo "WRITER-DIED $?"
 else
     i=0

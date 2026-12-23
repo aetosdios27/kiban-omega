@@ -1,0 +1,17 @@
+[package]
+name = "diskrace"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+kiban-omega = { path = "../.." }
+libc = "0.2"
+rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
