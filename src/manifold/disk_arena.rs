@@ -5,8 +5,6 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
-#[cfg(target_os = "linux")]
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use crate::manifold::arena::{ManifoldError, RECORD_HEADER_LEN};
@@ -204,34 +202,9 @@ impl PunchHoleArena {
         self.file.sync_data()
     }
 
-    /// Elsewhere the block is only zeroed: the space is not given back, but nothing of what was
-    /// deleted stays readable.
-    #[cfg(not(target_os = "linux"))]
     fn punch_block(&mut self, blk: usize) -> io::Result<()> {
-        self.file.write_all_at(&[0; PUNCH_BLOCK_SIZE], (blk * PUNCH_BLOCK_SIZE) as u64)?;
-        self.block_punched[blk] = true;
-        self.holes_punched += 1;
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn punch_block(&mut self, blk: usize) -> io::Result<()> {
-        let fd = self.file.as_raw_fd();
-        let off = (blk * PUNCH_BLOCK_SIZE) as libc::off_t;
-        let len = PUNCH_BLOCK_SIZE as libc::off_t;
-        // SAFETY: `fd` is a valid open file descriptor; `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`
-        // is a standard Linux syscall releasing backing blocks without changing logical file size.
-        let rc = unsafe {
-            libc::fallocate(
-                fd,
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                off,
-                len,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let start = (blk * PUNCH_BLOCK_SIZE) as u64;
+        crate::wal::backend::clear_range(&self.file, start, start + PUNCH_BLOCK_SIZE as u64)?;
         self.block_punched[blk] = true;
         self.holes_punched += 1;
         Ok(())

@@ -535,13 +535,22 @@ pub trait StorageBackend: Send + Sync + 'static {
 }
 
 /// Makes `start..end` of `file` read as zeros, giving the space back where possible.
-fn clear_range(file: &File, start: u64, end: u64) -> io::Result<()> {
+pub(crate) fn clear_range(file: &File, start: u64, end: u64) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
         // SAFETY: takes an open descriptor and plain numbers.
         if unsafe { libc::fallocate(file.as_raw_fd(), mode, start as _, (end - start) as _) } == 0 {
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let hole = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: start as _, fp_length: (end - start) as _ };
+        // SAFETY: takes an open descriptor and a pointer to `hole`, which outlives the call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } == 0 {
             return Ok(());
         }
     }
