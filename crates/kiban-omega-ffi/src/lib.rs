@@ -478,6 +478,101 @@ pub unsafe extern "C" fn ko_memory_id_at(
     })
 }
 
+/// Replaces the embeddings of `n` memories of `agent_id`: `embs` holds `n * dim` numbers. With
+/// `dim` 0 it takes them away. Durable on return. Ids the agent has no memory for are skipped;
+/// `out_changed` gets the number of the others.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_set_embeddings(
+    db: *mut KoDb,
+    agent_id: u32,
+    ids: *const KoMemoryId,
+    n: usize,
+    embs: *const f32,
+    dim: usize,
+    out_changed: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        let len = n.checked_mul(dim);
+        let missing = ids.is_null() && n > 0 || embs.is_null() && len != Some(0);
+        let (false, false, false, Some(len)) = (db.is_null(), out_changed.is_null(), missing, len) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let ids = if n == 0 { &[] } else { unsafe { slice::from_raw_parts(ids, n) } };
+        let embs = if len == 0 { &[] } else { unsafe { slice::from_raw_parts(embs, len) } };
+        let set: Vec<(MemoryId, &[f32])> =
+            ids.iter().enumerate().map(|(i, &id)| (id.into(), &embs[i * dim..(i + 1) * dim])).collect();
+        match unsafe { &*db }.inner.set_embeddings(agent_id, &set) {
+            Ok(changed) => {
+                unsafe { *out_changed = changed };
+                KoStatus::Ok
+            }
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KoEmbeddingDim {
+    pub memory_id: KoMemoryId,
+    pub agent_id: u32,
+    /// 0 if the memory has no embedding.
+    pub dim: u32,
+}
+
+/// Lists every memory that search knows, oldest first for each agent, with the length of the
+/// embedding it is searched by. Free with `ko_free_embedding_dims`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_embedding_dims(
+    db: *mut KoDb,
+    out: *mut *mut KoEmbeddingDim,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let dims: Box<[KoEmbeddingDim]> = unsafe { &*db }
+            .inner
+            .embedding_dims()
+            .into_iter()
+            .map(|(agent_id, id, dim)| KoEmbeddingDim { memory_id: id.into(), agent_id, dim: dim as u32 })
+            .collect();
+        unsafe {
+            *out_len = dims.len();
+            *out = if dims.is_empty() { std::ptr::null_mut() } else { Box::into_raw(dims).cast() };
+        }
+        KoStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_free_embedding_dims(ptr: *mut KoEmbeddingDim, len: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() && len > 0 {
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
+        }
+    }));
+}
+
+/// Whether a newer memory with the same fact key has replaced this one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_is_superseded(
+    db: *mut KoDb,
+    agent_id: u32,
+    id: KoMemoryId,
+    out: *mut c_int,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let superseded = unsafe { &*db }.inner.is_superseded(agent_id, id.into());
+        unsafe { *out = c_int::from(superseded) };
+        KoStatus::Ok
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ko_on_llm_wait_hint(db: *mut KoDb, agent_id: u32) -> KoStatus {
     guard(|| {

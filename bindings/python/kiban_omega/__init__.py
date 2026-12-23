@@ -111,6 +111,14 @@ class _KoHyperbolicHit(ctypes.Structure):
     ]
 
 
+class _KoEmbeddingDim(ctypes.Structure):
+    _fields_ = [
+        ("memory_id", _KoMemoryId),
+        ("agent_id", ctypes.c_uint32),
+        ("dim", ctypes.c_uint32),
+    ]
+
+
 def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     candidates: List[Path] = []
     if lib_path:
@@ -242,6 +250,34 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(_KoMemoryId),
     ]
     lib.ko_memory_id_at.restype = ctypes.c_int
+
+    lib.ko_set_embeddings.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_set_embeddings.restype = ctypes.c_int
+
+    lib.ko_embedding_dims.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(_KoEmbeddingDim)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_embedding_dims.restype = ctypes.c_int
+    lib.ko_free_embedding_dims.argtypes = [ctypes.POINTER(_KoEmbeddingDim), ctypes.c_size_t]
+    lib.ko_free_embedding_dims.restype = None
+
+    lib.ko_is_superseded.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        _KoMemoryId,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.ko_is_superseded.restype = ctypes.c_int
 
     lib.ko_on_llm_wait_hint.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.ko_on_llm_wait_hint.restype = ctypes.c_int
@@ -605,6 +641,57 @@ class KibanOmega:
         if rc != 0:
             raise KibanOmegaError(f"ko_memory_id_at failed: {rc}")
         return MemoryId(out_id.lo, out_id.hi)
+
+    def set_embeddings(
+        self, agent_id: int, mem_ids: list[MemoryId], embeddings: list[list[float]]
+    ) -> int:
+        """Replace the embeddings of memories stored earlier, durably. Empty ones take them
+        away. To change the length, take all of an agent's away first. Returns how many
+        memories changed: ids the agent has no memory for are skipped."""
+        dim = len(embeddings[0]) if embeddings else 0
+        if len(mem_ids) != len(embeddings) or any(len(e) != dim for e in embeddings):
+            raise ValueError("need one embedding for each id, all of the same length")
+        out_changed = ctypes.c_size_t()
+        rc = self._lib.ko_set_embeddings(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            (_KoMemoryId * len(mem_ids))(*(_KoMemoryId(m.lo, m.hi) for m in mem_ids)),
+            len(mem_ids),
+            (ctypes.c_float * (len(mem_ids) * dim))(*(x for e in embeddings for x in e)),
+            dim,
+            ctypes.byref(out_changed),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_set_embeddings failed: {rc}")
+        return out_changed.value
+
+    def embedding_dims(self) -> List[Tuple[int, MemoryId, int]]:
+        """Every memory that search knows, as (agent, id, length of its embedding or 0)."""
+        out_ptr = ctypes.POINTER(_KoEmbeddingDim)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_embedding_dims(self._ptr, ctypes.byref(out_ptr), ctypes.byref(out_len))
+        if rc != 0:
+            raise KibanOmegaError(f"ko_embedding_dims failed: {rc}")
+        try:
+            return [
+                (m.agent_id, MemoryId(m.memory_id.lo, m.memory_id.hi), m.dim)
+                for m in out_ptr[: out_len.value]
+            ]
+        finally:
+            self._lib.ko_free_embedding_dims(out_ptr, out_len.value)
+
+    def is_superseded(self, agent_id: int, mem_id: MemoryId) -> bool:
+        """Whether a newer memory with the same ``fact_key`` has replaced this one."""
+        out = ctypes.c_int()
+        rc = self._lib.ko_is_superseded(
+            self._ptr,
+            ctypes.c_uint32(agent_id),
+            _KoMemoryId(mem_id.lo, mem_id.hi),
+            ctypes.byref(out),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_is_superseded failed: {rc}")
+        return bool(out.value)
 
     def on_llm_wait_hint(self, agent_id: int) -> None:
         self._lib.ko_on_llm_wait_hint(self._ptr, ctypes.c_uint32(agent_id))

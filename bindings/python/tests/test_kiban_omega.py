@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import http.server
 import json
 import os
 import signal
@@ -17,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from kiban_omega import CausalTokenVec, KibanOmega, MemoryId
+from kiban_omega_mcp.embed import Embedder
 from kiban_omega_mcp.server import KibanOmegaMcpServer
 
 
@@ -309,6 +311,131 @@ def host_of(directory: str) -> int:
     return int(Path(directory, "mcp.lock").read_text(encoding="utf-8"))
 
 
+class FakeOllama:
+    """Embeds a text as the topics it is about, so that synonyms match."""
+
+    TOPICS = [{"car", "automobile", "vehicle"}, {"food", "pizza", "dinner"}, {"home", "house"}]
+
+    def __init__(self, dim: int = 8) -> None:
+        self.dim, self.requests, self.down = dim, [], False
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.requests.append(body)
+                self.send_response(503 if fake.down else 200)
+                self.end_headers()
+                if not fake.down:
+                    vectors = [fake.embed(t) for t in body["input"]]
+                    self.wfile.write(json.dumps({"embeddings": vectors}).encode())
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def embed(self, text: str) -> list:
+        words = set(text.lower().split())
+        return [float(bool(words & t)) for t in self.TOPICS] + [0.1] * (self.dim - 3)
+
+    def __enter__(self) -> "FakeOllama":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestMcpSearchByMeaning(unittest.TestCase):
+    def call(self, srv: KibanOmegaMcpServer, tool: str, **arguments: object) -> dict:
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+        reply = srv.handle_request({**req, "params": {"name": tool, "arguments": arguments}})
+        text = reply["result"]["content"][0]["text"]
+        return {"error": text} if reply["result"].get("isError") else json.loads(text)
+
+    def first(self, srv: KibanOmegaMcpServer, query: str, **more: object) -> str:
+        return self.call(srv, "search", query=query, **more)["hits"][0]["content"]
+
+    def test_search_finds_what_is_meant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, FakeOllama() as ollama, KibanOmega(tmp) as db:
+            srv = KibanOmegaMcpServer(db, Embedder("nomic-embed-text", ollama.url))
+            self.call(srv, "remember", content="their car is red")
+            # More important, but not what the question is about.
+            self.call(srv, "remember", content="they like pizza", importance=50)
+            self.assertEqual(self.first(srv, "automobile colour"), "their car is red")
+            self.assertEqual(self.first(srv, "dinner ideas"), "they like pizza")
+            self.assertEqual(ollama.requests[0]["input"], ["search_document: their car is red"])
+            self.assertEqual(ollama.requests[-1]["input"], ["search_query: dinner ideas"])
+            # Vectors from somewhere else would not fit in.
+            tools = srv.handle_request({"id": 1, "method": "tools/list"})["result"]["tools"]
+            self.assertNotIn("embedding", json.dumps(tools))
+            refused = self.call(srv, "remember", content="x", embedding=[1.0] * 8)
+            self.assertIn("leave out embedding", refused["error"])
+
+    def test_memories_stored_without_the_model_get_embeddings_later(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, FakeOllama() as ollama:
+            with KibanOmega(tmp) as db:
+                srv = KibanOmegaMcpServer(db)
+                gone = self.call(srv, "remember", content="their vehicle is old")["memory_id"]
+                self.call(srv, "remember", content="their car is red")
+                self.call(srv, "remember", content="their house is big", agent_id=1)
+                for i in range(70):
+                    self.call(srv, "remember", content=f"note {i}")
+                self.assertEqual(self.call(srv, "search", query="automobile")["hits"], [])
+            with KibanOmega(tmp) as db:
+                embedder = Embedder("some-model", ollama.url)
+                srv = KibanOmegaMcpServer(db, embedder)
+                ollama.down = True
+                self.call(srv, "remember", content="dinner is at eight")
+                found = self.call(srv, "search", query="food")
+                self.assertEqual(found["hits"], [])
+                self.assertIn("matched by words only", found["note"])
+                self.assertEqual(len(ollama.requests), 1, "it is not asked again at once")
+                ollama.down, embedder._retry_at = False, 0.0
+                self.call(srv, "forget", memory_ids=[gone])
+                self.assertEqual(self.first(srv, "automobile"), "their car is red")
+                self.assertEqual(self.first(srv, "food"), "dinner is at eight")
+                self.assertEqual(self.first(srv, "home", agent_id=1), "their house is big")
+                self.assertTrue(all(dim == 8 for _, _, dim in db.embedding_dims()))
+            with KibanOmega(tmp) as db:
+                del ollama.requests[:]
+                srv = KibanOmegaMcpServer(db, Embedder("some-model", ollama.url))
+                self.assertEqual(self.first(srv, "automobile"), "their car is red")
+                self.assertEqual(len(ollama.requests), 1, "only the query was left to embed")
+
+    def test_another_model_replaces_all_embeddings_once_it_works(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, FakeOllama() as old, FakeOllama(12) as new:
+            with KibanOmega(tmp) as db:
+                srv = KibanOmegaMcpServer(db, Embedder("old", old.url))
+                self.call(srv, "remember", content="their car is red")
+                self.call(srv, "remember", content="they like pizza")
+            with KibanOmega(tmp) as db:
+                new.down = True
+                srv = KibanOmegaMcpServer(db, Embedder("new", new.url))
+                self.call(srv, "search", query="automobile")
+                self.assertEqual([m[2] for m in db.embedding_dims()], [8, 8])
+                new.down = False
+                srv = KibanOmegaMcpServer(db, Embedder("new", new.url))
+                self.call(srv, "remember", content="their house is big")
+                self.assertEqual(self.first(srv, "automobile"), "their car is red")
+                self.assertEqual([m[2] for m in db.embedding_dims()], [12, 12, 12])
+
+    def test_replaced_facts_are_marked_and_the_model_is_told_to_look(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, KibanOmega(tmp) as db:
+            srv = KibanOmegaMcpServer(db)
+            told = srv.handle_request({"id": 1, "method": "initialize"})["result"]["instructions"]
+            self.assertIn("`search`", told)
+            for city in ("Pune", "Delhi"):
+                self.call(srv, "remember", content=f"lives in {city}", fact_key="user:city")
+            for tool in ("recent", "top_important"):
+                entries = self.call(srv, tool)["entries"]
+                marked = {e["content"]: e["superseded"] for e in entries}
+                self.assertEqual(marked, {"lives in Pune": True, "lives in Delhi": False})
+
+
 class McpClient:
     """Talks to `python -m kiban_omega_mcp`."""
 
@@ -351,8 +478,9 @@ class McpClient:
         return reply
 
     def tool(self, name: str, **arguments: object) -> dict:
-        result = self.request("tools/call", name=name, arguments=arguments)["result"]
-        assert not result.get("isError"), result
+        reply = self.request("tools/call", name=name, arguments=arguments)
+        assert not reply.get("result", reply).get("isError", "error" in reply), reply
+        result = reply["result"]
         return json.loads(result["content"][0]["text"])
 
 

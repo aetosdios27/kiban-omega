@@ -9,30 +9,30 @@
 
 use std::collections::HashMap;
 
+use super::stem::stem;
 use crate::index::EliasFano;
 
 /// Number of postings per Seismic block.
 pub const SEISMIC_BLOCK_SIZE: usize = 64;
 
-/// Fast deterministic ASCII/UTF-8 tokenizer for agent memories & code/docs.
+/// Splits text into lowercase terms, reduced to their stems, so that a word is found in any
+/// form. A compound like `force-push` or `fact_key` gives itself and its parts.
 pub fn tokenize(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
-            }
-        } else if !cur.is_empty() {
-            if cur.len() >= 2 && cur.len() <= 48 && !is_stopword(&cur) {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
-        }
+    fn keep(term: &str) -> bool {
+        (2..=48).contains(&term.len()) && !is_stopword(term)
     }
-    if cur.len() >= 2 && cur.len() <= 48 && !is_stopword(&cur) {
-        out.push(cur);
+    let joins = |c| c == '_' || c == '-';
+    let mut out = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric() && !joins(c)) {
+        let word = word.trim_matches(joins).to_lowercase();
+        if word.contains(joins) && keep(&word) {
+            out.push(word.clone());
+        }
+        for part in word.split(joins).filter(|p| keep(p)) {
+            let mut part = part.to_string();
+            stem(&mut part);
+            out.push(part);
+        }
     }
     out
 }
@@ -479,6 +479,25 @@ impl SeismicIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_is_found_in_any_form_and_compounds_by_their_parts() {
+        assert_eq!(
+            tokenize("Never force-push; use fact_key, --release and my-_-x."),
+            ["never", "force-push", "forc", "push", "us", "fact_key", "fact", "key", "releas", "my-_-x"]
+        );
+        let mut idx = SeismicIndex::new();
+        idx.insert(0, "keep the laptop usable during benchmarks");
+        idx.insert(1, "never force-push to master");
+        idx.insert(2, "deploys happen on Friday");
+        for (query, want) in [
+            ("benchmark", 0), ("benchmarking", 0), ("force push", 1), ("force-push", 1),
+            ("forced pushes", 1), ("deployment", 2),
+        ] {
+            let hits = idx.search(query, 3, true).0;
+            assert_eq!(hits.first().map(|h| h.id), Some(want), "{query}");
+        }
+    }
 
     #[test]
     fn property_seismic_exact_matches_full_bm25_and_skips_blocks() {

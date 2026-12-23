@@ -638,6 +638,8 @@ Idle machine (~89% CPU idle), real WD PC SN740 NVMe + `dm-crypt` + `btrfs`. Ever
 **Command:** `tools/block_showdown/.venv/bin/python tools/herb/run_herb.py`
 Real Salesforce HERB benchmark (`arXiv:2506.23139`): **30 enterprise products**, **38,600 workplace artifacts** (Slack threads, PRs & code reviews, meeting transcripts, meeting chats, docs, URLs), **41,315 chunks**, and **815 answerable questions** (`product_rag` setting). All three arms use identical chunks and identical cached `nomic-embed-text` embeddings; **24 of 30 products are held out untouched** (zero tuning).
 
+The tables are from before words were matched by their stems. The README has the later numbers.
+
 ### 24 Held-Out Test Products (Zero Tuning, Zero External Metadata, Pure Engine Defaults)
 | Arm | `cite@10` | `cover@10` | `cite@20` | `cover@20` | `cite@50` | `cover@50` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

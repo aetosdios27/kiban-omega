@@ -544,17 +544,11 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.put_ordered((shard % self.opts.num_lanes) as u16, key, value)
     }
 
-    /// Remove the search record of a memory, if there is one.
-    pub(super) fn erase_sidecar(
-        &self,
-        no_merge: &ColdAuxiliaryState,
-        agent_id: u32,
-        id: MemoryId,
-    ) -> io::Result<()> {
-        let key = CognitiveRecord::wal_key(agent_id, id);
-        let hash = hash_of(&key);
+    /// Remove the search record of a memory, if there is one under this key.
+    pub(super) fn erase_sidecar(&self, no_merge: &ColdAuxiliaryState, key: &[u8]) -> io::Result<()> {
+        let hash = hash_of(key);
         let at = shard_of(self.ordered.len(), hash);
-        self.cold().remove(no_merge, at, vec![(&key, hash)], true).map(drop)
+        self.cold().remove(no_merge, at, vec![(key, hash)], true).map(drop)
     }
 
     /// Remove `key`. Without the pocket L0 tier this rebuilds one of the index's shards,
@@ -569,6 +563,13 @@ impl<B: StorageBackend> KibanOmega<B> {
         let hash = hash_of(key);
         let aux = self.aux.lock().unwrap();
         self.cold().delete(&aux, shard_of(self.ordered.len(), hash), vec![(key, hash)])
+    }
+
+    /// The value of `key` in the in-memory index of the cold tier.
+    pub(super) fn cold_value(&self, key: &[u8]) -> Option<Arc<[u8]>> {
+        let hash = hash_of(key);
+        let shard = self.ordered[self.ordered_idx(hash)].state.read().unwrap();
+        shard.get_shared_hashed(key, hash).cloned()
     }
 
     /// Current value of `key`.

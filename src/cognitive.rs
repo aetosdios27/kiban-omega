@@ -207,6 +207,27 @@ impl CognitiveRecord {
         k
     }
 
+    /// The key of a rewritten record. A rewrite goes under a new key and then erases the old
+    /// one: at least one of them survives any crash, and nothing is left of the old one later.
+    pub(crate) fn wal_key_of(agent_id: u32, memory_id: MemoryId, revision: u32) -> Vec<u8> {
+        let mut k = Self::wal_key(agent_id, memory_id).to_vec();
+        if revision > 0 {
+            k.extend_from_slice(&revision.to_be_bytes());
+        }
+        k
+    }
+
+    /// The memory id and revision in a key made by [`Self::wal_key_of`].
+    pub(crate) fn parse_wal_key(key: &[u8]) -> Option<(u128, u32)> {
+        let rest = key.strip_prefix(COGNITIVE_WAL_PREFIX)?.get(4..)?;
+        let (id, revision) = rest.split_first_chunk::<16>()?;
+        let revision = match revision {
+            [] => 0,
+            r => u32::from_be_bytes(r.try_into().ok()?),
+        };
+        Some((u128::from_be_bytes(*id), revision))
+    }
+
     /// Encodes this cognitive sidecar record into a compact binary buffer.
     pub fn encode(&self) -> Vec<u8> {
         let fk_bytes = self.fact_key.as_deref().unwrap_or("").as_bytes();
@@ -357,6 +378,8 @@ struct MemMeta {
     text_raw: String,
     /// Deleted. The slot stays, emptied, because slots are positions.
     deleted: bool,
+    /// Which key the record of this memory is under.
+    revision: u32,
 }
 
 /// Per-agent hybrid cognitive index (TurboQuant+QJL + Seismic + HippoRAG-2 PPR + Decay +
@@ -492,6 +515,7 @@ impl AgentCognitiveIndex {
             speakers: Vec::new(),
             text_raw: text.to_string(),
             deleted: false,
+            revision: 0,
         });
         self.id_to_slot.insert(memory_id, slot);
 
@@ -515,29 +539,86 @@ impl AgentCognitiveIndex {
             versions.push(slot);
         }
 
-        if !embedding.is_empty() && self.exact_dim == 0 {
-            self.exact_dim = embedding.len();
-        }
-        if !embedding.is_empty() && embedding.len() == self.exact_dim {
-            self.exact_off.push((self.exact.len() / self.exact_dim) as u32);
-            self.exact.extend(embedding.iter().map(|&x| f32_to_f16_bits(x)));
-            let stored = self.exact.len() / self.exact_dim;
-            if (RECENTER_FIRST..=RECENTER_LAST).contains(&stored) && stored.is_power_of_two() {
-                self.recenter();
-            } else {
-                let centered = self.centered(embedding);
-                self.vector
-                    .get_or_insert_with(|| TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, true)))
-                    .upsert(slot as u64, &centered);
-            }
-        } else {
-            self.exact_off.push(u32::MAX);
+        self.exact_off.push(u32::MAX);
+        if self.fits(embedding.len()) {
+            self.store_embedding(slot, embedding);
         }
 
         if !text.is_empty() {
             self.seismic.insert(slot as u64, text);
         }
         self.graph.upsert_memory(slot as u64, text, entities);
+    }
+
+    /// Whether an embedding of `dim` numbers can be searched together with the ones here.
+    fn fits(&self, dim: usize) -> bool {
+        dim > 0 && (dim == self.exact_dim || self.exact_off.iter().all(|&off| off == u32::MAX))
+    }
+
+    /// The embedding must fit, and the slot must have none.
+    fn store_embedding(&mut self, slot: usize, embedding: &[f32]) {
+        if embedding.len() != self.exact_dim {
+            self.exact_dim = embedding.len();
+            self.exact = Vec::new();
+            self.center = Vec::new();
+            self.vector = None;
+        }
+        self.exact_off[slot] = (self.exact.len() / self.exact_dim) as u32;
+        self.exact.extend(embedding.iter().map(|&x| f32_to_f16_bits(x)));
+        let stored = self.exact.len() / self.exact_dim;
+        if (RECENTER_FIRST..=RECENTER_LAST).contains(&stored) && stored.is_power_of_two() {
+            self.recenter();
+        } else {
+            let centered = self.centered(embedding);
+            self.vector
+                .get_or_insert_with(|| TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, true)))
+                .upsert(slot as u64, &centered);
+        }
+    }
+
+    fn drop_embedding(&mut self, slot: usize) {
+        if let Some(v) = &mut self.vector {
+            v.delete(slot as u64);
+        }
+        let off = std::mem::replace(&mut self.exact_off[slot], u32::MAX);
+        if off != u32::MAX {
+            let start = off as usize * self.exact_dim;
+            self.exact[start..start + self.exact_dim].fill(0);
+        }
+    }
+
+    /// Replaces the embedding of a memory whose record is now under the key of `revision`.
+    pub(crate) fn set_embedding(&mut self, memory_id: MemoryId, embedding: &[f32], revision: u32) {
+        if let Some(&slot) = self.id_to_slot.get(&memory_id) {
+            self.drop_embedding(slot);
+            if self.fits(embedding.len()) {
+                self.store_embedding(slot, embedding);
+            }
+            self.slots[slot].revision = revision;
+        }
+    }
+
+    pub(crate) fn revision(&self, memory_id: MemoryId) -> Option<u32> {
+        self.id_to_slot.get(&memory_id).map(|&slot| self.slots[slot].revision)
+    }
+
+    pub(crate) fn set_revision(&mut self, memory_id: MemoryId, revision: u32) {
+        if let Some(&slot) = self.id_to_slot.get(&memory_id) {
+            self.slots[slot].revision = revision;
+        }
+    }
+
+    /// Whether a newer version of the same fact has replaced this memory.
+    pub fn is_superseded(&self, memory_id: MemoryId) -> bool {
+        self.id_to_slot.get(&memory_id).is_some_and(|&slot| self.slots[slot].superseded)
+    }
+
+    /// Every memory, oldest first, with the length of the embedding it is searched by (0 if
+    /// it has none).
+    pub fn embedding_dims(&self) -> impl Iterator<Item = (MemoryId, usize)> {
+        self.slots.iter().zip(&self.exact_off).filter(|(m, _)| !m.deleted).map(|(m, &off)| {
+            (m.memory_id, if off == u32::MAX { 0 } else { self.exact_dim })
+        })
     }
 
     /// Inserts a cognitive memory with session-burst, external-boundary, typed-entity,
@@ -601,19 +682,12 @@ impl AgentCognitiveIndex {
             return false;
         };
         let id = slot as u64;
-        if let Some(v) = &mut self.vector {
-            v.delete(id);
-        }
+        self.drop_embedding(slot);
         if let Some(h) = &mut self.hyperbolic {
             h.delete(id);
         }
         self.seismic.delete(id);
         self.graph.delete_memory(id);
-        let off = std::mem::replace(&mut self.exact_off[slot], u32::MAX);
-        if off != u32::MAX {
-            let start = off as usize * self.exact_dim;
-            self.exact[start..start + self.exact_dim].fill(0);
-        }
 
         let m = &mut self.slots[slot];
         m.deleted = true;

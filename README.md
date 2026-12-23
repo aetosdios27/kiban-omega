@@ -115,11 +115,11 @@ How well does the combined search work on real questions? [HERB](https://arxiv.o
 | --- | ---: | ---: |
 | vectors | 40.5% | 54.2% |
 | vectors and BM25 | 49.3% | 67.7% |
-| kiban-omega | **51.7%** | **71.5%** |
+| kiban-omega | **52.2%** | **69.6%** |
 
-All three got the same text and vectors. After an earlier run, the way the signals are combined was changed to a standard formula (reciprocal rank fusion), with nothing fitted to these questions.
+All three got the same text and vectors. After an earlier run, the way the signals are combined was changed to a standard formula (reciprocal rank fusion), with nothing fitted to these questions. Later, words began to match in any form (`benchmarks` finds `benchmark`). That was done for short notes; here it found more in the top 10 (37.1% to 39.5%) and a little less in the top 50 (71.4% to 69.6%).
 
-On 60 questions from LongMemEval, a benchmark of long chats, kiban-omega had the right session in its top 5 for 96.7%, against 93.3% for vectors and 91.7% for vectors and BM25, but 60 questions are too few to call that a win. These numbers are about finding the right memories. How much better a model answers with them is not measured yet.
+On 60 questions from LongMemEval, a benchmark of long chats, kiban-omega had the right session in its top 5 for 95.0%, against 93.3% for vectors and 91.7% for vectors and BM25, but 60 questions are too few to call that a win. These numbers are about finding the right memories. How much better a model answers with them is not measured yet.
 
 ### From Python, or any MCP client
 
@@ -128,11 +128,13 @@ $ cargo build --release -p kiban-omega-ffi
 $ PYTHONPATH=bindings/python KIBAN_OMEGA_DIR=./agent python3 -m kiban_omega_mcp
 ```
 
-[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server gives an agent tools to remember, search, list and forget. It needs no embedding model: without vectors, search goes by words and by the people and things the agent names. Any number of sessions can share a store. To add it to Claude Code, from this directory:
+[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server gives an agent tools to remember, search, list and forget. It also tells the agent to look there before it starts on something. Any number of sessions can share a store. To add it to Claude Code, from this directory:
 
 ```console
-$ claude mcp add memory -e PYTHONPATH=$PWD/bindings/python -e KIBAN_OMEGA_DIR=$HOME/.kiban-memory -- python3 -m kiban_omega_mcp
+$ claude mcp add memory -e PYTHONPATH=$PWD/bindings/python -e KIBAN_OMEGA_DIR=$HOME/.kiban-memory -e KIBAN_OMEGA_EMBED_MODEL=nomic-embed-text -- python3 -m kiban_omega_mcp
 ```
+
+`KIBAN_OMEGA_EMBED_MODEL` is a model in [Ollama](https://ollama.com) (`ollama pull nomic-embed-text`), which runs on your machine. With it, "how should I talk to this user" finds "wants answers in plain English". Without it, or while Ollama is not running, search goes by words and by the people and things the agent names. Memories stored in the meantime get their vectors later. Setting another model replaces the vectors in the store.
 
 ### Not there yet
 

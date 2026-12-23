@@ -174,6 +174,7 @@ run_bindings() {
     python3 -m py_compile \
         bindings/python/kiban_omega/__init__.py \
         bindings/python/kiban_omega_mcp/__init__.py \
+        bindings/python/kiban_omega_mcp/embed.py \
         bindings/python/kiban_omega_mcp/server.py \
         bindings/python/kiban_omega_mcp/shared.py
     KIBAN_OMEGA_LIB="$lib_path" PYTHONPATH="$ROOT/bindings/python" \

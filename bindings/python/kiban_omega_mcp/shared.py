@@ -31,6 +31,7 @@ GREETING = b"kiban-omega 1\n"
 STOPPING = b"stopping\n"  # Instead of a reply: the request was not carried out.
 IN_USE = 75  # Exit status of a host that found another one.
 START_TIMEOUT_SECS = 60.0
+RETRY_SECS = 15.0  # For a request that no host has carried out.
 
 
 @contextlib.contextmanager
@@ -48,6 +49,7 @@ def _socket_path(directory: str) -> Iterator[str]:
 
 def host(directory: str) -> int:
     """Serves the store in `directory` until nobody needs it."""
+    from .embed import Embedder
     from .server import KibanOmegaMcpServer, answer
 
     idle_secs = float(os.environ.get("KIBAN_OMEGA_MCP_IDLE_SECS", "10"))
@@ -64,7 +66,7 @@ def host(directory: str) -> int:
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 
     with KibanOmega(directory) as db, socket.socket(socket.AF_UNIX) as listener:
-        srv = KibanOmegaMcpServer(db)
+        srv = KibanOmegaMcpServer(db, Embedder.from_env())
         busy = threading.Lock()
         clients: Dict[socket.socket, threading.Thread] = {}
         closed = False
@@ -197,7 +199,8 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
             continue
         line = line.rstrip(b"\r\n") + b"\n"
         reply = b""
-        for _ in range(3):
+        give_up = time.monotonic() + RETRY_SECS
+        while time.monotonic() < give_up:
             try:
                 conn = conn or connect(directory)
                 conn.sock.sendall(line)

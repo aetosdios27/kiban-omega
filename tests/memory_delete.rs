@@ -403,7 +403,15 @@ fn acknowledged_deletes_survive_crashes_and_the_store_always_opens() {
             listed(&db, 1);
             let mut unsure = Vec::new();
             for _ in 0..next(30) {
-                match next(5) {
+                match next(6) {
+                    5 => {
+                        // New embeddings must lose nothing, wherever the power goes.
+                        let mut some: Vec<_> = live.iter().collect();
+                        some.truncate(next(4) as usize);
+                        let new: Vec<_> = some.iter().map(|m| embedding(m.0)).collect();
+                        let set: Vec<_> = some.iter().zip(&new).map(|(m, e)| (m.1, &e[..])).collect();
+                        assert_eq!(db.set_embeddings(1, &set).unwrap(), set.len());
+                    }
                     0 | 1 => {
                         let id = remember(&db, 1, n);
                         assert!(!dead.iter().any(|d| d.1 == id), "an id was used twice");
@@ -427,5 +435,79 @@ fn acknowledged_deletes_survive_crashes_and_the_store_always_opens() {
             let crashed = backend.crash_and_reboot(next(u64::MAX));
             backend = Arc::new(crashed);
         }
+    }
+}
+
+/// Finds a memory by its embedding alone.
+fn nearest<B: StorageBackend>(db: &KibanOmega<B>, agent: u32, e: &[f32]) -> Vec<MemoryId> {
+    let hits = db.search_cognitive(agent, "", e, 1e9, 1000, HybridWeights::default());
+    hits.into_iter().filter(|h| h.semantic_score > 0.0).map(|h| h.memory_id).collect()
+}
+
+#[test]
+fn embeddings_can_be_added_replaced_and_taken_away_later() {
+    let dir = TempDir::new("embed");
+    let dims = |db: &KibanOmega<_>| -> Vec<usize> {
+        db.embedding_dims().into_iter().filter(|m| m.0 == 1).map(|m| m.2).collect()
+    };
+    let long = |i: usize| -> Vec<f32> { (0..32).map(|d| if d == i { 1.0 } else { 0.0 }).collect() };
+    let mut db = KibanOmega::open(&dir.0, opts()).unwrap();
+    // More than the 64 after which the index moves its centre.
+    let ids: Vec<_> = (0..100)
+        .map(|i| {
+            let e = if i < 50 { embedding(i) } else { Vec::new() };
+            let fact = (i < 2).then_some("fact");
+            db.put_memory_cognitive(1, &text(i), &e, &["Someone"], 0.0, 1.0, i as f64, fact).unwrap().0
+        })
+        .collect();
+    let other = remember(&db, 2, 7);
+    let before: Vec<_> = (0..100).map(|i| found(&db, 1, i)).collect();
+    assert!(before.iter().zip(&ids).all(|(f, id)| f.contains(id)));
+    assert_eq!(dims(&db), [[DIM; 50], [0; 50]].concat());
+
+    // Added where there was none.
+    let late: Vec<_> = (50..100).map(embedding).collect();
+    let set: Vec<_> = ids[50..].iter().zip(&late).map(|(id, e)| (*id, &e[..])).collect();
+    assert_eq!(db.set_embeddings(1, &set).unwrap(), 50);
+    assert_eq!(db.set_embeddings(1, &[(other, &late[0]), (MemoryId(1), &late[0])]).unwrap(), 0);
+    assert_eq!(dims(&db), [DIM; 100]);
+
+    // Another length only fits once the old ones are gone.
+    db.set_embeddings(1, &[(ids[0], &long(0))]).unwrap();
+    assert_eq!(dims(&db)[..2], [0, DIM]);
+    let none: Vec<_> = ids.iter().map(|id| (*id, &[][..])).collect();
+    db.set_embeddings(1, &none).unwrap();
+    assert_eq!(dims(&db), [0; 100]);
+    assert!(nearest(&db, 1, &embedding(3)).is_empty());
+    let new: Vec<_> = (0..100).map(|i| long(i % 32)).collect();
+    let set: Vec<_> = ids.iter().zip(&new).map(|(id, e)| (*id, &e[..])).collect();
+    db.set_embeddings(1, &set).unwrap();
+
+    // What was replaced is gone from the disk, and all else is as it was.
+    db.purge_deleted().unwrap();
+    for i in 0..100 {
+        let e: Vec<u8> = embedding(i).iter().flat_map(|x| x.to_le_bytes()).collect();
+        let copies = files_with(&dir.0, &e);
+        assert_eq!(copies.is_empty(), i != 7, "old embedding {i} in {copies:?}");
+    }
+    forget(&db, 1, ids[40]);
+    db.purge_deleted().unwrap();
+    assert!(files_with(&dir.0, &text(40).as_bytes()[..10]).is_empty());
+    for how in ["running", "checkpoint", "log"] {
+        if how != "running" {
+            drop(db);
+            if how == "log" {
+                std::fs::remove_file(dir.0.join("kiban_omega.ckpt")).unwrap();
+            }
+            db = KibanOmega::open(&dir.0, opts()).unwrap();
+            assert_eq!(db.loaded_from_checkpoint(), how == "checkpoint");
+        }
+        assert_eq!(dims(&db), [32; 99], "{how}");
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(found(&db, 1, i).contains(id), i != 40, "{how}: {i}");
+            assert_eq!(nearest(&db, 1, &long(i % 32)).contains(id), i != 40, "{how}: {i}");
+            assert_eq!(db.is_superseded(1, *id), i == 0, "{how}: {i}");
+        }
+        assert_eq!(nearest(&db, 2, &embedding(7)), [other]);
     }
 }

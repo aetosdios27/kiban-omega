@@ -12,6 +12,7 @@ pub mod muvera;
 pub mod seismic;
 pub mod session_burst;
 pub mod sheaf;
+mod stem;
 
 pub use anchor_verify::{
     AbstentionDecision, AnchorSession, AnchorVerifier, ConstraintSchema, PredicateRule, Reason,

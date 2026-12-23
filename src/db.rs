@@ -1957,9 +1957,9 @@ impl<B: StorageBackend> KibanOmega<B> {
         let mut owners = HashMap::new();
         for (key, entry) in &recovered.state.live_keys {
             if !entry.is_delete && key.starts_with(COGNITIVE_WAL_PREFIX) {
-                let bytes = key.get(9..).and_then(|b| b.try_into().ok()).ok_or_else(||
+                let (id, _) = CognitiveRecord::parse_wal_key(key).ok_or_else(||
                     io::Error::new(io::ErrorKind::InvalidData, "invalid cognitive key"))?;
-                owners.insert(u128::from_be_bytes(bytes), None);
+                owners.insert(id, None);
             }
         }
         // Rebuild sharded crystals, ordered map, syndrome sketch, and LtHash from recovered WAL state.
@@ -2099,22 +2099,23 @@ impl<B: StorageBackend> KibanOmega<B> {
         db: &Self,
         owners: &HashMap<u128, Option<u32>>,
     ) -> io::Result<()> {
-        let mut cog_records: Vec<CognitiveRecord> = Vec::new();
-        let mut orphans: Vec<(u32, MemoryId)> = Vec::new();
+        let mut cog_records: Vec<(u32, CognitiveRecord)> = Vec::new();
+        let mut orphans: Vec<Vec<u8>> = Vec::new();
         let mut add = |k: &[u8], v: &[u8]| -> io::Result<()> {
             if !k.starts_with(COGNITIVE_WAL_PREFIX) {
                 return Ok(());
             }
             let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
             let rec = CognitiveRecord::decode(v).ok_or_else(|| invalid("invalid cognitive record"))?;
-            if k == CognitiveRecord::wal_key(rec.agent_id, rec.memory_id) {
+            let revision = CognitiveRecord::parse_wal_key(k).map_or(0, |(_, revision)| revision);
+            if k == CognitiveRecord::wal_key_of(rec.agent_id, rec.memory_id, revision) {
                 if owners.get(&rec.memory_id.0) == Some(&Some(rec.agent_id)) {
-                    cog_records.push(rec);
+                    cog_records.push((revision, rec));
                     return Ok(());
                 }
                 // A crash can hit the writer of a memory that was being deleted by another.
                 if db.wal.is_erased(rec.memory_id) {
-                    orphans.push((rec.agent_id, rec.memory_id));
+                    orphans.push(k.to_vec());
                     return Ok(());
                 }
             }
@@ -2129,21 +2130,27 @@ impl<B: StorageBackend> KibanOmega<B> {
             }
             state.active.iter().try_for_each(|(k, v)| add(k, v))?;
         }
-        for (agent_id, id) in orphans {
-            db.erase_sidecar(&db.aux.lock().unwrap(), agent_id, id)?;
+        // Keep the latest entry of a memory that is present in both base and delta. A crash
+        // during a rewrite can also leave two revisions.
+        let mut latest: HashMap<u128, (u32, CognitiveRecord)> = HashMap::new();
+        for (revision, rec) in cog_records {
+            let (agent_id, id) = (rec.agent_id, rec.memory_id);
+            let other = match latest.get(&id.0) {
+                Some(&(newer, _)) if newer > revision => Some(revision),
+                _ => latest.insert(id.0, (revision, rec)).map(|old| old.0).filter(|&o| o < revision),
+            };
+            orphans.extend(other.map(|old| CognitiveRecord::wal_key_of(agent_id, id, old)));
         }
-        if !cog_records.is_empty() {
-            // Keep the latest entry of a memory that is present in both base and delta.
-            let mut latest: HashMap<u128, CognitiveRecord> = HashMap::new();
-            for rec in cog_records {
-                latest.insert(rec.memory_id.0, rec);
-            }
+        for key in orphans {
+            db.erase_sidecar(&db.aux.lock().unwrap(), &key)?;
+        }
+        if !latest.is_empty() {
             // Replay in the order of insertion, which decides between versions of a fact with
             // the same times. Ids are positions in a log that only grows, one per agent.
-            let mut unique: Vec<CognitiveRecord> = latest.into_values().collect();
-            unique.sort_unstable_by_key(|r| r.memory_id);
+            let mut unique: Vec<(u32, CognitiveRecord)> = latest.into_values().collect();
+            unique.sort_unstable_by_key(|(_, r)| r.memory_id);
             let mut cog_map = db.cognitive.write().unwrap();
-            for rec in unique {
+            for (revision, rec) in unique {
                 let text = db
                     .get_id(rec.memory_id)
                     .ok()
@@ -2156,20 +2163,19 @@ impl<B: StorageBackend> KibanOmega<B> {
                         )
                     })?;
                 let ent_refs: Vec<&str> = rec.entities.iter().map(|s| s.as_str()).collect();
-                cog_map
-                    .entry(rec.agent_id)
-                    .or_default()
-                    .insert_bitemporal(
-                        rec.memory_id,
-                        &text,
-                        &rec.embedding,
-                        &ent_refs,
-                        rec.lambda,
-                        rec.s0,
-                        rec.t0,
-                        rec.fact_key.as_deref(),
-                        rec.bitemporal,
-                    );
+                let idx = cog_map.entry(rec.agent_id).or_default();
+                idx.insert_bitemporal(
+                    rec.memory_id,
+                    &text,
+                    &rec.embedding,
+                    &ent_refs,
+                    rec.lambda,
+                    rec.s0,
+                    rec.t0,
+                    rec.fact_key.as_deref(),
+                    rec.bitemporal,
+                );
+                idx.set_revision(rec.memory_id, revision);
             }
             for idx in cog_map.values_mut() {
                 idx.seal();
@@ -2482,28 +2488,28 @@ impl<B: StorageBackend> KibanOmega<B> {
         for shard in &ordered {
             for (k, _) in shard.base.entries.iter() {
                 if k.starts_with(COGNITIVE_WAL_PREFIX) {
-                    let Some(bytes) = k.get(9..).and_then(|b| b.try_into().ok()) else {
+                    let Some((id, _)) = CognitiveRecord::parse_wal_key(k) else {
                         return Ok(None);
                     };
-                    owners.insert(u128::from_be_bytes(bytes), None);
+                    owners.insert(id, None);
                 }
             }
             for delta in &shard.sealed {
                 for k in delta.entries.keys() {
                     if k.starts_with(COGNITIVE_WAL_PREFIX) {
-                        let Some(bytes) = k.get(9..).and_then(|b| b.try_into().ok()) else {
+                        let Some((id, _)) = CognitiveRecord::parse_wal_key(k) else {
                             return Ok(None);
                         };
-                        owners.insert(u128::from_be_bytes(bytes), None);
+                        owners.insert(id, None);
                     }
                 }
             }
             for k in shard.active.keys() {
                 if k.starts_with(COGNITIVE_WAL_PREFIX) {
-                    let Some(bytes) = k.get(9..).and_then(|b| b.try_into().ok()) else {
+                    let Some((id, _)) = CognitiveRecord::parse_wal_key(k) else {
                         return Ok(None);
                     };
-                    owners.insert(u128::from_be_bytes(bytes), None);
+                    owners.insert(id, None);
                 }
             }
         }
@@ -2871,7 +2877,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             return Ok(None);
         };
         // The search record first, so that no crash leaves one without its text.
-        self.erase_sidecar(&aux, agent_id, id)?;
+        let revision = self.cognitive.read().unwrap().get(&agent_id).and_then(|i| i.revision(id));
+        let sidecar = CognitiveRecord::wal_key_of(agent_id, id, revision.unwrap_or(0));
+        self.erase_sidecar(&aux, &sidecar)?;
         let tok = {
             let mut shard = self.hot_shards[lane].write().unwrap();
             let prefix = format_agent_prefix(agent_id);
@@ -2887,13 +2895,73 @@ impl<B: StorageBackend> KibanOmega<B> {
             tok
         };
         // Again, for a memory whose writer was between its two records.
-        self.erase_sidecar(&aux, agent_id, id)?;
+        self.erase_sidecar(&aux, &sidecar)?;
         drop(aux);
         self.cold_sieve_cache.write().unwrap().remove(&id);
         if let Some(idx) = self.cognitive.write().unwrap().get_mut(&agent_id) {
             idx.delete(id);
         }
         Ok(Some(tok))
+    }
+
+    /// Replaces the embeddings of memories stored earlier, for example because there was no
+    /// model at the time, or a different one. An empty one takes the embedding away. All
+    /// embeddings an agent has at a time need the same length to be searched together: to
+    /// change it, take the old ones away first.
+    ///
+    /// Durable when this returns. Gives the number of memories changed: ids `agent_id` has no
+    /// memory for are skipped. Waits for a running compaction.
+    pub fn set_embeddings(
+        &self,
+        agent_id: u32,
+        embeddings: &[(MemoryId, &[f32])],
+    ) -> io::Result<usize> {
+        let lane = agent_id as usize % self.opts.num_lanes;
+        // Keeps deletes out, as well as merges.
+        let aux = self.aux.lock().unwrap();
+        let mut changed = Vec::new();
+        let mut newest = None;
+        for &(id, embedding) in embeddings {
+            let revision = self.cognitive.read().unwrap().get(&agent_id).and_then(|i| i.revision(id));
+            let Some(revision) = revision else { continue };
+            let old_key = CognitiveRecord::wal_key_of(agent_id, id, revision);
+            let mut rec = self
+                .cold_value(&old_key)
+                .and_then(|v| CognitiveRecord::decode(&v))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a memory has no search record"))?;
+            rec.embedding = embedding.to_vec();
+            let key = CognitiveRecord::wal_key_of(agent_id, id, revision + 1);
+            if embedding.len() > u16::MAX as usize {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "embedding too long"));
+            }
+            newest = Some(self.put_ordered(lane as u16, &key, &rec.encode())?);
+            if let Some(idx) = self.cognitive.write().unwrap().get_mut(&agent_id) {
+                idx.set_embedding(id, embedding, revision + 1);
+            }
+            changed.push(old_key);
+        }
+        // Deletes may reach the disk sooner than writes to another lane.
+        if let Some(tok) = newest {
+            self.wal.wait_durable(tok);
+        }
+        for key in &changed {
+            self.erase_sidecar(&aux, key)?;
+        }
+        Ok(changed.len())
+    }
+
+    /// Every memory with a search record, by agent and oldest first, with the length of the
+    /// embedding it is searched by (0 if it has none).
+    pub fn embedding_dims(&self) -> Vec<(u32, MemoryId, usize)> {
+        let cog = self.cognitive.read().unwrap();
+        let mut agents: Vec<_> = cog.iter().collect();
+        agents.sort_unstable_by_key(|a| a.0);
+        agents.iter().flat_map(|(a, i)| i.embedding_dims().map(|(id, dim)| (**a, id, dim))).collect()
+    }
+
+    /// Whether a newer memory with the same `fact_key` has replaced this one.
+    pub fn is_superseded(&self, agent_id: u32, id: MemoryId) -> bool {
+        self.cognitive.read().unwrap().get(&agent_id).is_some_and(|i| i.is_superseded(id))
     }
 
     fn rebuild_top(wal: &WalEngine<B>, ns: DecayNamespace, agent_id: u32) -> DecayTopK<10> {
@@ -3824,7 +3892,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         if self.wal.with_id_shard(mem_id, |st| !matches!(st.manifold.get_with_flags(mem_id), Ok(Some(_)))) {
             // Somebody found it in the recent list and has deleted it already.
             drop(cog);
-            self.erase_sidecar(&self.aux.lock().unwrap(), agent_id, mem_id)?;
+            self.erase_sidecar(&self.aux.lock().unwrap(), &wal_key)?;
             return Ok((mem_id, tok2));
         }
         cog.entry(agent_id).or_default().insert_bitemporal(

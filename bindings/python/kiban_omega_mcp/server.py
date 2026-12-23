@@ -9,15 +9,34 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from kiban_omega import CausalTokenVec, KibanOmega, KibanOmegaError, MemoryId
 
 from . import shared
+from .embed import Embedder
 
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-06-18")
 MAX_RESULTS = 100
+
+# Clients show this to the model at the start of a session.
+INSTRUCTIONS = (
+    "This is your memory of the user from earlier sessions: preferences, rules, decisions, "
+    "projects. `search` it before you start on a request, also when the user does not mention "
+    "it: they expect you to know. When they tell you something that will matter in later "
+    "sessions, `remember` it. Memories can be out of date."
+)
+
+# Importance and age decide between memories that match equally well. With the default weight,
+# a more important memory would come before several that match better.
+WEIGHTS = {"temporal": 0.005}
+
+# Which model the embeddings in the store are from.
+MODEL_KEY = b"mcp:embedding_model"
+CATCH_UP_BATCH = 32
+CATCH_UP_SECS = 2.0
 
 _AGENT = {
     "type": "integer",
@@ -66,8 +85,9 @@ TOOLS = [
     ),
     _tool(
         "search",
-        "Find memories by what they say. Returns their text, best match first. `superseded` "
-        "means a newer version of that fact exists.",
+        "Find memories by what they say. Returns their text, best match first; the last ones may "
+        "have little to do with the query. `superseded` means a newer version of that fact "
+        "exists.",
         ["query"],
         query={"type": "string"},
         agent_id=_AGENT,
@@ -76,14 +96,16 @@ TOOLS = [
     ),
     _tool(
         "recent",
-        "The memories stored last, newest first, with their text. At most 10.",
+        "The memories stored last, newest first, with their text. At most 10. `superseded` means "
+        "a newer version of that fact exists.",
         [],
         agent_id=_AGENT,
         k=_count(10),
     ),
     _tool(
         "top_important",
-        "The most important memories, with their text. Importance fades with age. At most 10.",
+        "The most important memories, with their text. Importance fades with age. At most 10. "
+        "`superseded` means a newer version of that fact exists.",
         [],
         agent_id=_AGENT,
         k=_count(10),
@@ -138,10 +160,13 @@ def _strings(args: Dict[str, Any], name: str) -> List[str]:
 
 
 class KibanOmegaMcpServer:
-    """Answers MCP requests from one database."""
+    """Answers MCP requests from one database. With an `embedder`, search also goes by meaning."""
 
-    def __init__(self, db: KibanOmega) -> None:
+    def __init__(self, db: KibanOmega, embedder: Optional[Embedder] = None) -> None:
         self.db = db
+        self.embedder = embedder
+        # Memories (agent, id) that still need an embedding. `None` until somebody looked.
+        self.to_embed: Optional[List[Tuple[int, MemoryId]]] = None
         self.causal = CausalTokenVec()
         self.tools: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "remember": self._remember,
@@ -175,11 +200,12 @@ class KibanOmegaMcpServer:
                 "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "kiban-omega-mcp", "version": "0.1.0"},
+                "instructions": INSTRUCTIONS,
             }
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": self._tool_list()}
         elif method == "tools/call":
             if params.get("name") not in self.tools:
                 return _error(req_id, -32602, f"Unknown tool: {params.get('name')}")
@@ -209,6 +235,56 @@ class KibanOmegaMcpServer:
             result["isError"] = True
         return result
 
+    def _tool_list(self) -> List[Dict[str, Any]]:
+        if self.embedder is None:
+            return TOOLS
+        tools = json.loads(json.dumps(TOOLS))
+        for tool in tools:
+            tool["inputSchema"]["properties"].pop("embedding", None)
+        return tools
+
+    def _given_embedding(self, args: Dict[str, Any]) -> List[float]:
+        given = [float(x) for x in args.get("embedding") or []]
+        if given and self.embedder:
+            raise ToolError(f"leave out embedding: this server makes them with {self.embedder.model}")
+        return given
+
+    def _use_model(self) -> None:
+        """Call once the model has answered: makes sure that all embeddings are from it."""
+        if self.to_embed is not None:
+            return
+        assert self.embedder is not None
+        model = self.embedder.model.encode()
+        known = self.db.embedding_dims()
+        if self.db.get_key(MODEL_KEY) != model:
+            by_agent: Dict[int, List[MemoryId]] = {}
+            for agent_id, mem_id, dim in known:
+                if dim:
+                    by_agent.setdefault(agent_id, []).append(mem_id)
+            for agent_id, ids in by_agent.items():
+                self.db.set_embeddings(agent_id, ids, [[]] * len(ids))
+            self.causal.record(self.db.put_key(MODEL_KEY, model))
+            known = [(agent_id, mem_id, 0) for agent_id, mem_id, _ in known]
+        self.to_embed = [(agent_id, mem_id) for agent_id, mem_id, dim in known if not dim]
+
+    def _catch_up(self) -> None:
+        """Embeds what was stored without the model, for a while."""
+        assert self.embedder is not None and self.to_embed is not None
+        end = time.monotonic() + CATCH_UP_SECS
+        while self.to_embed and time.monotonic() < end:
+            agent_id = self.to_embed[-1][0]
+            ids: List[MemoryId] = []
+            while self.to_embed and self.to_embed[-1][0] == agent_id and len(ids) < CATCH_UP_BATCH:
+                ids.append(self.to_embed.pop()[1])
+            texts = {i: t for i in ids if (t := self._text(i))}  # Or it was deleted since.
+            if not texts:
+                continue
+            embeddings = self.embedder.texts(list(texts.values()))
+            if embeddings is None:
+                self.to_embed += [(agent_id, i) for i in texts]
+                return
+            self.db.set_embeddings(agent_id, list(texts), embeddings)
+
     def _text(self, mem_id: MemoryId) -> Optional[str]:
         val = self.db.get_id(mem_id)
         return None if val is None else val.decode("utf-8", errors="replace")
@@ -218,10 +294,14 @@ class KibanOmegaMcpServer:
         if not content.strip():
             raise ToolError("content is empty")
         ts_secs, fact_key = args.get("ts_secs"), args.get("fact_key")
+        agent_id, embedding = _agent_id(args), self._given_embedding(args)
+        if self.embedder and (made := self.embedder.texts([content])):
+            self._use_model()
+            embedding = made[0]
         mem_id, tok = self.db.put_memory_cognitive(
-            _agent_id(args),
+            agent_id,
             content,
-            embedding=[float(x) for x in args.get("embedding") or []],
+            embedding=embedding,
             entities=_strings(args, "entities"),
             decay_lambda=float(args.get("lambda", 1e-5)),
             importance=float(args.get("importance", 1.0)),
@@ -229,17 +309,34 @@ class KibanOmegaMcpServer:
             fact_key=None if fact_key is None else str(fact_key),
         )
         self.causal.record(tok)
+        if self.to_embed is not None and not embedding:
+            self.to_embed.append((agent_id, mem_id))
         return {"memory_id": mem_id.to_hex()}
 
     def _search(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id, embedding = _agent_id(args), self._given_embedding(args)
+        query = str(args.get("query", ""))
+        notes = {}
+        if self.embedder and query.strip():
+            if made := self.embedder.query(query):
+                embedding = made
+                self._use_model()
+                self._catch_up()
+                if self.to_embed:
+                    left = len(self.to_embed)
+                    notes["note"] = f"{left} older memories could only be matched by their words yet"
+            else:
+                notes["note"] = f"matched by words only, try other words too ({self.embedder.problem})"
         hits = self.db.search_cognitive(
-            _agent_id(args),
-            str(args.get("query", "")),
-            query_embedding=[float(x) for x in args.get("embedding") or []],
+            agent_id,
+            query,
+            query_embedding=embedding,
             k=_k(args),
             abstention_threshold=float(args.get("abstention_threshold", 0.0)),
+            weights=WEIGHTS,
         )
         return {
+            **notes,
             "hits": [
                 {
                     "memory_id": h["memory_id"].to_hex(),
@@ -252,10 +349,17 @@ class KibanOmegaMcpServer:
         }
 
     def _listed(self, read: Callable[..., list], args: Dict[str, Any]) -> Dict[str, Any]:
-        ids = [self.db.memory_id_at(e.locator) for e in read(_agent_id(args), _k(args))]
+        agent_id = _agent_id(args)
+        ids = [self.db.memory_id_at(e.locator) for e in read(agent_id, _k(args))]
         return {
             "entries": [
-                {"memory_id": i.to_hex(), "content": self._text(i)} for i in ids if i is not None
+                {
+                    "memory_id": i.to_hex(),
+                    "content": self._text(i),
+                    "superseded": self.db.is_superseded(agent_id, i),
+                }
+                for i in ids
+                if i is not None
             ]
         }
 

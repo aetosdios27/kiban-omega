@@ -122,6 +122,32 @@ KoStatus ko_purge_deleted(KoDb *db);
 /* The id of the memory a KoTopEntry points to. KO_NOT_FOUND if it has been deleted since. */
 KoStatus ko_memory_id_at(KoDb *db, uint64_t locator, KoMemoryId *out_id);
 
+/* Replaces the embeddings of n memories of agent_id: embs holds n * dim numbers. With dim 0 it
+ * takes them away. Durable on return. Ids the agent has no memory for are skipped; out_changed
+ * gets the number of the others. */
+KoStatus ko_set_embeddings(
+    KoDb *db,
+    uint32_t agent_id,
+    const KoMemoryId *ids,
+    size_t n,
+    const float *embs,
+    size_t dim,
+    size_t *out_changed
+);
+
+typedef struct KoEmbeddingDim {
+    KoMemoryId memory_id;
+    uint32_t agent_id;
+    uint32_t dim; /* 0 if the memory has no embedding. */
+} KoEmbeddingDim;
+
+/* Lists every memory that search knows, oldest first for each agent, with the length of the
+ * embedding it is searched by. Free with ko_free_embedding_dims. */
+KoStatus ko_embedding_dims(KoDb *db, KoEmbeddingDim **out, size_t *out_len);
+void ko_free_embedding_dims(KoEmbeddingDim *ptr, size_t len);
+/* Whether a newer memory with the same fact key has replaced this one. */
+KoStatus ko_is_superseded(KoDb *db, uint32_t agent_id, KoMemoryId id, int *out);
+
 KoStatus ko_on_llm_wait_hint(KoDb *db, uint32_t agent_id);
 KoStatus ko_stats(KoDb *db, KoStats *out_stats);
 
