@@ -13,6 +13,18 @@ pub(super) enum Found {
     Absent,
 }
 pub(super) type Entry = (Vec<u8>, Option<Vec<u8>>);
+#[derive(Default)]
+pub(super) struct Entries;
+#[allow(unused_variables)]
+impl Entries {
+    pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) {}
+    pub fn len(&self) -> usize {
+        0
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+        std::iter::empty()
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub(super) struct Batch;
 impl Batch {
@@ -77,7 +89,7 @@ pub struct DiskStats {
 pub(super) struct Disk(Infallible);
 #[allow(unused_variables)]
 impl Disk {
-    pub fn add(&self, entries: &[Entry], oldest: bool, written: impl FnOnce()) -> io::Result<()> {
+    pub fn add(&self, entries: &Entries, oldest: bool, written: impl FnOnce()) -> io::Result<()> {
         match self.0 {}
     }
     pub fn find(&self, key: &[u8], out: &mut Vec<u8>) -> Found {

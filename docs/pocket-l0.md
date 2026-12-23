@@ -14,17 +14,31 @@ unknown keys are looked up there. Scans merge both by the same rule.
 
 By default the cold tier is the ordered index and its value store, in memory. With
 `cold_on_disk` it is a list of runs in `cold/`, newest first. A run is an immutable, sorted
-file of 4 KiB blocks. Memory holds the first key and the hash of each block, and a Bloom
+file of 4 KiB blocks, each padded to a whole page, so that a lookup never reads two pages for
+one small entry. Memory holds the first key and the hash of each block, and a Bloom
 filter of 12 bits per key. A lookup asks the hot tier, then the runs, then the ordered index,
-and reads one block from each run whose filter says yes.
+and reads one block from each run whose filter says yes. A scan first asks the disk for its
+part of all runs at once, then merges them.
 
-Each batch that is drained becomes a run. It is synced before `MANIFEST`, which lists the
+Every run costs syncs and has to be merged later, so a drain collects a quarter of the budget
+before it writes one. The budget is used differently too: the table starts small and grows
+only if there are many small entries, sessions have smaller journals, and the hot tier is
+checkpointed once its journal is twice as long as the budget, which keeps opening fast.
+
+Each batch that is drained becomes a run. Runs are written by a thread of their own, past the
+page cache where the file system allows it. Otherwise they fill it with pages to be written,
+and Linux then stops every thread that writes, up to 0.2 s at a time. A run is synced before `MANIFEST`, which lists the
 runs with the hash of each, is replaced by a rename. Files that are not listed are removed
 when the store is opened. Three threads merge neighbours of similar size, and one of them
 leaves merges of more than 256 MiB to the others. From 24 runs on writers are slowed down,
 more and more, and at 48 drains wait.
 
 The first open with `cold_on_disk` moves the ordered index to disk. There is no way back.
+Runs from before blocks were padded are still read, and go when they are merged. Builds from
+that time cannot read the new ones.
+
+An eighth of the memory the process may use is a good `memory_budget`. What the process does
+not take is left for the page cache, and that is what makes reads fast.
 
 ## Order
 

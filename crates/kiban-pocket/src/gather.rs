@@ -91,15 +91,13 @@ impl Gather {
         }
         // Mostly late-comers: do not make the counter run away.
         if self.next.load(Relaxed) >= self.tasks.len() {
-            s.gathering.store(false, Relaxed);
             return false;
         }
         let i = self.next.fetch_add(1, Relaxed);
-        let Some(&(at, n)) = self.tasks.get(i) else {
-            s.gathering.store(false, Relaxed);
-            return false;
-        };
-        if i + 1 >= self.tasks.len() {
+        let Some(&(at, n)) = self.tasks.get(i) else { return false };
+        // Only who has the last task may say so: the epoch cannot end before that is done,
+        // while a late-comer could say it of the next one.
+        if i + 1 == self.tasks.len() {
             s.gathering.store(false, Relaxed);
         }
         let open = self.open.lock().unwrap().pop();

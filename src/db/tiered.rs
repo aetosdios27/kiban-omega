@@ -24,7 +24,7 @@
 //! Lock order: `Hot::drain`, `aux` (keeps index merges away), then a shard's
 //! `write_order`, then the WAL's own locks.
 
-use super::hot::{Batch, Entry, Found, Hot};
+use super::hot::{Batch, Entries, Found, Hot};
 use super::*;
 use crate::wal::L0_LANE;
 use std::fs;
@@ -52,7 +52,8 @@ pub struct PocketL0Config {
     /// once all of it is used.
     pub drain_at: f64,
     pub drain_to: f64,
-    /// Size of the journal that triggers a checkpoint of the hot tier.
+    /// Size of the journal that triggers a checkpoint of the hot tier. With `cold_on_disk`
+    /// at most twice the budget, or 32 MiB.
     pub journal_checkpoint_bytes: u64,
     pub huge_pages: bool,
     /// Keep the cold tier on disk, in sorted files that are merged in the background, so
@@ -193,7 +194,7 @@ impl<B: StorageBackend> Cold<B> {
     }
 
     /// Make the cold tier agree with `entries` (no duplicate keys), durably.
-    fn apply(&self, no_merge: Option<&ColdAuxiliaryState>, entries: &[Entry]) -> io::Result<()> {
+    fn apply(&self, no_merge: Option<&ColdAuxiliaryState>, entries: &Entries) -> io::Result<()> {
         if let Some(disk) = &self.disk {
             disk.add(entries, false, || crash_point("drain-written"))?;
             crash_point("drain-synced");
@@ -201,7 +202,7 @@ impl<B: StorageBackend> Cold<B> {
         }
         type Work<'a> = (Vec<(&'a [u8], &'a [u8])>, Vec<(&'a [u8], u64)>);
         let mut work: Vec<Work> = vec![Default::default(); self.ordered.len()];
-        for (k, v) in entries {
+        for (k, v) in entries.iter() {
             let h = hash_of(k);
             let (puts, deletes) = &mut work[shard_of(self.ordered.len(), h)];
             match v {
@@ -266,7 +267,7 @@ impl<B: StorageBackend> Cold<B> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod drain {
     use super::*;
-    use kiban_pocket::Cursor;
+    use kiban_pocket::{BatchSize, Cursor};
     use std::sync::atomic::Ordering::*;
 
     impl<B: StorageBackend> Cold<B> {
@@ -277,16 +278,21 @@ mod drain {
             let mut s = hot.eng.session();
             // A batch becomes a file, so on disk they should not be too small.
             let batch = match self.disk {
-                Some(_) => (1 << 18, hot.max_bytes.div_ceil(16).clamp(1 << 20, 32 << 20) as usize),
-                None => (16384, 16 << 20),
+                Some(_) => {
+                    let bytes = hot.max_bytes().div_ceil(4).clamp(1 << 20, 64 << 20) as usize;
+                    BatchSize { entries: 1 << 20, bytes, least: bytes / 2 }
+                }
+                None => BatchSize { entries: 16384, bytes: 16 << 20, least: 0 },
             };
             let Some(target) = target else {
                 let aux = self.aux.lock().unwrap();
+                let batch = BatchSize { least: 0, ..batch };
                 return s.drain(&mut Default::default(), 0, batch, |_| true, || true, |e| self.apply(Some(&aux), e));
             };
             let mut moved = 0;
             let old = hot.eng.idle_horizon();
             for idle in [old, old / 8, 0] {
+                let batch = BatchSize { least: if idle == 0 { 0 } else { batch.least }, ..batch };
                 // Deletes need index merges to pause. Rather than wait for a running one,
                 // leave them, unless there is nothing else.
                 let aux = if idle == 0 { Some(self.aux.lock().unwrap()) } else { self.aux.try_lock().ok() };
@@ -407,8 +413,12 @@ mod drain {
                     continue;
                 }
                 let mut v = Vec::new();
-                let new = pairs.iter().filter(|(k, _)| disk.find(k, &mut v) == Found::Absent);
-                let new: Vec<Entry> = new.map(|(k, v)| (k.to_vec(), Some(v.to_vec()))).collect();
+                let mut new = Entries::default();
+                for (k, value) in &pairs {
+                    if disk.find(k, &mut v) == Found::Absent {
+                        new.push(k, Some(value));
+                    }
+                }
                 disk.add(&new, true, || ())?;
                 cold.delete(&aux, at, pairs.iter().map(|(k, _)| (&k[..], hash_of(k))).collect())?;
             }

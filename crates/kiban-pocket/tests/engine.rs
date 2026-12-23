@@ -655,7 +655,8 @@ fn drains_leave_no_crowded_corner() {
         s.put_u64(i, i).unwrap();
         if i % 1024 == 0 && eng.len() > most * 9 / 10 {
             while eng.len() > most * 7 / 10 {
-                s.drain(&mut at, 0, (4096, 1 << 20), |_| true, || eng.len() > most * 7 / 10, |_| Ok(())).unwrap();
+                let batch = kiban_pocket::BatchSize { entries: 4096, bytes: 1 << 20, least: 0 };
+                s.drain(&mut at, 0, batch, |_| true, || eng.len() > most * 7 / 10, |_| Ok(())).unwrap();
             }
         }
     }

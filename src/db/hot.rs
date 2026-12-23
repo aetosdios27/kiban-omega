@@ -4,7 +4,7 @@
 use super::tiered::PocketL0Config;
 use crate::wal::{DurabilityToken, L0_LANE};
 use kiban_pocket::{Config, Cursor, Engine, Session};
-pub(super) use kiban_pocket::{Batch, Entry, Found};
+pub(super) use kiban_pocket::{Batch, Big, Entries, Entry, Found, Plain};
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::Path;
@@ -79,7 +79,9 @@ pub(super) struct Hot {
     gate: Gate,
     /// Limits of the budget: keys, and bytes outside the table.
     max_keys: usize,
-    pub max_bytes: u64,
+    budget: u64,
+    /// Bytes the table takes at least, of the budget.
+    table: u64,
     pub drain_at: f64,
     pub drain_to: f64,
     /// Held while entries move to the cold tier; see `Session::drain` for why there
@@ -117,19 +119,30 @@ impl Hot {
         // to grow beyond this. The rest is for what does not fit into it.
         let bits = (budget / 2 / 64).ilog2();
         let (slots, table) = (4usize << bits, 64usize << bits);
-        let max_bytes = (budget - table) as u64;
         let d = Config::default();
+        // With the cold tier in memory the budget is a small part of it all, and the table has
+        // its final size at once. Otherwise it is worth it to use all of the budget: the
+        // table grows only if there are many small entries, at the expense of large ones.
+        let on_disk = cfg.cold_on_disk;
+        let start = if on_disk { bits.saturating_sub(3).max(15).min(bits) } else { bits };
+        let table = if on_disk { 64usize << start } else { table };
+        // What each thread that writes needs for its journals, 32 bytes per entry.
+        let journal_cap = if on_disk { (budget >> 13).clamp(4096, d.journal_cap) } else { d.journal_cap };
+        // Opening reads it several times, which is slow if it does not fit into memory, and
+        // of that the budget should not be more than a quarter or so.
+        let journal = if on_disk { (2 * budget as u64).max(32 << 20) } else { u64::MAX };
         let eng = Engine::open(Config {
             path: Some(dir.into()),
-            pocket_bits: bits.min(d.pocket_bits),
+            pocket_bits: start.min(d.pocket_bits),
+            journal_cap,
             // The engine's own limits are far away: opening with a smaller budget than
             // before must work, and the budget is kept by draining.
             arena_bytes: d.arena_bytes.max(budget.saturating_mul(8)).min(1 << 40),
             interval: cfg.commit_interval,
             huge_pages: cfg.huge_pages,
-            retire_cap: (max_bytes / 32).clamp(1 << 20, d.retire_cap),
-            queue_bytes: (budget / 4).clamp(16 << 20, d.queue_bytes),
-            checkpoint_log_bytes: Some(cfg.journal_checkpoint_bytes),
+            retire_cap: ((budget - table) as u64 / 32).clamp(1 << 20, d.retire_cap),
+            queue_bytes: (budget / 4).clamp(if on_disk { 4 << 20 } else { 16 << 20 }, d.queue_bytes),
+            checkpoint_log_bytes: Some(cfg.journal_checkpoint_bytes.min(journal)),
             ..d
         })?;
         if let Some(parent) = dir.parent() {
@@ -141,7 +154,8 @@ impl Hot {
             id: IDS.fetch_add(1, Relaxed),
             gate: Gate(AtomicU8::new(OPEN)),
             max_keys: slots / 2,
-            max_bytes,
+            budget: budget as u64,
+            table: table as u64,
             drain_at: cfg.drain_at.clamp(0.05, 0.95),
             drain_to: cfg.drain_to.clamp(0.0, 0.9).min(cfg.drain_at),
             drain: Mutex::new(Cursor::in_turns()),
@@ -217,7 +231,12 @@ impl Hot {
     /// Share of the budget in use.
     pub fn usage(&self) -> f64 {
         let keys = self.eng.len() as f64 / self.max_keys as f64;
-        keys.max(self.eng.arena_live() as f64 / self.max_bytes as f64)
+        keys.max(self.eng.arena_live() as f64 / self.max_bytes() as f64)
+    }
+    /// The part of the budget that is not for the table.
+    pub fn max_bytes(&self) -> u64 {
+        // A table can be too large for a while, after opening with a smaller budget.
+        self.budget - (64 << self.eng.pocket_bits()).clamp(self.table, self.budget / 2)
     }
     /// Memory in use: the table, and the blocks of live and of removed entries.
     pub fn memory(&self) -> u64 {
@@ -230,7 +249,7 @@ impl Hot {
         if self.gate.0.load(Relaxed) != g {
             self.gate.0.store(g, Relaxed);
         }
-        if self.eng.arena_dead() > self.max_bytes / 8 {
+        if self.eng.arena_dead() > self.max_bytes() / 8 {
             self.eng.sweep();
         }
         used

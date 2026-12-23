@@ -16,11 +16,14 @@
 //!
 //! # File format
 //! Blocks, index, filter, footer. A block is `[key len: u32][value len: u32][key][value]`
-//! again and again, with length `u32::MAX` for no value. Whatever is read is checked
+//! again and again, with length `u32::MAX` for no value. It has several entries only if they
+//! fit into 4 KiB, and is padded to a multiple of that, so that no lookup reads two pages
+//! where one would do: `u32::MAX` for a key's length, or less than 8 bytes, means that the
+//! rest is padding. Files of the first version have none. Whatever is read is checked
 //! against a hash: a block's is in the index, that of index and filter in the footer, and
 //! the footer's in the manifest.
 
-use super::hot::Entry;
+use super::hot::{Big, Entries, Plain};
 use super::*;
 use std::fs::{self, File};
 use std::io::Write;
@@ -29,11 +32,14 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
 const BLOCK: usize = 4096;
 const GONE: u32 = u32::MAX;
-const MAGIC: &[u8; 8] = b"KIBANRUN";
+const MAGIC: &[u8; 8] = b"KIBANRN2";
+/// Before blocks were padded.
+const MAGIC_1: &[u8; 8] = b"KIBANRUN";
 const FOOTER: usize = 8 * 6 + 32;
 /// Merge as soon as this many neighbours are of similar size.
 const FEW: usize = 4;
@@ -45,8 +51,9 @@ const MOST: usize = 4 * MANY;
 /// never have to wait until a large one is done.
 const MERGERS: usize = 3;
 const LARGE: u64 = 256 << 20;
-/// Bytes to write between syncs: one large sync would hold up the log's small ones.
-const SYNC_EVERY: usize = 16 << 20;
+/// Bytes after which to have the disk start on them, where direct writes are not possible: one
+/// large sync at the end would hold up the log's small ones.
+const SYNC_EVERY: usize = 4 << 20;
 
 type Pair = (Vec<u8>, Vec<u8>);
 type Digest = [u8; 32];
@@ -68,6 +75,18 @@ fn get_u32(b: &[u8], at: usize) -> u32 {
 fn get_u64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
+/// Have the disk write a part of `f`, and `wait` for it. Does not make it durable.
+fn start_writing(f: &File, at: i64, n: i64, wait: bool) -> io::Result<()> {
+    let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: no pointers involved.
+    let r = unsafe { libc::sync_file_range(f.as_raw_fd(), at, n, if wait { all } else { libc::SYNC_FILE_RANGE_WRITE }) };
+    match io::Error::last_os_error() {
+        // To be told of a failure here can mean not to be told again by the sync at the end.
+        e if r != 0 && matches!(e.raw_os_error(), Some(libc::EIO | libc::ENOSPC | libc::EDQUOT)) => Err(e),
+        // Not every file system can do this, and none has to.
+        _ => Ok(()),
+    }
+}
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -75,27 +94,30 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 // ---------------------------------------------------------------- filter
 
 /// A Bloom filter in blocks of 256 bits: one bit in each of eight words of one block.
-#[derive(Default)]
-struct Filter(Vec<[u32; 8]>);
+struct Filter;
 impl Filter {
-    fn new(keys: usize) -> Self {
-        Self(vec![[0; 8]; (keys * 12).div_ceil(256).max(1)])
+    fn size(keys: usize) -> usize {
+        (keys * 12).div_ceil(256).max(1) * 32
     }
-    fn place(&self, hash: u64) -> (usize, [u32; 8]) {
+    #[inline]
+    fn place(size: usize, hash: u64) -> (usize, [u32; 8]) {
         const SALT: [u32; 8] =
             [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31];
         // The shard number of the tier in memory is made of the same bits.
         let h = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hash >> 32;
-        let at = (((h >> 32) * self.0.len() as u64) >> 32) as usize;
-        (at, SALT.map(|s| 1 << ((h as u32).wrapping_mul(s) >> 27)))
+        let at = (((h >> 32) * (size as u64 / 32)) >> 32) as usize;
+        (at * 32, SALT.map(|s| 1 << ((h as u32).wrapping_mul(s) >> 27)))
     }
-    fn add(&mut self, hash: u64) {
-        let (at, bits) = self.place(hash);
-        self.0[at].iter_mut().zip(bits).for_each(|(w, b)| *w |= b);
+    fn add(filter: &mut [u8], hash: u64) {
+        let (at, bits) = Self::place(filter.len(), hash);
+        for (w, b) in filter[at..at + 32].as_chunks_mut::<4>().0.iter_mut().zip(bits) {
+            *w = (u32::from_le_bytes(*w) | b).to_le_bytes();
+        }
     }
-    fn may_have(&self, hash: u64) -> bool {
-        let (at, bits) = self.place(hash);
-        self.0[at].iter().zip(bits).all(|(w, b)| w & b != 0)
+    #[inline]
+    fn may_have(filter: &[u8], hash: u64) -> bool {
+        let (at, bits) = Self::place(filter.len(), hash);
+        filter[at..at + 32].as_chunks::<4>().0.iter().zip(bits).all(|(w, b)| u32::from_le_bytes(*w) & b != 0)
     }
 }
 
@@ -108,19 +130,45 @@ struct Place {
     key_end: u32,
     hash: u64,
 }
-#[derive(Default)]
-struct Index {
-    blocks: Vec<Place>,
-    keys: Vec<u8>,
+impl Place {
+    const SIZE: usize = 24;
+    fn bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0; Self::SIZE];
+        b[..8].copy_from_slice(&self.at.to_le_bytes());
+        b[8..12].copy_from_slice(&self.len.to_le_bytes());
+        b[12..16].copy_from_slice(&self.key_end.to_le_bytes());
+        b[16..].copy_from_slice(&self.hash.to_le_bytes());
+        b
+    }
 }
-impl Index {
+
+/// What a run keeps in memory, laid out as in its file: places of the blocks, their first
+/// keys, the filter, the last key.
+struct Meta {
+    all: Big,
+    blocks: usize,
+    /// Where the filter begins and ends.
+    filter: std::ops::Range<usize>,
+}
+impl Meta {
+    fn place(&self, i: usize) -> Place {
+        let b = &self.all[i * Place::SIZE..][..Place::SIZE];
+        Place { at: get_u64(b, 0), len: get_u32(b, 8), key_end: get_u32(b, 12), hash: get_u64(b, 16) }
+    }
     fn key(&self, i: usize) -> &[u8] {
-        let from = if i == 0 { 0 } else { self.blocks[i - 1].key_end as usize };
-        &self.keys[from..self.blocks[i].key_end as usize]
+        let end = |i: usize| get_u32(&self.all, i * Place::SIZE + 12) as usize;
+        let from = if i == 0 { 0 } else { end(i - 1) };
+        &self.all[self.blocks * Place::SIZE..self.filter.start][from..end(i)]
+    }
+    fn filter(&self) -> &[u8] {
+        &self.all[self.filter.clone()]
+    }
+    fn last(&self) -> &[u8] {
+        &self.all[self.filter.end..]
     }
     /// The only block that can hold `key`.
     fn find(&self, key: &[u8]) -> Option<usize> {
-        let (mut a, mut b) = (0, self.blocks.len());
+        let (mut a, mut b) = (0, self.blocks);
         while a < b {
             let m = (a + b) / 2;
             if self.key(m) <= key { a = m + 1 } else { b = m }
@@ -137,11 +185,10 @@ struct Run {
     path: PathBuf,
     /// Hash of the footer.
     digest: Digest,
-    index: Index,
-    filter: Filter,
-    last: Vec<u8>,
+    meta: Meta,
     entries: u64,
     bytes: u64,
+    padded: bool,
     /// No manifest names it any more: remove the file with the last reader.
     dead: AtomicBool,
 }
@@ -163,6 +210,12 @@ fn entry<'a>(b: &'a [u8], at: &mut usize) -> io::Result<(&'a [u8], Option<&'a [u
     Ok((&body[..k], (v != GONE).then_some(&body[k..])))
 }
 
+/// Where to go on after the entry that ends at `at`.
+fn after_padding(b: &[u8], at: usize) -> usize {
+    let next = at.next_multiple_of(BLOCK);
+    if next - at < 8 || get_u32(b, at) == GONE { next } else { at }
+}
+
 impl Run {
     fn path(dir: &Path, id: u64) -> PathBuf {
         dir.join(format!("{id:016x}.run"))
@@ -173,41 +226,30 @@ impl Run {
         let bytes = file.metadata()?.len();
         let mut foot = [0; FOOTER];
         file.read_exact_at(&mut foot, bytes.checked_sub(FOOTER as u64).ok_or_else(|| bad("a run is too short"))?)?;
-        if *blake3::hash(&foot).as_bytes() != digest || &foot[..8] != MAGIC {
+        if *blake3::hash(&foot).as_bytes() != digest || &foot[..8] != MAGIC && &foot[..8] != MAGIC_1 {
             return Err(bad("a run has the wrong footer"));
         }
         let [at, blocks, keys, words, entries] = [1, 2, 3, 4, 5].map(|i| get_u64(&foot, i * 8));
-        let (places, keys) = (blocks as usize * 24, keys as usize);
-        let mut meta = vec![0; (bytes - FOOTER as u64 - at) as usize];
-        file.read_exact_at(&mut meta, at)?;
-        if blake3::hash(&meta).as_bytes()[..] != foot[48..] || places + keys + words as usize * 32 > meta.len() {
+        let (blocks, keys) = (blocks as usize, keys as usize);
+        let mut all = Big::zeroed((bytes - FOOTER as u64 - at) as usize);
+        file.read_exact_at(&mut all, at)?;
+        let filter = blocks * Place::SIZE + keys;
+        let filter = filter..filter + words as usize * 32;
+        if blake3::hash(&all).as_bytes()[..] != foot[48..] || filter.end > all.len() {
             return Err(bad("the index of a run is wrong"));
         }
-        let index = Index {
-            blocks: meta[..places]
-                .as_chunks::<24>()
-                .0
-                .iter()
-                .map(|b| Place { at: get_u64(b, 0), len: get_u32(b, 8), key_end: get_u32(b, 12), hash: get_u64(b, 16) })
-                .collect(),
-            keys: meta[places..places + keys].to_vec(),
-        };
-        let rest = &meta[places + keys..];
-        let (filter, last) = rest.split_at(words as usize * 32);
-        let filter = Filter(filter.as_chunks::<32>().0.iter().map(|b| std::array::from_fn(|i| get_u32(b, i * 4))).collect());
         // SAFETY: only a hint. Whoever reads on asks for more himself.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-        let last = last.to_vec();
-        Ok(Self { id, file, path, digest, index, filter, last, entries, bytes, dead: AtomicBool::new(false) })
+        let meta = Meta { all, blocks, filter };
+        Ok(Self { id, file, path, digest, meta, entries, bytes, padded: &foot[..8] == MAGIC, dead: AtomicBool::new(false) })
     }
     /// Read blocks `from..to`, which are neighbours, and check them.
-    fn read(&self, from: usize, to: usize, buf: &mut Vec<u8>) -> io::Result<()> {
-        let b = &self.index.blocks[from..to];
-        let (at, last) = (b[0].at, &b[b.len() - 1]);
+    fn read(&self, from: usize, to: usize, buf: &mut Big) -> io::Result<()> {
+        let (at, last) = (self.meta.place(from).at, self.meta.place(to - 1));
         buf.clear();
-        buf.resize((last.at + last.len as u64 - at) as usize, 0);
+        buf.set_len((last.at + last.len as u64 - at) as usize);
         self.file.read_exact_at(buf, at)?;
-        for p in b {
+        for p in (from..to).map(|i| self.meta.place(i)) {
             if short_hash(&buf[(p.at - at) as usize..][..p.len as usize]) != p.hash {
                 return Err(bad(&format!("a block of {} is wrong", self.path.display())));
             }
@@ -215,29 +257,33 @@ impl Run {
         Ok(())
     }
     fn block_of(&self, key: &[u8], hash: u64) -> Option<usize> {
-        if !self.filter.may_have(hash) || key > self.last.as_slice() {
+        if !Filter::may_have(self.meta.filter(), hash) || key > self.meta.last() {
             return None;
         }
-        self.index.find(key)
+        self.meta.find(key)
     }
     fn memory(&self) -> usize {
-        self.index.blocks.len() * 24 + self.index.keys.len() + self.filter.0.len() * 32
+        self.meta.all.len()
     }
-    /// Start reading a block that will be needed.
-    fn hint(&self, block: usize) {
-        let p = &self.index.blocks[block];
+    /// Start reading blocks `from..to`, which will be needed.
+    fn hint(&self, from: usize, to: usize) {
+        let (a, b) = (self.meta.place(from), self.meta.place(to - 1));
+        let len = b.at + b.len as u64 - a.at;
         // SAFETY: no pointers involved.
-        unsafe { libc::posix_fadvise(self.file.as_raw_fd(), p.at as i64, p.len as i64, libc::POSIX_FADV_WILLNEED) };
+        unsafe { libc::posix_fadvise(self.file.as_raw_fd(), a.at as i64, len as i64, libc::POSIX_FADV_WILLNEED) };
     }
 }
 
 /// Entries in the order of the keys, cut into blocks.
 #[derive(Default)]
 struct Blocks {
-    index: Index,
-    hashes: Vec<u64>,
+    /// As in `Meta`.
+    places: Big,
+    keys: Big,
+    count: usize,
+    hashes: Big<u64>,
     /// The last block in it, still open, begins at `block`.
-    buf: Vec<u8>,
+    buf: Big,
     block: usize,
     /// Bytes before `buf`.
     at: u64,
@@ -248,6 +294,10 @@ struct Blocks {
 impl Blocks {
     fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
         debug_assert!(self.entries == 0 || key > self.last.as_slice(), "entries out of order");
+        let size = 8 + key.len() + value.map_or(0, <[u8]>::len);
+        if self.buf.len() > self.block && self.buf.len() - self.block + size > BLOCK {
+            self.end()?;
+        }
         if self.buf.len() == self.block {
             self.first.clear();
             self.first.extend_from_slice(key);
@@ -260,20 +310,20 @@ impl Blocks {
         self.entries += 1;
         self.last.clear();
         self.last.extend_from_slice(key);
-        // Full, or the next one of this size would not fit.
-        if self.buf.len() - self.block + (8 + key.len() + value.map_or(0, <[u8]>::len)) > BLOCK {
-            self.end()?;
-        }
         Ok(())
     }
     /// End the open block.
     fn end(&mut self) -> io::Result<()> {
         let b = &self.buf[self.block..];
         if !b.is_empty() {
-            self.index.keys.extend_from_slice(&self.first);
-            let key_end = key_end(self.index.keys.len())?;
+            self.keys.extend_from_slice(&self.first);
+            let key_end = key_end(self.keys.len())?;
             let at = self.at + self.block as u64;
-            self.index.blocks.push(Place { at, len: b.len() as u32, key_end, hash: short_hash(b) });
+            let pad = b.len().next_multiple_of(BLOCK) - b.len();
+            self.buf.extend_from_slice(&[0xff; BLOCK][..pad]);
+            let b = &self.buf[self.block..];
+            self.places.extend_from_slice(&Place { at, len: b.len() as u32, key_end, hash: short_hash(b) }.bytes());
+            self.count += 1;
             self.block = self.buf.len();
         }
         Ok(())
@@ -283,21 +333,78 @@ fn key_end(n: usize) -> io::Result<u32> {
     u32::try_from(n).map_err(|_| io::Error::other("the index of a run is too large"))
 }
 
+/// Writes blocks to a file, on a thread of its own and past the page cache. Through it, the
+/// mergers would fill it with what is not on disk yet, and then the kernel makes everybody
+/// who writes sleep, for up to 0.2 seconds: also the drain that all writers wait for.
+struct Writer {
+    queue: Option<SyncSender<Big>>,
+    thread: Option<JoinHandle<io::Result<()>>>,
+}
+impl Writer {
+    fn new(file: File) -> io::Result<Self> {
+        let (queue, blocks) = sync_channel::<Big>(1);
+        let run = move || {
+            // SAFETY: no pointers involved.
+            let direct = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_DIRECT != 0;
+            let (mut at, mut begun) = (0, 0);
+            for b in blocks {
+                file.write_all_at(&b, at as u64)?;
+                at += b.len();
+                if !direct && at - begun >= SYNC_EVERY {
+                    // Have it written, and wait for the piece before, which makes the sync at
+                    // the end a short one.
+                    start_writing(&file, begun as i64, (at - begun) as i64, false)?;
+                    if begun > 0 {
+                        start_writing(&file, 0, begun as i64, true)?;
+                    }
+                    begun = at;
+                }
+            }
+            Ok(())
+        };
+        let thread = std::thread::Builder::new().name("kiban-write".into()).spawn(run)?;
+        Ok(Self { queue: Some(queue), thread: Some(thread) })
+    }
+    /// Write whole blocks, after those before.
+    fn write(&mut self, b: Big) -> io::Result<()> {
+        debug_assert!(b.len().is_multiple_of(BLOCK));
+        match self.queue.as_ref().expect("not finished").send(b) {
+            Ok(()) => Ok(()),
+            // It has ended early, and knows why.
+            Err(_) => self.finish(),
+        }
+    }
+    /// Wait until all is written, which is not yet durable.
+    fn finish(&mut self) -> io::Result<()> {
+        self.queue = None;
+        let end = self.thread.take().map(|t| t.join().expect("no panic in here"));
+        end.unwrap_or_else(|| Err(io::Error::other("a run could not be written")))
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.queue = None;
+        // The file may be deleted next, and its number used again.
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Writes a run.
 struct Builder<'a> {
     dir: &'a Path,
     id: u64,
-    file: File,
-    filter: Filter,
+    out: Writer,
+    filter: Big,
     blocks: Blocks,
-    /// Bytes written since the last sync.
-    dirty: usize,
 }
 impl<'a> Builder<'a> {
     /// `most` is a limit for the number of entries.
     fn new(dir: &'a Path, id: u64, most: usize) -> io::Result<Self> {
-        let file = File::options().write(true).create(true).truncate(true).open(Run::path(dir, id))?;
-        Ok(Self { dir, id, file, filter: Filter::new(most), blocks: Blocks::default(), dirty: 0 })
+        // On btrfs without copy-on-write, and so without its checksums: blocks have their own.
+        let file = kiban_pocket::log::create(&Run::path(dir, id), true, true)?;
+        Ok(Self { dir, id, out: Writer::new(file)?, filter: Big::zeroed(Filter::size(most)), blocks: Blocks::default() })
     }
     fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
         self.blocks.add(key, value)?;
@@ -308,12 +415,14 @@ impl<'a> Builder<'a> {
         self.flush()?;
         let b = &mut self.blocks;
         debug_assert!(b.buf.is_empty() && new.at == 0);
-        let keys = b.index.keys.len();
-        for p in new.index.blocks {
-            let key_end = key_end(keys + p.key_end as usize)?;
-            b.index.blocks.push(Place { at: b.at + p.at, key_end, ..p });
+        let keys = b.keys.len();
+        for p in new.places.as_chunks::<{ Place::SIZE }>().0 {
+            let key_end = key_end(keys + get_u32(p, 12) as usize)?;
+            let p = Place { at: b.at + get_u64(p, 0), len: get_u32(p, 8), key_end, hash: get_u64(p, 16) };
+            b.places.extend_from_slice(&p.bytes());
         }
-        b.index.keys.extend_from_slice(&new.index.keys);
+        b.count += new.count;
+        b.keys.extend_from_slice(&new.keys);
         (b.block, b.buf, b.hashes, b.last) = (new.block, new.buf, new.hashes, new.last);
         b.entries += new.entries;
         self.flush()
@@ -321,15 +430,16 @@ impl<'a> Builder<'a> {
     /// Write all blocks that have ended.
     fn flush(&mut self) -> io::Result<()> {
         let b = &mut self.blocks;
-        b.hashes.drain(..).for_each(|h| self.filter.add(h));
-        self.file.write_all(&b.buf[..b.block])?;
-        b.at += b.block as u64;
-        self.dirty += b.block;
-        b.buf.drain(..b.block);
-        b.block = 0;
-        if self.dirty >= SYNC_EVERY {
-            self.dirty = 0;
-            self.file.sync_data()?;
+        b.hashes.iter().for_each(|h| Filter::add(&mut self.filter, *h));
+        b.hashes.clear();
+        if b.block > 0 {
+            let mut rest = Big::default();
+            rest.extend_from_slice(&b.buf[b.block..]);
+            let mut full = std::mem::replace(&mut b.buf, rest);
+            full.set_len(b.block);
+            b.at += b.block as u64;
+            b.block = 0;
+            self.out.write(full)?;
         }
         Ok(())
     }
@@ -337,28 +447,28 @@ impl<'a> Builder<'a> {
     fn finish(mut self) -> io::Result<Option<Run>> {
         self.blocks.end()?;
         self.flush()?;
+        self.out.finish()?;
         let b = &self.blocks;
         if b.entries == 0 {
             fs::remove_file(Run::path(self.dir, self.id))?;
             return Ok(None);
         }
-        let mut meta = Vec::new();
-        for p in &b.index.blocks {
-            meta.extend_from_slice(&p.at.to_le_bytes());
-            meta.extend_from_slice(&p.len.to_le_bytes());
-            meta.extend_from_slice(&p.key_end.to_le_bytes());
-            meta.extend_from_slice(&p.hash.to_le_bytes());
-        }
-        meta.extend_from_slice(&b.index.keys);
-        meta.extend(self.filter.0.iter().flatten().flat_map(|w| w.to_le_bytes()));
+        // The places move on; there is no need for a second copy of anything but the keys.
+        let mut meta = std::mem::take(&mut self.blocks.places);
+        let b = &self.blocks;
+        meta.extend_from_slice(&b.keys);
+        meta.extend_from_slice(&self.filter);
         meta.extend_from_slice(&b.last);
         let mut foot = MAGIC.to_vec();
-        let n = [b.at, b.index.blocks.len() as u64, b.index.keys.len() as u64, self.filter.0.len() as u64, b.entries];
+        let n = [b.at, b.count as u64, b.keys.len() as u64, self.filter.len() as u64 / 32, b.entries];
         foot.extend(n.iter().flat_map(|n| n.to_le_bytes()));
         foot.extend_from_slice(blake3::hash(&meta).as_bytes());
-        self.file.write_all(&meta)?;
-        self.file.write_all(&foot)?;
-        self.file.sync_all()?;
+        // This is not made of whole blocks, and it is read again right away.
+        let file = File::options().write(true).open(Run::path(self.dir, self.id))?;
+        file.write_all_at(&meta, b.at)?;
+        file.write_all_at(&foot, b.at + meta.len() as u64)?;
+        file.sync_all()?;
+        drop(meta);
         Run::open(self.dir, self.id, *blake3::hash(&foot).as_bytes()).map(Some)
     }
 }
@@ -366,7 +476,7 @@ impl<'a> Builder<'a> {
 /// Reads a run from some key on, in ever larger pieces.
 struct Reader {
     run: Arc<Run>,
-    buf: Vec<u8>,
+    buf: Big,
     at: usize,
     /// The next block to read, and how many at once.
     block: usize,
@@ -377,8 +487,8 @@ struct Reader {
 }
 impl Reader {
     fn new(run: Arc<Run>, start: &[u8], ahead: usize) -> io::Result<Self> {
-        let block = run.index.find(start).unwrap_or(0);
-        let mut r = Self { run, buf: Vec::new(), at: 0, block, ahead, key: None, value: None };
+        let block = run.meta.find(start).unwrap_or(0);
+        let mut r = Self { run, buf: Big::default(), at: 0, block, ahead, key: None, value: None };
         r.next()?;
         while r.key().is_some_and(|k| k < start) {
             r.next()?;
@@ -392,8 +502,11 @@ impl Reader {
         self.value.clone().map(|v| &self.buf[v])
     }
     fn next(&mut self) -> io::Result<()> {
+        if self.run.padded {
+            self.at = after_padding(&self.buf, self.at);
+        }
         if self.at == self.buf.len() {
-            let to = (self.block + self.ahead).min(self.run.index.blocks.len());
+            let to = (self.block + self.ahead).min(self.run.meta.blocks);
             if self.block == to {
                 self.key = None;
                 return Ok(());
@@ -412,9 +525,9 @@ impl Reader {
 /// Several runs as one. The newest come first.
 struct Merged(Vec<Reader>);
 impl Merged {
-    fn new(runs: &[Arc<Run>], start: &[u8], ahead: usize) -> io::Result<Self> {
-        let inside = runs.iter().filter(|r| r.last.as_slice() >= start);
-        Ok(Self(inside.map(|r| Reader::new(r.clone(), start, ahead)).collect::<io::Result<_>>()?))
+    fn new(runs: &[Arc<Run>], start: &[u8], ahead: impl Fn(&Run) -> usize) -> io::Result<Self> {
+        let inside = runs.iter().filter(|r| r.meta.last() >= start);
+        Ok(Self(inside.map(|r| Reader::new(r.clone(), start, ahead(r))).collect::<io::Result<_>>()?))
     }
     /// Hand the next key and its newest value to `f`; `None` at the end.
     fn next<R>(&mut self, f: impl FnOnce(&[u8], Option<&[u8]>) -> R) -> io::Result<Option<R>> {
@@ -439,6 +552,16 @@ impl Merged {
 }
 
 // ------------------------------------------------------------------ tier
+
+/// Entry number `at`, by the first bytes of its key.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Rank {
+    first: u64,
+    at: u64,
+}
+// SAFETY: integers without padding.
+unsafe impl Plain for Rank {}
 
 /// Newest first.
 type Runs = Vec<Arc<Run>>;
@@ -545,7 +668,7 @@ impl Shared {
     fn merge(&self, picked: &[Arc<Run>], oldest: bool) -> io::Result<()> {
         let most = picked.iter().map(|r| r.entries as usize).sum();
         let mut out = Builder::new(&self.dir, self.number(), most)?;
-        let mut all = Merged::new(picked, &[], 64)?;
+        let mut all = Merged::new(picked, &[], |_| 64)?;
         // What a deleted key hides is among these runs, or there is something older.
         while let Some(r) = all.next(|k, v| if oldest && v.is_none() { Ok(()) } else { out.add(k, v) })? {
             r?;
@@ -656,44 +779,47 @@ impl Disk {
 
     /// Add `entries` (no duplicates, any order), newer than all there is, or older.
     /// Durable on return. Call one at a time.
-    pub fn add(&self, entries: &[Entry], oldest: bool, written: impl FnOnce()) -> io::Result<()> {
-        let mut order: Vec<(u64, u32)> = entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let mut b = [0; 8];
-                let n = e.0.len().min(8);
-                b[..n].copy_from_slice(&e.0[..n]);
-                (u64::from_be_bytes(b), i as u32)
-            })
-            .collect();
-        let cmp = |a: &(u64, u32), b: &(u64, u32)| {
-            a.0.cmp(&b.0).then_with(|| entries[a.1 as usize].0.cmp(&entries[b.1 as usize].0))
-        };
+    pub fn add(&self, entries: &Entries, oldest: bool, written: impl FnOnce()) -> io::Result<()> {
+        let mut order = Big::<Rank>::default();
+        order.reserve(entries.len());
+        for (i, (k, _)) in entries.iter().enumerate() {
+            let (mut b, n) = ([0; 8], k.len().min(8));
+            b[..n].copy_from_slice(&k[..n]);
+            order.push(Rank { first: u64::from_be_bytes(b), at: i as u64 });
+        }
+        let key = |a: &Rank| entries.get(a.at as usize).0;
+        let cmp = |a: &Rank, b: &Rank| a.first.cmp(&b.first).then_with(|| key(a).cmp(key(b)));
         // The entries are all over the memory, which makes this slow for one thread.
         let threads = if entries.len() < 8192 { 1 } else { 4 };
-        let part = entries.len().div_ceil(threads).max(1);
         if threads > 1 {
+            let part = entries.len().div_ceil(threads);
             std::thread::scope(|s| order.chunks_mut(part).for_each(|c| drop(s.spawn(|| c.sort_unstable_by(cmp)))));
         }
         // Finds the sorted parts and merges them.
         order.sort_by(cmp);
-        let build = |order: &[(u64, u32)]| {
+        let build = |order: &[Rank]| {
             let mut b = Blocks::default();
-            for (_, i) in order {
-                let (k, v) = &entries[*i as usize];
-                b.add(k, v.as_deref())?;
+            for r in order {
+                let (k, v) = entries.get(r.at as usize);
+                b.add(k, v)?;
             }
             b.end()?;
             Ok::<_, io::Error>(b)
         };
-        let parts: Vec<_> = std::thread::scope(|s| {
-            let all: Vec<_> = order.chunks(part).map(|c| s.spawn(|| build(c))).collect();
-            all.into_iter().map(|t| t.join().expect("no panic in here")).collect()
-        });
         let mut out = Builder::new(&self.s.dir, self.s.number(), entries.len())?;
-        for p in parts {
-            out.append(p?)?;
+        // A few at a time: all of them would be a second copy of everything.
+        for some in order.chunks(8192 * threads) {
+            let parts: Vec<_> = std::thread::scope(|s| {
+                let mut all = some.chunks(8192);
+                let mine = all.next().expect("chunks are not empty");
+                let others: Vec<_> = all.map(|c| s.spawn(|| build(c))).collect();
+                let mine = build(mine);
+                let others = others.into_iter().map(|t| t.join().expect("no panic in here"));
+                std::iter::once(mine).chain(others).collect()
+            });
+            for p in parts {
+                out.append(p?)?;
+            }
         }
         let Some(run) = out.finish()? else { return Ok(()) };
         written();
@@ -714,7 +840,7 @@ impl Disk {
         (self.s.runs().len() as f64 - 2.0 * MANY as f64).max(0.0) / (MOST - 2 * MANY) as f64
     }
 
-    fn find_in(runs: &Runs, key: &[u8], hash: u64, buf: &mut Vec<u8>, out: &mut Vec<u8>) -> io::Result<Found> {
+    fn find_in(runs: &Runs, key: &[u8], hash: u64, buf: &mut Big, out: &mut Vec<u8>) -> io::Result<Found> {
         for r in runs.iter() {
             let Some(b) = r.block_of(key, hash) else { continue };
             r.read(b, b + 1, buf)?;
@@ -722,6 +848,9 @@ impl Disk {
             while at < buf.len() {
                 let (k, v) = entry(buf, &mut at)?;
                 if k < key {
+                    if r.padded {
+                        at = after_padding(buf, at);
+                    }
                     continue;
                 }
                 if k > key {
@@ -741,7 +870,7 @@ impl Disk {
     }
     /// Value of `key` into `out`.
     pub fn find(&self, key: &[u8], out: &mut Vec<u8>) -> Found {
-        thread_local!(static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+        thread_local!(static BUF: std::cell::RefCell<Big> = std::cell::RefCell::default());
         BUF.with_borrow_mut(|b| must(Self::find_in(&self.s.runs(), key, hash_key_64(key), b, out)))
     }
     #[cfg(test)]
@@ -756,11 +885,11 @@ impl Disk {
         if keys.len() > 1 {
             for (k, h) in keys.iter().zip(&hashes) {
                 if let Some((r, b)) = runs.iter().find_map(|r| Some((r, r.block_of(k, *h)?))) {
-                    r.hint(b);
+                    r.hint(b, b + 1);
                 }
             }
         }
-        let mut buf = Vec::new();
+        let mut buf = Big::default();
         let get = |(k, h): (&&[u8], &u64)| {
             let mut v = Vec::new();
             (must(Self::find_in(&runs, k, *h, &mut buf, &mut v)) == Found::Live).then_some(v)
@@ -770,7 +899,19 @@ impl Disk {
     /// The first `most` live pairs, in order, from `start` on and before `end`.
     pub fn range(&self, start: &[u8], end: Option<&[u8]>, most: usize) -> Vec<Pair> {
         let mut out = Vec::new();
-        let mut all = must(Merged::new(&self.s.runs(), start, 1));
+        let runs = self.s.runs();
+        // Every run will be read. Rather than wait for one after the other, ask for all at
+        // once, and for as much of each as its part in the result should be.
+        let total: u64 = runs.iter().map(|r| r.entries).sum();
+        let part = |r: &Run| (most as u128 * r.meta.blocks as u128 / total.max(1) as u128) as usize;
+        let ahead = |r: &Run| (part(r) + 2).min(64);
+        if runs.len() > 1 || runs.iter().any(|r| ahead(r) > 2) {
+            for r in runs.iter().filter(|r| r.meta.last() >= start) {
+                let from = r.meta.find(start).unwrap_or(0);
+                r.hint(from, (from + ahead(r)).min(r.meta.blocks));
+            }
+        }
+        let mut all = must(Merged::new(&runs, start, ahead));
         while out.len() < most {
             let next = all.next(|k, v| {
                 let inside = end.is_none_or(|e| k < e);
@@ -787,7 +928,7 @@ impl Disk {
     }
     /// Every live pair.
     pub fn each(&self, mut f: impl FnMut(&[u8], &[u8])) {
-        let mut all = must(Merged::new(&self.s.runs(), &[], 64));
+        let mut all = must(Merged::new(&self.s.runs(), &[], |_| 64));
         while must(all.next(|k, v| if let Some(v) = v { f(k, v) })).is_some() {}
     }
     pub fn stats(&self) -> DiskStats {
@@ -854,7 +995,7 @@ mod tests {
                         None => drop(want.remove(k)),
                     }
                 }
-                disk.add(&add.into_iter().rev().collect::<Vec<_>>(), false, || ()).unwrap();
+                disk.add(&add.iter().rev().map(|(k, v)| (&k[..], v.as_deref())).collect::<Entries>(), false, || ()).unwrap();
                 if round % 10 == 9 {
                     drop(disk);
                     disk = Disk::open(&d.0).unwrap();
@@ -886,7 +1027,8 @@ mod tests {
     #[test]
     fn damage_is_noticed() {
         let d = dir("damage");
-        let pairs: Vec<Entry> = (0..20_000u64).map(|i| (i.to_be_bytes().to_vec(), Some(vec![1; 40]))).collect();
+        let mut pairs = Entries::default();
+        (0..20_000u64).for_each(|i| pairs.push(&i.to_be_bytes(), Some(&[1; 40])));
         drop(Disk::open(&d.0).unwrap().add(&pairs, false, || ()));
         let run = fs::read_dir(&d.0).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some()).unwrap();
         let good = fs::read(&run).unwrap();
@@ -899,7 +1041,7 @@ mod tests {
             let read = || {
                 let disk = Disk::open(&d.0)?;
                 let runs = disk.s.runs();
-                (0..runs[0].index.blocks.len()).try_for_each(|i| runs[0].read(i, i + 1, &mut Vec::new()))
+                (0..runs[0].meta.blocks).try_for_each(|i| runs[0].read(i, i + 1, &mut Big::default()))
             };
             assert!(read().is_err(), "byte {at} of {} is changed", good.len());
         }
@@ -907,13 +1049,73 @@ mod tests {
         assert_eq!(Disk::open(&d.0).unwrap().get(&7u64.to_be_bytes()), Some(vec![1; 40]));
     }
 
+    /// A run as the first version wrote it, without padding.
+    fn write_version_1(d: &Path, pairs: &[(Vec<u8>, Option<Vec<u8>>)]) {
+        let (mut file, mut places, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+        let mut filter = vec![0; Filter::size(pairs.len())];
+        for some in pairs.chunks(30) {
+            let mut b = Vec::new();
+            for (k, v) in some {
+                b.extend((k.len() as u32).to_le_bytes());
+                b.extend(v.as_ref().map_or(GONE, |v| v.len() as u32).to_le_bytes());
+                b.extend(k);
+                b.extend(v.iter().flatten());
+                Filter::add(&mut filter, hash_key_64(k));
+            }
+            keys.extend(&some[0].0);
+            let (at, len, hash) = (file.len() as u64, b.len() as u32, short_hash(&b));
+            places.extend(Place { at, len, key_end: keys.len() as u32, hash }.bytes());
+            file.extend(b);
+        }
+        let n = [file.len(), places.len() / 24, keys.len(), filter.len() / 32, pairs.len()];
+        let meta = [&places[..], &keys, &filter, &pairs.last().unwrap().0].concat();
+        let mut foot = MAGIC_1.to_vec();
+        foot.extend(n.iter().flat_map(|n| (*n as u64).to_le_bytes()));
+        foot.extend(blake3::hash(&meta).as_bytes());
+        let mut m = 2u64.to_le_bytes().to_vec();
+        m.extend(1u64.to_le_bytes());
+        m.extend(blake3::hash(&foot).as_bytes());
+        m.extend(*blake3::hash(&m).as_bytes());
+        fs::create_dir_all(d).unwrap();
+        fs::write(Run::path(d, 1), [file, meta, foot].concat()).unwrap();
+        fs::write(d.join(MANIFEST), m).unwrap();
+    }
+    #[test]
+    fn reads_files_of_the_first_version() {
+        let d = dir("version1");
+        let old = |i: u64| (!i.is_multiple_of(7)).then(|| vec![i as u8; (i % 150) as usize]);
+        let pairs: Vec<_> = (0..20_000u64).map(|i| (i.to_be_bytes().to_vec(), old(i))).collect();
+        write_version_1(&d.0, &pairs);
+        let disk = Disk::open(&d.0).unwrap();
+        let check = |new: u64| {
+            let want = |i: u64| if i < new { Some(vec![9; 300]) } else { old(i) };
+            for i in 0..20_000u64 {
+                assert_eq!(disk.get(&i.to_be_bytes()), want(i), "{i} of {new}");
+            }
+            let live = (0..20_000u64).filter_map(|i| Some((i.to_be_bytes().to_vec(), want(i)?)));
+            assert!(disk.range(&[], None, usize::MAX).into_iter().eq(live));
+        };
+        check(0);
+        // Together with new ones, and merged with them.
+        for new in [100u64, 15_000] {
+            let keys: Vec<_> = (0..new).map(u64::to_be_bytes).collect();
+            disk.add(&keys.iter().map(|k| (&k[..], Some(&[9; 300][..]))).collect(), false, || ()).unwrap();
+            check(new);
+        }
+        while disk.stats().runs > 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        check(15_000);
+        assert!(disk.s.runs()[0].padded);
+    }
+
     #[test]
     fn filters_spare_reads() {
-        let mut f = Filter::new(100_000);
+        let mut f = Big::zeroed(Filter::size(100_000));
         let h = |i: u64| hash_key_64(&i.to_le_bytes());
-        (0..100_000).for_each(|i| f.add(h(i)));
-        assert!((0..100_000).all(|i| f.may_have(h(i))));
-        let wrong = (100_000..1_100_000).filter(|&i| f.may_have(h(i))).count();
+        (0..100_000).for_each(|i| Filter::add(&mut f, h(i)));
+        assert!((0..100_000).all(|i| Filter::may_have(&f, h(i))));
+        let wrong = (100_000..1_100_000).filter(|&i| Filter::may_have(&f, h(i))).count();
         assert!(wrong < 10_000, "{wrong} of a million");
     }
 }

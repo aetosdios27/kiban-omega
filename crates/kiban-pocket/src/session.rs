@@ -9,6 +9,7 @@ use crate::engine::{Error, IDLE, Shared, View, live_add, pause};
 use crate::format::{Item, KeyRef, ValRef, pack_short, unpack};
 use crate::hash::{hash_long, mix, mix4, unmix};
 use crate::order::Keys;
+use crate::region::{Big, Plain};
 use crate::pocket::*;
 use crate::region::Region;
 use std::cell::UnsafeCell;
@@ -137,6 +138,90 @@ pub enum Found {
 }
 /// A key, and its value unless it is buried.
 pub type Entry = (Vec<u8>, Option<Vec<u8>>);
+
+/// Many entries, packed: a million of them take a few allocations, not two million.
+#[derive(Default)]
+pub struct Entries {
+    data: Vec<Big>,
+    at: Big<Span>,
+    bytes: usize,
+}
+// SAFETY: integers without padding.
+unsafe impl Plain for Span {}
+/// An entry's key is at `from` in `data[part]`, and its value follows.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Span {
+    from: u64,
+    part: u32,
+    key: u32,
+    /// `u32::MAX` for no value, which is longer than any.
+    value: u32,
+    _unused: u32,
+}
+impl Entries {
+    pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) {
+        let n = key.len() + value.map_or(0, <[u8]>::len);
+        assert!(n < u32::MAX as usize, "an entry of 4 GiB");
+        if self.data.is_empty() {
+            self.data.push(Big::default());
+        }
+        let part = self.data.len() - 1;
+        let p = &mut self.data[part];
+        self.at.push(Span {
+            from: p.len() as u64,
+            part: part as u32,
+            key: key.len() as u32,
+            value: value.map_or(u32::MAX, |v| v.len() as u32),
+            _unused: 0,
+        });
+        p.extend_from_slice(key);
+        p.extend_from_slice(value.unwrap_or(&[]));
+        self.bytes += n;
+    }
+    pub fn append(&mut self, other: Self) {
+        let before = self.data.len() as u32;
+        self.data.extend(other.data);
+        self.at.reserve(other.at.len());
+        other.at.iter().for_each(|s| self.at.push(Span { part: s.part + before, ..*s }));
+        self.bytes += other.bytes;
+    }
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+    /// Of all keys and values.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    #[inline]
+    pub fn get(&self, i: usize) -> (&[u8], Option<&[u8]>) {
+        let s = &self.at[i];
+        let (key, rest) = self.data[s.part as usize][s.from as usize..].split_at(s.key as usize);
+        (key, (s.value != u32::MAX).then(|| &rest[..s.value as usize]))
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+        (0..self.len()).map(|i| self.get(i))
+    }
+}
+impl<'a> FromIterator<(&'a [u8], Option<&'a [u8]>)> for Entries {
+    fn from_iter<T: IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>>(all: T) -> Self {
+        let mut e = Self::default();
+        all.into_iter().for_each(|(k, v)| e.push(k, v));
+        e
+    }
+}
+
+/// When [`Session::drain`] hands over what it has: at so many entries or bytes, whichever
+/// comes first. With fewer bytes than `least` when it is through, it leaves them.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchSize {
+    pub entries: usize,
+    pub bytes: usize,
+    pub least: usize,
+}
 
 /// Results of [`Session::find_batch`]. Reuse it to avoid allocating.
 #[derive(Clone, Debug, Default)]
@@ -1189,6 +1274,21 @@ impl<'a> Session<'a> {
         let word = (unmix(i.h) ^ self.seed).to_le_bytes();
         let key = if long { a.record(i.word).0 } else { unpack(&word, i.kk as u64 == K_WORD) };
         keep(key).then(|| (key.to_vec(), with_value(a, long, i.word, i.vk as u64, |b| b.to_vec())))
+    }
+    /// Append such an item to `out` if `want` approves its value.
+    pub(crate) unsafe fn item_into(&self, i: &Item, out: &mut Entries, want: impl Fn(Option<&[u8]>) -> bool) {
+        let a = &self.s.arena;
+        let long = i.kk as u64 == K_LONG;
+        let word = (unmix(i.h) ^ self.seed).to_le_bytes();
+        let key = if long { a.record(i.word).0 } else { unpack(&word, i.kk as u64 == K_WORD) };
+        let mut add = |v: Option<&[u8]>| {
+            if want(v) {
+                out.push(key, v);
+            }
+        };
+        if with_value(a, long, i.word, i.vk as u64, |b| add(Some(b))).is_none() {
+            add(None);
+        }
     }
 }
 

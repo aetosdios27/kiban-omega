@@ -84,3 +84,115 @@ impl Pool {
         free.push(i);
     }
 }
+
+/// Types of which any bytes are a value, zeros included.
+///
+/// # Safety
+/// Just that, and no padding.
+pub unsafe trait Plain: Copy + 'static {}
+// SAFETY: integers.
+unsafe impl Plain for u8 {}
+unsafe impl Plain for u64 {}
+
+/// A `Vec` in a mapping of its own, for what is large and does not live long: freeing it
+/// gives the memory back at once, where a heap would keep the hole. Growing copies nothing,
+/// and room not used yet costs nothing.
+pub struct Big<T: Plain = u8> {
+    ptr: *mut T,
+    len: usize,
+    room: usize,
+}
+// SAFETY: it owns its memory like a `Vec`.
+unsafe impl<T: Plain + Send> Send for Big<T> {}
+unsafe impl<T: Plain + Sync> Sync for Big<T> {}
+impl<T: Plain> Default for Big<T> {
+    fn default() -> Self {
+        Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, room: 0 }
+    }
+}
+impl<T: Plain> Big<T> {
+    pub fn zeroed(len: usize) -> Self {
+        let mut b = Self::default();
+        b.reserve(len);
+        b.len = len;
+        b
+    }
+    #[inline(always)]
+    pub fn reserve(&mut self, more: usize) {
+        if more > self.room - self.len {
+            self.grow(more);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, more: usize) {
+        const { assert!(align_of::<T>() <= 4096 && size_of::<T>() > 0) };
+        let need = self.len.checked_add(more).and_then(|n| n.checked_mul(size_of::<T>())).expect("too large");
+        let old = self.room * size_of::<T>();
+        // Whole pages, and whole elements.
+        let unit = 4096 * size_of::<T>();
+        let new = need.max(2 * old).max(64 << 10).next_multiple_of(unit);
+        // SAFETY: a new private mapping, or our own moved.
+        let p = unsafe {
+            if old == 0 {
+                let (prot, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+                libc::mmap(std::ptr::null_mut(), new, prot, flags, -1, 0)
+            } else {
+                libc::mremap(self.ptr.cast(), old, new, libc::MREMAP_MAYMOVE)
+            }
+        };
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(std::alloc::Layout::array::<u8>(new).unwrap());
+        }
+        (self.ptr, self.room) = (p.cast(), new / size_of::<T>());
+    }
+    #[inline]
+    pub fn push(&mut self, x: T) {
+        self.reserve(1);
+        // SAFETY: there is room.
+        unsafe { self.ptr.add(self.len).write(x) };
+        self.len += 1;
+    }
+    #[inline]
+    pub fn extend_from_slice(&mut self, b: &[T]) {
+        self.reserve(b.len());
+        // SAFETY: there is room, and `b` cannot be inside of it.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.ptr.add(self.len), b.len()) };
+        self.len += b.len();
+    }
+    /// What is new has unspecified content: zeros, or what was there before.
+    #[inline]
+    pub fn set_len(&mut self, len: usize) {
+        self.reserve(len.saturating_sub(self.len));
+        self.len = len;
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    pub fn capacity(&self) -> usize {
+        self.room
+    }
+}
+impl<T: Plain> std::ops::Deref for Big<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        // SAFETY: that much is initialised, if only with zeros.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+impl<T: Plain> std::ops::DerefMut for Big<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+impl<T: Plain> Drop for Big<T> {
+    fn drop(&mut self) {
+        if self.room > 0 {
+            // SAFETY: our own mapping.
+            unsafe { libc::munmap(self.ptr.cast(), self.room * size_of::<T>()) };
+        }
+    }
+}

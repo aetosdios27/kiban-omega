@@ -300,7 +300,7 @@ impl Shared {
         }
         let n = if self.cfg.path.is_some() { self.cfg.journal_cap } else { 0 };
         let half = (n * size_of::<JEntry>()).next_multiple_of(4096).max(4096);
-        let mem = Region::new(2 * half, self.cfg.huge_pages).expect("session buffers");
+        let mem = Region::new(2 * half, self.cfg.huge_pages && half >= 1 << 20).expect("session buffers");
         let ctx = self.ctxs[i].get_or_init(|| Box::new(Ctx::new(mem, half)));
         self.n_ctx.store(i + 1, Release);
         Some(ctx)

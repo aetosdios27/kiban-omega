@@ -11,6 +11,7 @@
 //! number and the previous record's digest, so a torn, corrupt, reordered or recycled
 //! record cannot verify.
 
+use crate::region::Big;
 use crate::arena::{Arena, len_of};
 use crate::hash::unmix;
 use crate::pocket::{BURIED, K_LONG, K_WORD, V_LOC, V_NONE, V_SHORT};
@@ -23,44 +24,32 @@ pub const RUN: usize = 256;
 const MAGIC: u64 = 0x3130_434f_5042_4b45; // "EKBPOC01"
 pub type Digest = [u8; 32];
 
-/// 4 KiB-aligned growable buffer, fit for O_DIRECT.
-#[repr(C, align(4096))]
-#[derive(Clone, Copy)]
-struct Page([u8; BLOCK]);
+/// Bytes in pages of their own, as direct I/O needs them.
 #[derive(Default)]
-pub struct Buf {
-    pages: Vec<Page>,
-    len: usize,
-}
+pub struct Buf(Big);
 impl Buf {
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.0.clear();
     }
     pub fn capacity(&self) -> usize {
-        self.pages.len() * BLOCK
+        self.0.capacity()
     }
     /// Append `n` bytes of unspecified content and return them.
     pub fn grow(&mut self, n: usize) -> &mut [u8] {
-        let end = self.len + n;
-        if end > self.pages.len() * BLOCK {
-            self.pages.resize(end.div_ceil(BLOCK).max(self.pages.len() * 2), Page([0; BLOCK]));
-        }
-        let at = self.len;
-        self.len = end;
-        &mut self.bytes_mut()[at..]
+        let at = self.0.len();
+        self.0.set_len(at + n);
+        &mut self.0[at..]
     }
     /// Zero-fill up to a block boundary.
     pub fn pad(&mut self) {
-        let n = self.len.next_multiple_of(BLOCK) - self.len;
+        let n = self.0.len().next_multiple_of(BLOCK) - self.0.len();
         self.grow(n).fill(0);
     }
     pub fn bytes(&self) -> &[u8] {
-        // SAFETY: `len` never exceeds the allocated pages.
-        unsafe { std::slice::from_raw_parts(self.pages.as_ptr().cast(), self.len) }
+        &self.0
     }
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as above.
-        unsafe { std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast(), self.len) }
+        &mut self.0
     }
 }
 

@@ -49,4 +49,6 @@ pub use arena::MAX_BLOCK;
 pub use engine::{Config, Engine, Error, Stats};
 pub use log::Tail;
 pub use maint::{Cursor, LiveIter};
-pub use session::{Batch, Entry, Found, Op, Session, Swapped};
+#[doc(hidden)]
+pub use region::{Big, Plain};
+pub use session::{Batch, BatchSize, Entries, Entry, Found, Op, Session, Swapped};

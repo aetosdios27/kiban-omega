@@ -38,7 +38,7 @@ use crate::hash::{hash_long, mix};
 use crate::io::{Msg, Wake};
 use crate::log::{self, CheckpointWriter, Recovered, parallel};
 use crate::pocket::{Table, V_NONE};
-use crate::session::{Entry, Session};
+use crate::session::{BatchSize, Entries, Entry, Session};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -267,17 +267,19 @@ impl Session<'_> {
         mut sink: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> io::Result<()>,
     ) -> io::Result<u64> {
         let mut pairs = Vec::new();
-        self.drain(&mut Cursor::default(), min_idle, (16384, 16 << 20), |v| v.is_some(), || true, |entries| {
+        let batch = BatchSize { entries: 16384, bytes: 16 << 20, least: 0 };
+        self.drain(&mut Cursor::default(), min_idle, batch, |v| v.is_some(), || true, |entries| {
             pairs.clear();
-            pairs.extend(entries.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))));
+            pairs.extend(entries.iter().filter_map(|(k, v)| Some((k.to_vec(), v?.to_vec()))));
             sink(&pairs)
         })
     }
 
     /// The general form of [`drain_cold_epoch`](Self::drain_cold_epoch): goes on from
     /// `at` to the end of the table, hands over only entries that `want` approves
-    /// (`None` is a buried key), and stops early once `more_wanted` says so, which it is asked
-    /// after each batch: some so many entries, or bytes, whichever comes first. `at` is then where to go on, or back at the start.
+    /// (`None` is a buried key), and stops early once `more_wanted` says so, which it is
+    /// asked after each batch. `at` is then where to go on, or back at the start. If it goes
+    /// in turns, further ones follow until there is enough for a batch.
     ///
     /// Only one drain into the same store may run at a time. Of two, the slower could
     /// put an old value on top of a newer one that the other has handed over.
@@ -285,14 +287,15 @@ impl Session<'_> {
         &mut self,
         at: &mut Cursor,
         min_idle: u64,
-        batch: (usize, usize),
+        batch: BatchSize,
         want: impl Fn(Option<&[u8]>) -> bool + Sync,
         mut more_wanted: impl FnMut() -> bool,
-        mut sink: impl FnMut(&[Entry]) -> io::Result<()>,
+        mut sink: impl FnMut(&Entries) -> io::Result<()>,
     ) -> io::Result<u64> {
         let (s, mut gone) = (self.s, 0);
         // What one thread takes at a time, in units of the hash.
         let step = (STEP as u128) << self.view.new.lay.rem_bits;
+        let (mut entries, mut turns) = (Entries::default(), 0);
         loop {
             let (e, turn, from) = (s.cur.load(Acquire), at.turn, at.at);
             let cold = |t: &Table, m: u64| {
@@ -304,35 +307,41 @@ impl Session<'_> {
                 // Beyond half a period it is no age but an epoch after `e`.
                 tag == 0 || (min_idle.min(lay.horizon())..=lay.period / 2).contains(&lay.age(tag, e))
             };
-            let (next, count, bytes) = (AtomicU64::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            let next = AtomicU64::new(0);
+            let (count, bytes) = (AtomicUsize::new(entries.len()), AtomicUsize::new(entries.bytes()));
             let collect = |sess: &mut Self| {
-                let (mut items, mut out) = (Vec::new(), Vec::<Entry>::new());
-                while count.load(Relaxed) < batch.0 && bytes.load(Relaxed) < batch.1 {
+                let (mut items, mut out) = (Vec::new(), Entries::default());
+                while count.load(Relaxed) < batch.entries && bytes.load(Relaxed) < batch.bytes {
                     let mut at = from + next.fetch_add(1, Relaxed) as u128 * step;
-                    let (to, before) = ((at + step).min(END), out.len());
+                    let (to, before) = ((at + step).min(END), (out.len(), out.bytes()));
                     // SAFETY: called back while announced.
                     while at < to && sess.scan_step(&mut at, to, &mut items, cold, |me, items| {
-                        let all = items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) });
-                        out.extend(all.filter(|e| want(e.1.as_deref())));
+                        items.iter().for_each(|i| unsafe { me.item_into(i, &mut out, &want) });
                     }) {}
                     if to == END {
                         break;
                     }
-                    let new = &out[before..];
-                    count.fetch_add(new.len(), Relaxed);
-                    bytes.fetch_add(new.iter().map(|e| e.0.len() + e.1.as_ref().map_or(0, |v| v.len())).sum(), Relaxed);
+                    count.fetch_add(out.len() - before.0, Relaxed);
+                    bytes.fetch_add(out.bytes() - before.1, Relaxed);
                 }
                 out
             };
-            let mut entries = Vec::new();
-            for mut part in self.side_by_side(collect) {
-                entries.append(&mut part);
+            for part in self.side_by_side(collect) {
+                entries.append(part);
             }
             // Everything any of them took, they have also finished.
             at.at = from + next.into_inner() as u128 * step;
             let end = at.at >= END;
             if end {
                 *at = Cursor { at: 0, turn: turn.map(|t| (t + 1) % TURNS) };
+                turns += 1;
+                // Once around, no further, or it would meet again what it has already.
+                if turn.is_some() && turns < TURNS && entries.len() < batch.entries && entries.bytes() < batch.bytes {
+                    continue;
+                }
+                if entries.bytes() < batch.least {
+                    return Ok(gone);
+                }
             }
             if !entries.is_empty() {
                 if s.cfg.path.is_some() {
@@ -342,23 +351,28 @@ impl Session<'_> {
                 }
                 sink(&entries)?;
                 let next = AtomicUsize::new(0);
-                let chunks: Vec<&[Entry]> = entries.chunks(1024).collect();
+                let all = &entries;
                 let forget = |sess: &mut Self| -> Result<u64, Error> {
                     let mut n = 0;
-                    while let Some(c) = chunks.get(next.fetch_add(1, Relaxed)) {
-                        for (k, v) in *c {
-                            n += sess.forget_if(k, v.as_deref())? as u64;
+                    loop {
+                        let from = next.fetch_add(1024, Relaxed);
+                        if from >= all.len() {
+                            return Ok(n);
+                        }
+                        for i in from..(from + 1024).min(all.len()) {
+                            let (k, v) = all.get(i);
+                            n += sess.forget_if(k, v)? as u64;
                         }
                     }
-                    Ok(n)
                 };
-                for n in if entries.len() < 4096 { vec![forget(self)] } else { self.side_by_side(forget) } {
+                for n in if all.len() < 4096 { vec![forget(self)] } else { self.side_by_side(forget) } {
                     gone += n?;
                 }
             }
             if end || !entries.is_empty() && !more_wanted() {
                 return Ok(gone);
             }
+            (entries, turns) = (Entries::default(), 0);
         }
     }
     /// Run `f` on this session and on a few others at the same time.
