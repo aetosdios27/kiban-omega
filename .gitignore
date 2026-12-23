@@ -14,3 +14,7 @@ tools/block_showdown/.venv/
 tools/longmemeval/*.bin
 tools/longmemeval/*.json
 /bindings/python/*.egg-info/
+/bindings/python/build/
+/bindings/python/kiban_omega/*.so
+/bindings/python/kiban_omega/*.dylib
+/dist/

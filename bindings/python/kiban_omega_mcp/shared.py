@@ -20,6 +20,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, BinaryIO, Dict, Iterator, Optional
@@ -37,6 +38,11 @@ RETRY_SECS = 15.0  # For a request that no host has carried out.
 @contextlib.contextmanager
 def _socket_path(directory: str) -> Iterator[str]:
     """A name for the socket that fits the limit of about 100 bytes, however long the path is."""
+    if not sys.platform.startswith("linux"):
+        with tempfile.TemporaryDirectory(prefix="kiban-") as tmp:
+            os.symlink(os.path.abspath(directory), os.path.join(tmp, "d"))
+            yield os.path.join(tmp, "d", SOCKET)
+        return
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         yield f"/proc/self/fd/{fd}/{SOCKET}"

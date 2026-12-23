@@ -3,9 +3,13 @@ name = "kiban-omega"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Kiban-Omega: an algebraic, hardware-co-designed embedded ordered byte-key/byte-value storage engine"
+description = "Embedded key-value store that syncs to disk every 5 ms, with long-term memory for AI agents built in"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/aetosdios27/kiban-omega"
+keywords = ["database", "key-value", "embedded", "storage-engine", "agent-memory"]
+categories = ["database-implementations", "data-structures", "concurrency"]
+include = ["/src/**/*.rs", "/examples/agent_memory.rs", "/examples/kill_me.rs", "/README.md", "/LICENSE"]
 
 [dependencies]
 blake3 = "1"

@@ -46,6 +46,7 @@ mod hot;
 mod hot;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 use hot as disk;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 mod tiered;
 use disk::Disk;
 pub use disk::DiskStats;

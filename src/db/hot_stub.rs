@@ -28,6 +28,9 @@ impl Entries {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Batch;
 impl Batch {
+    pub fn len(&self) -> usize {
+        0
+    }
     pub fn found(&self, _: usize) -> Found {
         Found::Absent
     }

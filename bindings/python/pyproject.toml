@@ -1,15 +1,36 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "kiban-omega"
 version = "0.1.0"
-description = "Python ctypes bindings and stdio MCP server for Kiban-Omega"
+description = "Long-term memory for AI agents, on your own machine: an MCP server and Python bindings for kiban-omega"
+readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "agent-memory", "claude", "database", "vector-search"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Database :: Database Engines/Servers",
+]
+
+[project.urls]
+Repository = "https://github.com/aetosdios27/kiban-omega"
+Issues = "https://github.com/aetosdios27/kiban-omega/issues"
 
 [project.scripts]
+# `uvx kiban-omega` starts the MCP server.
+kiban-omega = "kiban_omega_mcp.server:main"
 kiban-omega-mcp = "kiban_omega_mcp.server:main"
 
 [tool.setuptools.packages.find]
 include = ["kiban_omega", "kiban_omega_mcp"]
+
+[tool.setuptools.package-data]
+kiban_omega = ["*.so", "*.dylib"]

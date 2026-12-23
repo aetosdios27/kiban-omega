@@ -44,9 +44,10 @@ Data can also be larger than memory. With 4.3 GB of it and 1 GB of RAM, kiban-om
 
 ## Getting started
 
-```toml
-[dependencies]
-kiban-omega = { git = "https://github.com/aetosdios27/kiban-omega" }
+Memory for Claude Code or another agent is [one command](#from-python-or-any-mcp-client). For the database in Rust:
+
+```console
+$ cargo add kiban-omega
 ```
 
 ```rust
@@ -66,7 +67,15 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Developed and tested on Linux. The hot tier needs x86-64 with AVX2.
+What runs where:
+
+| | Linux, x86-64 | Linux, ARM | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| Agent memory, MCP server, Python | yes | yes | yes | in WSL |
+| Key-value store | yes | yes | yes | in WSL |
+| Hot tier (`pocket_l0`), with the speeds on this page | yes, with AVX2 | no | no | in WSL |
+
+Without the hot tier, leave out `pocket_l0`: everything else stays the same, but the store is much slower. It is developed on Linux.
 
 ## Agent memory
 
@@ -124,15 +133,21 @@ On 60 questions from LongMemEval, a benchmark of long chats, kiban-omega had the
 
 ### From Python, or any MCP client
 
+Give Claude Code a memory, in one line:
+
 ```console
-$ cargo build --release -p kiban-omega-ffi
-$ PYTHONPATH=bindings/python KIBAN_OMEGA_DIR=./agent python3 -m kiban_omega_mcp
+$ claude mcp add memory --scope user -- uvx kiban-omega
 ```
 
-[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server gives an agent tools to remember, search, list and forget. It also tells the agent to look there before it starts on something. Any number of sessions can share a store. To add it to Claude Code, from this directory:
+That needs [uv](https://docs.astral.sh/uv/), and nothing else: the package brings the compiled library, so there is no Rust to install. Any other MCP client can run `uvx kiban-omega` too, and `pip install kiban-omega` gives you the Python bindings. Linux and macOS, Intel/AMD and ARM.
+
+The agent gets tools to remember, search, list and forget, and is told to look there before it starts on something. Any number of sessions can share a store. It is kept in `~/.kiban-memory`, or wherever `KIBAN_OMEGA_DIR` says.
+
+To search by meaning as well, add a model:
 
 ```console
-$ claude mcp add memory -e PYTHONPATH=$PWD/bindings/python -e KIBAN_OMEGA_DIR=$HOME/.kiban-memory -e KIBAN_OMEGA_EMBED_MODEL=nomic-embed-text -- python3 -m kiban_omega_mcp
+$ ollama pull nomic-embed-text
+$ claude mcp add memory --scope user -e KIBAN_OMEGA_EMBED_MODEL=nomic-embed-text -- uvx kiban-omega
 ```
 
 `KIBAN_OMEGA_EMBED_MODEL` is a model in [Ollama](https://ollama.com) (`ollama pull nomic-embed-text`), which runs on your machine. With it, "how should I talk to this user" finds "wants answers in plain English". Without it, or while Ollama is not running, search goes by words and by the people and things the agent names. Memories stored in the meantime get their vectors later. Setting another model replaces the vectors in the store.
@@ -181,9 +196,9 @@ To try it yourself:
 
 ```console
 $ cargo run --release --example kill_me
-kill -9 #1     4675000 writes confirmed   back in  72.0 ms   0 lost
-kill -9 #2     5990000 writes confirmed   back in 200.0 ms   0 lost
-kill -9 #3     1275000 writes confirmed   back in 204.1 ms   0 lost
+kill -9 #1     3090000 writes confirmed   back in  76.2 ms   0 lost
+kill -9 #2     3660000 writes confirmed   back in 101.4 ms   0 lost
+kill -9 #3     5630000 writes confirmed   back in 154.1 ms   0 lost
 ```
 
 ## Performance
@@ -256,6 +271,8 @@ Both races are in the repository: [`tools/hotrace`](tools/hotrace) and [`tools/d
 ### Reopening
 
 Reopening 5 million 64-byte values after an unclean exit, with a cold page cache, takes 0.57 s right after loading and 1.34 s after another 5 s of writes.
+
+Opening replays the log written since the last checkpoint. For a small store that log is kept short: with 100,000 keys, killed after 6 s of writing flat out, it was back in 0.1 to 0.3 s. A larger one may gather up to 4 GB of log, which can take 6 s to replay. Set `journal_checkpoint_bytes` lower to open faster, at the cost of some write speed. A long log is also replaced right after opening, so crashing again and again does not add up.
 
 Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt. The slower ordered tier and the other components have their own results in [BENCHMARKS.md](BENCHMARKS.md).
 

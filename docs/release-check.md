@@ -50,14 +50,22 @@ Environment: `rustc 1.100.0`, `cargo 1.100.0`, `Python 3.14.10`, `uv`, `cc`/`c++
 
 The original five findings above were addressed locally. The header declares all 29 exports and KoHyperbolicHit, the MIT license is present, and the FFI dependency has an explicit version. Workspace packaging verifies both crates together before publication. Publish the core first if releasing to crates.io.
 
-The Python build explicitly discovers both packages. The wheel and sdist built locally, and running python3 -m kiban_omega_mcp from the extracted wheel answered initialize with the external release library. The wheel still requires a separately supplied native library via KIBAN_OMEGA_LIB outside this checkout. Hosted CI has not run.
+The wheels from `tools/build-wheel.sh` bring the native library. The Linux x86-64 wheel was installed in an empty `python:3.12-slim` container, with no Rust or C compiler, and `tools/check-wheel.py` passed: one session remembered something and the next one found it. The macOS and ARM wheels are only built here. The *Release* workflow runs them on their own platforms.
+
+## Publishing a version
+
+Nothing here publishes by itself. Versions on crates.io and PyPI can never be replaced, so do these in order and look at each result.
+
+1. Set the version in the three `Cargo.toml` files, their dependencies on each other, and `bindings/python/pyproject.toml`. Write `docs/releases/vX.Y.Z.md`.
+2. Run the *Release* workflow by hand. It builds the four wheels and uses each one on its own platform.
+3. `cargo publish -p kiban-pocket`, then `cargo publish -p kiban-omega`, which depends on it.
+4. Push the tag `vX.Y.Z`. The workflow makes a draft release with the wheels and their checksums.
+5. Download the wheels from the draft and `uv publish` them. There is no source package on PyPI, as it could not bring the Rust part.
+6. Check `uvx kiban-omega` and `cargo add kiban-omega` on a clean machine, then publish the draft.
+
+`tools/build-wheel.sh` builds all four wheels on Linux, for trying them out.
 
 ## Outstanding Release Requirements
-
-### Crate & Python Packaging Metadata
-- Add `repository`, `homepage`, `documentation`, `keywords`, `categories`, and an `exclude` list to `Cargo.toml` (and `rust-version = "1.89"` + metadata to `crates/kiban-omega-ffi/Cargo.toml`). Without `exclude`, `kiban-omega-0.1.0.crate` currently bundles `docs/`, `assets/`, `bindings/`, `tools/`, `examples/`, and `proptest-regressions/` (3.6 MiB unpacked / 1.8 MiB compressed).
-- Add `license`, `readme`, `authors`, `urls`, and classifiers to `bindings/python/pyproject.toml`.
-- Decide how Python users obtain `libkiban_omega_ffi.so` outside a repo checkout. Currently `_load_lib()` only searches `lib_path`, `KIBAN_OMEGA_LIB`, and `<repo>/target/{release,debug}/libkiban_omega_ffi.so`; the wheel does not bundle the shared library.
 
 ### Code, Formatting, & Documentation Drift
 - Resolve the 7 clippy errors in the newly added `examples/batch_strategy.rs` so `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly again.
@@ -70,13 +78,12 @@ The Python build explicitly discovers both packages. The wheel and sdist built l
 - Review and resolve all dirty/untracked worktree changes before tagging a release so clean-checkout `cargo package` (without `--allow-dirty`) matches the intended commit.
 
 ### Testing, Platforms, & External Harnesses
-- **MSRV verification:** `Cargo.toml` declares `rust-version = "1.89"`, which is not yet tested in CI or locally (local host has `rustc 1.100.0`).
 - **Scheduler timing note:** [`docs/crash-testing.md`](crash-testing.md) records one release run alongside debug tests missing the 6 ms scheduler limit at 18.54 ms (cause unresolved; passed on isolated reruns).
 - **Standalone benchmark crate:** `tools/showdown/Cargo.toml` depends on sibling checkout `kiban = { path = "../../../kiban" }` and is excluded from standalone CI.
 - **Privileged kernel probes:** `tools/dm-flakey.sh` and `tools/morgott.sh` (via `bash tools/bosses.sh --kernel`) require `sudo`, loop devices, ext4 tools, `dm-flakey`/`dm-log-writes`, and `/var/tmp` space; run on a dedicated test host outside standard CI.
 - **Physical power-loss testing:** The `tools/malenia.py` witness procedure on expendable hardware with an independent observer has not been run.
 - **External LLM/benchmark suites:** `tools/longmemeval` runtime evaluation requires Ollama (`nomic-embed-text`, `qwen2.5:3b`) and cached embeddings; `tools/block_showdown` requires its dedicated `.venv` and external packages.
-- **Non-Linux platforms & architectures:** macOS, Windows, and ARM64 builds, SIMD fallbacks, and `.dylib`/`.dll` FFI loading/packaging are untested (note `io-uring` is Linux-gated).
+- **Windows** has no build: the storage backend, file locks and sockets are Unix only.
 
 ### Supply Chain & Publishing
 - Pin GitHub Actions (`actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`, `actions/setup-python`) to full commit SHAs.

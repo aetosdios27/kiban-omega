@@ -51,7 +51,8 @@ pub struct Config {
     /// down to the speed of the disk well before that.
     pub queue_bytes: usize,
     /// Take a checkpoint once the log is this long *and* longer than the last
-    /// checkpoint. `None` = only when [`Engine::checkpoint`] is called.
+    /// checkpoint, and after opening a store with much log to replay. `None` = only when
+    /// [`Engine::checkpoint`] is called.
     pub checkpoint_log_bytes: Option<u64>,
     /// Use `io_uring` when the kernel has it.
     pub io_uring: bool,
@@ -116,6 +117,10 @@ impl From<Error> for io::Error {
         io::Error::other(e)
     }
 }
+
+/// A log longer than this *and* longer than the checkpoint is replaced by a new checkpoint,
+/// in the background, right after opening.
+const REPLAY_AGAIN: u64 = 8 << 20;
 
 #[derive(Default)]
 pub(crate) struct Counters {
@@ -287,6 +292,10 @@ impl Shared {
     }
     pub fn live(&self) -> usize {
         self.ctxs().map(|c| c.live.load(Relaxed)).sum::<i64>().max(0) as usize
+    }
+    /// Out-of-line bytes that live and buried keys take up.
+    pub fn arena_bytes_live(&self) -> u64 {
+        self.ctxs().map(|c| c.bytes.load(Relaxed)).sum::<i64>().max(0) as u64
     }
     /// Claim a place for a session, reusing one that is free.
     pub fn ctx(&self) -> Option<&Ctx> {
@@ -546,6 +555,11 @@ impl Engine {
         self.threads.push(spawn("pocket-io", move || w.run(ring))?);
         let s2 = s.clone();
         self.ckpt = Some(spawn("pocket-ckpt", move || maint::checkpointer(&s2, tx, wake))?);
+        // The next open should not have to replay what this one just did. Without this, a store
+        // that crashes over and over opens more slowly every time.
+        if s.cfg.checkpoint_log_bytes.is_some() && tail.epochs > 0 && tail.log_bytes > size.max(REPLAY_AGAIN) {
+            s.ckpt.ask();
+        }
         self.recovered = tail;
         Ok(())
     }
@@ -616,7 +630,7 @@ impl Engine {
     }
     /// Out-of-line bytes that live and buried keys take up. Exact when no write is running.
     pub fn arena_live(&self) -> u64 {
-        self.s.ctxs().map(|c| c.bytes.load(Relaxed)).sum::<i64>().max(0) as u64
+        self.s.arena_bytes_live()
     }
     /// Out-of-line bytes that removed long keys hold until the table is replaced.
     pub fn arena_dead(&self) -> u64 {

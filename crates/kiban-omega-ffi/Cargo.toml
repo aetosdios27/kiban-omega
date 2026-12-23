@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "C ABI shared library for Kiban-Omega"
 license = "MIT"
+rust-version = "1.89"
+repository = "https://github.com/aetosdios27/kiban-omega"
+# Shipped as a library file inside the Python wheel and with the GitHub release.
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]

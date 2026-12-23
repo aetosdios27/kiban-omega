@@ -1,0 +1,67 @@
+name: Release
+
+# Run by hand, or for a pull request that touches the packaging, this builds and tests everything and stops there. For a tag, it also makes a
+# DRAFT release on GitHub, which somebody has to publish. PyPI and crates.io are done by hand:
+# see docs/release-check.md.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - bindings/python/**
+      - crates/kiban-omega-ffi/**
+      - tools/build-wheel.sh
+      - tools/check-wheel.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@v6
+      - run: bash tools/build-wheel.sh ${{ matrix.target }}
+      - name: Install the wheel and use it, away from the checkout
+        run: |
+          wheel="$(ls "$PWD"/dist/*.whl)" && check="$PWD/tools/check-wheel.py"
+          cd "$RUNNER_TEMP" && uv run --no-project --python 3.12 --with "$wheel" python "$check"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: wheel
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum *.whl > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --title "$GITHUB_REF_NAME" --notes-file docs/releases/"$GITHUB_REF_NAME".md

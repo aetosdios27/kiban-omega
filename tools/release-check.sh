@@ -362,7 +362,7 @@ PY
             exit 1
         }
         if ! grep -q 'libkiban_omega_ffi\.so' "$TMPD/whl_contents.txt"; then
-            warn "Python wheel does not bundle libkiban_omega_ffi.so (runtime requires KIBAN_OMEGA_LIB or repo target/ build)."
+            echo "NOTE: built without the native library. tools/build-wheel.sh builds the wheels for release, which bring it."
         fi
         echo "OK: Python wheel contains kiban_omega and kiban_omega_mcp packages."
     fi

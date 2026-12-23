@@ -222,6 +222,39 @@ fn the_log_stays_bounded() {
     same(&state(&Engine::open(cfg).unwrap()), &live, "reopened");
 }
 
+/// Opening replaces a long log with a checkpoint, so that it need not be replayed again.
+#[test]
+fn a_long_log_is_replayed_once() {
+    let d = Dir::new("replayed-once");
+    // The limit for the running engine is far away.
+    let cfg = Config { checkpoint_log_bytes: Some(1 << 40), ..small(&d.0) };
+    let eng = Engine::open(cfg.clone()).unwrap();
+    let mut s = eng.session();
+    let mut i = 0u64;
+    while eng.stats().log_bytes < 12 << 20 {
+        for _ in 0..1000 {
+            i += 1;
+            s.put(&(i % 1000).to_le_bytes(), &[i as u8; 100]).unwrap();
+        }
+        eng.wait_durable(eng.epoch()).unwrap();
+    }
+    drop(s);
+    drop(eng);
+
+    let eng = Engine::open(cfg.clone()).unwrap();
+    assert!(eng.recovered().log_bytes > 8 << 20 && eng.recovered().checkpoint.is_none());
+    let t = std::time::Instant::now();
+    while eng.stats().checkpoints == 0 {
+        assert!(t.elapsed().as_secs() < 30, "no checkpoint after opening");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(eng);
+
+    let eng = Engine::open(cfg).unwrap();
+    assert_eq!((eng.recovered().checkpoint, eng.len()), (Some(1000), 1000));
+    assert!(eng.recovered().log_bytes < 1 << 20);
+}
+
 /// A store whose checkpoint or segments are damaged or missing must not open; one
 /// with leftovers of an interrupted checkpoint must, and must clean them up.
 #[test]

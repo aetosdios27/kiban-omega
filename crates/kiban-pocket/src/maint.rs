@@ -477,6 +477,14 @@ impl Request {
     pub fn stopping(&self) -> bool {
         self.closing.load(Acquire)
     }
+    /// Start a run in the background, unless there is one.
+    pub fn ask(&self) {
+        let mut g = self.state.lock().unwrap();
+        if g.asked == g.ended {
+            g.asked += 1;
+            self.cv.notify_all();
+        }
+    }
     /// Start a run (after the current one, whose scan may be past us) and wait for it.
     pub fn run(&self, s: &Shared) -> io::Result<()> {
         let mut g = self.state.lock().unwrap();
@@ -497,15 +505,23 @@ impl Shared {
     pub fn maybe_checkpoint(&self, at: u64) {
         let Some(limit) = self.cfg.checkpoint_log_bytes else { return };
         let log = self.closed_bytes.load(Relaxed) + at;
+        if log <= EARLY_LOG.min(limit) {
+            return;
+        }
+        // Few keys written over and over make a long log of little. The checkpoint that
+        // replaces it is then small, so take it early: opening replays the log.
+        let size = 20 * self.live() as u64 + self.arena_bytes_live();
+        let limit = limit.min((size * EARLY_RATIO).max(EARLY_LOG));
         if log > limit.max(self.ckpt.last_size.load(Relaxed)) {
-            let mut g = self.ckpt.state.lock().unwrap();
-            if g.asked == g.ended {
-                g.asked += 1;
-                self.ckpt.cv.notify_all();
-            }
+            self.ckpt.ask();
         }
     }
 }
+
+/// A shorter log is never worth a checkpoint before its limit.
+const EARLY_LOG: u64 = 256 << 20;
+/// Beyond that, checkpoint once the log is this many times what the checkpoint will be.
+const EARLY_RATIO: u64 = 64;
 
 /// Body of the checkpoint thread.
 pub(crate) fn checkpointer(s: &Shared, tx: Sender<Msg>, wake: Arc<Wake>) {

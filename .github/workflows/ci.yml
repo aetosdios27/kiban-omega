@@ -71,3 +71,35 @@ jobs:
         run: python3 -m pip install --upgrade build
       - name: Run local packaging checks (no publish)
         run: bash tools/release-check.sh --packaging
+
+  other-platforms:
+    name: Memory and Python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust tests, without the hot tier
+        run: cargo test --release -p kiban-omega --lib
+      - name: Python and MCP tests
+        run: |
+          cargo build --release -p kiban-omega-ffi
+          PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
+
+  oldest-rust:
+    name: Builds with Rust 1.89
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace

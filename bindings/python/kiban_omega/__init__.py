@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,20 +127,19 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     env_path = os.environ.get("KIBAN_OMEGA_LIB")
     if env_path:
         candidates.append(Path(env_path))
-    repo_root = Path(__file__).resolve().parents[3]
-    candidates.extend(
-        [
-            repo_root / "target" / "release" / "libkiban_omega_ffi.so",
-            repo_root / "target" / "debug" / "libkiban_omega_ffi.so",
-        ]
-    )
+    name = "libkiban_omega_ffi" + (".dylib" if sys.platform == "darwin" else ".so")
+    here = Path(__file__).resolve()
+    candidates.append(here.parent / name)  # An installed wheel brings its own.
+    if len(here.parents) > 3:
+        candidates.extend(here.parents[3] / "target" / d / name for d in ("release", "debug"))
     for c in candidates:
         if c.exists():
             lib = ctypes.CDLL(str(c))
             _bind_signatures(lib)
             return lib
     raise FileNotFoundError(
-        "libkiban_omega_ffi.so not found; run `cargo build --release -p kiban-omega-ffi`"
+        f"{name} not found. `pip install kiban-omega` brings it for Linux and macOS (on Windows, "
+        "use WSL). In a checkout, run `cargo build --release -p kiban-omega-ffi`"
     )
 
 
