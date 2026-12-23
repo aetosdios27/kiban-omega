@@ -655,7 +655,15 @@ Real Salesforce HERB benchmark (`arXiv:2506.23139`): **30 enterprise products**,
 *Honest HERB notes:* All three arms receive byte-for-byte identical raw text chunks and identical cached `nomic-embed-text` embeddings (`entities=[]`, zero external workspace metadata, pure engine defaults). Switching `AgentCognitiveIndex` from linear `/max` normalization to scale-invariant 3-way Reciprocal Rank Fusion (`k = 60`, matching `Hybrid RAG`'s `rrf_k = 60`) prevented flat cosine bands from drowning out power-law HippoRAG-2 PPR hop scores. On the 24 held-out products, `KibanOmega` beats exact `f32` Vector RAG by `+15.1` pts on `cover@50` (`+42.5%` relative `cite@20`) and beats exact `f32` + BM25 Hybrid RAG by `+2.5` pts on `cover@10` and `cover@50`, `+2.1` pts on `cover@20`, and `+12.4%` relative on `cite@50` — using `TurboQuant 2b+QJL` (`392 B/vec` quantized index + `1,536 B/vec` `f16` exact rerank store = `1,928 B/vec` combined, `1.59×` smaller than `f32`). For `company` set-valued questions (`n = 101` held-out), literal company-name string matching scores `0.0%` across all three arms because HERB artifacts reference `CUST-XXXX` IDs rather than company names.
 
 *Honest Block Showdown takeaways:*
-- Against real local agent vector stores, `KibanOmega` (Python `ctypes`) is **`703×` faster on ingest** and **`97×` faster on ID recall** than `ChromaDB 1.5.9`, **`176×` faster on ingest** and **`21.8×` faster on 768-dim semantic search** than `Qdrant Local 1.20`, and **`14.1×` faster (`545×` lower write p999)** than `SQLite WAL` under 8-thread Python concurrency — while `ChromaDB` (`94.0%`) and `Qdrant Local` (`100.0%`) trade `3.8×–6.9×` more disk and `3.8×–21.8×` higher query latency for higher raw vector-only Recall@5 than un-reranked `TurboQuant 2b+QJL` (`73.4%`).
+- **Correction:** the ingest and `B-W4` columns above are not like for like. `KibanOmega` stored text only there, while `ChromaDB` and `Qdrant Local` also stored a vector, and its search ranked by the entity graph and age too, which costs agreement with a pure vector ranking (`73.4%`). [`memories.py`](tools/block_showdown/memories.py) gives everyone the same text and vectors, stored one at a time, and searches by vector only. Median of 3 runs in turns:
+
+| System | Add p50 | Adds/s | Search p50 | Recall@5 |
+| --- | ---: | ---: | ---: | ---: |
+| `KibanOmega` | 88 µs | **7,801** | 762 µs | **100.0%** |
+| `KibanOmega`, `output_gate` after each add | 730 µs | 1,063 | 769 µs | **100.0%** |
+| `ChromaDB 1.5.9` | 10,529 µs | 95 | **584 µs** | 93.2% |
+| `Qdrant Local 1.20` | 2,500 µs | 379 | 3,489 µs | **100.0%** |
+
 - `Mem0 OSS 2.2.1` runs synchronous LLM fact-extraction inside `add()` (`29.2 s/write` on local `qwen2.5:3b`) and `15.3 ms` `search()`, illustrating why separating the storage engine (`KibanOmega`, `9.3 µs` write / `167 µs` search) from asynchronous LLM extraction is essential for real-time agent fleets.
 
 ### Ordered put_key lock scope (Core Ultra 9 185H)

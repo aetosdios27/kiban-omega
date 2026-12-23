@@ -5,9 +5,12 @@
 <h1 align="center">kiban-omega</h1>
 
 <p align="center">
-  An embedded key-value store in Rust that runs at memory speed and syncs to disk every 5 ms.
+  An embedded database in Rust: a key-value store that runs at memory speed and syncs to disk every 5 ms,
+  and a long-term memory for AI agents.
   <br><br>
   <a href="#getting-started">Getting started</a>
+  ·
+  <a href="#agent-memory">Agent memory</a>
   ·
   <a href="#design">Design</a>
   ·
@@ -63,6 +66,75 @@ fn main() -> std::io::Result<()> {
 ```
 
 Developed and tested on Linux. The hot tier needs x86-64 with AVX2.
+
+## Agent memory
+
+An agent that runs for months has to find the right memory among thousands, notice when a fact has changed, and not lose what it was just told. That usually takes a vector database, a search index, a graph and some glue. Here it is one library in the agent's own process, with no server and no network.
+
+```rust
+// agent, text, vector, entities, decay per second, importance, time, what the fact is about
+db.put_memory_cognitive(42, "Ana lives in Lisbon", &v1, &["Ana", "Lisbon"], 1e-9, 1.0, january, Some("home city"))?;
+let (_, token) = db.put_memory_cognitive(42, "Ana moved to Oslo", &v2, &["Ana", "Oslo"], 1e-9, 1.0, june, Some("home city"))?;
+
+// "Ana moved to Oslo" comes first, and Lisbon is marked as superseded.
+let hits = db.search_cognitive(42, "where does Ana live?", &q, now, 5, HybridWeights::default());
+
+// What was true in March? Lisbon.
+let march = TimeTravel { as_of_valid: Some(march), ..Default::default() };
+let hits = db.search_cognitive_time_travel(42, "where does Ana live?", &q, now, 5, HybridWeights::default(), march);
+
+// Say nothing before the memories behind it are on disk.
+let mut causes = CausalTokenVec::default();
+causes.record_token(token);
+db.output_gate(&causes, || println!("Got it, Oslo."));
+```
+
+The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
+
+* **One search, four signals.** Meaning (vectors), words (BM25), connections (a graph of the people and things mentioned, walked with PageRank) and age are ranked together. The weights are yours to change.
+* **Facts can change.** A new version of a fact replaces the old one in the ranking without erasing it. Every memory records when it was true and when it was learned, so you can ask what held in March, or what the agent believed back then.
+* **It can say it doesn't know.** Set a threshold, and a search with too little evidence returns nothing instead of the least bad guess.
+* **Replies wait for the disk, but you won't notice.** A write returns at once, and `output_gate` holds the reply until the memories behind it are durable. With a small local model, they already were in 20 of 20 turns: thinking takes longer than a sync.
+* **The 10 most recent and most important memories are always ready.** Listing them takes less than 0.1 µs.
+
+### How it compares
+
+2,640 memories, text and 768-dimensional vector, stored one at a time and searched by vector from Python. Median of 3 runs:
+
+| | stored per second | search | true top 5 found |
+| --- | ---: | ---: | ---: |
+| kiban-omega | **7,801** | 0.76 ms | **100%** |
+| kiban-omega, waiting for the disk after each | 1,063 | 0.77 ms | **100%** |
+| Qdrant (local mode) | 379 | 3.49 ms | **100%** |
+| Chroma | 95 | **0.58 ms** | 93% |
+
+How well does the combined search work on real questions? [HERB](https://arxiv.org/abs/2506.23139) from Salesforce asks about 30 products, with the answers scattered over 38,600 Slack messages, pull requests, meetings and documents. On the 24 products held out from tuning, this share of the answers' items (people, links, companies) was in the results:
+
+| | in the top 20 | in the top 50 |
+| --- | ---: | ---: |
+| vectors | 40.5% | 54.2% |
+| vectors and BM25 | 49.3% | 67.7% |
+| kiban-omega | **51.7%** | **71.5%** |
+
+All three got the same text and vectors. After an earlier run, the way the signals are combined was changed to a standard formula (reciprocal rank fusion), with nothing fitted to these questions.
+
+On 60 questions from LongMemEval, a benchmark of long chats, kiban-omega had the right session in its top 5 for 96.7%, against 93.3% for vectors and 91.7% for vectors and BM25, but 60 questions are too few to call that a win. These numbers are about finding the right memories. How much better a model answers with them is not measured yet.
+
+### From Python, or any MCP client
+
+```console
+$ cargo build --release -p kiban-omega-ffi
+$ PYTHONPATH=bindings/python KIBAN_OMEGA_DIR=./agent python3 -m kiban_omega_mcp
+```
+
+[`bindings/python`](bindings/python) has all of the above, built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi). The MCP server offers storing memories and recalling them by id, importance and time.
+
+### Not there yet
+
+* You bring the embedding model, and you or your model decide what is worth remembering.
+* The search indexes live in memory and are rebuilt when the store is opened.
+* A memory that has been indexed for search cannot be deleted yet.
+* Memories do not go through the hot tier, so the speeds in the chart above are not theirs.
 
 ## Design
 
@@ -186,39 +258,6 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 * **Nothing outruns the disk.** When data arrives faster than the disk takes it, writers are slowed down. Most waits are short, but while loading the 1 GB test above the longest was between 0.13 and 0.35 s, depending on the run.
 * **Waiting for every sync costs one sync.** Calling `wait_durable` after every 256 writes holds a 50% write load to about 7M operations per second. Waiting for the token from four batches earlier gives about 35M, with up to 1,280 writes per thread unconfirmed.
 * **The first `scan` sorts the hot tier's keys**, 0.3 s for 5 million. From then on, a scan of 100 keys takes 12 µs, or about 1 ms while 8 threads write at full speed.
-
-## Agent memory
-
-The ordered tier can also store memories for AI agents, ranked by importance and recency. `output_gate` holds back a reply until the memories behind it are durable.
-
-```rust
-use kiban_omega::db::{KibanOmega, KibanOmegaOptions};
-use kiban_omega::wal::CausalTokenVec;
-
-fn main() -> std::io::Result<()> {
-    let db = KibanOmega::open("./agent".as_ref(), KibanOmegaOptions::default())?;
-
-    // agent, importance, timestamp, content
-    let (id, token) = db.put_new(42, 10.0, 1_700_000_000.0, b"prefers window seats")?;
-
-    let mut causes = CausalTokenVec::default();
-    causes.record_token(token);
-    db.output_gate(&causes, || println!("Noted."));
-
-    assert_eq!(db.get_id(id).unwrap().unwrap(), b"prefers window seats");
-    let important = db.top_important(42, 10); // the 10 that matter most
-    let recent = db.recent_for_agent(42, 10); // the 10 latest
-    println!("{} important, {} recent", important.len(), recent.len());
-    Ok(())
-}
-```
-
-There are Python bindings and an MCP server in [`bindings/python`](bindings/python), built on the C library in [`crates/kiban-omega-ffi`](crates/kiban-omega-ffi):
-
-```console
-$ cargo build --release -p kiban-omega-ffi
-$ PYTHONPATH=bindings/python KIBAN_OMEGA_DIR=./agent python3 -m kiban_omega_mcp
-```
 
 ## Repository
 
