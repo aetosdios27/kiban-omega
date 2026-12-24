@@ -61,8 +61,12 @@ pub struct RandomHadamardRotation {
 impl RandomHadamardRotation {
     /// Creates a deterministic random orthogonal rotation for input dimension `dim`.
     pub fn new(dim: usize, seed: u64) -> Self {
+        Self::with_min_padding(dim, seed, 1)
+    }
+
+    pub(super) fn with_min_padding(dim: usize, seed: u64, min_dim: usize) -> Self {
         assert!(dim > 0, "vector dimension must be > 0");
-        let d_pad = dim.next_power_of_two();
+        let d_pad = dim.max(min_dim).next_power_of_two();
         let inv_sqrt_d = 1.0f32 / (d_pad as f32).sqrt();
         let signs = (0..d_pad)
             .map(|i| if sign_bit(seed, i) { -1.0f32 } else { 1.0f32 })

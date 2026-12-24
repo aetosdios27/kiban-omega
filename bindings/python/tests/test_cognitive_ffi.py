@@ -387,6 +387,10 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
         except ImportError:
             self.skipTest("NumPy is optional")
         with tempfile.TemporaryDirectory() as tmp, KibanOmega(tmp) as db:
+            tiny = np.eye(2, dtype=np.float32)
+            tiny_ids = db.put_memories_cognitive_batch(2, ["a", "b"], embeddings=tiny)
+            hit = db.search_cognitive(2, "", query_embedding=tiny[0], k=1)[0]
+            self.assertEqual(hit["memory_id"], tiny_ids[0][0])
             matrix = np.eye(4, dtype=np.float32)
             ids = db.put_memories_cognitive_batch(1, ["a", "b"], embeddings=matrix[:2])
             matrix.flags.writeable = False

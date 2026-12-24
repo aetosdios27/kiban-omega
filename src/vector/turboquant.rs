@@ -2,7 +2,7 @@
 //!
 //! Zero-codebook-training, online, provably unbiased low-bit vector quantization:
 //! 1. **FWHT Random Orthogonal Rotation** (`P = (1/sqrt(d_pad)) H D`) spreads energy
-//!    uniformly across `d_pad = d.next_power_of_two()` coordinates (`~ N(0, 1/d_pad)`).
+//!    uniformly across `d_pad = d.max(8).next_power_of_two()` coordinates (`~ N(0, 1/d_pad)`).
 //! 2. **Stage 1 (MSE-optimal `B`-bit scalar quantizer, `B ∈ {1, 2, 3, 4}`):**
 //!    Quantizes rotated unit-vector coordinates using analytical Lloyd-Max Gaussian
 //!    centroids scaled by `1 / sqrt(d_pad)` — zero offline training, 100% online.
@@ -222,8 +222,10 @@ pub struct TurboQuantIndex {
 
 impl TurboQuantIndex {
     pub fn new(cfg: TurboQuantConfig) -> Self {
-        let rot_s1 = RandomHadamardRotation::new(cfg.dim, cfg.seed);
-        let rot_qjl = RandomHadamardRotation::new(cfg.dim, cfg.seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+        // A complete packed group needs up to eight coordinates. Preserve the
+        // input dimension while padding both rotations to the same group size.
+        let rot_s1 = RandomHadamardRotation::with_min_padding(cfg.dim, cfg.seed, 8);
+        let rot_qjl = RandomHadamardRotation::with_min_padding(cfg.dim, cfg.seed ^ 0xA5A5_5A5A_F0F0_0F0F, 8);
         let d_pad = rot_s1.padded_dim();
         let qjl_words = d_pad.div_ceil(64);
         Self {
@@ -1557,6 +1559,25 @@ mod tests {
                 *x /= n;
             }
             v
+        }
+    }
+
+    #[test]
+    fn tiny_dimensions_use_complete_fastscan_groups() {
+        for dim in 1..=8 {
+            for bits in 1..=4 {
+                let mut idx = TurboQuantIndex::new(TurboQuantConfig::new(dim, bits, true));
+                let mut query = vec![0.0; dim];
+                for i in 0..dim {
+                    query[i] = 1.0;
+                    idx.upsert(i as u64, &query);
+                    query[i] = 0.0;
+                }
+                query[0] = 1.0;
+                let hits = idx.search_stage1(&query, 1);
+                assert_eq!(hits[0].id, 0, "dim={dim} bits={bits}");
+                assert!(hits[0].score.is_finite());
+            }
         }
     }
 
