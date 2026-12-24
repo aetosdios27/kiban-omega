@@ -9,9 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Threads that get a session of their own; the engine has 128 in all and uses a few
 /// itself. Further threads share `SHARED` ones.
@@ -19,11 +19,9 @@ const LEASES: usize = 96;
 const SHARED: usize = 4;
 /// A thread looks at the budget itself after this many writes (or bytes / 256).
 const CHECK_EVERY: usize = 1024;
-/// And after this many while the tier is nearly full.
-const CHECK_NEARLY_FULL: usize = 64;
-/// From this usage on writers are slowed down, more and more towards 1. Draining is then
-/// the limit, and it is better if everybody waits a little than if all wait long.
-const NEARLY_FULL: f64 = 0.85;
+/// Finer check cadence while pacing so each write only waits a short slice.
+const CHECK_PACING: usize = 32;
+const CHECK_TIGHT: usize = 8;
 
 const OPEN: u8 = 0;
 const FULL: u8 = 1;
@@ -34,6 +32,7 @@ const FAILED: u8 = 2;
 struct Slot {
     s: Session<'static>,
     credit: usize,
+    owed_bytes: usize,
 }
 #[derive(Clone, Copy)]
 struct SlotPtr(*mut Slot);
@@ -74,9 +73,19 @@ thread_local! {
 #[repr(align(128))]
 struct Gate(AtomicU8);
 
+/// Shared pacing deadline clock on its own cache line.
+#[repr(align(128))]
+struct Due(AtomicU64);
+
 pub(super) struct Hot {
     id: u64,
     gate: Gate,
+    base: Instant,
+    due: Due,
+    /// Smoothed drain throughput in bytes/sec, used to pace writers smoothly before 100% full.
+    drain_rate: AtomicU64,
+    /// Nanoseconds since `base` when the active drain batch started (0 if idle).
+    drain_started: AtomicU64,
     /// Limits of the budget: keys, and bytes outside the table.
     max_keys: usize,
     budget: u64,
@@ -93,6 +102,9 @@ pub(super) struct Hot {
     pub behind: AtomicU32,
     pub stop: AtomicBool,
     pub drainer: Mutex<Option<JoinHandle<()>>>,
+    pub drainer_thread: OnceLock<thread::Thread>,
+    room_mu: Mutex<()>,
+    room_cv: Condvar,
     free: Arc<FreeList>,
     shared: Vec<Mutex<SlotPtr>>,
     /// Every slot ever made.
@@ -127,10 +139,15 @@ impl Hot {
         let start = if on_disk { bits.saturating_sub(3).max(15).min(bits) } else { bits };
         let table = if on_disk { 64usize << start } else { table };
         // What each thread that writes needs for its journals, 32 bytes per entry.
-        let journal_cap = if on_disk { (budget >> 13).clamp(4096, d.journal_cap) } else { d.journal_cap };
+        let journal_cap = if on_disk { (budget >> 13).clamp(4096, 32768) } else { d.journal_cap };
         // Opening reads it several times, which is slow if it does not fit into memory, and
         // of that the budget should not be more than a quarter or so.
         let journal = if on_disk { (2 * budget as u64).max(32 << 20) } else { u64::MAX };
+        let queue_bytes = if on_disk {
+            (budget / 6).clamp(4 << 20, 32 << 20)
+        } else {
+            (budget / 4).clamp(16 << 20, d.queue_bytes)
+        };
         let eng = Engine::open(Config {
             path: Some(dir.into()),
             pocket_bits: start.min(d.pocket_bits),
@@ -141,7 +158,7 @@ impl Hot {
             interval: cfg.commit_interval,
             huge_pages: cfg.huge_pages,
             retire_cap: ((budget - table) as u64 / 32).clamp(1 << 20, d.retire_cap),
-            queue_bytes: (budget / 4).clamp(if on_disk { 4 << 20 } else { 16 << 20 }, d.queue_bytes),
+            queue_bytes,
             checkpoint_log_bytes: Some(cfg.journal_checkpoint_bytes.min(journal)),
             ..d
         })?;
@@ -153,6 +170,10 @@ impl Hot {
         let mut hot = Self {
             id: IDS.fetch_add(1, Relaxed),
             gate: Gate(AtomicU8::new(OPEN)),
+            base: Instant::now(),
+            due: Due(AtomicU64::new(0)),
+            drain_rate: AtomicU64::new(128 << 20),
+            drain_started: AtomicU64::new(0),
             max_keys: slots / 2,
             budget: budget as u64,
             table: table as u64,
@@ -163,6 +184,9 @@ impl Hot {
             behind: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             drainer: Default::default(),
+            drainer_thread: OnceLock::new(),
+            room_mu: Mutex::new(()),
+            room_cv: Condvar::new(),
             free: Default::default(),
             shared: Vec::new(),
             all: Default::default(),
@@ -185,7 +209,7 @@ impl Hot {
         // SAFETY: only the lifetime changes. A session points to memory the engine keeps
         // at a fixed address, and `Hot::drop` frees all sessions before the engine.
         let s = unsafe { std::mem::transmute::<Session<'_>, Session<'static>>(s) };
-        let p = SlotPtr(Box::into_raw(Box::new(Slot { s, credit: CHECK_EVERY })));
+        let p = SlotPtr(Box::into_raw(Box::new(Slot { s, credit: CHECK_EVERY, owed_bytes: 0 })));
         all.push(p);
         Some(p)
     }
@@ -246,13 +270,41 @@ impl Hot {
     pub fn refresh(&self) -> f64 {
         let used = self.usage();
         let g = if self.eng.failed() { FAILED } else if used >= 1.0 { FULL } else { OPEN };
-        if self.gate.0.load(Relaxed) != g {
+        let prev = self.gate.0.load(Relaxed);
+        if prev != g {
             self.gate.0.store(g, Relaxed);
+            if g != FULL {
+                self.room_cv.notify_all();
+            }
         }
         if self.eng.arena_dead() > self.max_bytes() / 8 {
             self.eng.sweep();
         }
         used
+    }
+    /// Mark that a drain batch has started, so pacing reacts in real time if it stalls.
+    pub fn drain_begin(&self) {
+        let now = (self.base.elapsed().as_nanos() as u64).max(1);
+        self.drain_started.store(now, Relaxed);
+    }
+    /// Record measured drain throughput and wake any writer waiting for room.
+    pub fn note_drain(&self, bytes: usize, elapsed: Duration) {
+        self.drain_started.store(0, Relaxed);
+        if bytes > 0 {
+            let secs = elapsed.as_secs_f64().max(1e-4);
+            let inst = ((bytes as f64 / secs) as u64).clamp(4 << 20, 2 << 30);
+            let old = self.drain_rate.load(Relaxed);
+            let next = (old.saturating_mul(3).saturating_add(inst)) / 4;
+            self.drain_rate.store(next.max(4 << 20), Relaxed);
+        }
+        self.refresh();
+        self.room_cv.notify_all();
+    }
+    #[inline]
+    fn wake_drainer(&self) {
+        if let Some(t) = self.drainer_thread.get() {
+            t.unpark();
+        }
     }
     /// Wait until the drainer has made room.
     #[cold]
@@ -267,10 +319,11 @@ impl Hot {
             if let Some(e) = &*self.error.lock().unwrap() {
                 return Err(io::Error::other(format!("the hot tier is full and cannot be drained: {e}")));
             }
-            if let Some(d) = &*self.drainer.lock().unwrap() {
-                d.thread().unpark();
+            self.wake_drainer();
+            let g = self.room_mu.lock().unwrap();
+            if self.gate.0.load(Relaxed) == FULL {
+                let _ = self.room_cv.wait_timeout(g, Duration::from_micros(250)).unwrap();
             }
-            thread::sleep(Duration::from_micros(100));
         }
     }
 
@@ -288,26 +341,66 @@ impl Hot {
         self.with(|slot| {
             f(&mut slot.s)?;
             let cost = 1 + size / 256;
+            slot.owed_bytes += size + 8;
             if slot.credit <= cost {
-                slot.credit = self.look();
+                let owed = std::mem::take(&mut slot.owed_bytes);
+                slot.credit = self.look(owed);
             } else {
                 slot.credit -= cost;
             }
             Ok(DurabilityToken { lane_id: L0_LANE, lsn: slot.s.last_write() })
         })
     }
-    /// How much a thread may write before it looks again. Waits first if there is a reason.
+    /// How much a thread may write before it looks again. Smoothly paces writers to the
+    /// measured drain rate so the hot tier stays below 100% without multi-ms stalls.
     #[cold]
     #[inline(never)]
-    fn look(&self) -> usize {
-        let full = (self.refresh() - NEARLY_FULL) / (1.0 - NEARLY_FULL);
-        let x = full.max(self.behind.load(Relaxed) as f64 / 1e3);
-        if x <= 0.0 {
+    fn look(&self, bytes: usize) -> usize {
+        let used = self.refresh();
+        if used >= self.drain_at {
+            self.wake_drainer();
+        }
+        let start = (self.drain_at + 0.05).min(0.85);
+        let full = ((used - start) / (1.0 - start).max(0.05)).max(0.0);
+        let behind = self.behind.load(Relaxed) as f64 / 1e3;
+        if full <= 0.0 && behind <= 0.0 {
             return CHECK_EVERY;
         }
-        let x = x.min(1.0);
-        thread::sleep(Duration::from_micros((300.0 * x / (1.05 - x)) as u64));
-        CHECK_NEARLY_FULL
+        let f_mul = (1.35 - 1.25 * full.min(1.0)).max(0.08);
+        let b_mul = (1.0 - 0.85 * behind.min(1.0)).max(0.10);
+        let now = self.base.elapsed().as_nanos() as u64;
+        // If an active drain batch has been running longer than 300 ms (e.g. fsync spike),
+        // scale back target write rate so writers do not hit the 100% hard wall.
+        let started = self.drain_started.load(Relaxed);
+        let stall_mul = if started != 0 {
+            let in_flight_ms = now.saturating_sub(started) as f64 / 1e6;
+            if in_flight_ms > 300.0 { (300.0 / in_flight_ms).clamp(0.10, 1.0) } else { 1.0 }
+        } else {
+            1.0
+        };
+        let base_bps = self.drain_rate.load(Relaxed) as f64 * stall_mul;
+        let target_bps = (base_bps * f_mul.min(b_mul)).max((2 << 20) as f64);
+        let cost_ns = ((bytes.max(128) as f64 / target_bps) * 1e9) as u64;
+
+        let mut due = self.due.0.load(Relaxed);
+        let mine = loop {
+            let next = due.max(now).min(now + 2_000_000) + cost_ns;
+            match self.due.0.compare_exchange_weak(due, next, Relaxed, Relaxed) {
+                Ok(_) => break next,
+                Err(d) => due = d,
+            }
+        };
+        let wait_ns = mine.saturating_sub(now).min(800_000);
+        if wait_ns >= 60_000 {
+            thread::sleep(Duration::from_nanos(wait_ns - 50_000));
+        } else if wait_ns >= 5_000 {
+            thread::yield_now();
+        } else if wait_ns > 0 {
+            for _ in 0..8 {
+                std::hint::spin_loop();
+            }
+        }
+        if full > 0.4 || behind > 0.4 { CHECK_TIGHT } else { CHECK_PACING }
     }
     #[inline]
     pub fn put(&self, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {

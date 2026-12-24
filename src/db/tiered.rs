@@ -291,10 +291,11 @@ mod drain {
         pub fn drain(&self, hot: &Hot, target: Option<f64>) -> io::Result<u64> {
             let mut at = hot.drain.lock().unwrap();
             let mut s = hot.eng.session();
-            // A batch becomes a file, so on disk they should not be too small.
+            // A batch becomes a file, so on disk they should not be too small, yet small
+            // enough that draining frees hot memory frequently and keeps peak RSS low.
             let batch = match self.disk {
                 Some(_) => {
-                    let bytes = hot.max_bytes().div_ceil(4).clamp(1 << 20, 64 << 20) as usize;
+                    let bytes = hot.max_bytes().div_ceil(6).clamp(1 << 20, 24 << 20) as usize;
                     BatchSize { entries: 1 << 20, bytes, least: bytes / 2 }
                 }
                 None => BatchSize { entries: 16384, bytes: 16 << 20, least: 0 },
@@ -317,17 +318,35 @@ mod drain {
                     if hot.refresh() <= target || hot.stop.load(Relaxed) {
                         return Ok(moved);
                     }
-                    moved += s.drain(
+                    let batch_start = std::cell::Cell::new(std::time::Instant::now());
+                    let batch_bytes = std::cell::Cell::new(0usize);
+                    hot.drain_begin();
+                    let drain_res = s.drain(
                         &mut at,
                         idle,
                         batch,
                         |v| v.is_some() || deletes,
                         || {
+                            let drained = batch_bytes.replace(0);
+                            if drained > 0 {
+                                hot.note_drain(drained, batch_start.get().elapsed());
+                            }
+                            batch_start.set(std::time::Instant::now());
                             self.tell_behind(hot);
-                            hot.refresh() > target && !hot.stop.load(Relaxed)
+                            let more = hot.refresh() > target && !hot.stop.load(Relaxed);
+                            if more {
+                                hot.drain_begin();
+                            }
+                            more
                         },
-                        |e| self.apply(aux.as_deref(), e),
-                    )?;
+                        |e| {
+                            batch_bytes.set(e.bytes());
+                            self.apply(aux.as_deref(), e)
+                        },
+                    );
+                    let drained = batch_bytes.replace(0);
+                    hot.note_drain(drained, batch_start.get().elapsed());
+                    moved += drain_res?;
                 }
             }
             Ok(moved)
@@ -383,13 +402,16 @@ mod drain {
             };
             let (path, gone, on_disk) = (dir.join(DIR), dir.join(DIR_GONE), dir.join(DIR_COLD));
             if on_disk.exists() || self.opts.pocket_l0.as_ref().is_some_and(|c| c.cold_on_disk) {
-                if self.opts.pocket_l0.is_none() {
+                let Some(cfg) = &self.opts.pocket_l0 else {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "the store has a cold tier on disk, and needs the pocket L0 tier to be opened",
                     ));
-                }
-                let disk = Disk::open(&on_disk)?;
+                };
+                // Size the user-space verified-block SIEVE cache proportionally to the hot budget
+                // so hot blocks bypass syscalls and checksums without starving Linux page cache.
+                let cache_bytes = (cfg.memory_budget / 8).clamp(4 << 20, 32 << 20);
+                let disk = Disk::open_with_cache(&on_disk, cache_bytes)?;
                 self.move_to_disk(&disk)?;
                 self.disk = Some(Arc::new(disk));
             }
@@ -400,7 +422,9 @@ mod drain {
                 let hot = Arc::new(Hot::open(&path, cfg)?);
                 let (cold, h) = (self.cold(), hot.clone());
                 let t = std::thread::Builder::new().name("kiban-drain".into());
-                *hot.drainer.lock().unwrap() = Some(t.spawn(move || cold.keep_drained(&h))?);
+                let handle = t.spawn(move || cold.keep_drained(&h))?;
+                let _ = hot.drainer_thread.set(handle.thread().clone());
+                *hot.drainer.lock().unwrap() = Some(handle);
                 self.hot = Some(hot);
             } else if path.exists() {
                 let hot = Hot::open(&path, &PocketL0Config::default())?;

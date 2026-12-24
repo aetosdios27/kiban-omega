@@ -6,7 +6,8 @@
 //! front of cold-compacted rANS arenas.
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const NONE: u32 = u32::MAX;
@@ -27,10 +28,10 @@ struct Slot<K, V> {
 }
 
 /// Byte-budgeted SIEVE cache backed by an intrusive slot-arena doubly-linked FIFO list.
-pub struct SieveCache<K: Eq + Hash + Copy, V> {
+pub struct SieveCache<K: Eq + Hash + Copy, V, S: BuildHasher = RandomState> {
     slots: Vec<Slot<K, V>>,
     free_list: Vec<u32>,
-    index: HashMap<K, u32>,
+    index: HashMap<K, u32, S>,
     head: u32,
     tail: u32,
     hand: u32,
@@ -40,29 +41,25 @@ pub struct SieveCache<K: Eq + Hash + Copy, V> {
     misses: AtomicU64,
 }
 
-impl<K: Eq + Hash + Copy, V> SieveCache<K, V> {
+impl<K: Eq + Hash + Copy, V> SieveCache<K, V, RandomState> {
     /// Creates an empty `SieveCache` with the given byte budget.
     pub fn new(max_bytes: usize) -> Self {
-        Self {
-            slots: Vec::new(),
-            free_list: Vec::new(),
-            index: HashMap::new(),
-            head: NONE,
-            tail: NONE,
-            hand: NONE,
-            max_bytes,
-            current_bytes: 0,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
+        Self::with_hasher(max_bytes, 0, RandomState::new())
     }
 
     /// Creates an empty `SieveCache` with the given byte budget and preallocated slot capacity.
     pub fn with_capacity(max_bytes: usize, initial_slots: usize) -> Self {
+        Self::with_hasher(max_bytes, initial_slots, RandomState::new())
+    }
+}
+
+impl<K: Eq + Hash + Copy, V, S: BuildHasher> SieveCache<K, V, S> {
+    /// Creates an empty `SieveCache` with a custom hasher and preallocated slot capacity.
+    pub fn with_hasher(max_bytes: usize, initial_slots: usize, hasher: S) -> Self {
         Self {
             slots: Vec::with_capacity(initial_slots),
             free_list: Vec::new(),
-            index: HashMap::with_capacity(initial_slots),
+            index: HashMap::with_capacity_and_hasher(initial_slots, hasher),
             head: NONE,
             tail: NONE,
             hand: NONE,
@@ -78,7 +75,9 @@ impl<K: Eq + Hash + Copy, V> SieveCache<K, V> {
     pub fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
         if let Some(&idx) = self.index.get(key) {
             let slot = &self.slots[idx as usize];
-            slot.visited.store(true, Ordering::Relaxed);
+            if !slot.visited.load(Ordering::Relaxed) {
+                slot.visited.store(true, Ordering::Relaxed);
+            }
             self.hits.fetch_add(1, Ordering::Relaxed);
             let entry = slot
                 .entry
@@ -89,6 +88,22 @@ impl<K: Eq + Hash + Copy, V> SieveCache<K, V> {
             self.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
+    }
+
+    /// Like [`Self::get_with`], without updating hit/miss atomic counters (avoids cache-line
+    /// invalidations under heavy concurrent read traffic).
+    #[inline]
+    pub fn get_with_quiet<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        let &idx = self.index.get(key)?;
+        let slot = &self.slots[idx as usize];
+        if !slot.visited.load(Ordering::Relaxed) {
+            slot.visited.store(true, Ordering::Relaxed);
+        }
+        let entry = slot
+            .entry
+            .as_ref()
+            .expect("indexed SIEVE slot must be occupied");
+        Some(f(&entry.val))
     }
 
     /// Inserts or updates `key` with value `val` and accounting size `val_bytes`.
