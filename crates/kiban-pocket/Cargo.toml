@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/aetosdios27/kiban-omega"
 keywords = ["database", "key-value", "lock-free", "hash-table", "durable"]
 categories = ["database-implementations", "data-structures", "concurrency"]
-include = ["/src/**/*.rs", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/examples/**/*.rs", "/tests/**/*.rs", "/README.md", "/LICENSE"]
 
 [dependencies]
 blake3 = "1"

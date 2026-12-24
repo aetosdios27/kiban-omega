@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/aetosdios27/kiban-omega"
 keywords = ["database", "key-value", "embedded", "storage-engine", "agent-memory"]
 categories = ["database-implementations", "data-structures", "concurrency"]
-include = ["/src/**/*.rs", "/examples/agent_memory.rs", "/examples/kill_me.rs", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/examples/**/*.rs", "/tests/**/*.rs", "/benches/**/*.rs", "/README.md", "/LICENSE"]
 
 [dependencies]
 blake3 = "1"
