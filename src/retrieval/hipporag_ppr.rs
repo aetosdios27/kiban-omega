@@ -346,7 +346,7 @@ struct PprScratch {
     next_active_m: Vec<u32>,
     vis_cache: Vec<u8>,
     vis_stamp: Vec<u32>,
-    ent_inv_deg: Vec<f32>,
+    ent_degree: Vec<f32>,
     ent_deg_stamp: Vec<u32>,
     epoch: u32,
     seed_e: Vec<(u32, f32)>,
@@ -367,7 +367,7 @@ impl PprScratch {
             next_active_m: Vec::with_capacity(256),
             vis_cache: Vec::new(),
             vis_stamp: Vec::new(),
-            ent_inv_deg: Vec::new(),
+            ent_degree: Vec::new(),
             ent_deg_stamp: Vec::new(),
             epoch: 0,
             seed_e: Vec::with_capacity(16),
@@ -380,7 +380,7 @@ impl PprScratch {
         if self.p_e.len() < num_e {
             self.p_e.resize(num_e, 0.0);
             self.next_e.resize(num_e, 0.0);
-            self.ent_inv_deg.resize(num_e, 0.0);
+            self.ent_degree.resize(num_e, 0.0);
             self.ent_deg_stamp.resize(num_e, 0);
         }
         if self.p_m.len() < num_m {
@@ -542,14 +542,14 @@ pub struct HippoRagGraph {
     entity_to_id: HashMap<String, u32, FxBuildHasher>,
     entity_adj: Vec<Vec<u32>>,
     /// Precomputed `1.0 / entity_adj[e].len() as f32` (exact when all memories are visible).
-    entity_inv_deg: Vec<f32>,
+    entity_degree: Vec<f32>,
     mem_ext_ids: Vec<u64>,
     /// `1` if live, `0` if deleted.
     mem_live: Vec<u8>,
     dead_count: usize,
     mem_adj: Vec<Vec<u32>>,
     /// Precomputed `1.0 / mem_adj[m].len() as f32` (or `0.0` if degree 0).
-    mem_inv_deg: Vec<f32>,
+    mem_degree: Vec<f32>,
     mem_id_to_slot: HashMap<u64, u32, FxBuildHasher>,
     /// True while `mem_ext_ids[slot] == slot as u64` for every inserted slot.
     sequential_ids: bool,
@@ -575,12 +575,12 @@ impl HippoRagGraph {
         Self {
             entity_to_id: HashMap::with_hasher(FxBuildHasher),
             entity_adj: Vec::new(),
-            entity_inv_deg: Vec::new(),
+            entity_degree: Vec::new(),
             mem_ext_ids: Vec::new(),
             mem_live: Vec::new(),
             dead_count: 0,
             mem_adj: Vec::new(),
-            mem_inv_deg: Vec::new(),
+            mem_degree: Vec::new(),
             mem_id_to_slot: HashMap::with_hasher(FxBuildHasher),
             sequential_ids: true,
             edge_count: 0,
@@ -734,7 +734,7 @@ impl HippoRagGraph {
         let id = self.entity_adj.len() as u32;
         self.entity_to_id.insert(norm.to_string(), id);
         self.entity_adj.push(Vec::new());
-        self.entity_inv_deg.push(0.0);
+        self.entity_degree.push(0.0);
         id
     }
 
@@ -747,7 +747,7 @@ impl HippoRagGraph {
             self.mem_ext_ids.push(memory_id);
             self.mem_live.push(1);
             self.mem_adj.push(Vec::new());
-            self.mem_inv_deg.push(0.0);
+            self.mem_degree.push(0.0);
             (s, true)
         } else {
             if self.sequential_ids {
@@ -764,7 +764,7 @@ impl HippoRagGraph {
                 self.mem_ext_ids.push(memory_id);
                 self.mem_live.push(1);
                 self.mem_adj.push(Vec::new());
-                self.mem_inv_deg.push(0.0);
+                self.mem_degree.push(0.0);
                 self.mem_id_to_slot.insert(memory_id, s);
                 (s, true)
             }
@@ -816,11 +816,11 @@ impl HippoRagGraph {
             if is_new {
                 let m_list = &mut self.mem_adj[m_slot as usize];
                 m_list.extend_from_slice(&scratch);
-                self.mem_inv_deg[m_slot as usize] = 1.0 / (m_list.len() as f32);
+                self.mem_degree[m_slot as usize] = m_list.len() as f32;
                 for &e_id in &scratch {
                     let e_list = &mut self.entity_adj[e_id as usize];
                     e_list.push(m_slot);
-                    self.entity_inv_deg[e_id as usize] = 1.0 / (e_list.len() as f32);
+                    self.entity_degree[e_id as usize] = e_list.len() as f32;
                 }
                 self.edge_count += scratch.len();
             } else {
@@ -830,12 +830,12 @@ impl HippoRagGraph {
                         m_list.push(e_id);
                         let e_list = &mut self.entity_adj[e_id as usize];
                         e_list.push(m_slot);
-                        self.entity_inv_deg[e_id as usize] = 1.0 / (e_list.len() as f32);
+                        self.entity_degree[e_id as usize] = e_list.len() as f32;
                         self.edge_count += 1;
                     }
                 }
                 if !m_list.is_empty() {
-                    self.mem_inv_deg[m_slot as usize] = 1.0 / (m_list.len() as f32);
+                    self.mem_degree[m_slot as usize] = m_list.len() as f32;
                 }
             }
         }
@@ -992,7 +992,11 @@ impl HippoRagGraph {
     where
         F: FnMut(u64) -> bool,
     {
-        if k == 0 || self.mem_ext_ids.is_empty() {
+        // Isolated memory seeds still receive dangling mass on every iteration.
+        if k == 0
+            || self.mem_ext_ids.is_empty()
+            || (self.edge_count == 0 && seed_memories.is_empty())
+        {
             return Vec::new();
         }
         let num_e = self.entity_adj.len();
@@ -1015,7 +1019,7 @@ impl HippoRagGraph {
             let mut total_seed = 0.0f32;
             for e in seed_entities {
                 if let Some(e_id) = self.lookup_entity(e) {
-                    let inv_deg = self.compute_entity_inv_vis_deg(
+                    let degree = self.compute_entity_visible_degree(
                         e_id,
                         all_visible,
                         vis_slice,
@@ -1023,8 +1027,8 @@ impl HippoRagGraph {
                         s,
                         epoch,
                     );
-                    if inv_deg > 0.0 {
-                        let w = inv_deg.sqrt();
+                    if degree > 0.0 {
+                        let w = 1.0 / degree.sqrt();
                         seed_e.push((e_id, w));
                         total_seed += w;
                     }
@@ -1092,7 +1096,11 @@ impl HippoRagGraph {
     where
         F: FnMut(u64) -> bool,
     {
-        if k == 0 || self.mem_ext_ids.is_empty() {
+        // Isolated memory seeds still receive dangling mass on every iteration.
+        if k == 0
+            || self.mem_ext_ids.is_empty()
+            || (self.edge_count == 0 && seed_memories.is_empty())
+        {
             return Vec::new();
         }
         let num_e = self.entity_adj.len();
@@ -1115,7 +1123,7 @@ impl HippoRagGraph {
             let mut total_seed = 0.0f32;
             for &e in seed_entities {
                 if let Some(e_id) = self.lookup_entity(e) {
-                    let inv_deg = self.compute_entity_inv_vis_deg(
+                    let degree = self.compute_entity_visible_degree(
                         e_id,
                         all_visible,
                         vis_slice,
@@ -1123,8 +1131,8 @@ impl HippoRagGraph {
                         s,
                         epoch,
                     );
-                    if inv_deg > 0.0 {
-                        let w = inv_deg.sqrt();
+                    if degree > 0.0 {
+                        let w = 1.0 / degree.sqrt();
                         seed_e.push((e_id, w));
                         total_seed += w;
                     }
@@ -1209,7 +1217,7 @@ impl HippoRagGraph {
     }
 
     #[inline]
-    fn compute_entity_inv_vis_deg<F: FnMut(u64) -> bool>(
+    fn compute_entity_visible_degree<F: FnMut(u64) -> bool>(
         &self,
         e_id: u32,
         all_visible: bool,
@@ -1220,10 +1228,10 @@ impl HippoRagGraph {
     ) -> f32 {
         let ei = e_id as usize;
         if all_visible {
-            return self.entity_inv_deg[ei];
+            return self.entity_degree[ei];
         }
         if s.ent_deg_stamp[ei] == epoch {
-            return s.ent_inv_deg[ei];
+            return s.ent_degree[ei];
         }
         let nbrs = self.entity_neighbors(ei);
         let mut vis_count = 0usize;
@@ -1238,16 +1246,9 @@ impl HippoRagGraph {
                 }
             }
         }
-        let inv = if vis_count == 0 {
-            0.0
-        } else {
-            1.0 / (vis_count as f32)
-        };
-        {
-            s.ent_deg_stamp[ei] = epoch;
-            s.ent_inv_deg[ei] = inv;
-        }
-        inv
+        s.ent_deg_stamp[ei] = epoch;
+        s.ent_degree[ei] = vis_count as f32;
+        vis_count as f32
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1300,7 +1301,7 @@ impl HippoRagGraph {
             }
 
             if !went_dense {
-                // SPARSE FRONTIER MODE: O(active_edges) with cached inv_vis_deg.
+                // SPARSE FRONTIER MODE: O(active_edges) with cached visible_degree.
                 s.next_active_e.clear();
                 s.next_active_m.clear();
 
@@ -1329,7 +1330,7 @@ impl HippoRagGraph {
                     if mass < EPS {
                         continue;
                     }
-                    let inv_deg = self.compute_entity_inv_vis_deg(
+                    let degree = self.compute_entity_visible_degree(
                         e_id,
                         all_visible,
                         vis_slice,
@@ -1337,11 +1338,11 @@ impl HippoRagGraph {
                         s,
                         epoch,
                     );
-                    if inv_deg == 0.0 {
+                    if degree == 0.0 {
                         dangling_mass += stay * mass;
                         continue;
                     }
-                    let share = stay * mass * inv_deg;
+                    let share = stay * mass / degree;
                     let nbrs = self.entity_neighbors(ei);
                     if all_visible {
                         for &m_slot in nbrs {
@@ -1384,8 +1385,8 @@ impl HippoRagGraph {
                     if mass < EPS {
                         continue;
                     }
-                    let inv_deg = self.mem_inv_deg[mi];
-                    if inv_deg == 0.0 {
+                    let degree = self.mem_degree[mi];
+                    if degree == 0.0 {
                         dangling_mass += stay * mass;
                         continue;
                     }
@@ -1395,7 +1396,7 @@ impl HippoRagGraph {
                         continue;
                     }
                     if !is_last {
-                        let share = stay * mass * inv_deg;
+                        let share = stay * mass / degree;
                         let nbrs = self.mem_neighbors(mi);
                         for &e_id in nbrs {
                             let dst = s.next_e.get_mut(e_id as usize).unwrap();
@@ -1453,9 +1454,9 @@ impl HippoRagGraph {
                         for m in 0..num_m {
                             let mass = s.p_m[m];
                             if mass >= EPS {
-                                let inv_d = self.mem_inv_deg[m];
-                                if inv_d > 0.0 {
-                                    s.scaled_m[m] = stay * mass * inv_d;
+                                let degree = self.mem_degree[m];
+                                if degree > 0.0 {
+                                    s.scaled_m[m] = stay * mass / degree;
                                 } else {
                                     dangling_mass += stay * mass;
                                     s.scaled_m[m] = 0.0;
@@ -1472,9 +1473,9 @@ impl HippoRagGraph {
                             }
                             let mass = s.p_m[m];
                             if mass >= EPS {
-                                let inv_d = self.mem_inv_deg[m];
-                                if inv_d > 0.0 {
-                                    s.scaled_m[m] = stay * mass * inv_d;
+                                let degree = self.mem_degree[m];
+                                if degree > 0.0 {
+                                    s.scaled_m[m] = stay * mass / degree;
                                 } else {
                                     dangling_mass += stay * mass;
                                     s.scaled_m[m] = 0.0;
@@ -1491,9 +1492,9 @@ impl HippoRagGraph {
                             }
                             let mass = s.p_m[m];
                             if mass >= EPS {
-                                let inv_d = self.mem_inv_deg[m];
-                                if inv_d > 0.0 {
-                                    s.scaled_m[m] = stay * mass * inv_d;
+                                let degree = self.mem_degree[m];
+                                if degree > 0.0 {
+                                    s.scaled_m[m] = stay * mass / degree;
                                 } else {
                                     dangling_mass += stay * mass;
                                     s.scaled_m[m] = 0.0;
@@ -1505,28 +1506,28 @@ impl HippoRagGraph {
                     }
                 }
 
-                // Ensure all entity inv_vis_deg are populated when not `all_visible` (done ONCE per query!).
+                // Ensure all entity visible_degree are populated when not `all_visible` (done ONCE per query!).
                 if !all_visible {
                     for e in 0..num_e {
                         if s.ent_deg_stamp[e] != epoch {
-                            self.compute_entity_inv_vis_deg(
+                            self.compute_entity_visible_degree(
                                 e as u32, false, vis_slice, is_visible, s, epoch,
                             );
                         }
                     }
                 }
 
-                let inv_degs: &[f32] = if all_visible {
-                    &self.entity_inv_deg[..num_e]
+                let degrees: &[f32] = if all_visible {
+                    &self.entity_degree[..num_e]
                 } else {
-                    &s.ent_inv_deg[..num_e]
+                    &s.ent_degree[..num_e]
                 };
 
                 if need_next_e {
                     for e in 0..num_e {
                         let mass_e = s.p_e[e];
-                        let inv_d = inv_degs[e];
-                        if inv_d == 0.0 {
+                        let degree = degrees[e];
+                        if degree == 0.0 {
                             if mass_e >= EPS {
                                 dangling_mass += stay * mass_e;
                             }
@@ -1535,7 +1536,7 @@ impl HippoRagGraph {
                         }
                         let nbrs = self.entity_neighbors(e);
                         let acc = if mass_e >= EPS {
-                            let share_e = stay * mass_e * inv_d;
+                            let share_e = stay * mass_e / degree;
                             fused_pull_push(nbrs, &s.scaled_m, &mut s.next_m, share_e)
                         } else {
                             pull_only(nbrs, &s.scaled_m)
@@ -1552,12 +1553,12 @@ impl HippoRagGraph {
                         if mass_e < EPS {
                             continue;
                         }
-                        let inv_d = inv_degs[e];
-                        if inv_d == 0.0 {
+                        let degree = degrees[e];
+                        if degree == 0.0 {
                             dangling_mass += stay * mass_e;
                             continue;
                         }
-                        let share_e = stay * mass_e * inv_d;
+                        let share_e = stay * mass_e / degree;
                         let nbrs = self.entity_neighbors(e);
                         push_only(nbrs, &mut s.next_m, share_e);
                     }
@@ -1803,5 +1804,34 @@ mod tests {
         assert!(graph.mem_neighbors(1).is_empty());
         graph.seal();
         assert!(graph.mem_neighbors(1).is_empty());
+    }
+
+    #[test]
+    fn edgeless_walk_retains_visible_memory_seeds() {
+        let mut graph = HippoRagGraph::new();
+        for id in 0..3 {
+            graph.upsert_memory(id, "", &[]);
+        }
+        graph.seal();
+        let entities = ["absent".to_owned()];
+        assert!(
+            graph
+                .personalized_pagerank(&entities, &[], 3, 10, 0.2)
+                .is_empty()
+        );
+        let hits = graph.personalized_pagerank_with_visibility(
+            &entities,
+            &[(0, 1.0), (1, 7.0), (2, 2.0), (0, 1.0)],
+            3,
+            10,
+            0.2,
+            |id| id != 1,
+        );
+        assert_eq!(
+            hits.iter()
+                .map(|h| (h.memory_id, h.score))
+                .collect::<Vec<_>>(),
+            [(0, 0.5), (2, 0.5)]
+        );
     }
 }
