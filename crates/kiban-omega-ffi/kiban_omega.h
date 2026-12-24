@@ -102,6 +102,24 @@ KoStatus ko_recent_for_agent(
     size_t *out_len
 );
 
+KoStatus ko_top_important_into(
+    KoDb *db,
+    uint32_t agent_id,
+    size_t k,
+    KoTopEntry *out_buf,
+    size_t cap,
+    size_t *out_len
+);
+
+KoStatus ko_recent_for_agent_into(
+    KoDb *db,
+    uint32_t agent_id,
+    size_t k,
+    KoTopEntry *out_buf,
+    size_t cap,
+    size_t *out_len
+);
+
 void ko_free_entries(KoTopEntry *ptr, size_t len);
 
 KoStatus ko_output_gate(
@@ -177,6 +195,30 @@ KoStatus ko_put_memory_cognitive(
     KoDurabilityToken *out_token
 );
 
+/* Batch variant of ko_put_memory_cognitive taking packed UTF-8 slices with (count + 1) offset
+ * arrays and a single contiguous count * emb_dim float buffer. */
+KoStatus ko_put_memories_cognitive_batch(
+    KoDb *db,
+    uint32_t agent_id,
+    size_t count,
+    const uint8_t *texts_buf,
+    const size_t *text_offsets,
+    const float *embs_buf,
+    size_t emb_dim,
+    const uint8_t *entities_buf,
+    const size_t *entity_offsets,
+    const double *lambdas,
+    double default_lambda,
+    const double *importances,
+    double default_importance,
+    const double *ts_secs,
+    double default_ts_secs,
+    const uint8_t *fact_keys_buf,
+    const size_t *fact_key_offsets,
+    KoMemoryId *out_ids,
+    KoDurabilityToken *out_tokens
+);
+
 KoStatus ko_search_cognitive(
     KoDb *db,
     uint32_t agent_id,
@@ -188,6 +230,22 @@ KoStatus ko_search_cognitive(
     size_t k,
     float abstention_threshold,
     KoCognitiveHit **out_hits,
+    size_t *out_len
+);
+
+/* Caller-buffer variant of ko_search_cognitive (zero FFI heap allocation, no free call). */
+KoStatus ko_search_cognitive_into(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    float abstention_threshold,
+    KoCognitiveHit *out_buf,
+    size_t cap,
     size_t *out_len
 );
 
@@ -233,6 +291,30 @@ KoStatus ko_search_cognitive_tt(
     double valid_between_lo,
     double valid_between_hi,
     KoCognitiveHit **out_hits,
+    size_t *out_len
+);
+
+/* Caller-buffer variant of ko_search_cognitive_tt (zero FFI heap allocation, no free call). */
+KoStatus ko_search_cognitive_tt_into(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    float abstention_threshold,
+    float w_semantic,
+    float w_lexical,
+    float w_graph,
+    float w_temporal,
+    double as_of_valid,
+    double as_of_tx,
+    double valid_between_lo,
+    double valid_between_hi,
+    KoCognitiveHit *out_buf,
+    size_t cap,
     size_t *out_len
 );
 

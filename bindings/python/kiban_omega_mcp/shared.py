@@ -13,19 +13,13 @@ as the last line. A server that gets this instead of a reply takes the message t
 from __future__ import annotations
 
 import contextlib
-import fcntl
-import json
 import os
-import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Any, BinaryIO, Dict, Iterator, Optional
-
-from kiban_omega import KibanOmega
 
 LOCK, SOCKET, LOG = "mcp.lock", "mcp.sock", "mcp.log"
 GREETING = b"kiban-omega 1\n"
@@ -33,6 +27,8 @@ STOPPING = b"stopping\n"  # Instead of a reply: the request was not carried out.
 IN_USE = 75  # Exit status of a host that found another one.
 START_TIMEOUT_SECS = 60.0
 RETRY_SECS = 15.0  # For a request that no host has carried out.
+_POLL_MIN_SECS = 0.002
+_POLL_MAX_SECS = 0.05
 
 
 @contextlib.contextmanager
@@ -55,6 +51,10 @@ def _socket_path(directory: str) -> Iterator[str]:
 
 def host(directory: str) -> int:
     """Serves the store in `directory` until nobody needs it."""
+    import fcntl
+    import signal
+    import threading
+    from kiban_omega import KibanOmega
     from .embed import Embedder
     from .server import KibanOmegaMcpServer, answer
 
@@ -157,6 +157,8 @@ class HostError(Exception):
 
 
 class Connection:
+    __slots__ = ("sock", "replies")
+
     def __init__(self, sock: socket.socket) -> None:
         self.sock = sock
         self.replies: BinaryIO = sock.makefile("rb")
@@ -182,12 +184,15 @@ class Connection:
 
 def connect(directory: str) -> Connection:
     """Connects to the host, starting one if there is none."""
+    conn = Connection.open(directory)
+    if conn is not None:
+        return conn
+    import subprocess
+
     deadline = time.monotonic() + START_TIMEOUT_SECS
     started: Optional[subprocess.Popen] = None
+    delay = _POLL_MIN_SECS
     while True:
-        conn = Connection.open(directory)
-        if conn is not None:
-            return conn
         status = started.poll() if started else IN_USE
         if status is not None and status > 0 and status != IN_USE:
             log = os.path.join(directory, LOG)
@@ -203,9 +208,14 @@ def connect(directory: str) -> Connection:
                     stderr=log_file,
                     start_new_session=True,
                 )
+            delay = _POLL_MIN_SECS
         if time.monotonic() > deadline:
             raise HostError(f"{directory} is in use by a process that does not answer")
-        time.sleep(0.05)
+        time.sleep(delay)
+        delay = min(delay * 2.0, _POLL_MAX_SECS)
+        conn = Connection.open(directory)
+        if conn is not None:
+            return conn
 
 
 def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
@@ -253,6 +263,8 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
 
 
 def _failure(line: bytes, message: str) -> bytes:
+    import json
+
     try:
         req: Any = json.loads(line)
     except ValueError:
@@ -260,4 +272,7 @@ def _failure(line: bytes, message: str) -> bytes:
     if not isinstance(req, dict) or "id" not in req:
         return b""
     error = {"code": -32603, "message": message}
-    return json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": error}).encode() + b"\n"
+    return (
+        json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": error}, separators=(",", ":")).encode()
+        + b"\n"
+    )

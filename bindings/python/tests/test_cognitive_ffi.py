@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import array
 import math
+import struct
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from kiban_omega import KibanOmega
 
@@ -351,6 +354,203 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                 for h in leaf_hits:
                     self.assertGreaterEqual(h["radius"], 2.0)
                     self.assertLessEqual(h["radius"], 4.0)
+
+    def test_mutable_embedding_storage_pinned_during_native_call(self) -> None:
+        from kiban_omega import _as_f32_buf
+
+        for vec in (array.array("f", [1.0]), bytearray(4)):
+            _, n, pin = _as_f32_buf(vec)
+            self.assertEqual(n, 1)
+            with self.assertRaises(BufferError):
+                vec.append(0)
+            del pin
+            vec.append(0)
+
+    def test_zero_copy_embedding_buffer_protocols(self) -> None:
+        class _FakeNdArray:
+            def __init__(self, arr: array.array, shape: tuple[int, ...], readonly: bool = False) -> None:
+                self._arr = arr
+                addr, _ = arr.buffer_info()
+                self.__array_interface__ = {
+                    "shape": shape,
+                    "typestr": "<f4",
+                    "data": (addr, readonly),
+                    "strides": None,
+                    "version": 3,
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                agent = 55
+                v_list = _norm([1.0, 0.2, 0.0, 0.0])
+                v_arr = array.array("f", v_list)
+                v_f64 = array.array("d", v_list)
+                v_bytes = v_arr.tobytes()
+                v_ba = bytearray(v_bytes)
+                v_mv_rw = memoryview(v_arr)
+                v_mv_ro = memoryview(v_bytes)
+                # Sliced writable & readonly views (including unaligned byte slice)
+                padded_arr = array.array("f", [9.0] + v_list + [9.0])
+                v_mv_slice = memoryview(padded_arr)[1:5]
+                padded_bytes = b"\x00\x00\x00\x00" + v_bytes
+                v_mv_ro_slice = memoryview(padded_bytes)[4:20]
+                unaligned_ba = bytearray(b"\x7f" + v_bytes)
+                v_unaligned_mv = memoryview(unaligned_ba)[1:17]
+                v_np_rw = _FakeNdArray(v_arr, (4,), readonly=False)
+                v_np_ro = _FakeNdArray(v_arr, (4,), readonly=True)
+
+                # Store an orthogonal distractor and our target using different buffer types
+                m_other, _ = db.put_memory_cognitive(
+                    agent,
+                    "Distractor memory",
+                    embedding=array.array("f", [0.0, 0.0, 1.0, 0.0]),
+                    ts_secs=100.0,
+                )
+                m_target, _ = db.put_memory_cognitive(
+                    agent,
+                    "Target memory stored via readonly numpy-style buffer",
+                    embedding=v_np_ro,
+                    entities=[f"ent{i}" for i in range(20)],  # > 16 entities exercises heap spill
+                    ts_secs=100.0,
+                )
+
+                only_sem = {"semantic": 1.0, "lexical": 0.0, "graph": 0.0, "temporal": 0.0}
+                variants = [
+                    v_list,
+                    tuple(v_list),
+                    v_arr,
+                    v_f64,
+                    v_bytes,
+                    v_ba,
+                    v_mv_rw,
+                    v_mv_ro,
+                    v_mv_slice,
+                    v_mv_ro_slice,
+                    v_unaligned_mv,
+                    v_np_rw,
+                    v_np_ro,
+                ]
+                baseline_score = None
+                for q in variants:
+                    hits = db.search_cognitive(
+                        agent, "", query_embedding=q, now_t=100.0, k=2, weights=only_sem
+                    )
+                    self.assertEqual(len(hits), 2)
+                    self.assertEqual(hits[0]["memory_id"], m_target)
+                    self.assertEqual(hits[1]["memory_id"], m_other)
+                    if baseline_score is None:
+                        baseline_score = hits[0]["score"]
+                    else:
+                        self.assertAlmostEqual(hits[0]["score"], baseline_score, places=5)
+
+                # Invalid byte length not divisible by 4 raises ValueError
+                with self.assertRaises(ValueError):
+                    db.search_cognitive(agent, "", query_embedding=b"\x01\x02\x03", now_t=100.0)
+
+                # set_embeddings accepts 2D numpy-style matrix and flat buffer with embedding_dim
+                mat = array.array("f", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0])
+                changed = db.set_embeddings(
+                    agent, [m_other, m_target], _FakeNdArray(mat, (2, 4), readonly=True)
+                )
+                self.assertEqual(changed, 2)
+                hits = db.search_cognitive(
+                    agent,
+                    "",
+                    query_embedding=array.array("f", [0.0, 0.0, 0.0, 1.0]),
+                    now_t=100.0,
+                    k=2,
+                    weights=only_sem,
+                )
+                self.assertEqual(hits[0]["memory_id"], m_other)
+
+                # Replace via flat 1D array with explicit embedding_dim
+                changed2 = db.set_embeddings(
+                    agent, [m_other, m_target], mat, embedding_dim=4
+                )
+                self.assertEqual(changed2, 2)
+
+    def test_put_memories_cognitive_batch_and_large_k_and_threads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=4) as db:
+                agent = 66
+                # Empty batch is a clean no-op
+                self.assertEqual(db.put_memories_cognitive_batch(agent, []), [])
+
+                n = 80  # > 64 default thread-local hit buffer capacity
+                dim = 8
+                texts = [f"Batch memory #{i} about subsystem_{i % 7}" for i in range(n)]
+                vecs = [
+                    _norm([1.0 if j == (i % dim) else 0.05 for j in range(dim)])
+                    for i in range(n)
+                ]
+                flat = array.array("f")
+                for v in vecs:
+                    flat.extend(v)
+                entities_list = [[f"sub_{i % 7}", "batch"] for i in range(n)]
+                fact_keys = ["city:alice" if i in (0, 1) else None for i in range(n)]
+                ts_list = [1000.0 + i for i in range(n)]
+
+                res = db.put_memories_cognitive_batch(
+                    agent,
+                    texts,
+                    embeddings=flat,
+                    embedding_dim=dim,
+                    entities_list=entities_list,
+                    decay_lambda=0.0,
+                    importance=1.5,
+                    ts_secs=ts_list,
+                    fact_keys=fact_keys,
+                )
+                self.assertEqual(len(res), n)
+                ids = [mid for mid, _ in res]
+                # Fact key superseding worked within the batch
+                self.assertTrue(db.is_superseded(agent, ids[0]))
+                self.assertFalse(db.is_superseded(agent, ids[1]))
+
+                # Large k (> 64) grows thread-local hit buffer cleanly
+                hits = db.search_cognitive(
+                    agent, "subsystem", query_embedding=array.array("f", vecs[3]), now_t=1200.0, k=n
+                )
+                self.assertEqual(len(hits), n)
+                self.assertEqual(db.search_cognitive(agent, "subsystem", k=0), [])
+
+                # Batch with list[list[float]] on a second agent
+                res2 = db.put_memories_cognitive_batch(
+                    agent + 1,
+                    texts[:10],
+                    embeddings=vecs[:10],
+                    ts_secs=2000.0,
+                )
+                self.assertEqual(len(res2), 10)
+                self.assertEqual(db.get_id(res2[0][0]), texts[0].encode("utf-8"))
+
+                # Multi-threaded search + put exercises thread-local scratch isolation
+                q_arr = array.array("f", vecs[2])
+
+                def worker(tid: int) -> int:
+                    total = 0
+                    for j in range(25):
+                        h = db.search_cognitive(
+                            agent, f"subsystem_{tid % 7}", query_embedding=q_arr, now_t=1200.0, k=10
+                        )
+                        total += len(h)
+                    return total
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    totals = list(pool.map(worker, range(4)))
+                self.assertTrue(all(t == 250 for t in totals), totals)
+
+                # Input validation errors
+                with self.assertRaises(ValueError):
+                    db.put_memories_cognitive_batch(agent, ["a", "b"], embeddings=flat)  # missing embedding_dim
+                with self.assertRaises(ValueError):
+                    db.put_memories_cognitive_batch(agent, ["a", "b"], entities_list=[["x"]])
+
+            # Persistence check after reopen
+            with KibanOmega(tmp, num_lanes=4) as db2:
+                self.assertEqual(db2.get_id(ids[0]), texts[0].encode("utf-8"))
+                self.assertEqual(db2.get_id(ids[-1]), texts[-1].encode("utf-8"))
+                self.assertTrue(db2.is_superseded(agent, ids[0]))
 
 
 if __name__ == "__main__":

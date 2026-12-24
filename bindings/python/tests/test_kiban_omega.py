@@ -446,6 +446,60 @@ class TestMcpSearchByMeaning(unittest.TestCase):
                 marked = {e["content"]: e["superseded"] for e in entries}
                 self.assertEqual(marked, {"lives in Pune": True, "lives in Delhi": False})
 
+    def test_embedder_reuses_keepalive_connection_and_recovers_on_drop(self) -> None:
+        connections_accepted = 0
+        drop_next = False
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                nonlocal connections_accepted
+                connections_accepted += 1
+                super().setup()
+
+            def do_POST(self) -> None:
+                nonlocal drop_next
+                length = int(self.headers["Content-Length"])
+                body = json.loads(self.rfile.read(length))
+                if drop_next:
+                    drop_next = False
+                    self.close_connection = True
+                    return  # Drop without sending status to simulate stale keep-alive
+                payload = json.dumps(
+                    {"embeddings": [[1.0, 0.0, 0.0, 0.0] for _ in body["input"]]}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        url = f"http://127.0.0.1:{server.server_port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            emb = Embedder("test-model", url)
+            try:
+                self.assertEqual(emb.query("first"), [1.0, 0.0, 0.0, 0.0])
+                self.assertEqual(emb.query("second"), [1.0, 0.0, 0.0, 0.0])
+                self.assertEqual(emb.query("third"), [1.0, 0.0, 0.0, 0.0])
+                # All 3 requests shared ONE persistent TCP connection!
+                self.assertEqual(connections_accepted, 1)
+
+                # Simulate server dropping the idle keep-alive socket: transparent reconnect.
+                drop_next = True
+                self.assertEqual(emb.query("fourth"), [1.0, 0.0, 0.0, 0.0])
+                self.assertEqual(connections_accepted, 2)
+            finally:
+                emb.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 class McpClient:
     """Talks to `python -m kiban_omega_mcp`."""

@@ -7,15 +7,12 @@ can use the same directory (see `shared`).
 from __future__ import annotations
 
 import json
-import os
-import sys
 import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from kiban_omega import CausalTokenVec, KibanOmega, KibanOmegaError, MemoryId
 
-from . import shared
 from .embed import Embedder
 
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-06-18")
@@ -171,6 +168,14 @@ class KibanOmegaMcpServer:
         # Memories (agent, id) that still need an embedding. `None` until somebody looked.
         self.to_embed: Optional[List[Tuple[int, MemoryId]]] = None
         self.causal = CausalTokenVec()
+        self._causal_dirty = False
+        if embedder is None:
+            self._tools = TOOLS
+        else:
+            tools = json.loads(json.dumps(TOOLS))
+            for tool in tools:
+                tool["inputSchema"]["properties"].pop("embedding", None)
+            self._tools = tools
         self.tools: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "remember": self._remember,
             "search": self._search,
@@ -217,15 +222,21 @@ class KibanOmegaMcpServer:
             return _error(req_id, -32601, f"Unknown method: {method}")
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
+    def _record_causal(self, tok: Any) -> None:
+        self.causal.record(tok)
+        self._causal_dirty = True
+
     def _call(self, tool: Callable[..., Dict[str, Any]], args: Any) -> Dict[str, Any]:
         """Runs a tool. The model gets to see what went wrong, and can try again."""
         failed = True
         try:
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
-            text = json.dumps(tool(args), ensure_ascii=False)
+            text = json.dumps(tool(args), ensure_ascii=False, separators=(",", ":"))
             # Say nothing before the writes behind it are on disk.
-            self.db.output_gate(self.causal)
+            if self._causal_dirty:
+                self.db.output_gate(self.causal)
+                self._causal_dirty = False
             failed = False
         except ToolError as e:
             text = str(e)
@@ -239,12 +250,7 @@ class KibanOmegaMcpServer:
         return result
 
     def _tool_list(self) -> List[Dict[str, Any]]:
-        if self.embedder is None:
-            return TOOLS
-        tools = json.loads(json.dumps(TOOLS))
-        for tool in tools:
-            tool["inputSchema"]["properties"].pop("embedding", None)
-        return tools
+        return self._tools
 
     def _given_embedding(self, args: Dict[str, Any]) -> List[float]:
         given = [float(x) for x in args.get("embedding") or []]
@@ -266,7 +272,7 @@ class KibanOmegaMcpServer:
                     by_agent.setdefault(agent_id, []).append(mem_id)
             for agent_id, ids in by_agent.items():
                 self.db.set_embeddings(agent_id, ids, [[]] * len(ids))
-            self.causal.record(self.db.put_key(MODEL_KEY, model))
+            self._record_causal(self.db.put_key(MODEL_KEY, model))
             known = [(agent_id, mem_id, 0) for agent_id, mem_id, _ in known]
         self.to_embed = [(agent_id, mem_id) for agent_id, mem_id, dim in known if not dim]
 
@@ -311,7 +317,7 @@ class KibanOmegaMcpServer:
             ts_secs=None if ts_secs is None else float(ts_secs),
             fact_key=None if fact_key is None else str(fact_key),
         )
-        self.causal.record(tok)
+        self._record_causal(tok)
         if self.to_embed is not None and not embedding:
             self.to_embed.append((agent_id, mem_id))
         return {"memory_id": mem_id.to_hex()}
@@ -380,7 +386,7 @@ class KibanOmegaMcpServer:
             if tok is None:
                 not_found.append(mem_id.to_hex())
             else:
-                self.causal.record(tok)
+                self._record_causal(tok)
                 forgotten.append(mem_id.to_hex())
         # Also if all were gone already: an earlier call may have failed at this point.
         self.db.purge_deleted()
@@ -388,6 +394,7 @@ class KibanOmegaMcpServer:
 
     def _sync(self, args: Dict[str, Any]) -> Dict[str, Any]:
         self.db.sync_all()
+        self._causal_dirty = False
         return {"synced": True}
 
 
@@ -404,18 +411,12 @@ def answer(srv: KibanOmegaMcpServer, line: bytes) -> bytes:
     except Exception as e:  # A bug here must not take the other sessions down.
         traceback.print_exc()
         resp = _error(None, -32603, f"Internal error: {type(e).__name__}")
-    return b"" if resp is None else json.dumps(resp).encode()
+    return b"" if resp is None else json.dumps(resp, separators=(",", ":")).encode()
 
 
 def main() -> None:
-    if sys.argv[1:2] == ["--host"]:
-        sys.exit(shared.host(sys.argv[2]))
-    db_dir = os.path.abspath(os.path.expanduser(os.environ.get("KIBAN_OMEGA_DIR") or "~/.kiban-memory"))
-    os.makedirs(db_dir, mode=0o700, exist_ok=True)
-    try:
-        shared.relay(db_dir, sys.stdin.buffer, sys.stdout.buffer)
-    except shared.HostError as e:
-        sys.exit(str(e))
+    from .__main__ import main as run
+    run()
 
 
 if __name__ == "__main__":
