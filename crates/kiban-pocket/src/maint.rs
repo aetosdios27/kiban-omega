@@ -33,17 +33,17 @@
 //! nothing": the scan may have seen the state in between.
 
 use crate::engine::{Error, Shared, Tee, View, pause, spawn};
-use crate::format::{Buf, Item, KeyRef, RUN, emit_run, read_runs};
+use crate::format::{Buf, Item, KeyRef, RUN, ValRef, emit_run, pack_short, read_runs, word};
 use crate::hash::{hash_long, mix};
 use crate::io::{Msg, Wake};
-use crate::log::{self, CheckpointWriter, Recovered, parallel};
-use crate::pocket::{Table, V_NONE};
+use crate::log::{self, CheckpointWriter, Recovered};
+use crate::pocket::{BURIED, K_LONG, K_SHORT, K_WORD, Probe, Table, V_LOC, V_NONE, V_SHORT};
 use crate::session::{BatchSize, Entries, Entry, Session};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, compiler_fence};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Duration;
 
 /// Pockets moved under one epoch announcement.
@@ -119,7 +119,14 @@ pub(crate) const END: u128 = 1 << 64;
 impl Session<'_> {
     /// Read the next stretch of keys from hash `*at` on, move `at` past it, and call
     /// `f` with the entries while they are still protected. False if it was at `end`.
-    pub(crate) fn scan_step(&mut self, at: &mut u128, end: u128, items: &mut Vec<Item>, live: impl Fn(&Table, u64) -> bool, f: impl FnOnce(&Self, &[Item])) -> bool {
+    pub(crate) fn scan_step(
+        &mut self,
+        at: &mut u128,
+        end: u128,
+        items: &mut Vec<Item>,
+        live: impl Fn(&Table, u64) -> bool,
+        f: impl FnOnce(&Self, &[Item]),
+    ) -> bool {
         if *at >= end {
             return false;
         }
@@ -229,9 +236,15 @@ impl Session<'_> {
         let sinking = |yes| s.tee.lock().unwrap().as_mut().unwrap().sinking = yes;
         let (mut at, mut items, mut pairs) = (0, Vec::new(), Vec::new());
         // SAFETY: called back while announced.
-        while self.scan_step(&mut at, END, &mut items, |_, _| true, |me, items| {
-            pairs.extend(items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) }));
-        }) {
+        while self.scan_step(
+            &mut at,
+            END,
+            &mut items,
+            |_, _| true,
+            |me, items| {
+                pairs.extend(items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) }));
+            },
+        ) {
             // Pairs first: an epoch copied by now may be newer than they are. Where it
             // is older, the correction for the epoch they are from is still to come.
             sinking(true);
@@ -268,11 +281,18 @@ impl Session<'_> {
     ) -> io::Result<u64> {
         let mut pairs = Vec::new();
         let batch = BatchSize { entries: 16384, bytes: 16 << 20, least: 0 };
-        self.drain(&mut Cursor::default(), min_idle, batch, |v| v.is_some(), || true, |entries| {
-            pairs.clear();
-            pairs.extend(entries.iter().filter_map(|(k, v)| Some((k.to_vec(), v?.to_vec()))));
-            sink(&pairs)
-        })
+        self.drain(
+            &mut Cursor::default(),
+            min_idle,
+            batch,
+            |v| v.is_some(),
+            || true,
+            |entries| {
+                pairs.clear();
+                pairs.extend(entries.iter().filter_map(|(k, v)| Some((k.to_vec(), v?.to_vec()))));
+                sink(&pairs)
+            },
+        )
     }
 
     /// The general form of [`drain_cold_epoch`](Self::drain_cold_epoch): goes on from
@@ -315,9 +335,11 @@ impl Session<'_> {
                     let mut at = from + next.fetch_add(1, Relaxed) as u128 * step;
                     let (to, before) = ((at + step).min(END), (out.len(), out.bytes()));
                     // SAFETY: called back while announced.
-                    while at < to && sess.scan_step(&mut at, to, &mut items, cold, |me, items| {
-                        items.iter().for_each(|i| unsafe { me.item_into(i, &mut out, &want) });
-                    }) {}
+                    while at < to
+                        && sess.scan_step(&mut at, to, &mut items, cold, |me, items| {
+                            items.iter().for_each(|i| unsafe { me.item_into(i, &mut out, &want) });
+                        })
+                    {}
                     if to == END {
                         break;
                     }
@@ -394,9 +416,15 @@ impl Session<'_> {
     pub fn collect_if(&mut self, mut keep: impl FnMut(&[u8]) -> bool) -> Vec<Entry> {
         let (mut at, mut items, mut out) = (0, Vec::new(), Vec::new());
         // SAFETY: called back while announced.
-        while self.scan_step(&mut at, END, &mut items, |_, _| true, |me, items| {
-            out.extend(items.iter().filter_map(|i| unsafe { me.item_bytes(i, &mut keep) }));
-        }) {}
+        while self.scan_step(
+            &mut at,
+            END,
+            &mut items,
+            |_, _| true,
+            |me, items| {
+                out.extend(items.iter().filter_map(|i| unsafe { me.item_bytes(i, &mut keep) }));
+            },
+        ) {}
         out
     }
 }
@@ -436,10 +464,16 @@ impl Iterator for LiveIter<'_, Session<'_>> {
         while self.ready.is_empty() {
             let ready = &mut self.ready;
             // SAFETY: called back while announced.
-            let more = self.sess.scan_step(&mut self.at, END, &mut self.items, |_, _| true, |me, items| {
-                let all = items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) });
-                ready.extend(all.filter_map(|(k, v)| Some((k, v?))));
-            });
+            let more = self.sess.scan_step(
+                &mut self.at,
+                END,
+                &mut self.items,
+                |_, _| true,
+                |me, items| {
+                    let all = items.iter().filter_map(|i| unsafe { me.item_bytes(i, |_| true) });
+                    ready.extend(all.filter_map(|(k, v)| Some((k, v?))));
+                },
+            );
             if !more {
                 return None;
             }
@@ -495,7 +529,9 @@ impl Request {
 impl Shared {
     /// Called by the log writer when its segment has grown to `at` bytes.
     pub fn maybe_checkpoint(&self, at: u64) {
-        let Some(limit) = self.cfg.checkpoint_log_bytes else { return };
+        let Some(limit) = self.cfg.checkpoint_log_bytes else {
+            return;
+        };
         let log = self.closed_bytes.load(Relaxed) + at;
         if log > limit.max(self.ckpt.last_size.load(Relaxed)) {
             let mut g = self.ckpt.state.lock().unwrap();
@@ -522,13 +558,14 @@ pub(crate) fn checkpointer(s: &Shared, tx: Sender<Msg>, wake: Arc<Wake>) {
         }
         let r = checkpoint(s, &tx, &wake);
         if let Err(e) = &r
-            && !s.ckpt.stopping() {
-                // The old checkpoint and the whole log are still there.
-                eprintln!("kiban-pocket: checkpoint failed: {e}");
-                // Do not try again before the log has grown by as much once more.
-                let more = s.cfg.checkpoint_log_bytes.unwrap_or(0);
-                s.ckpt.last_size.store(s.closed_bytes.load(Relaxed) + more, Relaxed);
-            }
+            && !s.ckpt.stopping()
+        {
+            // The old checkpoint and the whole log are still there.
+            eprintln!("kiban-pocket: checkpoint failed: {e}");
+            // Do not try again before the log has grown by as much once more.
+            let more = s.cfg.checkpoint_log_bytes.unwrap_or(0);
+            s.ckpt.last_size.store(s.closed_bytes.load(Relaxed) + more, Relaxed);
+        }
         let mut g = s.ckpt.state.lock().unwrap();
         g.ended = g.begun;
         g.error = r.err().map(|e| e.to_string());
@@ -554,10 +591,16 @@ fn checkpoint(s: &Shared, tx: &Sender<Msg>, wake: &Wake) -> io::Result<()> {
     let (mut buf, mut entries, mut at, mut items) = (Buf::default(), 0, 0, Vec::new());
     CheckpointWriter::begin(&mut buf);
     // SAFETY: called back while announced.
-    while sess.scan_step(&mut at, END, &mut items, |_, _| true, |_, items| {
-        entries += items.len() as u64;
-        items.chunks(RUN).for_each(|c| unsafe { emit_run(&mut buf, &s.arena, s.seed, c) });
-    }) {
+    while sess.scan_step(
+        &mut at,
+        END,
+        &mut items,
+        |_, _| true,
+        |_, items| {
+            entries += items.len() as u64;
+            items.chunks(RUN).for_each(|c| unsafe { emit_run(&mut buf, &s.arena, s.seed, c) });
+        },
+    ) {
         if buf.bytes().len() >= CHUNK {
             out.chunk(&mut buf, entries)?;
             CheckpointWriter::begin(&mut buf);
@@ -603,47 +646,401 @@ fn crash_point(name: &str) {
 
 // ----------------------------------------------------------------- loading
 
+const LOAD_AHEAD: usize = 16;
+const DELETED_SHARDS: usize = 64;
+
+#[derive(Default)]
+struct DeletedShard {
+    words: HashSet<(u8, u64)>,
+    longs: HashSet<Vec<u8>>,
+}
+
+/// Keys deleted (`ValRef::Gone`) in a newer epoch during reverse-order replay.
+/// Zero-overhead when no deletes exist in the replayed log (`has_deleted == false`).
+struct DeletedSet {
+    has_deleted: AtomicBool,
+    shards: [Mutex<DeletedShard>; DELETED_SHARDS],
+}
+impl Default for DeletedSet {
+    fn default() -> Self {
+        Self {
+            has_deleted: AtomicBool::new(false),
+            shards: std::array::from_fn(|_| Mutex::new(DeletedShard { words: HashSet::new(), longs: HashSet::new() })),
+        }
+    }
+}
+impl DeletedSet {
+    #[inline(always)]
+    fn shard_idx(h: u64) -> usize {
+        ((h >> 32) as usize ^ h as usize) & (DELETED_SHARDS - 1)
+    }
+    #[inline]
+    fn contains(&self, k: KeyRef<'_>, h: u64) -> bool {
+        let g = self.shards[Self::shard_idx(h)].lock().unwrap();
+        match k {
+            KeyRef::Word(kk, w) => g.words.contains(&(kk as u8, w)),
+            KeyRef::Long(b) if b.len() > 8 => g.longs.contains(b),
+            KeyRef::Long(b) if b.len() == 8 => {
+                g.words.contains(&(K_WORD as u8, u64::from_le_bytes(b.try_into().unwrap())))
+            }
+            KeyRef::Long(b) => g.words.contains(&(K_SHORT as u8, pack_short(b))),
+        }
+    }
+    #[cold]
+    fn insert(&self, k: KeyRef<'_>, h: u64) {
+        let mut g = self.shards[Self::shard_idx(h)].lock().unwrap();
+        match k {
+            KeyRef::Word(kk, w) => {
+                g.words.insert((kk as u8, w));
+            }
+            KeyRef::Long(b) if b.len() > 8 => {
+                g.longs.insert(b.to_vec());
+            }
+            KeyRef::Long(b) if b.len() == 8 => {
+                g.words.insert((K_WORD as u8, u64::from_le_bytes(b.try_into().unwrap())));
+            }
+            KeyRef::Long(b) => {
+                g.words.insert((K_SHORT as u8, pack_short(b)));
+            }
+        }
+        if !self.has_deleted.load(Relaxed) {
+            self.has_deleted.store(true, Release);
+        }
+    }
+}
+
+#[inline(always)]
+fn classify_ref(k: KeyRef<'_>, seed: u64) -> (u64, u64) {
+    match k {
+        KeyRef::Word(kk, w) => (kk, mix(w ^ seed)),
+        KeyRef::Long(b) if b.len() > 8 => (K_LONG, hash_long(b, seed)),
+        KeyRef::Long(b) if b.len() == 8 => (K_WORD, mix(u64::from_le_bytes(b.try_into().unwrap()) ^ seed)),
+        KeyRef::Long(b) => (K_SHORT, mix(pack_short(b) ^ seed)),
+    }
+}
+
+/// Check if `key` already exists in the engine's table(s) from a newer epoch.
+/// During `maint::load` no arena blocks are ever retired and no tombstones are ever
+/// inserted, so every entry in `new` or `old` is an immutable newer state of its key.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn exists_in_table(s: &Shared, h: u64, kk: u64, k: KeyRef<'_>) -> bool {
+    let key_bytes = match k {
+        KeyRef::Long(b) if kk == K_LONG => b,
+        _ => &[],
+    };
+    loop {
+        let p = s.view.load(Acquire);
+        let v = &*p;
+        let matches = |t: &Table, slot: usize| -> bool {
+            if kk != K_LONG {
+                return true;
+            }
+            let loc = t.load(slot).0;
+            if loc == 0 || s.view.load(Acquire) != p {
+                return false;
+            }
+            s.arena.record(loc).0 == key_bytes
+        };
+        let mut hit = matches!(v.new.probe(h, kk, |slot| matches(&v.new, slot)), Probe::Found(_));
+        if !hit && let Some(old) = &v.old {
+            hit = matches!(old.probe(h, kk, |slot| matches(old, slot)), Probe::Found(_));
+        }
+        compiler_fence(SeqCst);
+        if s.view.load(Acquire) == p {
+            return hit;
+        }
+    }
+}
+
+/// Split a phase's parts into at least `want` run-aligned sub-slices so small-part
+/// epochs still balance cleanly across all loader threads.
+fn split_run_slices<'a>(parts: &[&'a [u8]], want: usize) -> Vec<&'a [u8]> {
+    if parts.len() >= want {
+        return parts.to_vec();
+    }
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let target = (total / want.max(1)).max(4096);
+    let mut out = Vec::with_capacity(want + parts.len());
+    for &part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        if part.len() <= target {
+            out.push(part);
+            continue;
+        }
+        let mut start = 0usize;
+        let mut at = 0usize;
+        let mut ok = true;
+        while at < part.len() {
+            if part.len() - at < 16 {
+                ok = false;
+                break;
+            }
+            let Ok(len) = usize::try_from(word(&part[at..], 8)) else {
+                ok = false;
+                break;
+            };
+            let Some(next) = at.checked_add(16).and_then(|x| x.checked_add(len)) else {
+                ok = false;
+                break;
+            };
+            if next > part.len() {
+                ok = false;
+                break;
+            }
+            at = next;
+            if at - start >= target {
+                out.push(&part[start..at]);
+                start = at;
+            }
+        }
+        if !ok {
+            // Malformed run framing: hand over the remaining bytes intact so decoding
+            // returns the exact `InvalidData` error.
+            out.push(&part[start..]);
+        } else if start < part.len() {
+            out.push(&part[start..]);
+        }
+    }
+    out
+}
+
+/// Decode and apply all runs in `b` during reverse-order recovery, prefetching target
+/// pockets `LOAD_AHEAD` entries ahead and skipping any key already set or deleted by a
+/// newer epoch.
+#[target_feature(enable = "avx2")]
+unsafe fn apply_runs<'a>(
+    s: &Shared,
+    sess: &mut Session<'_>,
+    mut b: &'a [u8],
+    check_existing: bool,
+    has_deleted_prev: bool,
+    deleted: &DeletedSet,
+    scratch: &mut Vec<(KeyRef<'a>, ValRef<'a>, u64, u64)>,
+) -> io::Result<u64> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "verified record does not decode");
+    let seed = s.seed;
+    let mut total = 0u64;
+    while !b.is_empty() {
+        if b.len() < 16 {
+            return Err(bad());
+        }
+        let n = usize::try_from(word(b, 0)).map_err(|_| bad())?;
+        let len = usize::try_from(word(b, 8)).map_err(|_| bad())?;
+        let body = b[16..].get(..len).ok_or_else(bad)?;
+        b = &b[16 + len..];
+        if n > RUN || len < n * 17 {
+            return Err(bad());
+        }
+        let (ks, rest) = body.split_at(n);
+        let (ws, mut pay) = rest.split_at(n * 16);
+        scratch.clear();
+        for (&k, w) in ks.iter().zip(ws.as_chunks::<16>().0) {
+            let (kk, vk, a, v) = (k as u64 >> 2, k as u64 & 3, word(w, 0), word(w, 8));
+            let key = match kk {
+                0 | 4.. => return Err(bad()),
+                K_LONG => {
+                    let klen = usize::try_from(a).map_err(|_| bad())?;
+                    let (bytes, rem) = pay.split_at_checked(klen).ok_or_else(bad)?;
+                    pay = rem;
+                    KeyRef::Long(bytes)
+                }
+                _ => KeyRef::Word(kk, a),
+            };
+            let val = match vk {
+                V_NONE => ValRef::Gone,
+                V_LOC => {
+                    let vlen = usize::try_from(v).map_err(|_| bad())?;
+                    let (bytes, rem) = pay.split_at_checked(vlen).ok_or_else(bad)?;
+                    pay = rem;
+                    ValRef::Bytes(bytes)
+                }
+                V_SHORT if v == BURIED => ValRef::Buried,
+                _ => ValRef::Word(vk, v),
+            };
+            let (ckk, h) = classify_ref(key, seed);
+            scratch.push((key, val, ckk, h));
+        }
+        if !pay.is_empty() {
+            return Err(bad());
+        }
+        let mut view_ptr = s.view.load(Acquire);
+        let mut t = (&*view_ptr).new;
+        for &(_, _, _, h) in scratch.iter().take(LOAD_AHEAD) {
+            t.prefetch::<true>(h);
+        }
+        for (i, &(k, v, ckk, h)) in scratch.iter().enumerate() {
+            if let Some(&(_, _, _, ah)) = scratch.get(i + LOAD_AHEAD) {
+                t.prefetch::<true>(ah);
+            }
+            if has_deleted_prev && deleted.contains(k, h) {
+                continue;
+            }
+            if check_existing {
+                // Long-key comparison dereferences arena storage. Pin the view
+                // while following that pointer, including during table growth.
+                if ckk == K_LONG {
+                    sess.enter();
+                }
+                let exists = exists_in_table(s, h, ckk, k);
+                if ckk == K_LONG {
+                    sess.leave();
+                }
+                if exists {
+                    continue;
+                }
+            }
+            if matches!(v, ValRef::Gone) {
+                deleted.insert(k, h);
+                continue;
+            }
+            sess.apply(k, v)?;
+            let cur_ptr = s.view.load(Acquire);
+            if cur_ptr != view_ptr {
+                view_ptr = cur_ptr;
+                t = (&*view_ptr).new;
+            }
+        }
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+struct LoadPhase<'a> {
+    slices: Vec<&'a [u8]>,
+    expected: Option<(u64, u64, u64)>, // (entries, epoch, seq) for log records
+    next: AtomicUsize,
+    decoded: AtomicU64,
+}
+
 /// Bring what is on disk into the (not yet logging) engine.
+///
+/// Replays epochs in reverse order (newest epoch -> oldest epoch -> checkpoint last).
+/// Because each key appears at most once within any single epoch or checkpoint, all
+/// slices of a phase run in parallel across cores with 1x log decoding (never 16x),
+/// zero redundant arena allocations for overwritten versions, and 16-ahead pocket
+/// prefetching.
 pub(crate) fn load(s: &Shared, found: &Recovered, threads: usize) -> io::Result<()> {
-    let failed = Mutex::new(None);
+    let rev = found.rev_epochs();
+    let ckpt_chunks = found.checkpoint.as_ref().map_or(0, |c| c.chunks());
+    if rev.is_empty() && ckpt_chunks == 0 {
+        return Ok(());
+    }
+    let total_entries: u64 =
+        rev.iter().map(|(_, _, h, _)| h.entries).sum::<u64>() + found.checkpoint.as_ref().map_or(0, |c| c.entries);
+    // Each phase costs two barriers. Avoid waking a full CPU pool for
+    // thousands of tiny epochs, even if their combined log is large.
+    let phases = (rev.len() + usize::from(ckpt_chunks > 0)).max(1);
+    let per_phase = total_entries as usize / phases;
+    let workers = (per_phase / 1024).clamp(1, threads.max(1));
+    let want_slices = workers * 2;
+
+    let mut phases: Vec<LoadPhase<'_>> = Vec::with_capacity(rev.len() + usize::from(ckpt_chunks > 0));
+    for (bytes, at, h, seq) in rev {
+        let parts: Vec<&[u8]> = h.parts.iter().map(|&(from, to, _)| &bytes[at + from..at + to]).collect();
+        let slices = if workers > 1 && h.entries >= 2048 { split_run_slices(&parts, want_slices) } else { parts };
+        phases.push(LoadPhase {
+            slices,
+            expected: Some((h.entries, h.epoch, seq)),
+            next: AtomicUsize::new(0),
+            decoded: AtomicU64::new(0),
+        });
+    }
+    if let Some(c) = &found.checkpoint {
+        let chunks: Vec<&[u8]> = (0..c.chunks()).map(|i| c.chunk_slice(i)).collect();
+        let slices = if workers > 1 && c.entries >= 2048 { split_run_slices(&chunks, want_slices) } else { chunks };
+        phases.push(LoadPhase { slices, expected: None, next: AtomicUsize::new(0), decoded: AtomicU64::new(0) });
+    }
+
+    let deleted = DeletedSet::default();
+    let failed: Mutex<Option<io::Error>> = Mutex::new(None);
+    let stop = AtomicBool::new(false);
     let fail = |e: io::Error| {
+        stop.store(true, Release);
         failed.lock().unwrap().get_or_insert(e);
     };
-    if let Some(c) = &found.checkpoint {
-        parallel(threads, c.chunks(), |i| {
-            let mut sess = Session::new(s);
-            let mut res = Ok(());
-            let r = c.read(i, |k, v| {
-                if res.is_ok() {
-                    res = sess.apply(k, v);
-                }
-            });
-            if let Err(e) = r.and(res.map_err(Into::into)) {
-                fail(e);
-            }
-        });
-    }
-    // Each thread walks the whole log but applies only its share of the keys, so all
-    // versions of a key stay in order.
-    if found.tail.epochs > 0 {
-        let n = if found.tail.log_bytes < 1 << 20 { 1 } else { threads };
-        parallel(n, n, |t| {
-            let mut sess = Session::new(s);
-            let mut res = Ok(());
-            let r = found.replay(|_, k, v| {
-                let share = match k {
-                    KeyRef::Word(_, w) => w.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32,
-                    KeyRef::Long(b) if b.len() > 8 => hash_long(b, 0) >> 32,
-                    KeyRef::Long(_) => 0,
+
+    if workers == 1 {
+        let mut sess = Session::new(s);
+        let mut scratch = Vec::with_capacity(RUN);
+        for (pi, phase) in phases.iter().enumerate() {
+            let check_existing = pi > 0;
+            let has_deleted_prev = pi > 0 && deleted.has_deleted.load(Acquire);
+            let mut decoded = 0u64;
+            for &slice in &phase.slices {
+                // SAFETY: CPU features checked at open.
+                decoded += unsafe {
+                    apply_runs(s, &mut sess, slice, check_existing, has_deleted_prev, &deleted, &mut scratch)?
                 };
-                if share as usize % n == t && res.is_ok() {
-                    res = sess.apply(k, v);
+            }
+            if let Some((want, epoch, seq)) = phase.expected
+                && decoded != want
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("epoch {epoch} of segment {seq} lacks entries"),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let barrier = Barrier::new(workers);
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            let (phases, deleted, barrier, stop, fail) = (&phases, &deleted, &barrier, &stop, &fail);
+            sc.spawn(move || {
+                let mut sess = Session::new(s);
+                let mut scratch = Vec::with_capacity(RUN);
+                for (pi, phase) in phases.iter().enumerate() {
+                    // Every worker must reach both barriers even when a peer
+                    // fails before this worker starts its phase. Skip work below.
+                    let check_existing = pi > 0;
+                    let has_deleted_prev = pi > 0 && deleted.has_deleted.load(Acquire);
+                    let mut local_decoded = 0u64;
+                    loop {
+                        let idx = phase.next.fetch_add(1, Relaxed);
+                        let Some(&slice) = phase.slices.get(idx) else {
+                            break;
+                        };
+                        if stop.load(Relaxed) {
+                            break;
+                        }
+                        // SAFETY: CPU features checked at open.
+                        match unsafe {
+                            apply_runs(s, &mut sess, slice, check_existing, has_deleted_prev, deleted, &mut scratch)
+                        } {
+                            Ok(n) => local_decoded += n,
+                            Err(e) => {
+                                fail(e);
+                                break;
+                            }
+                        }
+                    }
+                    if local_decoded > 0 {
+                        phase.decoded.fetch_add(local_decoded, Relaxed);
+                    }
+                    if barrier.wait().is_leader()
+                        && !stop.load(Acquire)
+                        && let Some((want, epoch, seq)) = phase.expected
+                        && phase.decoded.load(Relaxed) != want
+                    {
+                        fail(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("epoch {epoch} of segment {seq} lacks entries"),
+                        ));
+                    }
+                    // Second barrier ensures every worker sees any leader failure before
+                    // moving on or exiting, and ensures `has_deleted` is visible.
+                    barrier.wait();
                 }
             });
-            if let Err(e) = r.and(res.map_err(Into::into)) {
-                fail(e);
-            }
-        });
-    }
+        }
+    });
     failed.into_inner().unwrap().map_or(Ok(()), Err)
 }

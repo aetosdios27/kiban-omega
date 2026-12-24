@@ -1,10 +1,11 @@
 //! Encoding a frozen epoch, by whoever has time.
 //!
-//! The committer cuts the journals into small tasks. Its helpers encode tasks and hash
-//! finished parts; sessions only encode and leave hashing to the helpers. Without
-//! sessions helping, writers can outrun the helpers: each epoch then takes longer to
-//! encode than the one before, the next one fills up in the meantime, and in the end
-//! everybody waits a tenth of a second for a few threads.
+//! The committer cuts the journals into small tasks. Its helpers encode tasks into
+//! thread-local buffers and hash finished parts while they are still hot in cache;
+//! sessions only encode and leave hashing to the helpers. Without sessions helping,
+//! writers can outrun the helpers: each epoch then takes longer to encode than the one
+//! before, the next one fills up in the meantime, and in the end everybody waits a
+//! tenth of a second for a few threads.
 
 use crate::engine::{Shared, pause};
 use crate::format::{Buf, Item, PART, RUN, Record, emit_run};
@@ -18,9 +19,36 @@ const TASK: usize = RUN;
 /// A part of the record is sealed once it has this many bytes. Keeping a margin below
 /// 1 MiB avoids doubling the 1 MiB buffer to 2 MiB on its last run, and hashing it then
 /// finds most of it still in the cache.
-const ENOUGH: usize = (1 << 20) - (64 << 10);
+pub(crate) const ENOUGH: usize = (1 << 20) - (64 << 10);
+/// Default allocation size for a fresh encoding buffer on non-trivial epochs.
+const BUF_CAP: usize = 1 << 20;
 /// How far ahead slots are prefetched.
 const AHEAD: usize = 24;
+
+/// A slot overwritten by `e + 1` before `Gather` could read its `e` value.
+/// Captures the immutable `(h, kk)` from `meta` so `chase` never touches the table again.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Missed {
+    /// `slot | (kk as u64) << 62`. `u64::MAX` is reserved as an empty sentinel.
+    pub slot_kk: u64,
+    pub h: u64,
+}
+impl Missed {
+    pub const EMPTY: Self = Self { slot_kk: u64::MAX, h: 0 };
+    #[inline(always)]
+    pub fn new(slot: usize, h: u64, kk: u64) -> Self {
+        Self { slot_kk: slot as u64 | (kk << 62), h }
+    }
+    #[inline(always)]
+    pub fn slot(&self) -> u64 {
+        self.slot_kk & ((1 << 62) - 1)
+    }
+    #[inline(always)]
+    pub fn kk(&self) -> u8 {
+        (self.slot_kk >> 62) as u8
+    }
+}
 
 pub(crate) struct Gather {
     e: u64,
@@ -34,13 +62,15 @@ pub(crate) struct Gather {
     parts: AtomicUsize,
     /// Parts waiting for a helper to hash and pad them.
     n_ready: AtomicUsize,
-    /// Parts that nobody is adding to right now, and at the bottom empty buffers.
+    /// Empty pre-allocated buffers for helpers and sessions.
+    spare: Mutex<Vec<Buf>>,
+    /// Partially filled buffers shared by writer sessions helping out.
     open: Mutex<Vec<Buf>>,
     ready: Mutex<Vec<Buf>>,
     empty: Mutex<Vec<Buf>>,
     sealed: Mutex<Vec<(Buf, [u8; PART])>>,
     /// Slots the next epoch had already overwritten.
-    missed: Mutex<Vec<u64>>,
+    missed: Mutex<Vec<Missed>>,
 }
 // SAFETY: a frozen journal is read-only, and stays frozen until every task is done.
 unsafe impl Send for Gather {}
@@ -58,7 +88,8 @@ impl Gather {
             done: AtomicUsize::new(0),
             parts: AtomicUsize::new(0),
             n_ready: AtomicUsize::new(0),
-            open: Mutex::new(spare),
+            spare: Mutex::new(spare),
+            open: Default::default(),
             ready: Default::default(),
             empty: Default::default(),
             sealed: Default::default(),
@@ -67,8 +98,22 @@ impl Gather {
     }
 
     /// A record has room for 4096 parts, so if there are many, they get larger.
+    #[inline(always)]
+    pub(crate) fn is_full(len: usize, parts: usize) -> bool {
+        len >= ENOUGH && len >> (parts / 256) >= ENOUGH
+    }
+
+    #[inline(always)]
     fn full(&self, len: usize) -> bool {
-        len >= ENOUGH && len >> (self.parts.load(Relaxed) / 256) >= ENOUGH
+        Self::is_full(len, self.parts.load(Relaxed))
+    }
+
+    fn take_spare(&self) -> Buf {
+        if let Some(b) = self.spare.lock().unwrap().pop() {
+            return b;
+        }
+        let cap = if self.tasks.len() <= 4 { 64 << 10 } else { BUF_CAP };
+        Buf::with_capacity(cap)
     }
 
     /// Seal one ready buffer, if any.
@@ -76,10 +121,25 @@ impl Gather {
         if self.n_ready.load(Acquire) == 0 {
             return false;
         }
-        let Some(mut b) = self.ready.lock().unwrap().pop() else { return false };
+        let Some(mut b) = self.ready.lock().unwrap().pop() else {
+            return false;
+        };
         self.n_ready.fetch_sub(1, Relaxed);
         let p = Record::seal_part(&mut b, 0);
         self.sealed.lock().unwrap().push((b, p));
+        true
+    }
+
+    fn seal_ready_into(&self, out: &mut Vec<(Buf, [u8; PART])>) -> bool {
+        if self.n_ready.load(Acquire) == 0 {
+            return false;
+        }
+        let Some(mut b) = self.ready.lock().unwrap().pop() else {
+            return false;
+        };
+        self.n_ready.fetch_sub(1, Relaxed);
+        let p = Record::seal_part(&mut b, 0);
+        out.push((b, p));
         true
     }
 
@@ -94,18 +154,20 @@ impl Gather {
             return false;
         }
         let i = self.next.fetch_add(1, Relaxed);
-        let Some(&(at, n)) = self.tasks.get(i) else { return false };
+        let Some(&(at, n)) = self.tasks.get(i) else {
+            return false;
+        };
         // Only who has the last task may say so: the epoch cannot end before that is done,
         // while a late-comer could say it of the next one.
         if i + 1 == self.tasks.len() {
             s.gathering.store(false, Relaxed);
         }
-        let open = self.open.lock().unwrap().pop();
-        let mut b = open.unwrap_or_default();
+        let mut b = self.open.lock().unwrap().pop().unwrap_or_else(|| self.take_spare());
+        let mut items = Vec::with_capacity(RUN);
         let mut missed = Vec::new();
         // SAFETY: CPU features checked at open. The journal is frozen, and the blocks it
         // leads to are not reused, until `finish` has seen this task done.
-        unsafe { self.encode(s, std::slice::from_raw_parts(at, n), &mut b, &mut missed) };
+        unsafe { self.encode(s, std::slice::from_raw_parts(at, n), &mut b, &mut items, &mut missed) };
         if !missed.is_empty() {
             self.missed.lock().unwrap().append(&mut missed);
         }
@@ -127,33 +189,82 @@ impl Gather {
     }
 
     /// Run a helper until every task is done and every remaining part is sealed in parallel.
+    /// Keeps a thread-local buffer across tasks to eliminate lock traffic and keep the
+    /// buffer hot in cache when BLAKE3 hashes it.
     pub fn run_helper(&self, s: &Shared) {
-        while self.work(s, true) {}
+        let mut buf: Option<Buf> = None;
+        let mut items = Vec::with_capacity(RUN);
+        let mut missed = Vec::new();
+        let mut sealed = Vec::new();
+        loop {
+            if self.seal_ready_into(&mut sealed) {
+                continue;
+            }
+            if self.next.load(Relaxed) >= self.tasks.len() {
+                break;
+            }
+            let i = self.next.fetch_add(1, Relaxed);
+            let Some(&(at, n)) = self.tasks.get(i) else {
+                break;
+            };
+            if i + 1 == self.tasks.len() {
+                s.gathering.store(false, Relaxed);
+            }
+            let b = buf.get_or_insert_with(|| self.take_spare());
+            // SAFETY: CPU features checked at open. The journal is frozen, and the blocks it
+            // leads to are not reused, until `finish` has seen this task done.
+            unsafe { self.encode(s, std::slice::from_raw_parts(at, n), b, &mut items, &mut missed) };
+            if self.full(b.bytes().len()) {
+                let mut full_b = buf.take().unwrap();
+                self.parts.fetch_add(1, Relaxed);
+                let p = Record::seal_part(&mut full_b, 0);
+                sealed.push((full_b, p));
+            }
+            self.done.fetch_add(1, Release);
+        }
+        if let Some(mut b) = buf {
+            if b.bytes().is_empty() {
+                self.empty.lock().unwrap().push(b);
+            } else {
+                self.parts.fetch_add(1, Relaxed);
+                let p = Record::seal_part(&mut b, 0);
+                sealed.push((b, p));
+            }
+        }
+        if !missed.is_empty() {
+            self.missed.lock().unwrap().append(&mut missed);
+        }
         let mut n = 0;
         while self.done.load(Acquire) < self.tasks.len() {
-            if self.seal_ready() {
+            if self.seal_ready_into(&mut sealed) {
                 n = 0;
             } else {
                 pause(&mut n);
             }
         }
-        while self.seal_ready() {}
-        // Every encoding task is done, so `open` will not change; seal remaining parts in
-        // parallel.
+        while self.seal_ready_into(&mut sealed) {}
+        // Every encoding task is done, so `open` will not change; seal remaining session
+        // buffers in parallel.
         loop {
-            let Some(mut b) = self.open.lock().unwrap().pop() else { break };
+            let Some(mut b) = self.open.lock().unwrap().pop() else {
+                break;
+            };
             if b.bytes().is_empty() {
                 self.empty.lock().unwrap().push(b);
                 continue;
             }
+            self.parts.fetch_add(1, Relaxed);
             let p = Record::seal_part(&mut b, 0);
-            self.sealed.lock().unwrap().push((b, p));
+            sealed.push((b, p));
+        }
+        if !sealed.is_empty() {
+            self.sealed.lock().unwrap().append(&mut sealed);
         }
     }
 
     /// Wait for tasks still in work, then return the parts and the missed slots. Buffers
     /// that were not needed go back to `spare`.
-    pub fn finish(&self, spare: &mut Vec<Buf>) -> (Vec<(Buf, [u8; PART])>, Vec<u64>) {
+    pub fn finish(&self, spare: &mut Vec<Buf>) -> (Vec<(Buf, [u8; PART])>, Vec<Missed>) {
         let mut n = 0;
         while self.done.load(Acquire) < self.tasks.len() {
             if self.seal_ready() {
@@ -175,16 +286,17 @@ impl Gather {
             let p = Record::seal_part(&mut b, 0);
             parts.push((b, p));
         }
+        spare.extend(self.spare.lock().unwrap().drain(..));
         spare.extend(self.empty.lock().unwrap().drain(..));
         (parts, std::mem::take(&mut *self.missed.lock().unwrap()))
     }
 
     /// Encode the final state of the slots in `j`.
     #[target_feature(enable = "avx2")]
-    unsafe fn encode(&self, s: &Shared, j: &[JEntry], buf: &mut Buf, missed: &mut Vec<u64>) {
+    unsafe fn encode(&self, s: &Shared, j: &[JEntry], buf: &mut Buf, items: &mut Vec<Item>, missed: &mut Vec<Missed>) {
         let t = &self.table;
         let next = t.lay.tag_of_epoch(self.e + 1);
-        let mut items = Vec::with_capacity(RUN);
+        items.clear();
         for x in j.iter().take(AHEAD) {
             t.prefetch_slot(x.slot() as usize);
         }
@@ -195,15 +307,12 @@ impl Gather {
             let slot = x.slot() as usize;
             let (v, m) = t.load(slot);
             if self.chase && t.lay.tag(m) == next {
-                missed.push(slot as u64);
+                missed.push(Missed::new(slot, t.lay.hash_at(slot / 4, m), t.lay.kk(m)));
                 continue;
             }
-            let it = slot_item(t, slot, v, m, t.lay.vk(m));
-            // Final values of e stay in place until e+1 has been gathered too.
-            it.prefetch(&s.arena);
-            items.push(it);
+            items.push(slot_item(t, slot, v, m, t.lay.vk(m)));
         }
-        emit_run(buf, &s.arena, s.seed, &items);
+        emit_run(buf, &s.arena, s.seed, items);
     }
 }
 

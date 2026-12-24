@@ -66,16 +66,32 @@ impl Pace {
         self.price.load(Relaxed) > 0
     }
 
+    /// The log writer has drained its queue and is waiting for the committer.
+    /// Never count idle gaps toward disk bandwidth, and immediately unthrottle writers.
+    pub fn idle(&self) {
+        let mut w = self.window.lock().unwrap();
+        w.busy = false;
+        w.bytes = 0;
+        w.since = Instant::now();
+        self.price.store(0, Relaxed);
+    }
+
     /// The log writer has written `bytes`; `queued` more are waiting.
     pub fn wrote(&self, bytes: usize, queued: usize, cap: usize) {
         let mut w = self.window.lock().unwrap();
         w.bytes += bytes;
+        let busy = queued > FEW;
+        if !busy {
+            w.busy = false;
+            if queued == 0 {
+                self.price.store(0, Relaxed);
+            }
+        }
         let t = w.since.elapsed().as_secs_f64();
         if t < 0.02 {
             return;
         }
         let (now, old) = (w.bytes as f64 / t, self.rate.load(Relaxed) as f64);
-        let busy = queued > FEW;
         // An idle disk may be faster than it looks, but not slower.
         let rate = if w.busy && busy { old + (now - old) * (t * 10.0).min(1.0) } else { old.max(now) };
         self.rate.store(rate.max(1e6) as u64, Relaxed);

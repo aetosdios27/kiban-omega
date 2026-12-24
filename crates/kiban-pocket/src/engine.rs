@@ -1,8 +1,8 @@
 //! Shared state, opening and closing, and the committer (seal, gather, hand over).
 
 use crate::arena::Arena;
-use crate::format::{Buf, HEADER, PART, RUN, Record, emit_run};
-use crate::gather::{Gather, slot_item};
+use crate::format::{Buf, HEADER, Item, PART, RUN, Record, emit_run};
+use crate::gather::{Gather, Missed};
 use crate::io::{Msg, Wake, Writer};
 use crate::log::{self, Tail};
 use crate::maint;
@@ -11,9 +11,9 @@ use crate::pace::Pace;
 use crate::pocket::{MAX_POCKET_BITS, MIN_POCKET_BITS, Table};
 use crate::region::{Pool, Region};
 use crate::session::{Ctx, JEntry, MAX_SESSIONS, SLACK, Session};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
@@ -270,10 +270,12 @@ impl Drop for Shared {
 
 impl Shared {
     pub fn request_seal(&self) {
-        if !self.seal.load(Relaxed) && !self.seal.swap(true, AcqRel)
-            && let Some(t) = self.committer.get() {
-                t.unpark();
-            }
+        if !self.seal.load(Relaxed)
+            && !self.seal.swap(true, AcqRel)
+            && let Some(t) = self.committer.get()
+        {
+            t.unpark();
+        }
     }
     pub fn ctxs(&self) -> impl Iterator<Item = &Ctx> {
         self.ctxs[..self.n_ctx.load(Acquire)].iter().filter_map(|c| c.get().map(|b| &**b))
@@ -381,6 +383,11 @@ fn membarrier(cmd: libc::c_int) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Table size for recovery: <= 5/8 load so bulk loading completes with zero resizes
+/// while matching the steady-state memory footprint of normal inserts.
+fn bits_for_load(live: usize, least: u32) -> u32 {
+    (live.saturating_mul(8) / 5).div_ceil(4).max(1).next_power_of_two().trailing_zeros().max(least)
+}
 /// Smallest table that `live` keys fill at most half.
 fn bits_for(live: usize, least: u32) -> u32 {
     (live * 2).div_ceil(4).max(1).next_power_of_two().trailing_zeros().max(least)
@@ -416,8 +423,8 @@ impl Engine {
             lock = Some(l);
             found = Some(log::recover(dir, cores)?);
         }
-        let keys = found.as_ref().and_then(|f| f.tail.checkpoint).unwrap_or(0) as usize;
-        let bits = bits_for(keys, cfg.pocket_bits).min(cfg.max_pocket_bits);
+        let keys = found.as_ref().map_or(0, |f| f.estimate_distinct_keys());
+        let bits = bits_for_load(keys, cfg.pocket_bits).min(cfg.max_pocket_bits);
 
         let pool = Pool::default();
         let table = Table::new(pool.take(64 << bits, cfg.huge_pages)?, bits);
@@ -476,7 +483,17 @@ impl Engine {
         let (s2, tx2, wake2) = (s.clone(), tx.clone(), wake.clone());
         let committer = spawn("pocket-commit", move || {
             let _ = s2.committer.set(thread::current());
-            Committer { s: &s2, tx: tx2, wake: wake2, back, spare: Vec::new(), scrub_at: 0 }.run();
+            Committer {
+                s: &s2,
+                tx: tx2,
+                wake: wake2,
+                back,
+                spare: Vec::new(),
+                scrub_at: 0,
+                helpers: HelperPool::default(),
+                chase_tab: ChaseTable::default(),
+            }
+            .run();
         })?;
         let mut eng = Self { s, ckpt: None, threads: vec![committer], recovered: Tail::default(), uring: false, lock };
         if let Some(found) = found {
@@ -697,36 +714,296 @@ pub(crate) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result
 // --------------------------------------------------------------- committer
 
 /// Slot numbers are already spread by the key hash; one multiply is enough.
-#[derive(Default)]
-struct SlotHash(u64);
-impl Hasher for SlotHash {
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only u64 keys")
-    }
-    fn write_u64(&mut self, x: u64) {
-        self.0 = x.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(26);
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-type SlotSet = HashMap<u64, (), BuildHasherDefault<SlotHash>>;
-
 /// From how many journal entries on helpers are worth waking.
 const MANY: usize = 32768;
+/// From how many missed slots on `chase` runs across helpers.
+const CHASE_MANY: usize = 32768;
 /// Most records waiting for the disk.
 const LINE: usize = 64;
 /// Shortest time between epochs nobody asked for while the disk cannot keep up.
 const SLOW: Duration = Duration::from_millis(80);
+/// 512 KiB L2/L3-resident bit-filter (4,194,304 bits) in front of `ChaseTable`.
+const FILTER_WORDS: usize = 1 << 16;
+
+/// Read-only open-addressed lookup table of slots missed during `Gather`, fronted by a
+/// 512 KiB bit-filter that rejects >95% of non-matching `e + 1` journal entries in L2.
+#[derive(Default)]
+struct ChaseTable {
+    filter: Vec<u64>,
+    slots: Vec<Missed>,
+    mask: usize,
+}
+impl ChaseTable {
+    #[inline(always)]
+    fn mix_slot(slot: u64) -> u64 {
+        slot.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+    #[inline(always)]
+    fn filter_bit(slot: u64) -> usize {
+        (Self::mix_slot(slot) >> 42) as usize
+    }
+    fn build(&mut self, open: &[Missed]) {
+        if self.filter.is_empty() {
+            self.filter.resize(FILTER_WORDS, 0);
+        }
+        let cap = (open.len() * 2).max(16).next_power_of_two();
+        self.mask = cap - 1;
+        if self.slots.len() < cap {
+            self.slots.resize(cap, Missed::EMPTY);
+        }
+        self.slots[..cap].fill(Missed::EMPTY);
+        for &m in open {
+            let slot = m.slot();
+            let b = Self::filter_bit(slot);
+            self.filter[b >> 6] |= 1u64 << (b & 63);
+            let mut i = (Self::mix_slot(slot) >> 32) as usize & self.mask;
+            while self.slots[i].slot_kk != u64::MAX {
+                i = (i + 1) & self.mask;
+            }
+            self.slots[i] = m;
+        }
+    }
+    fn clear(&mut self, open: &[Missed]) {
+        for m in open {
+            let b = Self::filter_bit(m.slot());
+            self.filter[b >> 6] = 0;
+        }
+    }
+    #[inline(always)]
+    fn prefetch(&self, slot: u64) {
+        let b = Self::filter_bit(slot);
+        // SAFETY: `b >> 6 < FILTER_WORDS == self.filter.len()`, and prefetch never faults.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                self.filter.as_ptr().add(b >> 6).cast(),
+            );
+        }
+    }
+    #[inline(always)]
+    fn get(&self, slot: u64) -> Option<(u64, u8)> {
+        let b = Self::filter_bit(slot);
+        // SAFETY: `b >> 6 < FILTER_WORDS == self.filter.len()`.
+        if (unsafe { *self.filter.get_unchecked(b >> 6) } & (1u64 << (b & 63))) == 0 {
+            return None;
+        }
+        let mut i = (Self::mix_slot(slot) >> 32) as usize & self.mask;
+        loop {
+            // SAFETY: `i <= self.mask < self.slots.len()`.
+            let e = unsafe { *self.slots.get_unchecked(i) };
+            if e.slot_kk == u64::MAX {
+                return None;
+            }
+            if e.slot() == slot {
+                return Some((e.h, e.kk()));
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+}
+
+struct ChaseCtx {
+    s: *const Shared,
+    e: u64,
+    table: *const ChaseTable,
+    ctxs: Vec<*const Ctx>,
+    seen: Vec<AtomicUsize>,
+    next_ctx: AtomicUsize,
+    remaining: AtomicUsize,
+    parts_count: AtomicUsize,
+    spare: Mutex<Vec<Buf>>,
+    sealed: Mutex<Vec<(Buf, [u8; PART])>>,
+    empty: Mutex<Vec<Buf>>,
+}
+// SAFETY: `ChaseCtx` lives on the committer's stack while helpers run, and the committer
+// waits for every helper to finish before returning.
+unsafe impl Send for ChaseCtx {}
+unsafe impl Sync for ChaseCtx {}
+
+impl ChaseCtx {
+    #[target_feature(enable = "avx2")]
+    unsafe fn run_worker(&self) {
+        const AHEAD: usize = 16;
+        let s = &*self.s;
+        let tab = &*self.table;
+        let par = ((self.e + 1) & 1) as usize;
+        let mut buf: Option<Buf> = None;
+        let mut items = Vec::with_capacity(RUN);
+        let mut sealed = Vec::new();
+        let mut found = 0usize;
+        let take_spare = || -> Buf { self.spare.lock().unwrap().pop().unwrap_or_else(|| Buf::with_capacity(1 << 20)) };
+        loop {
+            let idx = self.next_ctx.fetch_add(1, Relaxed);
+            let Some(&c_ptr) = self.ctxs.get(idx) else {
+                break;
+            };
+            let c = &*c_ptr;
+            let side = &c.sides[par];
+            let n = side.jlen.load(Acquire) as usize;
+            self.seen[idx].store(n, Relaxed);
+            if n == 0 {
+                continue;
+            }
+            let j = std::slice::from_raw_parts(side.journal, n);
+            for x in j.iter().take(AHEAD) {
+                tab.prefetch(x.slot());
+            }
+            for (i, x) in j.iter().enumerate() {
+                if let Some(a) = j.get(i + AHEAD) {
+                    tab.prefetch(a.slot());
+                }
+                if let Some((h, kk)) = tab.get(x.slot()) {
+                    items.push(Item { h, word: x.old, kk, vk: x.vk() as u8 });
+                    found += 1;
+                    if items.len() == RUN {
+                        let b = buf.get_or_insert_with(take_spare);
+                        emit_run(b, &s.arena, s.seed, &items);
+                        items.clear();
+                        if Gather::is_full(b.bytes().len(), self.parts_count.load(Relaxed)) {
+                            let mut full_b = buf.take().unwrap();
+                            self.parts_count.fetch_add(1, Relaxed);
+                            let p = Record::seal_part(&mut full_b, 0);
+                            sealed.push((full_b, p));
+                        }
+                    }
+                }
+            }
+        }
+        if !items.is_empty() {
+            let b = buf.get_or_insert_with(take_spare);
+            emit_run(b, &s.arena, s.seed, &items);
+            items.clear();
+        }
+        if let Some(mut b) = buf {
+            if b.bytes().is_empty() {
+                self.empty.lock().unwrap().push(b);
+            } else {
+                self.parts_count.fetch_add(1, Relaxed);
+                let p = Record::seal_part(&mut b, 0);
+                sealed.push((b, p));
+            }
+        }
+        if found > 0 {
+            self.remaining.fetch_sub(found, Release);
+        }
+        if !sealed.is_empty() {
+            self.sealed.lock().unwrap().append(&mut sealed);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum HelperJob {
+    Gather(Arc<Gather>),
+    Chase(*const ChaseCtx),
+}
+// SAFETY: `ChaseCtx` outlives every helper invocation; `Gather` is `Send + Sync`.
+unsafe impl Send for HelperJob {}
+unsafe impl Sync for HelperJob {}
+
+#[derive(Default)]
+struct PoolState {
+    round: u64,
+    job: Option<HelperJob>,
+    active: usize,
+    stop: bool,
+}
+
+/// Persistent worker threads owned by the committer, spawned lazily on the first large
+/// epoch so small tests pay zero thread-spawn overhead.
+#[derive(Default)]
+struct HelperPool {
+    state: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
+    threads: Vec<JoinHandle<()>>,
+}
+impl HelperPool {
+    fn run(&mut self, s: &Arc<Shared>, job: HelperJob, main_work: impl FnOnce()) {
+        let want = s.cfg.helpers.saturating_sub(1);
+        while self.threads.len() < want {
+            let st = self.state.clone();
+            let s2 = s.clone();
+            // A retry after partial thread creation starts at the current
+            // round. Capture it before spawning so a late worker cannot miss a job.
+            let mut seen = st.0.lock().unwrap().round;
+            match spawn("pocket-help", move || {
+                loop {
+                    let job = {
+                        let mut g = st.0.lock().unwrap();
+                        while g.round == seen && !g.stop {
+                            g = st.1.wait(g).unwrap();
+                        }
+                        if g.stop {
+                            return;
+                        }
+                        seen = g.round;
+                        g.job.clone().unwrap()
+                    };
+                    match job {
+                        HelperJob::Gather(g) => g.run_helper(&s2),
+                        // SAFETY: CPU features checked at open; committer waits for completion.
+                        HelperJob::Chase(c) => unsafe { (*c).run_worker() },
+                    }
+                    let mut g = st.0.lock().unwrap();
+                    g.active -= 1;
+                    if g.active == 0 {
+                        st.2.notify_one();
+                    }
+                }
+            }) {
+                Ok(t) => self.threads.push(t),
+                Err(_) => break,
+            }
+        }
+        if self.threads.is_empty() {
+            main_work();
+            return;
+        }
+        {
+            let mut g = self.state.0.lock().unwrap();
+            g.round += 1;
+            g.job = Some(job);
+            g.active = self.threads.len();
+            self.state.1.notify_all();
+        }
+        // Chase workers borrow the caller's stack. Join the round even if
+        // the committer unwinds, before it drops the borrowed context.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(main_work));
+        let mut g = self.state.0.lock().unwrap();
+        while g.active > 0 {
+            g = self.state.2.wait(g).unwrap();
+        }
+        g.job = None;
+        drop(g);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+impl Drop for HelperPool {
+    fn drop(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        {
+            let mut g = self.state.0.lock().unwrap();
+            g.stop = true;
+            self.state.1.notify_all();
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
 
 struct Committer<'a> {
-    s: &'a Shared,
+    s: &'a Arc<Shared>,
     tx: Sender<Msg>,
     wake: Arc<Wake>,
     /// Buffers coming back from the log writer.
     back: Receiver<Vec<Buf>>,
     spare: Vec<Buf>,
     scrub_at: usize,
+    helpers: HelperPool,
+    chase_tab: ChaseTable,
 }
 
 impl Committer<'_> {
@@ -749,8 +1026,8 @@ impl Committer<'_> {
             let asked = s.seal.swap(false, AcqRel);
             last = Instant::now();
             let e = s.cur.load(Relaxed);
-            let quiet = e >= s.log_from.load(Relaxed)
-                && s.ctxs().all(|c| c.sides[(e & 1) as usize].jlen.load(Relaxed) == 0);
+            let quiet =
+                e >= s.log_from.load(Relaxed) && s.ctxs().all(|c| c.sides[(e & 1) as usize].jlen.load(Relaxed) == 0);
             // Memory-only epochs still turn over: that is what frees old blocks.
             if asked || stop || !quiet {
                 // SAFETY: CPU features checked at open; this is the only committer.
@@ -895,8 +1172,7 @@ impl Committer<'_> {
         // Far too much on its way to the disk, or too many small records, which would do as
         // well as a few larger ones: hold the next epoch back.
         let mut n = 0;
-        while (s.queued.load(Acquire) > s.cfg.queue_bytes || s.waiting.load(Acquire) > LINE)
-            && !s.failed.load(Relaxed)
+        while (s.queued.load(Acquire) > s.cfg.queue_bytes || s.waiting.load(Acquire) > LINE) && !s.failed.load(Relaxed)
         {
             pause(&mut n);
         }
@@ -945,23 +1221,25 @@ impl Committer<'_> {
         } else {
             *s.gather.lock().unwrap() = Some(g.clone());
             s.gathering.store(true, Release);
-            thread::scope(|sc| {
-                // Else sessions that wait for this epoch are all the help it needs.
-                let more = if entries < MANY { 1 } else { s.cfg.helpers };
-                for _ in 1..more {
-                    sc.spawn(|| g.run_helper(s));
-                }
+            if entries < MANY || s.cfg.helpers <= 1 {
                 g.run_helper(s);
-            });
+            } else {
+                self.helpers.run(s, HelperJob::Gather(g.clone()), || g.run_helper(s));
+            }
             s.gathering.store(false, Relaxed);
             *s.gather.lock().unwrap() = None;
         }
         // Sessions may still be busy with the last tasks.
         let (mut parts, open) = g.finish(&mut self.spare);
-        Record::begin(&mut first, parts.len() + 1);
         let t1 = Instant::now();
-        self.chase(e, table, &open, &mut first);
+        let chase_stragglers = self.chase(e, &open, &mut parts);
         s.n.chase_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
+        Record::begin(&mut first, parts.len() + 1);
+        if !chase_stragglers.is_empty() {
+            for c in chase_stragglers.chunks(RUN) {
+                emit_run(&mut first, &s.arena, s.seed, c);
+            }
+        }
         let head = HEADER + (parts.len() + 1) * PART;
         let sealed = Record::seal_part(&mut first, head);
         parts.insert(0, (first, sealed));
@@ -985,30 +1263,77 @@ impl Committer<'_> {
 
     /// Find the final value of slots that `e + 1` has overwritten: it is the pre-image
     /// their first toucher journalled, or is about to. Its CAS came just before.
-    unsafe fn chase(&self, e: u64, table: Table, open: &[u64], buf: &mut Buf) {
+    ///
+    /// Returns any late straggler items to append to part 0; bulk chased entries are
+    /// encoded and hashed in parallel into `parts`.
+    #[target_feature(enable = "avx2")]
+    unsafe fn chase(&mut self, e: u64, open: &[Missed], parts: &mut Vec<(Buf, [u8; PART])>) -> Vec<Item> {
+        if open.is_empty() {
+            return Vec::new();
+        }
         let s = self.s;
-        let mut left: SlotSet = open.iter().map(|&s| (s, ())).collect();
+        self.chase_tab.build(open);
         let mut seen = [0usize; MAX_SESSIONS];
-        let mut items = Vec::with_capacity(RUN);
-        while !left.is_empty() {
-            for (c, seen) in s.ctxs().zip(&mut seen) {
-                let side = &c.sides[((e + 1) & 1) as usize];
-                let n = side.jlen.load(Acquire) as usize;
-                for x in std::slice::from_raw_parts(side.journal.add(*seen), n - *seen) {
-                    if left.remove(&x.slot()).is_some() {
-                        let m = table.load(x.slot() as usize).1;
-                        items.push(slot_item(&table, x.slot() as usize, x.old, m, x.vk()));
-                        if items.len() == RUN {
-                            emit_run(buf, &s.arena, s.seed, &items);
-                            items.clear();
+        let mut rem = open.len();
+        if open.len() >= CHASE_MANY && s.cfg.helpers > 1 {
+            let ctxs: Vec<*const Ctx> = s.ctxs().map(|c| c as *const Ctx).collect();
+            let seen_atomics: Vec<AtomicUsize> = (0..ctxs.len()).map(|_| AtomicUsize::new(0)).collect();
+            let chase_ctx = ChaseCtx {
+                s: &**s as *const Shared,
+                e,
+                table: &self.chase_tab as *const ChaseTable,
+                ctxs,
+                seen: seen_atomics,
+                next_ctx: AtomicUsize::new(0),
+                remaining: AtomicUsize::new(open.len()),
+                parts_count: AtomicUsize::new(parts.len()),
+                spare: Mutex::new(std::mem::take(&mut self.spare)),
+                sealed: Default::default(),
+                empty: Default::default(),
+            };
+            let ptr = &chase_ctx as *const ChaseCtx;
+            self.helpers.run(s, HelperJob::Chase(ptr), || chase_ctx.run_worker());
+            parts.extend(chase_ctx.sealed.into_inner().unwrap());
+            self.spare.extend(chase_ctx.spare.into_inner().unwrap());
+            self.spare.extend(chase_ctx.empty.into_inner().unwrap());
+            for (dst, src) in seen.iter_mut().zip(chase_ctx.seen) {
+                *dst = src.into_inner();
+            }
+            rem = chase_ctx.remaining.into_inner();
+        }
+        let mut stragglers = Vec::new();
+        if rem > 0 {
+            const AHEAD: usize = 16;
+            let par = ((e + 1) & 1) as usize;
+            let tab = &self.chase_tab;
+            while rem > 0 {
+                for (c, seen) in s.ctxs().zip(&mut seen) {
+                    let side = &c.sides[par];
+                    let n = side.jlen.load(Acquire) as usize;
+                    if n > *seen {
+                        let j = std::slice::from_raw_parts(side.journal.add(*seen), n - *seen);
+                        for x in j.iter().take(AHEAD) {
+                            tab.prefetch(x.slot());
                         }
+                        for (i, x) in j.iter().enumerate() {
+                            if let Some(a) = j.get(i + AHEAD) {
+                                tab.prefetch(a.slot());
+                            }
+                            if let Some((h, kk)) = tab.get(x.slot()) {
+                                stragglers.push(Item { h, word: x.old, kk, vk: x.vk() as u8 });
+                                rem -= 1;
+                            }
+                        }
+                        *seen = n;
                     }
                 }
-                *seen = n;
+                if rem > 0 {
+                    std::hint::spin_loop();
+                }
             }
-            std::hint::spin_loop();
         }
-        emit_run(buf, &s.arena, s.seed, &items);
+        self.chase_tab.clear(open);
+        stragglers
     }
 }
 

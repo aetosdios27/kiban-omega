@@ -23,7 +23,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 const CHUNK: usize = 1 << 20;
-const DEPTH: usize = 32;
+const DEPTH: usize = 16;
+/// While an `fdatasync` is in flight, cap concurrent writes so the sync is not
+/// starved behind a deep queue of writes on btrfs/NVMe.
+const SYNC_DEPTH: usize = 8;
 
 /// A counter the kernel can wait on, to interrupt a wait for I/O.
 pub struct Wake(File);
@@ -127,8 +130,9 @@ impl Writer {
         let _ = self.back.send(r.bufs);
     }
 
-    fn wrote(&self, bytes: usize) {
-        self.s.pace.wrote(bytes, self.s.queued.load(Relaxed), self.s.cfg.queue_bytes);
+    fn wrote(&self, bytes: usize, in_flight_done: usize) {
+        let rem = self.s.queued.load(Relaxed).saturating_sub(in_flight_done);
+        self.s.pace.wrote(bytes, rem, self.s.cfg.queue_bytes);
     }
 
     /// Give a record its place and make sure there is space for it.
@@ -176,7 +180,18 @@ impl Writer {
     }
 
     fn plain(&mut self) -> io::Result<()> {
-        while let Ok(first) = self.rx.recv() {
+        loop {
+            let first = match self.rx.try_recv() {
+                Ok(m) => m,
+                Err(TryRecvError::Empty) => {
+                    self.s.pace.idle();
+                    match self.rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => return Ok(()),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            };
             let (mut upto, mut dirty, mut turn) = ((self.epoch, self.rec), false, None);
             let mut next = Some(first);
             let begin = Instant::now();
@@ -189,9 +204,11 @@ impl Writer {
                     Msg::Epoch(e, None) => upto.0 = e,
                     Msg::Epoch(e, Some(mut r)) => {
                         let mut at = self.place(&mut r);
+                        let mut done = 0usize;
                         for b in &r.bufs {
                             self.file.write_all_at(b.bytes(), at)?;
-                            self.wrote(b.bytes().len());
+                            done += b.bytes().len();
+                            self.wrote(b.bytes().len(), done);
                             at += b.bytes().len() as u64;
                         }
                         self.release(r);
@@ -215,7 +232,6 @@ impl Writer {
                 self.answer(tx)?;
             }
         }
-        Ok(())
     }
 
     fn uring(&mut self, mut ring: IoUring) -> io::Result<()> {
@@ -227,6 +243,7 @@ impl Writer {
         let mut todo: VecDeque<Write> = VecDeque::new();
         let mut flying: [Option<Write>; DEPTH] = [const { None }; DEPTH];
         let mut n_flying = 0;
+        let mut in_flight_done = 0usize;
         let mut syncing: Option<(Upto, Instant)> = None;
         // Written, but no sync has begun since.
         let mut written: Option<Upto> = None;
@@ -257,7 +274,14 @@ impl Writer {
                 }
                 let idle = line.is_empty() && syncing.is_none() && written.is_none();
                 let m = if idle {
-                    self.rx.recv().map_err(|_| TryRecvError::Disconnected)
+                    match self.rx.try_recv() {
+                        Ok(m) => Ok(m),
+                        Err(TryRecvError::Empty) => {
+                            self.s.pace.idle();
+                            self.rx.recv().map_err(|_| TryRecvError::Disconnected)
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     self.rx.try_recv()
                 };
@@ -281,7 +305,8 @@ impl Writer {
                 }
             }
             let fd = types::Fd(self.file.as_raw_fd());
-            while n_flying < DEPTH && error.is_none() {
+            let limit = if syncing.is_some() { SYNC_DEPTH } else { DEPTH };
+            while n_flying < limit && error.is_none() {
                 let Some(w) = todo.pop_front() else { break };
                 let i = flying.iter().position(|f| f.is_none()).unwrap();
                 let op = opcode::Write::new(fd, w.ptr, w.len as u32).offset(w.at);
@@ -294,6 +319,7 @@ impl Writer {
                 front += 1;
                 let rec = match p.rec {
                     Some(r) => {
+                        in_flight_done = in_flight_done.saturating_sub(r.size());
                         self.release(r);
                         p.epoch
                     }
@@ -361,14 +387,18 @@ impl Writer {
                             let e = if res == 0 { libc::EIO } else { -res };
                             error.get_or_insert(io::Error::from_raw_os_error(e));
                         } else if (res as usize) < w.len {
+                            let n = res as usize;
+                            in_flight_done += n;
+                            self.wrote(n, in_flight_done);
                             // SAFETY: still inside the same buffer.
-                            w.ptr = unsafe { w.ptr.add(res as usize) };
-                            w.len -= res as usize;
-                            w.at += res as u64;
+                            w.ptr = unsafe { w.ptr.add(n) };
+                            w.len -= n;
+                            w.at += n as u64;
                             todo.push_front(w);
                         } else {
                             line[(w.of - front) as usize].left -= 1;
-                            self.wrote(w.len);
+                            in_flight_done += w.len;
+                            self.wrote(w.len, in_flight_done);
                         }
                     }
                 }
