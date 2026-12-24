@@ -41,8 +41,6 @@ const DISP_BITS: u32 = 7;
 pub const REACH: usize = 1 << DISP_BITS;
 pub const MIN_POCKET_BITS: u32 = 15;
 pub const MAX_POCKET_BITS: u32 = 34;
-/// SIMD mask bit -> slot number, for `unpackhi`'s lane order.
-const LANE: [usize; 4] = [0, 2, 1, 3];
 
 /// Bit positions, fixed when a table is created.
 #[derive(Clone, Copy)]
@@ -52,6 +50,14 @@ pub struct Layout {
     val_shift: u32,
     tag_shift: u32,
     key_mask: u64,
+    rem_mask: u64,
+    pocket_mask: usize,
+    /// `key_mask | (3 << val_shift)`: masks out only the epoch tag.
+    val_key_mask: u64,
+    /// `(K_WORD << DISP_BITS | V_WORD << (DISP_BITS + 2)) << rem_bits`: home `K_WORD` + `V_WORD`.
+    kword_vword_home: u64,
+    /// `(K_WORD << DISP_BITS | V_LOC << (DISP_BITS + 2)) << rem_bits`: home `K_WORD` + `V_LOC`.
+    kword_vloc_home: u64,
     /// Epoch tags run `1..=period`; 0 means "not written recently".
     pub period: u64,
     /// In a table being replaced: this entry already lives in the new one.
@@ -64,15 +70,34 @@ impl Layout {
         let val_shift = rem_bits + DISP_BITS + 2;
         let tag_shift = val_shift + 2;
         let moved = (1 << (64 - tag_shift).min(16)) - 1;
-        Self { b, rem_bits, val_shift, tag_shift, key_mask: (1 << val_shift) - 1, period: moved - 1, moved }
+        let rem_mask = (1u64 << rem_bits) - 1;
+        let kword_home = (K_WORD << DISP_BITS) << rem_bits;
+        Self {
+            b,
+            rem_bits,
+            val_shift,
+            tag_shift,
+            key_mask: (1u64 << val_shift) - 1,
+            rem_mask,
+            pocket_mask: (1usize << b) - 1,
+            val_key_mask: (1u64 << tag_shift) - 1,
+            kword_vword_home: kword_home | (V_WORD << val_shift),
+            kword_vloc_home: kword_home | (V_LOC << val_shift),
+            period: moved - 1,
+            moved,
+        }
     }
     #[inline(always)]
     pub fn home(&self, h: u64) -> usize {
         (h >> self.rem_bits) as usize
     }
     #[inline(always)]
-    fn ident(&self, h: u64, disp: usize, kk: u64) -> u64 {
-        (h & ((1 << self.rem_bits) - 1)) | (disp as u64 | kk << DISP_BITS) << self.rem_bits
+    pub fn shift_tag(&self, tag: u64) -> u64 {
+        tag << self.tag_shift
+    }
+    #[inline(always)]
+    pub fn meta_pre(&self, ident: u64, vk: u64, tag_shifted: u64) -> u64 {
+        (ident & self.key_mask) | vk << self.val_shift | tag_shifted
     }
     #[inline(always)]
     pub fn tag_of_epoch(&self, e: u64) -> u64 {
@@ -108,16 +133,47 @@ impl Layout {
     /// Hash of the key whose slot is in `pocket`.
     #[inline(always)]
     pub fn hash_at(&self, pocket: usize, meta: u64) -> u64 {
-        let home = pocket.wrapping_sub(self.disp(meta)) & ((1 << self.b) - 1);
-        (home as u64) << self.rem_bits | meta & ((1 << self.rem_bits) - 1)
+        let home = pocket.wrapping_sub(self.disp(meta)) & self.pocket_mask;
+        (home as u64) << self.rem_bits | (meta & self.rem_mask)
     }
 }
 
 pub enum Probe {
-    Found(usize),
+    /// `(slot, word, meta)` from the same atomic 16-byte load.
+    Found(usize, u64, u64),
     /// Not in the table; this is the slot (and its identity bits) to claim.
     Empty(usize, u64),
     Full,
+}
+
+/// Extract the `(word, meta)` of one matching lane from the already-loaded pocket halves.
+/// `lane` is the bit index in `_mm256_unpackhi_epi64(a, b)`: 0 -> slot 0, 1 -> slot 2,
+/// 2 -> slot 1, 3 -> slot 3.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn extract_lane(a: __m256i, b: __m256i, lane: u32) -> (u64, u64) {
+    let v = match lane {
+        0 => _mm256_castsi256_si128(a),
+        1 => _mm256_castsi256_si128(b),
+        2 => _mm256_extracti128_si256::<1>(a),
+        _ => _mm256_extracti128_si256::<1>(b),
+    };
+    (_mm_cvtsi128_si64(v) as u64, _mm_extract_epi64::<1>(v) as u64)
+}
+
+/// Horizontal OR of the 4 u64 lanes of `v`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn hor_u64(v: __m256i) -> u64 {
+    let lo = _mm_or_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    _mm_cvtsi128_si64(_mm_or_si128(lo, _mm_unpackhi_epi64(lo, lo))) as u64
+}
+
+/// SIMD mask bit -> slot number in pocket, without a memory table load.
+#[inline(always)]
+fn lane_slot(tz: u32) -> usize {
+    // LANE = [0, 2, 1, 3]
+    ((0x03_01_02_00u32 >> (tz * 8)) & 3) as usize
 }
 
 /// A table's address and shape. The memory belongs to the engine's region pool.
@@ -191,40 +247,77 @@ impl Table {
         cas16(self.slot(slot), old, new)
     }
 
-    /// Find the slot of the key with hash `h` and kind `kk`. `same(slot)` confirms a
-    /// hash match; for short keys the match is already exact.
+    /// Find the slot of the key with hash `h` and kind `kk`. `same(slot, word, meta)`
+    /// confirms a hash match; for short keys the match is already exact.
     ///
     /// # Safety
     /// Needs AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn probe(&self, h: u64, kk: u64, mut same: impl FnMut(usize) -> bool) -> Probe {
+    pub unsafe fn probe(&self, h: u64, kk: u64, mut same: impl FnMut(usize, u64, u64) -> bool) -> Probe {
         let home = self.lay.home(h);
+        let mask_vec = _mm256_set1_epi64x(self.lay.key_mask as i64);
+        let zero = _mm256_setzero_si256();
+        let rem = h & self.lay.rem_mask;
+        let kk_bits = kk << DISP_BITS;
         for d in 0..REACH {
-            let p = (home + d) & (self.pockets() - 1);
-            let ident = self.lay.ident(h, d, kk);
+            let p = (home + d) & self.lay.pocket_mask;
+            let ident = rem | ((d as u64 | kk_bits) << self.lay.rem_bits);
             let base = self.pocket(p) as *const __m256i;
             // Slots 0,1 then 2,3. Each 16-byte lane is read atomically; lanes may be
             // from different instants, which the claim CAS tolerates.
             let (a, b) = (load32(base), load32(base.add(1)));
             let metas = _mm256_unpackhi_epi64(a, b);
-            let keys = _mm256_and_si256(metas, _mm256_set1_epi64x(self.lay.key_mask as i64));
-            let hit = _mm256_cmpeq_epi64(keys, _mm256_set1_epi64x(ident as i64));
-            let mut hit = _mm256_movemask_pd(_mm256_castsi256_pd(hit)) as u32;
-            while hit != 0 {
-                let s = p * 4 + LANE[hit.trailing_zeros() as usize];
-                if same(s) {
-                    return Probe::Found(s);
+            let keys = _mm256_and_si256(metas, mask_vec);
+            let hit_vec = _mm256_cmpeq_epi64(keys, _mm256_set1_epi64x(ident as i64));
+            let mut hit = _mm256_movemask_pd(_mm256_castsi256_pd(hit_vec)) as u32;
+            if hit != 0 {
+                if hit & (hit - 1) == 0 {
+                    let tz = hit.trailing_zeros();
+                    let s = p * 4 + lane_slot(tz);
+                    let w = hor_u64(_mm256_and_si256(_mm256_unpacklo_epi64(a, b), hit_vec));
+                    let m = hor_u64(_mm256_and_si256(metas, hit_vec));
+                    if same(s, w, m) {
+                        return Probe::Found(s, w, m);
+                    }
+                } else {
+                    while hit != 0 {
+                        let tz = hit.trailing_zeros();
+                        let s = p * 4 + lane_slot(tz);
+                        let (w, m) = extract_lane(a, b, tz);
+                        if same(s, w, m) {
+                            return Probe::Found(s, w, m);
+                        }
+                        hit &= hit - 1;
+                    }
                 }
-                hit &= hit - 1;
             }
-            let empty = _mm256_cmpeq_epi64(metas, _mm256_setzero_si256());
+            let empty = _mm256_cmpeq_epi64(metas, zero);
             let empty = _mm256_movemask_pd(_mm256_castsi256_pd(empty)) as u32;
             if empty != 0 {
-                return Probe::Empty(p * 4 + LANE[empty.trailing_zeros() as usize], ident);
+                return Probe::Empty(p * 4 + lane_slot(empty.trailing_zeros()), ident);
             }
         }
         Probe::Full
+    }
+
+    /// The word (arena locator) of an 8-byte key with an out-of-line (`V_LOC`) value,
+    /// if it is in its home pocket (where ~99% of keys sit). `None` says nothing.
+    ///
+    /// # Safety
+    /// Needs AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn home_loc(&self, h: u64) -> Option<u64> {
+        let base = self.ptr.add((h >> self.lay.rem_bits) as usize * 64).cast::<__m256i>();
+        let want = (h & self.lay.rem_mask) | self.lay.kword_vloc_home;
+        let (a, b) = (load32(base), load32(base.add(1)));
+        let metas = _mm256_and_si256(_mm256_unpackhi_epi64(a, b), _mm256_set1_epi64x(self.lay.val_key_mask as i64));
+        let hit = _mm256_cmpeq_epi64(metas, _mm256_set1_epi64x(want as i64));
+        if _mm256_testz_si256(hit, hit) != 0 {
+            return None;
+        }
+        Some(hor_u64(_mm256_and_si256(_mm256_unpacklo_epi64(a, b), hit)))
     }
 
     /// The word of an 8-byte key with an 8-byte value, if it is in its home pocket,
@@ -235,23 +328,16 @@ impl Table {
     #[inline]
     #[target_feature(enable = "avx2")]
     pub unsafe fn home_word(&self, h: u64) -> Option<u64> {
-        let rem_bits = self.lay.rem_bits;
-        let base = self.ptr.add((h >> rem_bits) as usize * 64);
-        let want = h & !(!0 << rem_bits) | (K_WORD << DISP_BITS | V_WORD << (DISP_BITS + 2)) << rem_bits;
-        let base = base.cast::<__m256i>();
+        let base = self.ptr.add((h >> self.lay.rem_bits) as usize * 64).cast::<__m256i>();
+        let want = (h & self.lay.rem_mask) | self.lay.kword_vword_home;
         let (a, b) = (load32(base), load32(base.add(1)));
-        // Shifting the tag out leaves exactly the bits of `want`.
-        let shift = _mm_cvtsi32_si128((64 - self.lay.tag_shift) as i32);
-        let metas = _mm256_sll_epi64(_mm256_unpackhi_epi64(a, b), shift);
-        let hit = _mm256_cmpeq_epi64(metas, _mm256_set1_epi64x((want << (64 - self.lay.tag_shift)) as i64));
-        let bits = _mm256_movemask_pd(_mm256_castsi256_pd(hit)) as u32;
-        if bits == 0 {
+        let metas = _mm256_and_si256(_mm256_unpackhi_epi64(a, b), _mm256_set1_epi64x(self.lay.val_key_mask as i64));
+        let hit = _mm256_cmpeq_epi64(metas, _mm256_set1_epi64x(want as i64));
+        if _mm256_testz_si256(hit, hit) != 0 {
             return None;
         }
         // The word of the matching lane, from the same atomic read as its meta.
-        let w = _mm256_and_si256(_mm256_unpacklo_epi64(a, b), hit);
-        let w = _mm_or_si128(_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
-        Some(_mm_cvtsi128_si64(_mm_or_si128(w, _mm_unpackhi_epi64(w, w))) as u64)
+        Some(hor_u64(_mm256_and_si256(_mm256_unpacklo_epi64(a, b), hit)))
     }
 
     /// Clear tags older than the horizon, so a tag can never come round again on a

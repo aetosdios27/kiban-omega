@@ -526,7 +526,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         Cold { wal: self.wal.clone(), ordered: self.ordered.clone(), aux: self.aux.clone(), disk: self.disk.clone() }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn put_hot(hot: &Hot, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
         // What the WAL cannot hold could never be drained.
         WalRecord::validate_slices(None, b"kv:", key, None, value)?;
@@ -588,6 +588,11 @@ impl<B: StorageBackend> KibanOmega<B> {
                 Found::Absent => {}
             }
         }
+        self.get_into_cold(key, out)
+    }
+    #[cold]
+    #[inline(never)]
+    fn get_into_cold(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
         if let Some(disk) = &self.disk {
             match disk.find(key, out) {
                 Found::Live => return true,
