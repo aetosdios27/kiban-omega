@@ -5,42 +5,61 @@
 //! are never many. A key's newest entry counts; an entry without a value says that the
 //! key was deleted, and goes once nothing older is left for it to hide.
 //!
-//! In memory stay, per run, the first key of each block of 4 KiB and a filter of 12 bits
-//! per key that spares nearly every read of a run without the key. So a lookup reads one
-//! block, or none if the key does not exist. Everything else is up to the page cache.
+//! In memory stay, per run, compact block separators and a filter of 12 bits per key that
+//! spares nearly every read of a run without the key. Verified hot blocks live in a
+//! sharded, memory-bounded SIEVE cache so hot point lookups skip both `pread` and
+//! checksum verification; cold reads check hardware CRC32C and binary-search restart
+//! points inside the 4 KiB block.
 //!
 //! # Crashes
 //! `MANIFEST` names the runs, and is replaced by renaming a new one over it. A run is on
 //! disk before the manifest names it, and is deleted only after a manifest without it is.
 //! Files it does not name are left-overs, and are removed when opening.
 //!
-//! # File format
-//! Blocks, index, filter, footer. A block is `[key len: u32][value len: u32][key][value]`
-//! again and again, with length `u32::MAX` for no value. It has several entries only if they
-//! fit into 4 KiB, and is padded to a multiple of that, so that no lookup reads two pages
-//! where one would do: `u32::MAX` for a key's length, or less than 8 bytes, means that the
-//! rest is padding. Files of the first version have none. Whatever is read is checked
-//! against a hash: a block's is in the index, that of index and filter in the footer, and
-//! the footer's in the manifest.
+//! # File formats
+//! Blocks, index, filter, footer.
+//! - `KIBANRUN` (v1): unpadded blocks, 24-byte `Place` index entries with 64-bit BLAKE3
+//!   block hashes, full first keys.
+//! - `KIBANRN2` (v2): 4 KiB-padded blocks (`0xff` padding), 24-byte `Place` index entries
+//!   with 64-bit BLAKE3 block hashes, full first keys.
+//! - `KIBANRN3` (v3, current): 4 KiB-padded blocks with restart points every 4 entries and
+//!   an offset-bound hardware CRC32C trailer inside each block (`[entries][0xff pad]
+//!   [restarts: u16 * N][entries_end: u32][num_restarts: u16][crc32c: u32]`). Index stores
+//!   shortest separator keys and 4-byte `key_end`s when all blocks are 4 KiB (or 8-byte
+//!   `[at_page, key_end]` pairs when any block exceeds 4 KiB). Footer and manifest remain
+//!   protected by full 256-bit BLAKE3 digests.
 
 use super::hot::{Big, Entries, Plain};
 use super::*;
+use crate::manifold::fast_crc32;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs::{self, File};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, compiler_fence};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Condvar, LazyLock, OnceLock, Weak};
 use std::thread::JoinHandle;
 
 const BLOCK: usize = 4096;
 const GONE: u32 = u32::MAX;
-const MAGIC: &[u8; 8] = b"KIBANRN2";
+/// Current format: 4 KiB-padded blocks with restart points, in-block CRC32C, and compact index.
+const MAGIC_3: &[u8; 8] = b"KIBANRN3";
+/// Padded blocks with 24-byte index places and per-block BLAKE3 hashes.
+const MAGIC_2: &[u8; 8] = b"KIBANRN2";
 /// Before blocks were padded.
 const MAGIC_1: &[u8; 8] = b"KIBANRUN";
 const FOOTER: usize = 8 * 6 + 32;
+/// High bit of `blocks` in a v3 footer: every block in the run is exactly `BLOCK` bytes.
+const FLAG_UNIFORM_4K: u64 = 1 << 63;
+/// Entries between restart points inside a v3 block.
+const RESTART_INTERVAL: usize = 4;
+/// Fixed bytes at the very end of a v3 block: `[entries_end: u32][num_restarts: u16][crc32c: u32]`.
+const V3_FIXED_TRAILER: usize = 10;
 /// Merge as soon as this many neighbours are of similar size.
 const FEW: usize = 4;
 /// Merge anyway from this many runs on. From twice as many on writers are slowed down, more
@@ -54,9 +73,24 @@ const LARGE: u64 = 256 << 20;
 /// Bytes after which to have the disk start on them, where direct writes are not possible: one
 /// large sync at the end would hold up the log's small ones.
 const SYNC_EVERY: usize = 4 << 20;
+/// Default user-space SIEVE block cache budget when opened without a memory budget hint.
+#[cfg(test)]
+const DEFAULT_CACHE_BYTES: usize = 8 << 20;
+/// Number of cache-line-isolated shards in the SIEVE block cache.
+const CACHE_SHARDS: usize = 128;
+/// Per-entry accounting overhead (HashMap + SlabSlot) in the block cache.
+const CACHE_ENTRY_OVERHEAD: usize = 64;
+/// Reader slots for lock-free epoch-protected `Runs` snapshots.
+const MAX_READER_SLOTS: usize = 128;
 
 type Pair = (Vec<u8>, Vec<u8>);
 type Digest = [u8; 32];
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Word32(u32);
+// SAFETY: plain 32-bit integer without padding.
+unsafe impl Plain for Word32 {}
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the disk tier is damaged: {what}"))
@@ -69,12 +103,105 @@ fn must<T>(r: io::Result<T>) -> T {
 fn short_hash(b: &[u8]) -> u64 {
     u64::from_le_bytes(blake3::hash(b).as_bytes()[..8].try_into().unwrap())
 }
+#[inline(always)]
+fn get_u16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
+}
+#[inline(always)]
 fn get_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
+#[inline(always)]
 fn get_u64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
+
+// -------------------------------------------------------------- checksum
+
+#[inline(always)]
+const fn mix_offset(at: u64) -> u32 {
+    let mut z = at.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as u32
+}
+
+/// 4-way pipelined hardware CRC32C over a 4,092-byte v3 block payload (4 KiB minus 4-byte CRC).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn parallel_v3_block_crc(payload: &[u8; BLOCK - 4]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
+    // Streams: a=0..1024, b=1024..2048, c=2048..3072, d=3072..4092 (len 1020).
+    // Remaining suffix lengths after each stream: a -> 3068, b -> 2044, c -> 1020.
+    static SHIFT: LazyLock<[[[u32; 256]; 4]; 3]> = LazyLock::new(|| {
+        const REM_LENS: [usize; 3] = [3068, 2044, 1020];
+        std::array::from_fn(|stream| {
+            std::array::from_fn(|byte| {
+                let mut row = [0u32; 256];
+                for bit in 0..8 {
+                    let rem = crate::integrity::crc32c_combine(
+                        1u32 << (8 * byte + bit),
+                        0,
+                        REM_LENS[stream],
+                    );
+                    for i in 0..(1 << bit) {
+                        row[i + (1 << bit)] = row[i] ^ rem;
+                    }
+                }
+                row
+            })
+        })
+    });
+    let (words, tail) = payload.as_chunks::<8>();
+    let mut a = u32::MAX as u64;
+    let (mut b, mut c, mut d) = (0u64, 0u64, 0u64);
+    for i in 0..127 {
+        a = _mm_crc32_u64(a, u64::from_le_bytes(words[i]));
+        b = _mm_crc32_u64(b, u64::from_le_bytes(words[i + 128]));
+        c = _mm_crc32_u64(c, u64::from_le_bytes(words[i + 256]));
+        d = _mm_crc32_u64(d, u64::from_le_bytes(words[i + 384]));
+    }
+    a = _mm_crc32_u64(a, u64::from_le_bytes(words[127]));
+    b = _mm_crc32_u64(b, u64::from_le_bytes(words[255]));
+    c = _mm_crc32_u64(c, u64::from_le_bytes(words[383]));
+    d = _mm_crc32_u32(d as u32, u32::from_le_bytes(tail.try_into().unwrap())) as u64;
+
+    let mut result = d as u32;
+    for (tables, rem) in SHIFT.iter().zip([a, b, c]) {
+        for (table, byte) in tables.iter().zip((rem as u32).to_le_bytes()) {
+            result ^= table[byte as usize];
+        }
+    }
+    !result
+}
+
+/// Hardware-accelerated CRC32C over a v3 block payload (all bytes except the trailing 4-byte CRC).
+#[inline]
+fn raw_block_crc32c(payload: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Ok(exact) = <&[u8; BLOCK - 4]>::try_from(payload)
+        && std::arch::is_x86_feature_detected!("sse4.2")
+    {
+        // SAFETY: `sse4.2` verified at runtime.
+        return unsafe { parallel_v3_block_crc(exact) };
+    }
+    fast_crc32(payload)
+}
+
+/// Offset-bound CRC32C for a v3 block: detects bit flips, zeroed blocks, and misplaced/swapped blocks,
+/// while allowing parallel chunk builders to adjust `at` with a single XOR.
+#[inline]
+fn block_crc32c(payload: &[u8], at: u64) -> u32 {
+    raw_block_crc32c(payload) ^ mix_offset(at)
+}
+
+/// Shortest byte slice `sep` satisfying `prev_last < sep <= first` (requires `prev_last < first`).
+#[inline]
+fn shortest_sep<'a>(prev_last: &[u8], first: &'a [u8]) -> &'a [u8] {
+    let diff = prev_last.iter().zip(first).take_while(|(x, y)| x == y).count();
+    &first[..(diff + 1).min(first.len())]
+}
+
 /// Have the disk write a part of `f`, and `wait` for it. Does not make it durable.
 fn start_writing(f: &File, at: i64, n: i64, wait: bool) -> io::Result<()> {
     let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
@@ -89,6 +216,483 @@ fn start_writing(f: &File, at: i64, n: i64, wait: bool) -> io::Result<()> {
 }
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+// ----------------------------------------------------------- block cache
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BlockKey {
+    run_id: u64,
+    block: u32,
+}
+
+#[derive(Default)]
+struct BlockKeyHasher(u64);
+impl Hasher for BlockKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b as u64;
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^ (z >> 31)
+    }
+}
+
+const SIEVE_NONE: u32 = u32::MAX;
+/// Bits in each shard's 2-hash Bloom doorkeeper (128 * 64 = 8192 bits = 1 KiB/shard).
+const DK_WORDS: usize = 128;
+/// Reset doorkeeper after this many insertions per shard (~18% bit density with 3 probes -> <0.7% FP).
+const DK_RESET: u32 = 512;
+
+struct SlabSlot {
+    key: BlockKey,
+    visited: AtomicBool,
+    prev: u32,
+    next: u32,
+}
+
+/// Fixed 4 KiB slab-backed SIEVE cache shard: reuses evicted block buffers in place
+/// with zero `malloc`/`free` churn after warmup.
+struct SlabSieve {
+    pages: Vec<[u8; BLOCK]>,
+    meta: Vec<SlabSlot>,
+    index: HashMap<BlockKey, u32, BuildHasherDefault<BlockKeyHasher>>,
+    head: u32,
+    tail: u32,
+    hand: u32,
+    max_slots: usize,
+}
+impl SlabSieve {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            pages: Vec::with_capacity(max_slots),
+            meta: Vec::new(),
+            index: HashMap::with_hasher(BuildHasherDefault::<BlockKeyHasher>::default()),
+            head: SIEVE_NONE,
+            tail: SIEVE_NONE,
+            hand: SIEVE_NONE,
+            max_slots,
+        }
+    }
+    #[inline]
+    fn get_with<R>(&self, key: &BlockKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let &idx = self.index.get(key)?;
+        let slot = &self.meta[idx as usize];
+        if !slot.visited.load(Relaxed) {
+            slot.visited.store(true, Relaxed);
+        }
+        Some(f(&self.pages[idx as usize]))
+    }
+    fn insert(&mut self, key: BlockKey, block: &[u8; BLOCK]) -> bool {
+        if self.max_slots == 0 || self.index.contains_key(&key) {
+            return false;
+        }
+        if self.pages.len() < self.max_slots {
+            let idx = self.pages.len() as u32;
+            self.pages.push(*block);
+            self.meta.push(SlabSlot {
+                key,
+                visited: AtomicBool::new(false),
+                prev: SIEVE_NONE,
+                next: SIEVE_NONE,
+            });
+            self.link_head(idx);
+            self.index.insert(key, idx);
+            return true;
+        }
+        // Evict one unvisited slot via SIEVE hand and reuse its 4 KiB page in place.
+        let mut cursor = if self.hand != SIEVE_NONE { self.hand } else { self.tail };
+        loop {
+            let slot = &self.meta[cursor as usize];
+            if slot.visited.load(Relaxed) {
+                slot.visited.store(false, Relaxed);
+                cursor = slot.prev;
+                if cursor == SIEVE_NONE {
+                    cursor = self.tail;
+                }
+            } else {
+                self.hand = slot.prev;
+                break;
+            }
+        }
+        let victim = cursor;
+        let old_key = self.meta[victim as usize].key;
+        self.unlink(victim);
+        self.index.remove(&old_key);
+        self.pages[victim as usize].copy_from_slice(block);
+        let slot = &mut self.meta[victim as usize];
+        slot.key = key;
+        slot.visited.store(false, Relaxed);
+        self.link_head(victim);
+        self.index.insert(key, victim);
+        false
+    }
+    #[inline]
+    fn link_head(&mut self, idx: u32) {
+        let old_head = self.head;
+        self.meta[idx as usize].prev = SIEVE_NONE;
+        self.meta[idx as usize].next = old_head;
+        if old_head != SIEVE_NONE {
+            self.meta[old_head as usize].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+    #[inline]
+    fn unlink(&mut self, idx: u32) {
+        let prev = self.meta[idx as usize].prev;
+        let next = self.meta[idx as usize].next;
+        if prev != SIEVE_NONE {
+            self.meta[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != SIEVE_NONE {
+            self.meta[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.meta[idx as usize].prev = SIEVE_NONE;
+        self.meta[idx as usize].next = SIEVE_NONE;
+    }
+}
+
+#[repr(align(128))]
+struct CacheShard {
+    sieve: RwLock<SlabSieve>,
+    /// Number of resident entries; lets empty shards skip the RwLock on cold workloads.
+    resident: AtomicU32,
+    /// Two-hit Bloom doorkeeper: admits only blocks seen more than once recently, avoiding
+    /// write-lock contention and RAM waste on uniform cold scans.
+    dk: [AtomicU64; DK_WORDS],
+    dk_count: AtomicU32,
+}
+impl CacheShard {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            sieve: RwLock::new(SlabSieve::new(max_slots)),
+            resident: AtomicU32::new(0),
+            dk: [const { AtomicU64::new(0) }; DK_WORDS],
+            dk_count: AtomicU32::new(0),
+        }
+    }
+    #[inline]
+    fn doorkeeper_admit(&self, h: u64) -> bool {
+        let w1 = (h as usize) & (DK_WORDS - 1);
+        let b1 = 1u64 << ((h >> 7) & 63);
+        let w2 = ((h >> 13) as usize) & (DK_WORDS - 1);
+        let b2 = 1u64 << ((h >> 20) & 63);
+        let w3 = ((h >> 26) as usize) & (DK_WORDS - 1);
+        let b3 = 1u64 << ((h >> 33) & 63);
+        if (self.dk[w1].load(Relaxed) & b1) != 0
+            && (self.dk[w2].load(Relaxed) & b2) != 0
+            && (self.dk[w3].load(Relaxed) & b3) != 0
+        {
+            return true;
+        }
+        self.dk[w1].fetch_or(b1, Relaxed);
+        self.dk[w2].fetch_or(b2, Relaxed);
+        self.dk[w3].fetch_or(b3, Relaxed);
+        if self.dk_count.fetch_add(1, Relaxed) >= DK_RESET
+            && self.dk_count.swap(0, Relaxed) >= DK_RESET
+        {
+            for w in &self.dk {
+                w.store(0, Relaxed);
+            }
+        }
+        false
+    }
+}
+
+/// Sharded, memory-bounded SIEVE cache for verified 4 KiB data blocks.
+struct BlockCache {
+    shards: Box<[CacheShard]>,
+}
+impl BlockCache {
+    fn new(max_bytes: usize) -> Self {
+        if max_bytes < BLOCK + CACHE_ENTRY_OVERHEAD {
+            return Self { shards: Box::new([]) };
+        }
+        let per_shard = (max_bytes / CACHE_SHARDS).max(BLOCK + CACHE_ENTRY_OVERHEAD);
+        let max_slots = per_shard / (BLOCK + CACHE_ENTRY_OVERHEAD);
+        let shards: Vec<_> = (0..CACHE_SHARDS).map(|_| CacheShard::new(max_slots)).collect();
+        Self { shards: shards.into_boxed_slice() }
+    }
+    #[inline]
+    fn hash_key(key: BlockKey) -> u64 {
+        let mut h = key.run_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (key.block as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 30;
+        h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ (h >> 31)
+    }
+    #[inline]
+    fn get_with<R>(&self, key: BlockKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        if self.shards.is_empty() {
+            return None;
+        }
+        let h = Self::hash_key(key);
+        let shard = &self.shards[(h as usize) & (CACHE_SHARDS - 1)];
+        if shard.resident.load(Relaxed) == 0 {
+            return None;
+        }
+        let g = shard.sieve.read().unwrap();
+        g.get_with(&key, f)
+    }
+    #[inline]
+    fn insert(&self, key: BlockKey, block: &[u8]) {
+        if self.shards.is_empty() {
+            return;
+        }
+        let Ok(exact) = <&[u8; BLOCK]>::try_from(block) else {
+            return;
+        };
+        let h = Self::hash_key(key);
+        let shard = &self.shards[(h as usize) & (CACHE_SHARDS - 1)];
+        if !shard.doorkeeper_admit(h >> 7) {
+            return;
+        }
+        if let Ok(mut g) = shard.sieve.try_write()
+            && g.insert(key, exact)
+        {
+            shard.resident.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+// -------------------------------------------------- lock-free runs cell
+
+#[repr(align(128))]
+struct PaddedPtr(AtomicPtr<Runs>);
+
+#[repr(align(128))]
+struct PaddedU64(AtomicU64);
+
+#[repr(align(128))]
+struct ReaderSlot {
+    active: AtomicU64,
+    taken: AtomicBool,
+}
+impl ReaderSlot {
+    fn new() -> Self {
+        Self { active: AtomicU64::new(0), taken: AtomicBool::new(false) }
+    }
+}
+
+struct ReaderTable {
+    slots: Box<[ReaderSlot]>,
+}
+
+struct ReaderLease {
+    disk_id: u64,
+    idx: usize,
+    table: Weak<ReaderTable>,
+}
+struct ReaderLeases(Vec<ReaderLease>);
+impl Drop for ReaderLeases {
+    fn drop(&mut self) {
+        LAST_READER.set((0, std::ptr::null()));
+        for l in self.0.drain(..) {
+            if let Some(t) = l.table.upgrade() {
+                t.slots[l.idx].taken.store(false, Release);
+            }
+        }
+    }
+}
+thread_local! {
+    static LAST_READER: Cell<(u64, *const ReaderSlot)> = const { Cell::new((0, std::ptr::null())) };
+    static READER_LEASES: RefCell<ReaderLeases> = const { RefCell::new(ReaderLeases(Vec::new())) };
+}
+
+fn membarrier_available() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        // SAFETY: syscall with no pointers.
+        unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) == 0 }
+    })
+}
+
+/// Lock-free epoch-protected snapshot of `Runs`.
+///
+/// Readers pin a thread-private cache-line-isolated slot and read `current` with zero
+/// shared cache-line writes and zero `Arc` refcount touches. Writers (`install`) swap
+/// `current`, synchronize via expedited `membarrier`, and reclaim retired snapshots.
+struct RunsCell {
+    id: u64,
+    membarrier: bool,
+    current: PaddedPtr,
+    epoch: PaddedU64,
+    table: Arc<ReaderTable>,
+    retired: Mutex<Vec<(u64, *mut Runs)>>,
+    /// Owned snapshot for infrequent operations (scans, merges, stats, or >128 threads).
+    fallback: RwLock<Arc<Runs>>,
+}
+// SAFETY: `current` and `retired` own heap-allocated `Runs` guarded by epoch reclamation.
+unsafe impl Send for RunsCell {}
+unsafe impl Sync for RunsCell {}
+
+impl RunsCell {
+    fn new(initial: Runs) -> Self {
+        static IDS: AtomicU64 = AtomicU64::new(1);
+        let ptr = Box::into_raw(Box::new(initial.clone()));
+        let slots: Vec<_> = (0..MAX_READER_SLOTS).map(|_| ReaderSlot::new()).collect();
+        Self {
+            id: IDS.fetch_add(1, Relaxed),
+            membarrier: membarrier_available(),
+            current: PaddedPtr(AtomicPtr::new(ptr)),
+            epoch: PaddedU64(AtomicU64::new(1)),
+            table: Arc::new(ReaderTable { slots: slots.into_boxed_slice() }),
+            retired: Mutex::new(Vec::new()),
+            fallback: RwLock::new(Arc::new(initial)),
+        }
+    }
+
+    /// Run `f` with a zero-contention borrow of the current `Runs`.
+    #[inline(always)]
+    fn with<R>(&self, f: impl FnOnce(&Runs) -> R) -> R {
+        let (id, ptr) = LAST_READER.get();
+        if id == self.id {
+            // SAFETY: this thread holds the lease on `ptr`, which lives in `self.table`.
+            return self.with_slot(unsafe { &*ptr }, f);
+        }
+        self.with_slow(f)
+    }
+
+    #[inline(always)]
+    fn with_slot<R>(&self, slot: &ReaderSlot, f: impl FnOnce(&Runs) -> R) -> R {
+        struct Unpin<'a>(&'a ReaderSlot);
+        impl Drop for Unpin<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.0.active.store(0, Release);
+            }
+        }
+        let e = self.epoch.0.load(Relaxed);
+        if self.membarrier {
+            slot.active.store(e, Relaxed);
+            compiler_fence(SeqCst);
+        } else {
+            slot.active.store(e, SeqCst);
+        }
+        let _guard = Unpin(slot);
+        // SAFETY: `slot.active` keeps `current` alive until `_guard` drops.
+        let runs = unsafe { &*self.current.0.load(Acquire) };
+        f(runs)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_slow<R>(&self, f: impl FnOnce(&Runs) -> R) -> R {
+        let slot = READER_LEASES
+            .try_with(|leases| self.lease(&mut leases.borrow_mut().0))
+            .ok()
+            .flatten();
+        if let Some(ptr) = slot {
+            LAST_READER.set((self.id, ptr));
+            // SAFETY: leased above.
+            return self.with_slot(unsafe { &*ptr }, f);
+        }
+        // More than 128 concurrent reader threads or TLS tearing down: fall back safely.
+        let runs = self.snapshot();
+        f(&runs)
+    }
+
+    fn lease(&self, held: &mut Vec<ReaderLease>) -> Option<*const ReaderSlot> {
+        if let Some(l) = held.iter().find(|l| l.disk_id == self.id) {
+            return Some(&self.table.slots[l.idx] as *const ReaderSlot);
+        }
+        held.retain(|l| l.table.strong_count() > 0);
+        for (idx, slot) in self.table.slots.iter().enumerate() {
+            if !slot.taken.load(Relaxed)
+                && slot.taken.compare_exchange(false, true, Acquire, Relaxed).is_ok()
+            {
+                held.push(ReaderLease { disk_id: self.id, idx, table: Arc::downgrade(&self.table) });
+                return Some(slot as *const ReaderSlot);
+            }
+        }
+        None
+    }
+
+    /// Owned snapshot for infrequent callers (`range`, `each`, `get_batch`, `merge`, `stats`).
+    fn snapshot(&self) -> Arc<Runs> {
+        self.fallback.read().unwrap().clone()
+    }
+
+    /// Replace the snapshot, returning the previous owned `Arc<Runs>`.
+    /// Caller holds `Shared::next`.
+    fn swap(&self, new: Runs) -> Arc<Runs> {
+        let new_ptr = Box::into_raw(Box::new(new.clone()));
+        let old_arc = std::mem::replace(&mut *self.fallback.write().unwrap(), Arc::new(new));
+        let old_ptr = self.current.0.swap(new_ptr, AcqRel);
+        if self.membarrier {
+            // SAFETY: registered via `membarrier_available`.
+            let r = unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) };
+            if r != 0 {
+                std::sync::atomic::fence(SeqCst);
+            }
+        } else {
+            std::sync::atomic::fence(SeqCst);
+        }
+        let ret_epoch = self.epoch.0.fetch_add(1, AcqRel);
+        {
+            let mut retired = self.retired.lock().unwrap();
+            retired.push((ret_epoch, old_ptr));
+        }
+        self.reclaim();
+        old_arc
+    }
+
+    /// Reclaim retired `Runs` snapshots that no active reader can still reference.
+    fn reclaim(&self) {
+        let mut retired = self.retired.lock().unwrap();
+        if retired.is_empty() {
+            return;
+        }
+        let mut min_active = u64::MAX;
+        for slot in self.table.slots.iter() {
+            let a = slot.active.load(Acquire);
+            if a != 0 && a < min_active {
+                min_active = a;
+            }
+        }
+        let mut i = 0;
+        while i < retired.len() {
+            if retired[i].0 < min_active {
+                let (_, ptr) = retired.swap_remove(i);
+                // SAFETY: no reader can hold a reference to `ptr` once `min_active > ret_epoch`.
+                drop(unsafe { Box::from_raw(ptr) });
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+impl Drop for RunsCell {
+    fn drop(&mut self) {
+        let cur = *self.current.0.get_mut();
+        if !cur.is_null() {
+            // SAFETY: no calls are running when `Disk`/`Shared` drops.
+            drop(unsafe { Box::from_raw(cur) });
+        }
+        for (_, ptr) in self.retired.get_mut().unwrap().drain(..) {
+            // SAFETY: as above.
+            drop(unsafe { Box::from_raw(ptr) });
+        }
+    }
 }
 
 // ---------------------------------------------------------------- filter
@@ -123,50 +727,111 @@ impl Filter {
 
 // ----------------------------------------------------------------- index
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    V1,
+    V2,
+    V3Uniform,
+    V3Var,
+}
+impl Format {
+    #[inline(always)]
+    fn is_v3(self) -> bool {
+        matches!(self, Self::V3Uniform | Self::V3Var)
+    }
+    #[inline(always)]
+    fn is_padded(self) -> bool {
+        self != Self::V1
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Place {
     at: u64,
     len: u32,
-    /// Where the block's first key ends in `keys`.
-    key_end: u32,
+    /// BLAKE3 short hash for v1/v2; unused (0) for v3 (which stores CRC32C in-block).
     hash: u64,
 }
 impl Place {
-    const SIZE: usize = 24;
-    fn bytes(&self) -> [u8; Self::SIZE] {
-        let mut b = [0; Self::SIZE];
+    const SIZE_V12: usize = 24;
+    #[cfg(test)]
+    fn bytes_v12(&self, key_end: u32) -> [u8; Self::SIZE_V12] {
+        let mut b = [0; Self::SIZE_V12];
         b[..8].copy_from_slice(&self.at.to_le_bytes());
         b[8..12].copy_from_slice(&self.len.to_le_bytes());
-        b[12..16].copy_from_slice(&self.key_end.to_le_bytes());
+        b[12..16].copy_from_slice(&key_end.to_le_bytes());
         b[16..].copy_from_slice(&self.hash.to_le_bytes());
         b
     }
 }
 
-/// What a run keeps in memory, laid out as in its file: places of the blocks, their first
-/// keys, the filter, the last key.
+/// What a run keeps in memory: compact block places + separator keys (`index`),
+/// the Bloom filter (`filter`, moved directly from `Builder` without copying), and `last`.
 struct Meta {
-    all: Big,
+    index: Big,
+    filter: Big,
+    last: Box<[u8]>,
     blocks: usize,
-    /// Where the filter begins and ends.
-    filter: std::ops::Range<usize>,
+    /// Byte offset where `meta` begins in the file (exact end of data blocks).
+    data_end: u64,
+    /// Start of the separator keys region inside `index`.
+    keys_start: usize,
+    format: Format,
 }
 impl Meta {
+    #[inline]
+    fn key_end_at(&self, i: usize) -> usize {
+        match self.format {
+            Format::V1 | Format::V2 => get_u32(&self.index, i * Place::SIZE_V12 + 12) as usize,
+            Format::V3Uniform => get_u32(&self.index, i * 4) as usize,
+            Format::V3Var => get_u32(&self.index, i * 8 + 4) as usize,
+        }
+    }
+    #[inline]
     fn place(&self, i: usize) -> Place {
-        let b = &self.all[i * Place::SIZE..][..Place::SIZE];
-        Place { at: get_u64(b, 0), len: get_u32(b, 8), key_end: get_u32(b, 12), hash: get_u64(b, 16) }
+        match self.format {
+            Format::V1 | Format::V2 => {
+                let b = &self.index[i * Place::SIZE_V12..][..Place::SIZE_V12];
+                Place { at: get_u64(b, 0), len: get_u32(b, 8), hash: get_u64(b, 16) }
+            }
+            Format::V3Uniform => Place {
+                at: (i as u64) * BLOCK as u64,
+                len: BLOCK as u32,
+                hash: 0,
+            },
+            Format::V3Var => {
+                let at = (get_u32(&self.index, i * 8) as u64) * BLOCK as u64;
+                let next_at = if i + 1 < self.blocks {
+                    (get_u32(&self.index, (i + 1) * 8) as u64) * BLOCK as u64
+                } else {
+                    self.data_end
+                };
+                Place {
+                    at,
+                    len: (next_at - at) as u32,
+                    hash: 0,
+                }
+            }
+        }
     }
+    #[inline]
     fn key(&self, i: usize) -> &[u8] {
-        let end = |i: usize| get_u32(&self.all, i * Place::SIZE + 12) as usize;
-        let from = if i == 0 { 0 } else { end(i - 1) };
-        &self.all[self.blocks * Place::SIZE..self.filter.start][from..end(i)]
+        let from = if i == 0 { 0 } else { self.key_end_at(i - 1) };
+        &self.index[self.keys_start..][from..self.key_end_at(i)]
     }
+    #[inline]
     fn filter(&self) -> &[u8] {
-        &self.all[self.filter.clone()]
+        &self.filter
     }
+    #[inline]
     fn last(&self) -> &[u8] {
-        &self.all[self.filter.end..]
+        &self.last
+    }
+    fn memory(&self) -> usize {
+        self.index.len() + self.filter.len() + self.last.len()
     }
     /// The only block that can hold `key`.
+    #[inline]
     fn find(&self, key: &[u8]) -> Option<usize> {
         let (mut a, mut b) = (0, self.blocks);
         while a < b {
@@ -188,7 +853,7 @@ struct Run {
     meta: Meta,
     entries: u64,
     bytes: u64,
-    padded: bool,
+    format: Format,
     /// No manifest names it any more: remove the file with the last reader.
     dead: AtomicBool,
 }
@@ -201,6 +866,7 @@ impl Drop for Run {
 }
 
 /// The entry at `*at`, which is moved past it.
+#[inline]
 fn entry<'a>(b: &'a [u8], at: &mut usize) -> io::Result<(&'a [u8], Option<&'a [u8]>)> {
     let head = b.get(*at..*at + 8).ok_or_else(|| bad("a block ends early"))?;
     let (k, v) = (get_u32(head, 0) as usize, get_u32(head, 4));
@@ -210,10 +876,120 @@ fn entry<'a>(b: &'a [u8], at: &mut usize) -> io::Result<(&'a [u8], Option<&'a [u
     Ok((&body[..k], (v != GONE).then_some(&body[k..])))
 }
 
-/// Where to go on after the entry that ends at `at`.
+/// Where to go on after the entry that ends at `at` (v2 blocks).
+#[inline]
 fn after_padding(b: &[u8], at: usize) -> usize {
     let next = at.next_multiple_of(BLOCK);
     if next - at < 8 || get_u32(b, at) == GONE { next } else { at }
+}
+
+/// Parse and validate a v3 block's trailer, returning `(entries_end, restarts_start, num_restarts)`.
+#[inline]
+fn v3_trailer(b: &[u8]) -> io::Result<(usize, usize, usize)> {
+    let n = b.len();
+    if n < V3_FIXED_TRAILER + 2 {
+        return Err(bad("a v3 block is too short"));
+    }
+    let entries_end = get_u32(b, n - V3_FIXED_TRAILER) as usize;
+    let num_restarts = get_u16(b, n - 6) as usize;
+    let restarts_start = n
+        .checked_sub(V3_FIXED_TRAILER + num_restarts * 2)
+        .ok_or_else(|| bad("a v3 block has invalid restart count"))?;
+    if num_restarts == 0 || entries_end > restarts_start {
+        return Err(bad("a v3 block trailer is out of bounds"));
+    }
+    Ok((entries_end, restarts_start, num_restarts))
+}
+
+/// Binary-search restart points inside a verified v3 block, then scan at most `RESTART_INTERVAL - 1` entries.
+#[inline]
+fn find_in_v3_block(b: &[u8], key: &[u8], out: &mut Vec<u8>) -> io::Result<Found> {
+    let (entries_end, restarts_start, num_restarts) = v3_trailer(b)?;
+    let restart_at = |i: usize| -> usize { get_u16(b, restarts_start + i * 2) as usize };
+
+    let (mut lo, mut hi) = (0usize, num_restarts);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let off = restart_at(mid);
+        if off + 8 > entries_end {
+            return Err(bad("a v3 restart offset is out of bounds"));
+        }
+        let klen = get_u32(b, off) as usize;
+        let k = b.get(off + 8..off + 8 + klen).ok_or_else(|| bad("a v3 restart key is truncated"))?;
+        match k.cmp(key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                let v = get_u32(b, off + 4);
+                out.clear();
+                if v == GONE {
+                    return Ok(Found::Buried);
+                }
+                let vl = v as usize;
+                let val = b.get(off + 8 + klen..off + 8 + klen + vl).ok_or_else(|| bad("a v3 value is truncated"))?;
+                out.extend_from_slice(val);
+                return Ok(Found::Live);
+            }
+        }
+    }
+    let Some(r) = lo.checked_sub(1) else {
+        return Ok(Found::Absent);
+    };
+    let mut at = restart_at(r);
+    let limit = if r + 1 < num_restarts {
+        restart_at(r + 1).min(entries_end)
+    } else {
+        entries_end
+    };
+    // Skip the restart entry itself: binary search already proved its key < `key`.
+    let rk = get_u32(b, at) as usize;
+    let rv = get_u32(b, at + 4);
+    at += 8 + rk + if rv == GONE { 0 } else { rv as usize };
+    let entries = &b[..entries_end];
+    while at < limit {
+        let (k, v) = entry(entries, &mut at)?;
+        match k.cmp(key) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => return Ok(Found::Absent),
+            std::cmp::Ordering::Equal => {
+                out.clear();
+                return Ok(match v {
+                    Some(v) => {
+                        out.extend_from_slice(v);
+                        Found::Live
+                    }
+                    None => Found::Buried,
+                });
+            }
+        }
+    }
+    Ok(Found::Absent)
+}
+
+/// Linear scan inside a verified v1 or v2 block.
+fn find_in_v12_block(b: &[u8], padded: bool, key: &[u8], out: &mut Vec<u8>) -> io::Result<Found> {
+    let mut at = 0;
+    while at < b.len() {
+        let (k, v) = entry(b, &mut at)?;
+        if k < key {
+            if padded {
+                at = after_padding(b, at);
+            }
+            continue;
+        }
+        if k > key {
+            break;
+        }
+        out.clear();
+        return Ok(match v {
+            Some(v) => {
+                out.extend_from_slice(v);
+                Found::Live
+            }
+            None => Found::Buried,
+        });
+    }
+    Ok(Found::Absent)
 }
 
 impl Run {
@@ -226,22 +1002,73 @@ impl Run {
         let bytes = file.metadata()?.len();
         let mut foot = [0; FOOTER];
         file.read_exact_at(&mut foot, bytes.checked_sub(FOOTER as u64).ok_or_else(|| bad("a run is too short"))?)?;
-        if *blake3::hash(&foot).as_bytes() != digest || &foot[..8] != MAGIC && &foot[..8] != MAGIC_1 {
+        if *blake3::hash(&foot).as_bytes() != digest {
             return Err(bad("a run has the wrong footer"));
         }
-        let [at, blocks, keys, words, entries] = [1, 2, 3, 4, 5].map(|i| get_u64(&foot, i * 8));
-        let (blocks, keys) = (blocks as usize, keys as usize);
-        let mut all = Big::zeroed((bytes - FOOTER as u64 - at) as usize);
-        file.read_exact_at(&mut all, at)?;
-        let filter = blocks * Place::SIZE + keys;
-        let filter = filter..filter + words as usize * 32;
-        if blake3::hash(&all).as_bytes()[..] != foot[48..] || filter.end > all.len() {
+        let magic = &foot[..8];
+        let [at, raw_blocks, keys, words, entries] = [1, 2, 3, 4, 5].map(|i| get_u64(&foot, i * 8));
+        let (format, blocks, keys_start) = if magic == MAGIC_3 {
+            let uniform = raw_blocks & FLAG_UNIFORM_4K != 0;
+            let blocks = (raw_blocks & !FLAG_UNIFORM_4K) as usize;
+            let format = if uniform { Format::V3Uniform } else { Format::V3Var };
+            let stride = if uniform { 4 } else { 8 };
+            if uniform && at != (blocks as u64).saturating_mul(BLOCK as u64)
+                || !uniform && !at.is_multiple_of(BLOCK as u64)
+            {
+                return Err(bad("a v3 run has inconsistent block geometry"));
+            }
+            (format, blocks, blocks.checked_mul(stride).ok_or_else(|| bad("block count overflow"))?)
+        } else if magic == MAGIC_2 {
+            let blocks = raw_blocks as usize;
+            (Format::V2, blocks, blocks.checked_mul(Place::SIZE_V12).ok_or_else(|| bad("block count overflow"))?)
+        } else if magic == MAGIC_1 {
+            let blocks = raw_blocks as usize;
+            (Format::V1, blocks, blocks.checked_mul(Place::SIZE_V12).ok_or_else(|| bad("block count overflow"))?)
+        } else {
+            return Err(bad("a run has the wrong footer"));
+        };
+        let meta_len = bytes
+            .checked_sub(FOOTER as u64)
+            .and_then(|end| end.checked_sub(at))
+            .ok_or_else(|| bad("a run footer offset is out of bounds"))? as usize;
+        let index_len = keys_start.checked_add(keys as usize).ok_or_else(|| bad("index overflow"))?;
+        let filter_len = (words as usize).checked_mul(32).ok_or_else(|| bad("filter overflow"))?;
+        let last_len = meta_len
+            .checked_sub(index_len)
+            .and_then(|r| r.checked_sub(filter_len))
+            .ok_or_else(|| bad("the index of a run is wrong"))?;
+        let mut index = Big::zeroed(index_len);
+        let mut filter = Big::zeroed(filter_len);
+        let mut last = vec![0u8; last_len].into_boxed_slice();
+        file.read_exact_at(&mut index, at)?;
+        file.read_exact_at(&mut filter, at + index_len as u64)?;
+        file.read_exact_at(&mut last, at + (index_len + filter_len) as u64)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&index);
+        hasher.update(&filter);
+        hasher.update(&last);
+        if hasher.finalize().as_bytes()[..] != foot[48..] {
             return Err(bad("the index of a run is wrong"));
         }
         // SAFETY: only a hint. Whoever reads on asks for more himself.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-        let meta = Meta { all, blocks, filter };
-        Ok(Self { id, file, path, digest, meta, entries, bytes, padded: &foot[..8] == MAGIC, dead: AtomicBool::new(false) })
+        let meta = Meta { index, filter, last, blocks, data_end: at, keys_start, format };
+        Ok(Self { id, file, path, digest, meta, entries, bytes, format, dead: AtomicBool::new(false) })
+    }
+    #[inline]
+    fn verify_block(&self, p: Place, b: &[u8]) -> io::Result<()> {
+        if self.format.is_v3() {
+            if b.len() < V3_FIXED_TRAILER + 2 {
+                return Err(bad(&format!("a block of {} is truncated", self.path.display())));
+            }
+            let stored = get_u32(b, b.len() - 4);
+            if block_crc32c(&b[..b.len() - 4], p.at) != stored {
+                return Err(bad(&format!("a block of {} is wrong", self.path.display())));
+            }
+        } else if short_hash(b) != p.hash {
+            return Err(bad(&format!("a block of {} is wrong", self.path.display())));
+        }
+        Ok(())
     }
     /// Read blocks `from..to`, which are neighbours, and check them.
     fn read(&self, from: usize, to: usize, buf: &mut Big) -> io::Result<()> {
@@ -249,13 +1076,22 @@ impl Run {
         buf.clear();
         buf.set_len((last.at + last.len as u64 - at) as usize);
         self.file.read_exact_at(buf, at)?;
-        for p in (from..to).map(|i| self.meta.place(i)) {
-            if short_hash(&buf[(p.at - at) as usize..][..p.len as usize]) != p.hash {
-                return Err(bad(&format!("a block of {} is wrong", self.path.display())));
-            }
+        for i in from..to {
+            let p = self.meta.place(i);
+            let slice = &buf[(p.at - at) as usize..][..p.len as usize];
+            self.verify_block(p, slice)?;
         }
         Ok(())
     }
+    #[inline]
+    fn find_in_block(&self, b: &[u8], key: &[u8], out: &mut Vec<u8>) -> io::Result<Found> {
+        if self.format.is_v3() {
+            find_in_v3_block(b, key, out)
+        } else {
+            find_in_v12_block(b, self.format.is_padded(), key, out)
+        }
+    }
+    #[inline]
     fn block_of(&self, key: &[u8], hash: u64) -> Option<usize> {
         if !Filter::may_have(self.meta.filter(), hash) || key > self.meta.last() {
             return None;
@@ -263,7 +1099,7 @@ impl Run {
         self.meta.find(key)
     }
     fn memory(&self) -> usize {
-        self.meta.all.len()
+        self.meta.memory()
     }
     /// Start reading blocks `from..to`, which will be needed.
     fn hint(&self, from: usize, to: usize) {
@@ -272,14 +1108,24 @@ impl Run {
         // SAFETY: no pointers involved.
         unsafe { libc::posix_fadvise(self.file.as_raw_fd(), a.at as i64, len as i64, libc::POSIX_FADV_WILLNEED) };
     }
+    /// Advise the kernel to drop already-consumed compaction pages from page cache.
+    fn advise_dontneed(&self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let (a, b) = (self.meta.place(from), self.meta.place(to - 1));
+        let len = b.at + b.len as u64 - a.at;
+        // SAFETY: no pointers involved.
+        unsafe { libc::posix_fadvise(self.file.as_raw_fd(), a.at as i64, len as i64, libc::POSIX_FADV_DONTNEED) };
+    }
 }
 
-/// Entries in the order of the keys, cut into blocks.
-#[derive(Default)]
+/// Entries in the order of the keys, cut into v3 blocks with restart points and CRC32C trailers.
 struct Blocks {
-    /// As in `Meta`.
-    places: Big,
+    at_pages: Big<Word32>,
+    key_ends: Big<Word32>,
     keys: Big,
+    uniform_4k: bool,
     count: usize,
     hashes: Big<u64>,
     /// The last block in it, still open, begins at `block`.
@@ -287,45 +1133,108 @@ struct Blocks {
     block: usize,
     /// Bytes before `buf`.
     at: u64,
+    restarts: Vec<u16>,
+    block_entries: usize,
+    prev_last: Vec<u8>,
     first: Vec<u8>,
     last: Vec<u8>,
     entries: u64,
+}
+impl Default for Blocks {
+    fn default() -> Self {
+        Self {
+            at_pages: Big::default(),
+            key_ends: Big::default(),
+            keys: Big::default(),
+            uniform_4k: true,
+            count: 0,
+            hashes: Big::default(),
+            buf: Big::default(),
+            block: 0,
+            at: 0,
+            restarts: Vec::with_capacity(16),
+            block_entries: 0,
+            prev_last: Vec::new(),
+            first: Vec::new(),
+            last: Vec::new(),
+            entries: 0,
+        }
+    }
 }
 impl Blocks {
     fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
         debug_assert!(self.entries == 0 || key > self.last.as_slice(), "entries out of order");
         let size = 8 + key.len() + value.map_or(0, <[u8]>::len);
-        if self.buf.len() > self.block && self.buf.len() - self.block + size > BLOCK {
+        let cur_entries_bytes = self.buf.len() - self.block;
+        let next_restarts = self.restarts.len() + usize::from(self.block_entries.is_multiple_of(RESTART_INTERVAL));
+        let trailer = next_restarts * 2 + V3_FIXED_TRAILER;
+        if cur_entries_bytes > 0 && cur_entries_bytes + size + trailer > BLOCK {
             self.end()?;
         }
         if self.buf.len() == self.block {
             self.first.clear();
             self.first.extend_from_slice(key);
+            self.restarts.clear();
+            self.block_entries = 0;
+        }
+        if self.block_entries.is_multiple_of(RESTART_INTERVAL) {
+            let off = self.buf.len() - self.block;
+            debug_assert!(off <= u16::MAX as usize);
+            self.restarts.push(off as u16);
         }
         self.buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(&value.map_or(GONE, |v| v.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(key);
         self.buf.extend_from_slice(value.unwrap_or(&[]));
+        self.block_entries += 1;
         self.hashes.push(hash_key_64(key));
         self.entries += 1;
         self.last.clear();
         self.last.extend_from_slice(key);
         Ok(())
     }
-    /// End the open block.
+    /// End the open block, writing its restart array and offset-bound CRC32C trailer.
     fn end(&mut self) -> io::Result<()> {
-        let b = &self.buf[self.block..];
-        if !b.is_empty() {
-            self.keys.extend_from_slice(&self.first);
-            let key_end = key_end(self.keys.len())?;
-            let at = self.at + self.block as u64;
-            let pad = b.len().next_multiple_of(BLOCK) - b.len();
-            self.buf.extend_from_slice(&[0xff; BLOCK][..pad]);
-            let b = &self.buf[self.block..];
-            self.places.extend_from_slice(&Place { at, len: b.len() as u32, key_end, hash: short_hash(b) }.bytes());
-            self.count += 1;
-            self.block = self.buf.len();
+        let entries_end = self.buf.len() - self.block;
+        if entries_end == 0 {
+            return Ok(());
         }
+        let sep = if self.count == 0 {
+            &self.first[..]
+        } else {
+            shortest_sep(&self.prev_last, &self.first)
+        };
+        self.keys.extend_from_slice(sep);
+        let ke = key_end(self.keys.len())?;
+        let at = self.at + self.block as u64;
+        let at_page = u32::try_from(at / BLOCK as u64)
+            .map_err(|_| io::Error::other("a run exceeds 16 TiB"))?;
+        let num_restarts = self.restarts.len();
+        let trailer = num_restarts * 2 + V3_FIXED_TRAILER;
+        let total = (entries_end + trailer).next_multiple_of(BLOCK);
+        if total != BLOCK {
+            self.uniform_4k = false;
+        }
+        let pad = total - entries_end - trailer;
+        static FF: [u8; BLOCK] = [0xff; BLOCK];
+        self.buf.extend_from_slice(&FF[..pad]);
+        for &r in &self.restarts {
+            self.buf.extend_from_slice(&r.to_le_bytes());
+        }
+        self.buf.extend_from_slice(&(entries_end as u32).to_le_bytes());
+        self.buf.extend_from_slice(&(num_restarts as u16).to_le_bytes());
+        let crc = block_crc32c(&self.buf[self.block..], at);
+        self.buf.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(self.buf.len() - self.block, total);
+
+        self.at_pages.push(Word32(at_page));
+        self.key_ends.push(Word32(ke));
+        self.prev_last.clear();
+        self.prev_last.extend_from_slice(&self.last);
+        self.restarts.clear();
+        self.block_entries = 0;
+        self.count += 1;
+        self.block = self.buf.len();
         Ok(())
     }
 }
@@ -342,21 +1251,21 @@ struct Writer {
 }
 impl Writer {
     fn new(file: File) -> io::Result<Self> {
-        let (queue, blocks) = sync_channel::<Big>(1);
+        let (queue, blocks) = sync_channel::<Big>(4);
         let run = move || {
             // SAFETY: no pointers involved.
             let direct = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_DIRECT != 0;
-            let (mut at, mut begun) = (0, 0);
+            let (mut at, mut begun, mut prev_begun) = (0usize, 0usize, 0usize);
             for b in blocks {
                 file.write_all_at(&b, at as u64)?;
                 at += b.len();
                 if !direct && at - begun >= SYNC_EVERY {
-                    // Have it written, and wait for the piece before, which makes the sync at
-                    // the end a short one.
+                    // Start writing the new window, and wait only for the immediately preceding window.
                     start_writing(&file, begun as i64, (at - begun) as i64, false)?;
-                    if begun > 0 {
-                        start_writing(&file, 0, begun as i64, true)?;
+                    if begun > prev_begun {
+                        start_writing(&file, prev_begun as i64, (begun - prev_begun) as i64, true)?;
                     }
+                    prev_begun = begun;
                     begun = at;
                 }
             }
@@ -411,18 +1320,49 @@ impl<'a> Builder<'a> {
         if self.blocks.block >= 1 << 20 { self.flush() } else { Ok(()) }
     }
     /// Add blocks that begin at 0, and with a later key than there is.
-    fn append(&mut self, new: Blocks) -> io::Result<()> {
+    fn append(&mut self, mut new: Blocks) -> io::Result<()> {
         self.flush()?;
-        let b = &mut self.blocks;
-        debug_assert!(b.buf.is_empty() && new.at == 0);
-        let keys = b.keys.len();
-        for p in new.places.as_chunks::<{ Place::SIZE }>().0 {
-            let key_end = key_end(keys + get_u32(p, 12) as usize)?;
-            let p = Place { at: b.at + get_u64(p, 0), len: get_u32(p, 8), key_end, hash: get_u64(p, 16) };
-            b.places.extend_from_slice(&p.bytes());
+        if new.count == 0 {
+            return Ok(());
         }
+        let b = &mut self.blocks;
+        debug_assert!(b.buf.is_empty() && new.at == 0 && new.block == new.buf.len());
+        let base_at = b.at;
+        let base_page = u32::try_from(base_at / BLOCK as u64)
+            .map_err(|_| io::Error::other("a run exceeds 16 TiB"))?;
+        let base_keys = b.keys.len();
+
+        // Adjust offset-bound CRC32C trailers in place when appending at non-zero offset.
+        if base_at != 0 {
+            for i in 0..new.count {
+                let start = (new.at_pages[i].0 as usize) * BLOCK;
+                let end = if i + 1 < new.count {
+                    (new.at_pages[i + 1].0 as usize) * BLOCK
+                } else {
+                    new.block
+                };
+                let old_at = start as u64;
+                let new_at = base_at + old_at;
+                let crc_at = end - 4;
+                let fixed = get_u32(&new.buf, crc_at) ^ mix_offset(old_at) ^ mix_offset(new_at);
+                new.buf[crc_at..end].copy_from_slice(&fixed.to_le_bytes());
+            }
+        }
+
+        b.at_pages.reserve(new.count);
+        for p in new.at_pages.iter() {
+            b.at_pages.push(Word32(
+                p.0.checked_add(base_page).ok_or_else(|| io::Error::other("a run exceeds 16 TiB"))?,
+            ));
+        }
+        b.key_ends.reserve(new.count);
+        for ke in new.key_ends.iter() {
+            b.key_ends.push(Word32(key_end(base_keys + ke.0 as usize)?));
+        }
+        b.uniform_4k &= new.uniform_4k;
         b.count += new.count;
         b.keys.extend_from_slice(&new.keys);
+        b.prev_last = new.prev_last;
         (b.block, b.buf, b.hashes, b.last) = (new.block, new.buf, new.hashes, new.last);
         b.entries += new.entries;
         self.flush()
@@ -448,28 +1388,78 @@ impl<'a> Builder<'a> {
         self.blocks.end()?;
         self.flush()?;
         self.out.finish()?;
-        let b = &self.blocks;
-        if b.entries == 0 {
-            fs::remove_file(Run::path(self.dir, self.id))?;
+        let path = Run::path(self.dir, self.id);
+        if self.blocks.entries == 0 {
+            fs::remove_file(&path)?;
             return Ok(None);
         }
-        // The places move on; there is no need for a second copy of anything but the keys.
-        let mut meta = std::mem::take(&mut self.blocks.places);
-        let b = &self.blocks;
-        meta.extend_from_slice(&b.keys);
-        meta.extend_from_slice(&self.filter);
-        meta.extend_from_slice(&b.last);
-        let mut foot = MAGIC.to_vec();
-        let n = [b.at, b.count as u64, b.keys.len() as u64, self.filter.len() as u64 / 32, b.entries];
-        foot.extend(n.iter().flat_map(|n| n.to_le_bytes()));
-        foot.extend_from_slice(blake3::hash(&meta).as_bytes());
-        // This is not made of whole blocks, and it is read again right away.
-        let file = File::options().write(true).open(Run::path(self.dir, self.id))?;
-        file.write_all_at(&meta, b.at)?;
-        file.write_all_at(&foot, b.at + meta.len() as u64)?;
-        file.sync_all()?;
-        drop(meta);
-        Run::open(self.dir, self.id, *blake3::hash(&foot).as_bytes()).map(Some)
+        let uniform = self.blocks.uniform_4k;
+        let blocks = self.blocks.count;
+        let data_end = self.blocks.at;
+        let entries = self.blocks.entries;
+        let format = if uniform { Format::V3Uniform } else { Format::V3Var };
+        let places_len = blocks * if uniform { 4 } else { 8 };
+        let keys_len = self.blocks.keys.len();
+        let filter_len = self.filter.len();
+        let index_len = places_len + keys_len;
+
+        // Pack only places + separator keys into `index` and move `self.filter` directly
+        // into `Meta` without copying — avoids doubling the large filter buffer in RAM.
+        let mut index = Big::zeroed(index_len);
+        if uniform {
+            for (i, ke) in self.blocks.key_ends.iter().enumerate() {
+                index[i * 4..i * 4 + 4].copy_from_slice(&ke.0.to_le_bytes());
+            }
+        } else {
+            for (i, (ap, ke)) in self.blocks.at_pages.iter().zip(self.blocks.key_ends.iter()).enumerate() {
+                let base = i * 8;
+                index[base..base + 4].copy_from_slice(&ap.0.to_le_bytes());
+                index[base + 4..base + 8].copy_from_slice(&ke.0.to_le_bytes());
+            }
+        }
+        drop(std::mem::take(&mut self.blocks.at_pages));
+        drop(std::mem::take(&mut self.blocks.key_ends));
+
+        let keys_start = places_len;
+        index[keys_start..].copy_from_slice(&self.blocks.keys);
+        drop(std::mem::take(&mut self.blocks.keys));
+        let filter = std::mem::take(&mut self.filter);
+        let last = std::mem::take(&mut self.blocks.last).into_boxed_slice();
+        let meta_len = index_len + filter_len + last.len();
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&index);
+        hasher.update(&filter);
+        hasher.update(&last);
+
+        let mut foot = [0u8; FOOTER];
+        foot[..8].copy_from_slice(MAGIC_3);
+        let raw_blocks = (blocks as u64) | if uniform { FLAG_UNIFORM_4K } else { 0 };
+        let words = (filter_len / 32) as u64;
+        for (idx, val) in [data_end, raw_blocks, keys_len as u64, words, entries].into_iter().enumerate() {
+            let off = (idx + 1) * 8;
+            foot[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        foot[48..].copy_from_slice(hasher.finalize().as_bytes());
+        let digest = *blake3::hash(&foot).as_bytes();
+
+        // Write metadata and footer, sync durably (including directory entry outside `next` lock),
+        // then reuse `index` and `filter` directly without re-reading.
+        let bytes = data_end + meta_len as u64 + FOOTER as u64;
+        {
+            let file = File::options().write(true).open(&path)?;
+            file.write_all_at(&index, data_end)?;
+            file.write_all_at(&filter, data_end + index_len as u64)?;
+            file.write_all_at(&last, data_end + (index_len + filter_len) as u64)?;
+            file.write_all_at(&foot, data_end + meta_len as u64)?;
+            file.sync_all()?;
+        }
+        sync_dir(self.dir)?;
+        let file = File::open(&path)?;
+        // SAFETY: only a hint.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        let meta = Meta { index, filter, last, blocks, data_end, keys_start, format };
+        Ok(Some(Run { id: self.id, file, path, digest, meta, entries, bytes, format, dead: AtomicBool::new(false) }))
     }
 }
 
@@ -478,22 +1468,108 @@ struct Reader {
     run: Arc<Run>,
     buf: Big,
     at: usize,
+    /// End of valid entries for the current block inside `buf`.
+    block_end: usize,
+    /// Current block index inside `buf`, and the range `buf_from..buf_to` currently loaded.
+    buf_from: usize,
+    buf_block: usize,
+    buf_to: usize,
+    buf_base_at: u64,
     /// The next block to read, and how many at once.
     block: usize,
     ahead: usize,
+    /// Drop consumed blocks from Linux page cache (used by background compactions).
+    advise_dontneed: bool,
     /// The current entry: its place in `buf`, and where the value begins; `None` at the end.
     key: Option<std::ops::Range<usize>>,
     value: Option<std::ops::Range<usize>>,
 }
 impl Reader {
-    fn new(run: Arc<Run>, start: &[u8], ahead: usize) -> io::Result<Self> {
+    fn new(run: Arc<Run>, start: &[u8], ahead: usize, advise_dontneed: bool) -> io::Result<Self> {
         let block = run.meta.find(start).unwrap_or(0);
-        let mut r = Self { run, buf: Big::default(), at: 0, block, ahead, key: None, value: None };
-        r.next()?;
-        while r.key().is_some_and(|k| k < start) {
+        let mut r = Self {
+            run,
+            buf: Big::default(),
+            at: 0,
+            block_end: 0,
+            buf_from: block,
+            buf_block: block,
+            buf_to: block,
+            buf_base_at: 0,
+            block,
+            ahead,
+            advise_dontneed,
+            key: None,
+            value: None,
+        };
+        if !start.is_empty() && r.run.format.is_v3() {
+            r.seek_v3(start)?;
+        } else {
             r.next()?;
+            while r.key().is_some_and(|k| k < start) {
+                r.next()?;
+            }
         }
         Ok(r)
+    }
+    /// Position a v3 reader near `start` using restart-point binary search in its first block.
+    fn seek_v3(&mut self, start: &[u8]) -> io::Result<()> {
+        if !self.load_next_block()? {
+            self.key = None;
+            return Ok(());
+        }
+        let p = self.run.meta.place(self.buf_block);
+        let block_start = (p.at - self.buf_base_at) as usize;
+        let block_slice = &self.buf[block_start..block_start + p.len as usize];
+        let (entries_end, restarts_start, num_restarts) = v3_trailer(block_slice)?;
+        let restart_at = |i: usize| -> usize { get_u16(block_slice, restarts_start + i * 2) as usize };
+        let (mut lo, mut hi) = (0usize, num_restarts);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let off = restart_at(mid);
+            if off + 8 > entries_end {
+                return Err(bad("a v3 restart offset is out of bounds"));
+            }
+            let klen = get_u32(block_slice, off) as usize;
+            let k = block_slice
+                .get(off + 8..off + 8 + klen)
+                .ok_or_else(|| bad("a v3 restart key is truncated"))?;
+            if k < start { lo = mid + 1 } else { hi = mid }
+        }
+        self.at = block_start + restart_at(lo.saturating_sub(1));
+        self.next()?;
+        while self.key().is_some_and(|k| k < start) {
+            self.next()?;
+        }
+        Ok(())
+    }
+    fn load_next_block(&mut self) -> io::Result<bool> {
+        if self.buf_block >= self.buf_to {
+            if self.advise_dontneed && self.buf_from < self.buf_to {
+                self.run.advise_dontneed(self.buf_from, self.buf_to);
+            }
+            let to = (self.block + self.ahead).min(self.run.meta.blocks);
+            if self.block == to {
+                return Ok(false);
+            }
+            self.run.read(self.block, to, &mut self.buf)?;
+            self.buf_from = self.block;
+            self.buf_block = self.block;
+            self.buf_to = to;
+            self.buf_base_at = self.run.meta.place(self.block).at;
+            self.block = to;
+            self.ahead = (self.ahead * 2).min(64);
+        }
+        let p = self.run.meta.place(self.buf_block);
+        let start = (p.at - self.buf_base_at) as usize;
+        self.at = start;
+        self.block_end = if self.run.format.is_v3() {
+            let (entries_end, _, _) = v3_trailer(&self.buf[start..start + p.len as usize])?;
+            start + entries_end
+        } else {
+            start + p.len as usize
+        };
+        Ok(true)
     }
     fn key(&self) -> Option<&[u8]> {
         self.key.clone().map(|k| &self.buf[k])
@@ -502,32 +1578,43 @@ impl Reader {
         self.value.clone().map(|v| &self.buf[v])
     }
     fn next(&mut self) -> io::Result<()> {
-        if self.run.padded {
+        if self.run.format == Format::V2 && self.at < self.block_end {
             self.at = after_padding(&self.buf, self.at);
         }
-        if self.at == self.buf.len() {
-            let to = (self.block + self.ahead).min(self.run.meta.blocks);
-            if self.block == to {
+        while self.at >= self.block_end {
+            if self.buf_block < self.buf_to && self.block_end > 0 {
+                self.buf_block += 1;
+            }
+            if !self.load_next_block()? {
                 self.key = None;
                 return Ok(());
             }
-            self.run.read(self.block, to, &mut self.buf)?;
-            (self.at, self.block, self.ahead) = (0, to, (self.ahead * 2).min(64));
         }
         let from = self.at + 8;
-        let (k, v) = entry(&self.buf, &mut self.at)?;
+        let (k, v) = entry(&self.buf[..self.block_end], &mut self.at)?;
         self.key = Some(from..from + k.len());
         self.value = v.map(|v| from + k.len()..from + k.len() + v.len());
         Ok(())
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if self.advise_dontneed && self.buf_from < self.buf_to {
+            self.run.advise_dontneed(self.buf_from, self.buf_to);
+        }
     }
 }
 
 /// Several runs as one. The newest come first.
 struct Merged(Vec<Reader>);
 impl Merged {
-    fn new(runs: &[Arc<Run>], start: &[u8], ahead: impl Fn(&Run) -> usize) -> io::Result<Self> {
+    fn new(runs: &[Arc<Run>], start: &[u8], advise_dontneed: bool, ahead: impl Fn(&Run) -> usize) -> io::Result<Self> {
         let inside = runs.iter().filter(|r| r.meta.last() >= start);
-        Ok(Self(inside.map(|r| Reader::new(r.clone(), start, ahead(r))).collect::<io::Result<_>>()?))
+        Ok(Self(
+            inside
+                .map(|r| Reader::new(r.clone(), start, ahead(r), advise_dontneed))
+                .collect::<io::Result<_>>()?,
+        ))
     }
     /// Hand the next key and its newest value to `f`; `None` at the end.
     fn next<R>(&mut self, f: impl FnOnce(&[u8], Option<&[u8]>) -> R) -> io::Result<Option<R>> {
@@ -579,7 +1666,8 @@ pub struct DiskStats {
 
 struct Shared {
     dir: PathBuf,
-    runs: RwLock<Arc<Runs>>,
+    runs: RunsCell,
+    cache: BlockCache,
     /// Number of the next run. Locked while the list changes.
     next: Mutex<u64>,
     /// Runs being merged. Lock `next` first.
@@ -612,7 +1700,7 @@ const MANIFEST: &str = "MANIFEST";
 
 impl Shared {
     fn runs(&self) -> Arc<Runs> {
-        self.runs.read().unwrap().clone()
+        self.runs.snapshot()
     }
     fn number(&self) -> u64 {
         let mut n = self.next.lock().unwrap();
@@ -633,15 +1721,16 @@ impl Shared {
         let mut f = File::create(&tmp)?;
         f.write_all(&m)?;
         f.sync_all()?;
-        // The new runs' names must not come after the manifest that mentions them.
-        sync_dir(&self.dir)?;
+        // Each new run's directory entry was already synced in `Builder::finish`.
         fs::rename(&tmp, self.dir.join(MANIFEST))?;
         sync_dir(&self.dir)?;
-        let old = std::mem::replace(&mut *self.runs.write().unwrap(), Arc::new(new));
+        let old = self.runs.swap(new);
         let now = self.runs();
         for r in old.iter().filter(|r| !now.iter().any(|n| n.id == r.id)) {
             r.dead.store(true, Release);
         }
+        drop(old);
+        self.runs.reclaim();
         self.changed.notify_all();
         Ok(())
     }
@@ -668,7 +1757,7 @@ impl Shared {
     fn merge(&self, picked: &[Arc<Run>], oldest: bool) -> io::Result<()> {
         let most = picked.iter().map(|r| r.entries as usize).sum();
         let mut out = Builder::new(&self.dir, self.number(), most)?;
-        let mut all = Merged::new(picked, &[], |_| 64)?;
+        let mut all = Merged::new(picked, &[], true, |_| 64)?;
         // What a deleted key hides is among these runs, or there is something older.
         while let Some(r) = all.next(|k, v| if oldest && v.is_none() { Ok(()) } else { out.add(k, v) })? {
             r?;
@@ -677,6 +1766,7 @@ impl Shared {
                 return Ok(());
             }
         }
+        drop(all);
         let new = out.finish()?;
         let next = self.next.lock().unwrap();
         // The list may have changed in the meantime, but not between these.
@@ -698,10 +1788,13 @@ impl Shared {
         }
         let _gone = Gone(self);
         while !self.stop.load(Acquire) {
+            self.runs.reclaim();
             let g = self.next.lock().unwrap();
             let (runs, mut busy) = (self.runs(), self.busy.lock().unwrap());
             let size = |p: &std::ops::Range<usize>| runs[p.clone()].iter().map(|r| r.bytes).sum::<u64>();
-            let spare = self.large.load(Relaxed) + 1 < MERGERS;
+            // Allow at most one large (>256 MiB) merge at a time so two giant merges
+            // never double peak metadata RSS or saturate NVMe against drains/WAL.
+            let spare = self.large.load(Relaxed) == 0;
             let Some(p) = Self::pick(&runs, &busy).filter(|p| spare || size(p) <= LARGE) else {
                 drop(busy);
                 if !self.stop.load(Acquire) {
@@ -731,7 +1824,12 @@ impl Shared {
 }
 
 impl Disk {
+    #[cfg(test)]
     pub fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_with_cache(dir, DEFAULT_CACHE_BYTES)
+    }
+
+    pub fn open_with_cache(dir: &Path, cache_bytes: usize) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         if let Some(parent) = dir.parent() {
             sync_dir(parent)?;
@@ -760,7 +1858,8 @@ impl Disk {
         }
         let s = Arc::new(Shared {
             dir: dir.into(),
-            runs: RwLock::new(Arc::new(runs)),
+            runs: RunsCell::new(runs),
+            cache: BlockCache::new(cache_bytes),
             next: Mutex::new(next),
             busy: Mutex::default(),
             large: AtomicUsize::new(0),
@@ -837,33 +1936,34 @@ impl Disk {
 
     /// How far merging is behind: 0 is not at all, and at 1 drains have to wait.
     pub fn behind(&self) -> f64 {
-        (self.s.runs().len() as f64 - 2.0 * MANY as f64).max(0.0) / (MOST - 2 * MANY) as f64
+        let n = self.s.runs.with(|r| r.len());
+        (n as f64 - 2.0 * MANY as f64).max(0.0) / (MOST - 2 * MANY) as f64
     }
 
-    fn find_in(runs: &Runs, key: &[u8], hash: u64, buf: &mut Big, out: &mut Vec<u8>) -> io::Result<Found> {
+    #[inline]
+    fn find_in(
+        runs: &Runs,
+        cache: &BlockCache,
+        key: &[u8],
+        hash: u64,
+        buf: &mut Big,
+        out: &mut Vec<u8>,
+    ) -> io::Result<Found> {
         for r in runs.iter() {
             let Some(b) = r.block_of(key, hash) else { continue };
+            let ck = BlockKey { run_id: r.id, block: b as u32 };
+            if let Some(res) = cache.get_with(ck, |block| r.find_in_block(block, key, out)) {
+                let found = res?;
+                if found != Found::Absent {
+                    return Ok(found);
+                }
+                continue;
+            }
             r.read(b, b + 1, buf)?;
-            let mut at = 0;
-            while at < buf.len() {
-                let (k, v) = entry(buf, &mut at)?;
-                if k < key {
-                    if r.padded {
-                        at = after_padding(buf, at);
-                    }
-                    continue;
-                }
-                if k > key {
-                    break;
-                }
-                out.clear();
-                return Ok(match v {
-                    Some(v) => {
-                        out.extend_from_slice(v);
-                        Found::Live
-                    }
-                    None => Found::Buried,
-                });
+            cache.insert(ck, buf);
+            let found = r.find_in_block(buf, key, out)?;
+            if found != Found::Absent {
+                return Ok(found);
             }
         }
         Ok(Found::Absent)
@@ -871,7 +1971,10 @@ impl Disk {
     /// Value of `key` into `out`.
     pub fn find(&self, key: &[u8], out: &mut Vec<u8>) -> Found {
         thread_local!(static BUF: std::cell::RefCell<Big> = std::cell::RefCell::default());
-        BUF.with_borrow_mut(|b| must(Self::find_in(&self.s.runs(), key, hash_key_64(key), b, out)))
+        let hash = hash_key_64(key);
+        BUF.with_borrow_mut(|b| {
+            self.s.runs.with(|runs| must(Self::find_in(runs, &self.s.cache, key, hash, b, out)))
+        })
     }
     #[cfg(test)]
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -885,14 +1988,17 @@ impl Disk {
         if keys.len() > 1 {
             for (k, h) in keys.iter().zip(&hashes) {
                 if let Some((r, b)) = runs.iter().find_map(|r| Some((r, r.block_of(k, *h)?))) {
-                    r.hint(b, b + 1);
+                    let ck = BlockKey { run_id: r.id, block: b as u32 };
+                    if self.s.cache.get_with(ck, |_| ()).is_none() {
+                        r.hint(b, b + 1);
+                    }
                 }
             }
         }
         let mut buf = Big::default();
         let get = |(k, h): (&&[u8], &u64)| {
             let mut v = Vec::new();
-            (must(Self::find_in(&runs, k, *h, &mut buf, &mut v)) == Found::Live).then_some(v)
+            (must(Self::find_in(&runs, &self.s.cache, k, *h, &mut buf, &mut v)) == Found::Live).then_some(v)
         };
         keys.iter().zip(&hashes).map(get).collect()
     }
@@ -911,7 +2017,7 @@ impl Disk {
                 r.hint(from, (from + ahead(r)).min(r.meta.blocks));
             }
         }
-        let mut all = must(Merged::new(&runs, start, ahead));
+        let mut all = must(Merged::new(&runs, start, false, ahead));
         while out.len() < most {
             let next = all.next(|k, v| {
                 let inside = end.is_none_or(|e| k < e);
@@ -928,10 +2034,11 @@ impl Disk {
     }
     /// Every live pair.
     pub fn each(&self, mut f: impl FnMut(&[u8], &[u8])) {
-        let mut all = must(Merged::new(&self.s.runs(), &[], |_| 64));
+        let mut all = must(Merged::new(&self.s.runs(), &[], false, |_| 64));
         while must(all.next(|k, v| if let Some(v) = v { f(k, v) })).is_some() {}
     }
     pub fn stats(&self) -> DiskStats {
+        self.s.runs.reclaim();
         let runs = self.s.runs();
         DiskStats {
             runs: runs.len(),
@@ -1049,8 +2156,8 @@ mod tests {
         assert_eq!(Disk::open(&d.0).unwrap().get(&7u64.to_be_bytes()), Some(vec![1; 40]));
     }
 
-    /// A run as the first version wrote it, without padding.
-    fn write_version_1(d: &Path, pairs: &[(Vec<u8>, Option<Vec<u8>>)]) {
+    /// Write a legacy v1 (unpadded) or v2 (4K-padded) run file.
+    fn write_legacy_version(d: &Path, magic: &[u8; 8], padded: bool, pairs: &[(Vec<u8>, Option<Vec<u8>>)]) {
         let (mut file, mut places, mut keys) = (Vec::new(), Vec::new(), Vec::new());
         let mut filter = vec![0; Filter::size(pairs.len())];
         for some in pairs.chunks(30) {
@@ -1062,14 +2169,18 @@ mod tests {
                 b.extend(v.iter().flatten());
                 Filter::add(&mut filter, hash_key_64(k));
             }
+            if padded {
+                let pad = b.len().next_multiple_of(BLOCK) - b.len();
+                b.extend(std::iter::repeat_n(0xffu8, pad));
+            }
             keys.extend(&some[0].0);
             let (at, len, hash) = (file.len() as u64, b.len() as u32, short_hash(&b));
-            places.extend(Place { at, len, key_end: keys.len() as u32, hash }.bytes());
+            places.extend(Place { at, len, hash }.bytes_v12(keys.len() as u32));
             file.extend(b);
         }
         let n = [file.len(), places.len() / 24, keys.len(), filter.len() / 32, pairs.len()];
         let meta = [&places[..], &keys, &filter, &pairs.last().unwrap().0].concat();
-        let mut foot = MAGIC_1.to_vec();
+        let mut foot = magic.to_vec();
         foot.extend(n.iter().flat_map(|n| (*n as u64).to_le_bytes()));
         foot.extend(blake3::hash(&meta).as_bytes());
         let mut m = 2u64.to_le_bytes().to_vec();
@@ -1080,12 +2191,13 @@ mod tests {
         fs::write(Run::path(d, 1), [file, meta, foot].concat()).unwrap();
         fs::write(d.join(MANIFEST), m).unwrap();
     }
+
     #[test]
     fn reads_files_of_the_first_version() {
         let d = dir("version1");
         let old = |i: u64| (!i.is_multiple_of(7)).then(|| vec![i as u8; (i % 150) as usize]);
         let pairs: Vec<_> = (0..20_000u64).map(|i| (i.to_be_bytes().to_vec(), old(i))).collect();
-        write_version_1(&d.0, &pairs);
+        write_legacy_version(&d.0, MAGIC_1, false, &pairs);
         let disk = Disk::open(&d.0).unwrap();
         let check = |new: u64| {
             let want = |i: u64| if i < new { Some(vec![9; 300]) } else { old(i) };
@@ -1106,7 +2218,72 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         check(15_000);
-        assert!(disk.s.runs()[0].padded);
+        assert!(disk.s.runs()[0].format.is_v3());
+    }
+
+    #[test]
+    fn reads_files_of_the_second_version() {
+        let d = dir("version2");
+        let old = |i: u64| (!i.is_multiple_of(5)).then(|| vec![(i * 3) as u8; (i % 120) as usize]);
+        let pairs: Vec<_> = (0..10_000u64).map(|i| (i.to_be_bytes().to_vec(), old(i))).collect();
+        write_legacy_version(&d.0, MAGIC_2, true, &pairs);
+        let disk = Disk::open(&d.0).unwrap();
+        assert_eq!(disk.s.runs()[0].format, Format::V2);
+        for i in 0..10_000u64 {
+            assert_eq!(disk.get(&i.to_be_bytes()), old(i));
+        }
+        let live: Vec<_> = (0..10_000u64).filter_map(|i| Some((i.to_be_bytes().to_vec(), old(i)?))).collect();
+        assert_eq!(disk.range(&[], None, usize::MAX), live);
+    }
+
+    #[test]
+    fn block_crc32c_matches_scalar() {
+        let mut r = rng(42);
+        let mut buf = [0u8; BLOCK - 4];
+        for b in &mut buf {
+            *b = r(256) as u8;
+        }
+        assert_eq!(raw_block_crc32c(&buf), crate::manifold::memory_id::crc32c_scalar(&buf));
+        // Offset binding detects misplaced blocks.
+        assert_ne!(block_crc32c(&buf, 0), block_crc32c(&buf, BLOCK as u64));
+        // Arbitrary non-4K length matches scalar.
+        assert_eq!(raw_block_crc32c(&buf[..1234]), crate::manifold::memory_id::crc32c_scalar(&buf[..1234]));
+    }
+
+    #[test]
+    fn lock_free_runs_snapshot_concurrent() {
+        let d = dir("concurrent-runs");
+        let disk = Arc::new(Disk::open_with_cache(&d.0, 2 << 20).unwrap());
+        let mut init = Entries::default();
+        for i in 0..4000u64 {
+            init.push(&i.to_be_bytes(), Some(&i.to_le_bytes()));
+        }
+        disk.add(&init, false, || ()).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let disk = disk.clone();
+                let stop = stop.clone();
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    let mut i = t;
+                    while !stop.load(Relaxed) {
+                        let k = (i % 4000).to_be_bytes();
+                        assert_eq!(disk.find(&k, &mut out), Found::Live);
+                        i += 8;
+                    }
+                });
+            }
+            for round in 0..10u64 {
+                let mut e = Entries::default();
+                for i in 0..200u64 {
+                    e.push(&((round * 200 + i) % 4000).to_be_bytes(), Some(&round.to_le_bytes()));
+                }
+                disk.add(&e, false, || ()).unwrap();
+            }
+            stop.store(true, Release);
+        });
     }
 
     #[test]
