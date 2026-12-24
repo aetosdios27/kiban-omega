@@ -9,23 +9,222 @@
 //!   -> Entity("hyperion_labs") -> Memory 2 ("Hyperion Labs moved HQ to Zurich")
 //! ```
 //!
-//! Uses active-frontier sparse PPR (`p_{t+1} = alpha * s + (1 - alpha) * A^T p_t`)
-//! over bipartite `Entity <-> MemoryId` adjacency lists so 10 iterations over 50k nodes
-//! and 200k edges execute in tens of microseconds.
+//! Uses adaptive sparse-to-fused-dense Personalized PageRank (`p_{t+1} = alpha * s + (1 - alpha) * A^T p_t`)
+//! over bipartite `Entity <-> MemoryId` adjacency lists / CSR with thread-local zero-allocation scratch.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
-/// Fast deterministic entity extractor for agent memories (zero LLM required):
-/// extracts capitalized proper nouns/phrases, `snake_case` / `camelCase` identifiers,
-/// `key:value` tags, and explicit handles, normalized to lowercase.
-pub fn extract_entities(text: &str) -> Vec<String> {
-    let mut entities: HashSet<String> = HashSet::new();
+use super::seismic::FxBuildHasher;
+
+#[inline]
+fn is_entity_split_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'(' | b')' | b'[' | b']' | b'"' | b'\'')
+}
+
+#[inline]
+fn is_entity_trim_byte(b: u8) -> bool {
+    matches!(b, b'.' | b'!' | b'?' | b':')
+}
+
+#[inline]
+fn trim_ascii_punct(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if is_entity_trim_byte(first) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if is_entity_trim_byte(last) {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[inline]
+fn emit_ascii_lower<F: FnMut(&str)>(slice: &[u8], emit: &mut F) {
+    if slice.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf[..slice.len()].iter_mut().zip(slice) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // SAFETY: all bytes are ASCII.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..slice.len()]) };
+        emit(s);
+    } else {
+        let mut s = String::with_capacity(slice.len());
+        for &b in slice {
+            s.push(b.to_ascii_lowercase() as char);
+        }
+        emit(&s);
+    }
+}
+
+/// Zero-allocation streaming entity extractor (may emit duplicates; callers deduplicate).
+/// Matches [`extract_entities`] semantics identically.
+pub(crate) fn for_each_entity<F: FnMut(&str)>(text: &str, mut emit: F) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+
+        // Collect token spans with a tiny 3-slot sliding window (zero Vec allocation!).
+        let mut cursor = 0usize;
+        let fetch = |cur: &mut usize| -> Option<(usize, usize)> {
+            while *cur < n && is_entity_split_byte(bytes[*cur]) {
+                *cur += 1;
+            }
+            if *cur >= n {
+                return None;
+            }
+            let start = *cur;
+            while *cur < n && !is_entity_split_byte(bytes[*cur]) {
+                *cur += 1;
+            }
+            Some((start, *cur))
+        };
+
+        let mut win: [Option<(usize, usize)>; 3] =
+            [fetch(&mut cursor), fetch(&mut cursor), fetch(&mut cursor)];
+
+        let mut phrase_buf = [0u8; 256];
+        let mut phrase_overflow = String::new();
+
+        while let Some((s0, e0)) = win[0] {
+            let raw = trim_ascii_punct(&bytes[s0..e0]);
+            if raw.len() < 2 {
+                win[0] = win[1];
+                win[1] = win[2];
+                win[2] = fetch(&mut cursor);
+                continue;
+            }
+            let is_cap = raw[0].is_ascii_uppercase();
+            if is_cap {
+                // Merge up to 3 consecutive capitalized tokens into a phrase.
+                let mut count = 1usize;
+                let mut raws: [&[u8]; 3] = [raw, &[], &[]];
+                for slot in 1..3 {
+                    if let Some((sj, ej)) = win[slot] {
+                        let next_raw = trim_ascii_punct(&bytes[sj..ej]);
+                        if next_raw.len() >= 2 && next_raw[0].is_ascii_uppercase() {
+                            raws[slot] = next_raw;
+                            count += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                let total_len: usize =
+                    raws[..count].iter().map(|r| r.len()).sum::<usize>() + (count - 1);
+                if total_len <= phrase_buf.len() {
+                    let mut off = 0usize;
+                    for (idx, r) in raws[..count].iter().enumerate() {
+                        if idx > 0 {
+                            phrase_buf[off] = b' ';
+                            off += 1;
+                        }
+                        for &b in *r {
+                            phrase_buf[off] = b.to_ascii_lowercase();
+                            off += 1;
+                        }
+                    }
+                    // SAFETY: all bytes are ASCII.
+                    let phrase = unsafe { std::str::from_utf8_unchecked(&phrase_buf[..off]) };
+                    if !is_common_sentence_starter(phrase) {
+                        emit(phrase);
+                    }
+                } else {
+                    phrase_overflow.clear();
+                    for (idx, r) in raws[..count].iter().enumerate() {
+                        if idx > 0 {
+                            phrase_overflow.push(' ');
+                        }
+                        for &b in *r {
+                            phrase_overflow.push(b.to_ascii_lowercase() as char);
+                        }
+                    }
+                    if !is_common_sentence_starter(&phrase_overflow) {
+                        emit(&phrase_overflow);
+                    }
+                }
+
+                // Also emit individual capitalized words (>= 3 bytes) when part of a multi-word phrase.
+                if count > 1 {
+                    for r in &raws[..count] {
+                        if r.len() >= 3 {
+                            if r.len() <= phrase_buf.len() {
+                                for (dst, &src) in phrase_buf[..r.len()].iter_mut().zip(*r) {
+                                    *dst = src.to_ascii_lowercase();
+                                }
+                                let w = unsafe {
+                                    std::str::from_utf8_unchecked(&phrase_buf[..r.len()])
+                                };
+                                if !is_common_sentence_starter(w) {
+                                    emit(w);
+                                }
+                            } else {
+                                phrase_overflow.clear();
+                                for &b in *r {
+                                    phrase_overflow.push(b.to_ascii_lowercase() as char);
+                                }
+                                if !is_common_sentence_starter(&phrase_overflow) {
+                                    emit(&phrase_overflow);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Advance window by `count`
+                match count {
+                    1 => {
+                        win[0] = win[1];
+                        win[1] = win[2];
+                        win[2] = fetch(&mut cursor);
+                    }
+                    2 => {
+                        win[0] = win[2];
+                        win[1] = fetch(&mut cursor);
+                        win[2] = fetch(&mut cursor);
+                    }
+                    _ => {
+                        win[0] = fetch(&mut cursor);
+                        win[1] = fetch(&mut cursor);
+                        win[2] = fetch(&mut cursor);
+                    }
+                }
+                continue;
+            } else {
+                let has_internal_cap = raw[1..].iter().any(|b| b.is_ascii_uppercase());
+                let has_code_sep =
+                    raw[0] == b'@' || raw.contains(&b'_') || raw.windows(2).any(|w| w == b"::");
+                if has_internal_cap || has_code_sep {
+                    emit_ascii_lower(raw, &mut emit);
+                }
+                win[0] = win[1];
+                win[1] = win[2];
+                win[2] = fetch(&mut cursor);
+            }
+        }
+        return;
+    }
+
+    // Unicode fallback (exact original semantics).
     let tokens: Vec<&str> = text
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\''))
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
+        })
         .filter(|s| !s.is_empty())
         .collect();
 
     let mut i = 0usize;
+    let mut phrase = String::new();
     while i < tokens.len() {
         let raw = tokens[i].trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ':'));
         if raw.len() < 2 {
@@ -38,49 +237,67 @@ pub fn extract_entities(text: &str) -> Vec<String> {
         let has_code_sep = raw.contains('_') || raw.contains("::") || raw.starts_with('@');
 
         if is_cap {
-            // Merge consecutive capitalized tokens into a multi-word proper noun (up to 3 words)
-            let mut phrase = raw.to_lowercase();
+            phrase.clear();
+            for ch in raw.chars() {
+                for lc in ch.to_lowercase() {
+                    phrase.push(lc);
+                }
+            }
             let mut j = i + 1;
             while j < tokens.len() && j < i + 3 {
-                let next_raw =
-                    tokens[j].trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ':'));
+                let next_raw = tokens[j].trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ':'));
                 if next_raw.len() >= 2 && next_raw.chars().next().unwrap().is_uppercase() {
                     phrase.push(' ');
-                    phrase.push_str(&next_raw.to_lowercase());
+                    for ch in next_raw.chars() {
+                        for lc in ch.to_lowercase() {
+                            phrase.push(lc);
+                        }
+                    }
                     j += 1;
                 } else {
                     break;
                 }
             }
             if !is_common_sentence_starter(&phrase) {
-                entities.insert(phrase);
+                emit(&phrase);
             }
-            // Also index individual capitalized words when part of a multi-word phrase
             if j > i + 1 {
                 for tok in &tokens[i..j] {
                     let w = tok
                         .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ':'))
                         .to_lowercase();
                     if w.len() >= 3 && !is_common_sentence_starter(&w) {
-                        entities.insert(w);
+                        emit(&w);
                     }
                 }
             }
             i = j;
             continue;
         } else if has_internal_cap || has_code_sep {
-            entities.insert(raw.to_lowercase());
+            let low = raw.to_lowercase();
+            emit(&low);
         }
         i += 1;
     }
+}
 
-    let mut out: Vec<String> = entities.into_iter().collect();
-    out.sort();
+/// Fast deterministic entity extractor for agent memories (zero LLM required):
+/// extracts capitalized proper nouns/phrases, `snake_case` / `camelCase` identifiers,
+/// `key:value` tags, and explicit handles, normalized to lowercase.
+pub fn extract_entities(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for_each_entity(text, |ent| out.push(ent.to_string()));
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
 #[inline]
 fn is_common_sentence_starter(s: &str) -> bool {
+    // Longest starter is "assistant" (9 bytes).
+    if s.len() > 9 {
+        return false;
+    }
     matches!(
         s,
         "the"
@@ -116,21 +333,264 @@ pub struct PprHit {
     pub score: f32,
 }
 
-/// Schemaless bipartite `Entity <-> MemoryId` graph with sparse Personalized PageRank.
-#[derive(Clone, Debug, Default)]
+/// Reusable thread-local scratch buffers so PPR executes with zero per-query allocations.
+struct PprScratch {
+    p_e: Vec<f32>,
+    next_e: Vec<f32>,
+    p_m: Vec<f32>,
+    next_m: Vec<f32>,
+    scaled_m: Vec<f32>,
+    active_e: Vec<u32>,
+    next_active_e: Vec<u32>,
+    active_m: Vec<u32>,
+    next_active_m: Vec<u32>,
+    vis_cache: Vec<u8>,
+    vis_stamp: Vec<u32>,
+    ent_inv_deg: Vec<f32>,
+    ent_deg_stamp: Vec<u32>,
+    epoch: u32,
+    seed_e: Vec<(u32, f32)>,
+    seed_m: Vec<(u32, f32)>,
+}
+
+impl PprScratch {
+    fn new() -> Self {
+        Self {
+            p_e: Vec::new(),
+            next_e: Vec::new(),
+            p_m: Vec::new(),
+            next_m: Vec::new(),
+            scaled_m: Vec::new(),
+            active_e: Vec::with_capacity(256),
+            next_active_e: Vec::with_capacity(256),
+            active_m: Vec::with_capacity(256),
+            next_active_m: Vec::with_capacity(256),
+            vis_cache: Vec::new(),
+            vis_stamp: Vec::new(),
+            ent_inv_deg: Vec::new(),
+            ent_deg_stamp: Vec::new(),
+            epoch: 0,
+            seed_e: Vec::with_capacity(16),
+            seed_m: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    fn prepare(&mut self, num_e: usize, num_m: usize) -> u32 {
+        if self.p_e.len() < num_e {
+            self.p_e.resize(num_e, 0.0);
+            self.next_e.resize(num_e, 0.0);
+            self.ent_inv_deg.resize(num_e, 0.0);
+            self.ent_deg_stamp.resize(num_e, 0);
+        }
+        if self.p_m.len() < num_m {
+            self.p_m.resize(num_m, 0.0);
+            self.next_m.resize(num_m, 0.0);
+            self.scaled_m.resize(num_m, 0.0);
+            self.vis_cache.resize(num_m, 0);
+            self.vis_stamp.resize(num_m, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.vis_stamp.fill(0);
+            self.ent_deg_stamp.fill(0);
+            self.epoch = 1;
+        }
+        self.active_e.clear();
+        self.next_active_e.clear();
+        self.active_m.clear();
+        self.next_active_m.clear();
+        self.epoch
+    }
+}
+
+thread_local! {
+    static PPR_SCRATCH: RefCell<PprScratch> = RefCell::new(PprScratch::new());
+}
+
+#[inline]
+fn ppr_hit_is_worse(a: PprHit, b: PprHit) -> bool {
+    match a.score.total_cmp(&b.score) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => a.memory_id > b.memory_id,
+    }
+}
+
+#[inline]
+fn ppr_heap_push(heap: &mut Vec<PprHit>, k: usize, cand: PprHit) {
+    if heap.len() < k {
+        let mut idx = heap.len();
+        heap.push(cand);
+        while idx > 0 {
+            let parent = (idx - 1) >> 1;
+            if ppr_hit_is_worse(heap[idx], heap[parent]) {
+                heap.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    } else if ppr_hit_is_worse(heap[0], cand) {
+        heap[0] = cand;
+        let len = heap.len();
+        let mut idx = 0usize;
+        loop {
+            let left = (idx << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < len && ppr_hit_is_worse(heap[right], heap[left]) {
+                right
+            } else {
+                left
+            };
+            if ppr_hit_is_worse(heap[smallest], heap[idx]) {
+                heap.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Fused single-pass CSR/slice kernel for one entity: pulls `scaled_m` into `acc` while
+/// scattering `share_e` into `next_m` (4x unrolled, branchless).
+#[inline]
+fn fused_pull_push(nbrs: &[u32], scaled_m: &[f32], next_m: &mut [f32], share_e: f32) -> f32 {
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let (chunks, rem) = nbrs.as_chunks::<4>();
+    for ch in chunks {
+        let m0 = ch[0] as usize;
+        let m1 = ch[1] as usize;
+        let m2 = ch[2] as usize;
+        let m3 = ch[3] as usize;
+        {
+            acc0 += scaled_m[m0];
+            acc1 += scaled_m[m1];
+            acc2 += scaled_m[m2];
+            acc3 += scaled_m[m3];
+            next_m[m0] += share_e;
+            next_m[m1] += share_e;
+            next_m[m2] += share_e;
+            next_m[m3] += share_e;
+        }
+    }
+    let mut acc = (acc0 + acc1) + (acc2 + acc3);
+    for &m in rem {
+        let mi = m as usize;
+        {
+            acc += scaled_m[mi];
+            next_m[mi] += share_e;
+        }
+    }
+    acc
+}
+
+/// Read-only 4x-unrolled pull of `scaled_m` for an entity with `p_e[e] < eps`.
+#[inline]
+fn pull_only(nbrs: &[u32], scaled_m: &[f32]) -> f32 {
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let (chunks, rem) = nbrs.as_chunks::<4>();
+    for ch in chunks {
+        {
+            acc0 += scaled_m[ch[0] as usize];
+            acc1 += scaled_m[ch[1] as usize];
+            acc2 += scaled_m[ch[2] as usize];
+            acc3 += scaled_m[ch[3] as usize];
+        }
+    }
+    let mut acc = (acc0 + acc1) + (acc2 + acc3);
+    for &m in rem {
+        {
+            acc += scaled_m[m as usize];
+        }
+    }
+    acc
+}
+
+/// Write-only 4x-unrolled push of `share_e` into `next_m` (used on final iteration when `next_e` is unused).
+#[inline]
+fn push_only(nbrs: &[u32], next_m: &mut [f32], share_e: f32) {
+    let (chunks, rem) = nbrs.as_chunks::<4>();
+    for ch in chunks {
+        {
+            next_m[ch[0] as usize] += share_e;
+            next_m[ch[1] as usize] += share_e;
+            next_m[ch[2] as usize] += share_e;
+            next_m[ch[3] as usize] += share_e;
+        }
+    }
+    for &m in rem {
+        {
+            next_m[m as usize] += share_e;
+        }
+    }
+}
+
+/// Schemaless bipartite `Entity <-> MemoryId` graph with adaptive sparse/fused-CSR Personalized PageRank.
+#[derive(Clone, Debug)]
 pub struct HippoRagGraph {
-    entity_to_id: HashMap<String, u32>,
+    entity_to_id: HashMap<String, u32, FxBuildHasher>,
     entity_adj: Vec<Vec<u32>>,
+    /// Precomputed `1.0 / entity_adj[e].len() as f32` (exact when all memories are visible).
+    entity_inv_deg: Vec<f32>,
     mem_ext_ids: Vec<u64>,
-    mem_live: Vec<bool>,
+    /// `1` if live, `0` if deleted.
+    mem_live: Vec<u8>,
+    dead_count: usize,
     mem_adj: Vec<Vec<u32>>,
-    mem_id_to_slot: HashMap<u64, u32>,
+    /// Precomputed `1.0 / mem_adj[m].len() as f32` (or `0.0` if degree 0).
+    mem_inv_deg: Vec<f32>,
+    mem_id_to_slot: HashMap<u64, u32, FxBuildHasher>,
+    /// True while `mem_ext_ids[slot] == slot as u64` for every inserted slot.
+    sequential_ids: bool,
     edge_count: usize,
+    /// Compact CSR representation populated by [`Self::seal`] for zero-pointer-chase PPR.
+    csr_valid: bool,
+    entity_csr_off: Vec<u32>,
+    entity_csr_nbrs: Vec<u32>,
+    mem_csr_off: Vec<u32>,
+    mem_csr_nbrs: Vec<u32>,
+    /// Reusable scratch buffer for `upsert_memory`.
+    upsert_scratch: Vec<u32>,
+}
+
+impl Default for HippoRagGraph {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HippoRagGraph {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entity_to_id: HashMap::with_hasher(FxBuildHasher),
+            entity_adj: Vec::new(),
+            entity_inv_deg: Vec::new(),
+            mem_ext_ids: Vec::new(),
+            mem_live: Vec::new(),
+            dead_count: 0,
+            mem_adj: Vec::new(),
+            mem_inv_deg: Vec::new(),
+            mem_id_to_slot: HashMap::with_hasher(FxBuildHasher),
+            sequential_ids: true,
+            edge_count: 0,
+            csr_valid: false,
+            entity_csr_off: Vec::new(),
+            entity_csr_nbrs: Vec::new(),
+            mem_csr_off: Vec::new(),
+            mem_csr_nbrs: Vec::new(),
+            upsert_scratch: Vec::new(),
+        }
     }
 
     #[inline]
@@ -148,9 +608,97 @@ impl HippoRagGraph {
         self.edge_count
     }
 
+    /// Builds flat CSR adjacency arrays so subsequent PPR queries avoid pointer chasing across
+    /// per-node `Vec<u32>` allocations.
+    pub fn seal(&mut self) {
+        if self.csr_valid {
+            return;
+        }
+        let num_e = self.entity_adj.len();
+        let num_m = self.mem_adj.len();
+
+        self.entity_csr_off.clear();
+        self.entity_csr_off.reserve(num_e + 1);
+        self.entity_csr_nbrs.clear();
+        self.entity_csr_nbrs.reserve(self.edge_count);
+        self.entity_csr_off.push(0);
+        for adj in &self.entity_adj {
+            self.entity_csr_nbrs.extend_from_slice(adj);
+            self.entity_csr_off.push(self.entity_csr_nbrs.len() as u32);
+        }
+
+        self.mem_csr_off.clear();
+        self.mem_csr_off.reserve(num_m + 1);
+        self.mem_csr_nbrs.clear();
+        self.mem_csr_nbrs.reserve(self.edge_count);
+        self.mem_csr_off.push(0);
+        for adj in &self.mem_adj {
+            self.mem_csr_nbrs.extend_from_slice(adj);
+            self.mem_csr_off.push(self.mem_csr_nbrs.len() as u32);
+        }
+
+        self.csr_valid = true;
+    }
+
+    #[inline]
+    fn entity_neighbors(&self, e_id: usize) -> &[u32] {
+        if self.csr_valid {
+            let s = self.entity_csr_off[e_id] as usize;
+            let e = self.entity_csr_off[e_id + 1] as usize;
+            self.entity_csr_nbrs.get(s..e).unwrap()
+        } else {
+            self.entity_adj.get(e_id).unwrap()
+        }
+    }
+
+    #[inline]
+    fn mem_neighbors(&self, m_slot: usize) -> &[u32] {
+        if self.csr_valid {
+            let s = self.mem_csr_off[m_slot] as usize;
+            let e = self.mem_csr_off[m_slot + 1] as usize;
+            self.mem_csr_nbrs.get(s..e).unwrap()
+        } else {
+            self.mem_adj.get(m_slot).unwrap()
+        }
+    }
+
+    #[inline]
+    fn lookup_entity(&self, name: &str) -> Option<u32> {
+        let trimmed = name.trim();
+        if trimmed.is_ascii() {
+            if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                return self.entity_to_id.get(trimmed).copied();
+            }
+            if trimmed.len() <= 256 {
+                let mut buf = [0u8; 256];
+                for (dst, &src) in buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let key = unsafe { std::str::from_utf8_unchecked(&buf[..trimmed.len()]) };
+                return self.entity_to_id.get(key).copied();
+            }
+        }
+        let key = trimmed.to_lowercase();
+        self.entity_to_id.get(&key).copied()
+    }
+
+    #[inline]
+    fn lookup_mem_slot(&self, memory_id: u64) -> Option<u32> {
+        if self.sequential_ids {
+            let s = memory_id as usize;
+            if s < self.mem_ext_ids.len() {
+                Some(s as u32)
+            } else {
+                None
+            }
+        } else {
+            self.mem_id_to_slot.get(&memory_id).copied()
+        }
+    }
+
     #[inline]
     pub fn contains_entity(&self, name: &str) -> bool {
-        self.entity_to_id.contains_key(&name.trim().to_lowercase())
+        self.lookup_entity(name).is_some()
     }
 
     /// Returns `true` if `name` exists in the graph and is linked to at least one live,
@@ -159,65 +707,148 @@ impl HippoRagGraph {
     where
         F: FnMut(u64) -> bool,
     {
-        let key = name.trim().to_lowercase();
-        let Some(&e_id) = self.entity_to_id.get(&key) else {
+        let Some(e_id) = self.lookup_entity(name) else {
             return false;
         };
-        self.entity_adj[e_id as usize].iter().any(|&m_slot| {
-            self.mem_live[m_slot as usize] && is_visible(self.mem_ext_ids[m_slot as usize])
+        self.entity_neighbors(e_id as usize).iter().any(|&m_slot| {
+            self.mem_live[m_slot as usize] != 0 && is_visible(self.mem_ext_ids[m_slot as usize])
         })
     }
 
-    fn intern_entity(&mut self, name: &str) -> u32 {
-        let norm = name.trim().to_lowercase();
-        if let Some(&id) = self.entity_to_id.get(&norm) {
+    fn materialize_mem_map(&mut self) {
+        if !self.sequential_ids {
+            return;
+        }
+        self.sequential_ids = false;
+        self.mem_id_to_slot.reserve(self.mem_ext_ids.len());
+        for (slot, &ext_id) in self.mem_ext_ids.iter().enumerate() {
+            self.mem_id_to_slot.insert(ext_id, slot as u32);
+        }
+    }
+
+    #[inline]
+    fn intern_entity_normalized(&mut self, norm: &str) -> u32 {
+        if let Some(&id) = self.entity_to_id.get(norm) {
             return id;
         }
         let id = self.entity_adj.len() as u32;
-        self.entity_to_id.insert(norm, id);
+        self.entity_to_id.insert(norm.to_string(), id);
         self.entity_adj.push(Vec::new());
+        self.entity_inv_deg.push(0.0);
         id
     }
 
     /// Links `memory_id` to both auto-extracted entities from `text` and explicit `entities`.
     pub fn upsert_memory(&mut self, memory_id: u64, text: &str, explicit_entities: &[&str]) {
-        let m_slot = if let Some(&existing) = self.mem_id_to_slot.get(&memory_id) {
-            self.mem_live[existing as usize] = true;
-            existing
-        } else {
+        self.csr_valid = false;
+        let (m_slot, is_new) = if self.sequential_ids && memory_id == self.mem_ext_ids.len() as u64
+        {
             let s = self.mem_ext_ids.len() as u32;
             self.mem_ext_ids.push(memory_id);
-            self.mem_live.push(true);
+            self.mem_live.push(1);
             self.mem_adj.push(Vec::new());
-            self.mem_id_to_slot.insert(memory_id, s);
-            s
+            self.mem_inv_deg.push(0.0);
+            (s, true)
+        } else {
+            if self.sequential_ids {
+                self.materialize_mem_map();
+            }
+            if let Some(&existing) = self.mem_id_to_slot.get(&memory_id) {
+                if self.mem_live[existing as usize] == 0 {
+                    self.mem_live[existing as usize] = 1;
+                    self.dead_count -= 1;
+                }
+                (existing, false)
+            } else {
+                let s = self.mem_ext_ids.len() as u32;
+                self.mem_ext_ids.push(memory_id);
+                self.mem_live.push(1);
+                self.mem_adj.push(Vec::new());
+                self.mem_inv_deg.push(0.0);
+                self.mem_id_to_slot.insert(memory_id, s);
+                (s, true)
+            }
         };
 
-        let mut all_ents: HashSet<String> = extract_entities(text).into_iter().collect();
+        let mut scratch = std::mem::take(&mut self.upsert_scratch);
+        scratch.clear();
+
+        if !text.is_empty() {
+            for_each_entity(text, |ent| {
+                let e_id = self.intern_entity_normalized(ent);
+                scratch.push(e_id);
+            });
+        }
+        let mut norm_buf = [0u8; 256];
         for &e in explicit_entities {
-            let t = e.trim().to_lowercase();
-            if t.len() >= 2 {
-                all_ents.insert(t);
+            let trimmed = e.trim();
+            if trimmed.len() < 2 {
+                continue;
             }
+            let e_id = if trimmed.is_ascii() {
+                if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                    self.intern_entity_normalized(trimmed)
+                } else if trimmed.len() <= norm_buf.len() {
+                    for (dst, &src) in norm_buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes())
+                    {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    let s = unsafe { std::str::from_utf8_unchecked(&norm_buf[..trimmed.len()]) };
+                    self.intern_entity_normalized(s)
+                } else {
+                    let low = trimmed.to_lowercase();
+                    self.intern_entity_normalized(&low)
+                }
+            } else {
+                let low = trimmed.to_lowercase();
+                if low.len() < 2 {
+                    continue;
+                }
+                self.intern_entity_normalized(&low)
+            };
+            scratch.push(e_id);
         }
 
-        for ent in all_ents {
-            let e_id = self.intern_entity(&ent);
-            let m_list = &mut self.mem_adj[m_slot as usize];
-            if !m_list.contains(&e_id) {
-                m_list.push(e_id);
-                self.entity_adj[e_id as usize].push(m_slot);
-                self.edge_count += 1;
+        if !scratch.is_empty() {
+            scratch.sort_unstable();
+            scratch.dedup();
+
+            if is_new {
+                let m_list = &mut self.mem_adj[m_slot as usize];
+                m_list.extend_from_slice(&scratch);
+                self.mem_inv_deg[m_slot as usize] = 1.0 / (m_list.len() as f32);
+                for &e_id in &scratch {
+                    let e_list = &mut self.entity_adj[e_id as usize];
+                    e_list.push(m_slot);
+                    self.entity_inv_deg[e_id as usize] = 1.0 / (e_list.len() as f32);
+                }
+                self.edge_count += scratch.len();
+            } else {
+                let m_list = &mut self.mem_adj[m_slot as usize];
+                for &e_id in &scratch {
+                    if !m_list.contains(&e_id) {
+                        m_list.push(e_id);
+                        let e_list = &mut self.entity_adj[e_id as usize];
+                        e_list.push(m_slot);
+                        self.entity_inv_deg[e_id as usize] = 1.0 / (e_list.len() as f32);
+                        self.edge_count += 1;
+                    }
+                }
+                if !m_list.is_empty() {
+                    self.mem_inv_deg[m_slot as usize] = 1.0 / (m_list.len() as f32);
+                }
             }
         }
+        self.upsert_scratch = scratch;
     }
 
     /// Marks `memory_id` as deleted in `O(1)`.
     pub fn delete_memory(&mut self, memory_id: u64) -> bool {
-        if let Some(&slot) = self.mem_id_to_slot.get(&memory_id)
-            && self.mem_live[slot as usize]
+        if let Some(slot) = self.lookup_mem_slot(memory_id)
+            && self.mem_live[slot as usize] != 0
         {
-            self.mem_live[slot as usize] = false;
+            self.mem_live[slot as usize] = 0;
+            self.dead_count += 1;
             return true;
         }
         false
@@ -235,8 +866,7 @@ impl HippoRagGraph {
     where
         F: FnMut(u64) -> bool,
     {
-        let owned: Vec<String> = seed_entities.iter().map(|s| (*s).to_string()).collect();
-        self.personalized_pagerank_with_visibility(&owned, &[], top_k, 10, 0.20, is_visible)
+        self.ppr_str_seeds(seed_entities, &[], top_k, 10, 0.20, false, None, is_visible)
     }
 
     /// Runs `iterations` (default 10) of active-frontier sparse Personalized PageRank
@@ -254,12 +884,20 @@ impl HippoRagGraph {
         iterations: usize,
         alpha: f32,
     ) -> Vec<PprHit> {
-        self.personalized_pagerank_with_visibility(
+        let all_visible = self.dead_count == 0;
+        let vis_slice = if all_visible {
+            None
+        } else {
+            Some(self.mem_live.as_slice())
+        };
+        self.ppr_string_seeds(
             seed_entities,
             seed_memories,
             k,
             iterations,
             alpha,
+            all_visible,
+            vis_slice,
             |_| true,
         )
     }
@@ -280,6 +918,33 @@ impl HippoRagGraph {
         k: usize,
         iterations: usize,
         alpha: f32,
+        is_visible: F,
+    ) -> Vec<PprHit>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        self.ppr_string_seeds(
+            seed_entities,
+            seed_memories,
+            k,
+            iterations,
+            alpha,
+            false,
+            None,
+            is_visible,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ppr_string_seeds<F>(
+        &self,
+        seed_entities: &[String],
+        seed_memories: &[(u64, f32)],
+        k: usize,
+        iterations: usize,
+        alpha: f32,
+        all_visible: bool,
+        vis_slice: Option<&[u8]>,
         mut is_visible: F,
     ) -> Vec<PprHit>
     where
@@ -288,207 +953,667 @@ impl HippoRagGraph {
         if k == 0 || self.mem_ext_ids.is_empty() {
             return Vec::new();
         }
-
         let num_e = self.entity_adj.len();
         let num_m = self.mem_ext_ids.len();
-        // On-demand visibility cache per memory slot: 0 = unknown, 1 = invisible, 2 = visible.
-        let mut vis_cache = vec![0u8; num_m];
-        let mut check_vis = |m_slot: u32| -> bool {
-            let idx = m_slot as usize;
-            if !self.mem_live[idx] {
-                return false;
-            }
-            match vis_cache[idx] {
-                2 => true,
-                1 => false,
-                _ => {
-                    let v = is_visible(self.mem_ext_ids[idx]);
-                    vis_cache[idx] = if v { 2 } else { 1 };
-                    v
-                }
-            }
-        };
 
-        let mut seed_e: Vec<(u32, f32)> = Vec::new();
-        let mut seed_m: Vec<(u32, f32)> = Vec::new();
-        let mut total_seed = 0.0f32;
+        PPR_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let s = &mut *guard;
+            let epoch = s.prepare(num_e, num_m);
+            let mut seed_e = std::mem::take(&mut s.seed_e);
+            let mut seed_m = std::mem::take(&mut s.seed_m);
+            seed_e.clear();
+            seed_m.clear();
 
-        for e in seed_entities {
-            let key = e.trim().to_lowercase();
-            if let Some(&e_id) = self.entity_to_id.get(&key) {
-                let mut vis_deg = 0usize;
-                for &m_slot in &self.entity_adj[e_id as usize] {
-                    if check_vis(m_slot) {
-                        vis_deg += 1;
+            let mut total_seed = 0.0f32;
+            for e in seed_entities {
+                if let Some(e_id) = self.lookup_entity(e) {
+                    let inv_deg = self.compute_entity_inv_vis_deg(
+                        e_id,
+                        all_visible,
+                        vis_slice,
+                        &mut is_visible,
+                        s,
+                        epoch,
+                    );
+                    if inv_deg > 0.0 {
+                        let w = inv_deg.sqrt();
+                        seed_e.push((e_id, w));
+                        total_seed += w;
                     }
                 }
-                if vis_deg == 0 {
-                    continue;
+            }
+            for &(m_ext, w) in seed_memories {
+                if w > 0.0
+                    && let Some(m_slot) = self.lookup_mem_slot(m_ext)
+                    && self.check_vis_cached(
+                        m_slot,
+                        all_visible,
+                        vis_slice,
+                        &mut is_visible,
+                        s,
+                        epoch,
+                    )
+                {
+                    seed_m.push((m_slot, w));
+                    total_seed += w;
                 }
-                let w = 1.0 / (vis_deg as f32).sqrt();
-                seed_e.push((e_id, w));
-                total_seed += w;
             }
-        }
-        for &(m_ext, w) in seed_memories {
-            if w > 0.0
-                && let Some(&m_slot) = self.mem_id_to_slot.get(&m_ext)
-                && check_vis(m_slot)
-            {
-                seed_m.push((m_slot, w));
-                total_seed += w;
-            }
-        }
-        if total_seed <= 0.0 {
+
+            let hits = if total_seed <= 0.0 {
+                Vec::new()
+            } else {
+                let inv_tot = 1.0 / total_seed;
+                for (_, w) in &mut seed_e {
+                    *w *= inv_tot;
+                }
+                for (_, w) in &mut seed_m {
+                    *w *= inv_tot;
+                }
+                self.run_ppr_core(
+                    &seed_e,
+                    &seed_m,
+                    k,
+                    iterations,
+                    alpha,
+                    all_visible,
+                    vis_slice,
+                    &mut is_visible,
+                    s,
+                    epoch,
+                )
+            };
+
+            s.seed_e = seed_e;
+            s.seed_m = seed_m;
+            hits
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ppr_str_seeds<F>(
+        &self,
+        seed_entities: &[&str],
+        seed_memories: &[(u64, f32)],
+        k: usize,
+        iterations: usize,
+        alpha: f32,
+        all_visible: bool,
+        vis_slice: Option<&[u8]>,
+        mut is_visible: F,
+    ) -> Vec<PprHit>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        if k == 0 || self.mem_ext_ids.is_empty() {
             return Vec::new();
         }
+        let num_e = self.entity_adj.len();
+        let num_m = self.mem_ext_ids.len();
 
-        let inv_tot = 1.0 / total_seed;
-        for (_, w) in &mut seed_e {
-            *w *= inv_tot;
-        }
-        for (_, w) in &mut seed_m {
-            *w *= inv_tot;
-        }
+        PPR_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let s = &mut *guard;
+            let epoch = s.prepare(num_e, num_m);
+            let mut seed_e = std::mem::take(&mut s.seed_e);
+            let mut seed_m = std::mem::take(&mut s.seed_m);
+            seed_e.clear();
+            seed_m.clear();
 
-        // Flat zero-hash buffers + sparse active-node lists for O(active_edges) PPR
-        let mut p_e = vec![0.0f32; num_e];
-        let mut p_m = vec![0.0f32; num_m];
-        let mut next_e = vec![0.0f32; num_e];
-        let mut next_m = vec![0.0f32; num_m];
-        let mut active_e: Vec<u32> = Vec::with_capacity(256);
-        let mut active_m: Vec<u32> = Vec::with_capacity(256);
-        let mut next_active_e: Vec<u32> = Vec::with_capacity(256);
-        let mut next_active_m: Vec<u32> = Vec::with_capacity(256);
-
-        for &(e_id, w) in &seed_e {
-            if p_e[e_id as usize] == 0.0 {
-                active_e.push(e_id);
+            let mut total_seed = 0.0f32;
+            for &e in seed_entities {
+                if let Some(e_id) = self.lookup_entity(e) {
+                    let inv_deg = self.compute_entity_inv_vis_deg(
+                        e_id,
+                        all_visible,
+                        vis_slice,
+                        &mut is_visible,
+                        s,
+                        epoch,
+                    );
+                    if inv_deg > 0.0 {
+                        let w = inv_deg.sqrt();
+                        seed_e.push((e_id, w));
+                        total_seed += w;
+                    }
+                }
             }
-            p_e[e_id as usize] += w;
-        }
-        for &(m_slot, w) in &seed_m {
-            if p_m[m_slot as usize] == 0.0 {
-                active_m.push(m_slot);
+            for &(m_ext, w) in seed_memories {
+                if w > 0.0
+                    && let Some(m_slot) = self.lookup_mem_slot(m_ext)
+                    && self.check_vis_cached(
+                        m_slot,
+                        all_visible,
+                        vis_slice,
+                        &mut is_visible,
+                        s,
+                        epoch,
+                    )
+                {
+                    seed_m.push((m_slot, w));
+                    total_seed += w;
+                }
             }
-            p_m[m_slot as usize] += w;
+
+            let hits = if total_seed <= 0.0 {
+                Vec::new()
+            } else {
+                let inv_tot = 1.0 / total_seed;
+                for (_, w) in &mut seed_e {
+                    *w *= inv_tot;
+                }
+                for (_, w) in &mut seed_m {
+                    *w *= inv_tot;
+                }
+                self.run_ppr_core(
+                    &seed_e,
+                    &seed_m,
+                    k,
+                    iterations,
+                    alpha,
+                    all_visible,
+                    vis_slice,
+                    &mut is_visible,
+                    s,
+                    epoch,
+                )
+            };
+
+            s.seed_e = seed_e;
+            s.seed_m = seed_m;
+            hits
+        })
+    }
+
+    #[inline]
+    fn check_vis_cached<F: FnMut(u64) -> bool>(
+        &self,
+        m_slot: u32,
+        all_visible: bool,
+        vis_slice: Option<&[u8]>,
+        is_visible: &mut F,
+        s: &mut PprScratch,
+        epoch: u32,
+    ) -> bool {
+        if all_visible {
+            return true;
+        }
+        let idx = m_slot as usize;
+        if let Some(vs) = vis_slice {
+            return vs[idx] != 0;
+        }
+        if self.mem_live[idx] == 0 {
+            return false;
+        }
+        if s.vis_stamp[idx] == epoch {
+            return s.vis_cache[idx] != 0;
+        }
+        let v = is_visible(self.mem_ext_ids[idx]);
+        {
+            s.vis_stamp[idx] = epoch;
+            s.vis_cache[idx] = u8::from(v);
+        }
+        v
+    }
+
+    #[inline]
+    fn compute_entity_inv_vis_deg<F: FnMut(u64) -> bool>(
+        &self,
+        e_id: u32,
+        all_visible: bool,
+        vis_slice: Option<&[u8]>,
+        is_visible: &mut F,
+        s: &mut PprScratch,
+        epoch: u32,
+    ) -> f32 {
+        let ei = e_id as usize;
+        if all_visible {
+            return self.entity_inv_deg[ei];
+        }
+        if s.ent_deg_stamp[ei] == epoch {
+            return s.ent_inv_deg[ei];
+        }
+        let nbrs = self.entity_neighbors(ei);
+        let mut vis_count = 0usize;
+        if let Some(vs) = vis_slice {
+            for &m_slot in nbrs {
+                vis_count += usize::from(vs[m_slot as usize] != 0);
+            }
+        } else {
+            for &m_slot in nbrs {
+                if self.check_vis_cached(m_slot, false, None, is_visible, s, epoch) {
+                    vis_count += 1;
+                }
+            }
+        }
+        let inv = if vis_count == 0 {
+            0.0
+        } else {
+            1.0 / (vis_count as f32)
+        };
+        {
+            s.ent_deg_stamp[ei] = epoch;
+            s.ent_inv_deg[ei] = inv;
+        }
+        inv
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_ppr_core<F: FnMut(u64) -> bool>(
+        &self,
+        seed_e: &[(u32, f32)],
+        seed_m: &[(u32, f32)],
+        k: usize,
+        iterations: usize,
+        alpha: f32,
+        all_visible: bool,
+        vis_slice: Option<&[u8]>,
+        is_visible: &mut F,
+        s: &mut PprScratch,
+        epoch: u32,
+    ) -> Vec<PprHit> {
+        let num_e = self.entity_adj.len();
+        let num_m = self.mem_ext_ids.len();
+
+        for &(e_id, w) in seed_e {
+            let slot = s.p_e.get_mut(e_id as usize).unwrap();
+            if *slot == 0.0 {
+                s.active_e.push(e_id);
+            }
+            *slot += w;
+        }
+        for &(m_slot, w) in seed_m {
+            let slot = s.p_m.get_mut(m_slot as usize).unwrap();
+            if *slot == 0.0 {
+                s.active_m.push(m_slot);
+            }
+            *slot += w;
         }
 
         let stay = 1.0 - alpha;
-        let eps = 1e-5f32;
+        const EPS: f32 = 1e-5;
+        let mut went_dense = false;
+        let mut dense_first = true;
 
-        for _ in 0..iterations {
-            next_active_e.clear();
-            next_active_m.clear();
+        for iter in 0..iterations {
+            let is_last = iter + 1 == iterations;
 
-            for &(e_id, w) in &seed_e {
-                let slot = &mut next_e[e_id as usize];
-                if *slot == 0.0 {
-                    next_active_e.push(e_id);
-                }
-                *slot += alpha * w;
-            }
-            for &(m_slot, w) in &seed_m {
-                let slot = &mut next_m[m_slot as usize];
-                if *slot == 0.0 {
-                    next_active_m.push(m_slot);
-                }
-                *slot += alpha * w;
+            // Adaptive switch to branchless single-pass fused CSR kernel once frontier reaches ~16%.
+            if !went_dense
+                && num_e > 0
+                && num_m > 0
+                && (s.active_e.len() * 6 >= num_e || s.active_m.len() * 6 >= num_m)
+            {
+                went_dense = true;
             }
 
-            let mut dangling_mass = 0.0f32;
+            if !went_dense {
+                // SPARSE FRONTIER MODE: O(active_edges) with cached inv_vis_deg.
+                s.next_active_e.clear();
+                s.next_active_m.clear();
 
-            // Propagate Entity -> visible Memory (strictly re-normalized over visible neighbors)
-            for &e_id in &active_e {
-                let mass = p_e[e_id as usize];
-                p_e[e_id as usize] = 0.0;
-                if mass < eps {
-                    continue;
-                }
-                let nbrs = &self.entity_adj[e_id as usize];
-                let mut vis_count = 0usize;
-                for &m_slot in nbrs {
-                    if check_vis(m_slot) {
-                        vis_count += 1;
+                for &(e_id, w) in seed_e {
+                    let slot = s.next_e.get_mut(e_id as usize).unwrap();
+                    if *slot == 0.0 {
+                        s.next_active_e.push(e_id);
                     }
+                    *slot += alpha * w;
                 }
-                if vis_count == 0 {
-                    dangling_mass += stay * mass;
-                    continue;
+                for &(m_slot, w) in seed_m {
+                    let slot = s.next_m.get_mut(m_slot as usize).unwrap();
+                    if *slot == 0.0 {
+                        s.next_active_m.push(m_slot);
+                    }
+                    *slot += alpha * w;
                 }
-                let share = stay * mass / (vis_count as f32);
-                for &m_slot in nbrs {
-                    if check_vis(m_slot) {
-                        let dst = &mut next_m[m_slot as usize];
-                        if *dst == 0.0 {
-                            next_active_m.push(m_slot);
+
+                let mut dangling_mass = 0.0f32;
+                let n_ae = s.active_e.len();
+                for ai in 0..n_ae {
+                    let e_id = s.active_e[ai];
+                    let ei = e_id as usize;
+                    let mass = s.p_e[ei];
+                    s.p_e[ei] = 0.0;
+                    if mass < EPS {
+                        continue;
+                    }
+                    let inv_deg = self.compute_entity_inv_vis_deg(
+                        e_id,
+                        all_visible,
+                        vis_slice,
+                        is_visible,
+                        s,
+                        epoch,
+                    );
+                    if inv_deg == 0.0 {
+                        dangling_mass += stay * mass;
+                        continue;
+                    }
+                    let share = stay * mass * inv_deg;
+                    let nbrs = self.entity_neighbors(ei);
+                    if all_visible {
+                        for &m_slot in nbrs {
+                            let dst = s.next_m.get_mut(m_slot as usize).unwrap();
+                            if *dst == 0.0 {
+                                s.next_active_m.push(m_slot);
+                            }
+                            *dst += share;
                         }
-                        *dst += share;
+                    } else if let Some(vs) = vis_slice {
+                        for &m_slot in nbrs {
+                            let mi = m_slot as usize;
+                            if vs[mi] != 0 {
+                                let dst = s.next_m.get_mut(mi).unwrap();
+                                if *dst == 0.0 {
+                                    s.next_active_m.push(m_slot);
+                                }
+                                *dst += share;
+                            }
+                        }
+                    } else {
+                        for &m_slot in nbrs {
+                            if self.check_vis_cached(m_slot, false, None, is_visible, s, epoch) {
+                                let dst = s.next_m.get_mut(m_slot as usize).unwrap();
+                                if *dst == 0.0 {
+                                    s.next_active_m.push(m_slot);
+                                }
+                                *dst += share;
+                            }
+                        }
                     }
                 }
-            }
 
-            // Propagate visible Memory -> Entity (invisible memories never enter active_m)
-            for &m_slot in &active_m {
-                let mass = p_m[m_slot as usize];
-                p_m[m_slot as usize] = 0.0;
-                if mass < eps {
-                    continue;
-                }
-                let nbrs = &self.mem_adj[m_slot as usize];
-                if nbrs.is_empty() {
-                    dangling_mass += stay * mass;
-                    continue;
-                }
-                let share = stay * mass / (nbrs.len() as f32);
-                for &e_id in nbrs {
-                    let dst = &mut next_e[e_id as usize];
-                    if *dst == 0.0 {
-                        next_active_e.push(e_id);
+                let n_am = s.active_m.len();
+                for ai in 0..n_am {
+                    let m_slot = s.active_m[ai];
+                    let mi = m_slot as usize;
+                    let mass = s.p_m[mi];
+                    s.p_m[mi] = 0.0;
+                    if mass < EPS {
+                        continue;
                     }
-                    *dst += share;
+                    let inv_deg = self.mem_inv_deg[mi];
+                    if inv_deg == 0.0 {
+                        dangling_mass += stay * mass;
+                        continue;
+                    }
+                    if is_last && seed_m.is_empty() {
+                        // On the final iteration, next_e is discarded and dangling_mass only
+                        // affects next_m if seed_m is non-empty.
+                        continue;
+                    }
+                    if !is_last {
+                        let share = stay * mass * inv_deg;
+                        let nbrs = self.mem_neighbors(mi);
+                        for &e_id in nbrs {
+                            let dst = s.next_e.get_mut(e_id as usize).unwrap();
+                            if *dst == 0.0 {
+                                s.next_active_e.push(e_id);
+                            }
+                            *dst += share;
+                        }
+                    }
                 }
-            }
 
-            // Teleport dangling-node mass back to the seed distribution
-            if dangling_mass > 0.0 {
-                for &(e_id, w) in &seed_e {
-                    let slot = &mut next_e[e_id as usize];
-                    if *slot == 0.0 {
-                        next_active_e.push(e_id);
+                if dangling_mass > 0.0 {
+                    if !is_last {
+                        for &(e_id, w) in seed_e {
+                            let slot = s.next_e.get_mut(e_id as usize).unwrap();
+                            if *slot == 0.0 {
+                                s.next_active_e.push(e_id);
+                            }
+                            *slot += dangling_mass * w;
+                        }
                     }
-                    *slot += dangling_mass * w;
-                }
-                for &(m_slot, w) in &seed_m {
-                    let slot = &mut next_m[m_slot as usize];
-                    if *slot == 0.0 {
-                        next_active_m.push(m_slot);
+                    for &(m_slot, w) in seed_m {
+                        let slot = s.next_m.get_mut(m_slot as usize).unwrap();
+                        if *slot == 0.0 {
+                            s.next_active_m.push(m_slot);
+                        }
+                        *slot += dangling_mass * w;
                     }
-                    *slot += dangling_mass * w;
                 }
-            }
 
-            std::mem::swap(&mut p_e, &mut next_e);
-            std::mem::swap(&mut p_m, &mut next_m);
-            std::mem::swap(&mut active_e, &mut next_active_e);
-            std::mem::swap(&mut active_m, &mut next_active_m);
+                std::mem::swap(&mut s.p_e, &mut s.next_e);
+                std::mem::swap(&mut s.p_m, &mut s.next_m);
+                std::mem::swap(&mut s.active_e, &mut s.next_active_e);
+                std::mem::swap(&mut s.active_m, &mut s.next_active_m);
+            } else {
+                // FUSED SINGLE-PASS DENSE CSR MODE:
+                // Reads ONLY `entity_csr` / `entity_adj` once per iteration, zero branches in
+                // inner loop, zero visibility checks in inner loop, zero `mem_adj` reads!
+                if !dense_first {
+                    s.next_m[..num_m].fill(0.0);
+                }
+                dense_first = false;
+
+                for &(m_slot, w) in seed_m {
+                    s.next_m[m_slot as usize] += alpha * w;
+                }
+
+                let mut dangling_mass = 0.0f32;
+                let need_next_e = !is_last;
+
+                // Preprocess `p_m` -> `scaled_m` (invisible memories get `0.0` so garbage mass
+                // written into `next_m` for invisible slots is completely ignored!).
+                if need_next_e || !seed_m.is_empty() {
+                    if all_visible {
+                        for m in 0..num_m {
+                            let mass = s.p_m[m];
+                            if mass >= EPS {
+                                let inv_d = self.mem_inv_deg[m];
+                                if inv_d > 0.0 {
+                                    s.scaled_m[m] = stay * mass * inv_d;
+                                } else {
+                                    dangling_mass += stay * mass;
+                                    s.scaled_m[m] = 0.0;
+                                }
+                            } else {
+                                s.scaled_m[m] = 0.0;
+                            }
+                        }
+                    } else if let Some(vs) = vis_slice {
+                        for m in 0..num_m {
+                            if vs[m] == 0 {
+                                s.scaled_m[m] = 0.0;
+                                continue;
+                            }
+                            let mass = s.p_m[m];
+                            if mass >= EPS {
+                                let inv_d = self.mem_inv_deg[m];
+                                if inv_d > 0.0 {
+                                    s.scaled_m[m] = stay * mass * inv_d;
+                                } else {
+                                    dangling_mass += stay * mass;
+                                    s.scaled_m[m] = 0.0;
+                                }
+                            } else {
+                                s.scaled_m[m] = 0.0;
+                            }
+                        }
+                    } else {
+                        for m in 0..num_m {
+                            if !self.check_vis_cached(m as u32, false, None, is_visible, s, epoch) {
+                                s.scaled_m[m] = 0.0;
+                                continue;
+                            }
+                            let mass = s.p_m[m];
+                            if mass >= EPS {
+                                let inv_d = self.mem_inv_deg[m];
+                                if inv_d > 0.0 {
+                                    s.scaled_m[m] = stay * mass * inv_d;
+                                } else {
+                                    dangling_mass += stay * mass;
+                                    s.scaled_m[m] = 0.0;
+                                }
+                            } else {
+                                s.scaled_m[m] = 0.0;
+                            }
+                        }
+                    }
+                }
+
+                // Ensure all entity inv_vis_deg are populated when not `all_visible` (done ONCE per query!).
+                if !all_visible {
+                    for e in 0..num_e {
+                        if s.ent_deg_stamp[e] != epoch {
+                            self.compute_entity_inv_vis_deg(
+                                e as u32, false, vis_slice, is_visible, s, epoch,
+                            );
+                        }
+                    }
+                }
+
+                let inv_degs: &[f32] = if all_visible {
+                    &self.entity_inv_deg[..num_e]
+                } else {
+                    &s.ent_inv_deg[..num_e]
+                };
+
+                if need_next_e {
+                    for e in 0..num_e {
+                        let mass_e = s.p_e[e];
+                        let inv_d = inv_degs[e];
+                        if inv_d == 0.0 {
+                            if mass_e >= EPS {
+                                dangling_mass += stay * mass_e;
+                            }
+                            s.next_e[e] = 0.0;
+                            continue;
+                        }
+                        let nbrs = self.entity_neighbors(e);
+                        let acc = if mass_e >= EPS {
+                            let share_e = stay * mass_e * inv_d;
+                            fused_pull_push(nbrs, &s.scaled_m, &mut s.next_m, share_e)
+                        } else {
+                            pull_only(nbrs, &s.scaled_m)
+                        };
+                        s.next_e[e] = acc;
+                    }
+                    for &(e_id, w) in seed_e {
+                        s.next_e[e_id as usize] += alpha * w;
+                    }
+                } else {
+                    // Final iteration: only push `entity -> mem` (no pull, no `next_e`!).
+                    for e in 0..num_e {
+                        let mass_e = s.p_e[e];
+                        if mass_e < EPS {
+                            continue;
+                        }
+                        let inv_d = inv_degs[e];
+                        if inv_d == 0.0 {
+                            dangling_mass += stay * mass_e;
+                            continue;
+                        }
+                        let share_e = stay * mass_e * inv_d;
+                        let nbrs = self.entity_neighbors(e);
+                        push_only(nbrs, &mut s.next_m, share_e);
+                    }
+                }
+
+                if dangling_mass > 0.0 {
+                    if need_next_e {
+                        for &(e_id, w) in seed_e {
+                            s.next_e[e_id as usize] += dangling_mass * w;
+                        }
+                    }
+                    for &(m_slot, w) in seed_m {
+                        s.next_m[m_slot as usize] += dangling_mass * w;
+                    }
+                }
+
+                std::mem::swap(&mut s.p_e, &mut s.next_e);
+                std::mem::swap(&mut s.p_m, &mut s.next_m);
+            }
         }
 
-        let mut hits: Vec<PprHit> = active_m
-            .into_iter()
-            .filter(|&slot| check_vis(slot) && p_m[slot as usize] > 0.0)
-            .map(|slot| PprHit {
-                memory_id: self.mem_ext_ids[slot as usize],
-                score: p_m[slot as usize],
-            })
-            .collect();
-        hits.sort_by(|a, b| {
+        // Extract top-k live visible memories with an O(N log k) binary min-heap.
+        let mut heap: Vec<PprHit> = Vec::with_capacity(k);
+        if !went_dense {
+            let n_am = s.active_m.len();
+            for ai in 0..n_am {
+                let slot = s.active_m[ai];
+                let mi = slot as usize;
+                let score = s.p_m[mi];
+                s.p_m[mi] = 0.0;
+                if score > 0.0
+                    && self.check_vis_cached(slot, all_visible, vis_slice, is_visible, s, epoch)
+                {
+                    ppr_heap_push(
+                        &mut heap,
+                        k,
+                        PprHit {
+                            memory_id: self.mem_ext_ids[mi],
+                            score,
+                        },
+                    );
+                }
+            }
+            for &e_id in &s.active_e {
+                s.p_e[e_id as usize] = 0.0;
+            }
+        } else {
+            if all_visible {
+                for m in 0..num_m {
+                    let score = s.p_m[m];
+                    if score > 0.0 {
+                        ppr_heap_push(
+                            &mut heap,
+                            k,
+                            PprHit {
+                                memory_id: self.mem_ext_ids[m],
+                                score,
+                            },
+                        );
+                    }
+                }
+            } else if let Some(vs) = vis_slice {
+                for m in 0..num_m {
+                    if vs[m] == 0 {
+                        continue;
+                    }
+                    let score = s.p_m[m];
+                    if score > 0.0 {
+                        ppr_heap_push(
+                            &mut heap,
+                            k,
+                            PprHit {
+                                memory_id: self.mem_ext_ids[m],
+                                score,
+                            },
+                        );
+                    }
+                }
+            } else {
+                for m in 0..num_m {
+                    let score = s.p_m[m];
+                    if score > 0.0
+                        && self.check_vis_cached(m as u32, false, None, is_visible, s, epoch)
+                    {
+                        ppr_heap_push(
+                            &mut heap,
+                            k,
+                            PprHit {
+                                memory_id: self.mem_ext_ids[m],
+                                score,
+                            },
+                        );
+                    }
+                }
+            }
+            // Restore zero-filled scratch invariant for the next query.
+            s.p_e[..num_e].fill(0.0);
+            s.next_e[..num_e].fill(0.0);
+            s.p_m[..num_m].fill(0.0);
+            s.next_m[..num_m].fill(0.0);
+        }
+
+        heap.sort_unstable_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.memory_id.cmp(&b.memory_id))
         });
-        hits.truncate(k);
-        hits
+        heap
     }
 }
 
@@ -599,5 +1724,16 @@ mod tests {
             score_of(&hits_t2_view, 3) > 0.0,
             "Fact C must receive positive PPR mass at T2 via Fact B: {hits_t2_view:?}"
         );
+    }
+
+    #[test]
+    fn sealed_graph_accepts_an_isolated_memory() {
+        let mut graph = HippoRagGraph::new();
+        graph.upsert_memory(0, "", &["lake"]);
+        graph.seal();
+        graph.upsert_memory(1, "", &[]);
+        assert!(graph.mem_neighbors(1).is_empty());
+        graph.seal();
+        assert!(graph.mem_neighbors(1).is_empty());
     }
 }
