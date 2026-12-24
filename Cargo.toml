@@ -95,6 +95,10 @@ harness = false
 name = "v3_frontier_math"
 harness = false
 
+[[bench]]
+name = "cognitive_vector_perf"
+harness = false
+
 [workspace]
 members = ["crates/kiban-omega-ffi", "crates/kiban-pocket"]
 default-members = ["."]

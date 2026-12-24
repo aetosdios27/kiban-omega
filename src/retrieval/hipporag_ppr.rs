@@ -351,6 +351,27 @@ impl HippoRagGraph {
             *w *= inv_tot;
         }
 
+        // Fast path: when the graph has zero entity edges, every memory is a dangling node whose
+        // mass teleports strictly back to `seed_m` on every iteration, so the stationary
+        // distribution equals the normalized `seed_m` without allocating O(num_m) work buffers.
+        if num_e == 0 || self.edge_count == 0 {
+            let mut hits: Vec<PprHit> = Vec::with_capacity(seed_m.len());
+            for &(m_slot, w) in &seed_m {
+                let ext = self.mem_ext_ids[m_slot as usize];
+                if let Some(existing) = hits.iter_mut().find(|h| h.memory_id == ext) {
+                    existing.score += w;
+                } else {
+                    hits.push(PprHit {
+                        memory_id: ext,
+                        score: w,
+                    });
+                }
+            }
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            hits.truncate(k);
+            return hits;
+        }
+
         // Flat zero-hash buffers + sparse active-node lists for O(active_edges) PPR
         let mut p_e = vec![0.0f32; num_e];
         let mut p_m = vec![0.0f32; num_m];
