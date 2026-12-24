@@ -174,3 +174,30 @@ impl Pace {
         *until = 0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draining_releases_writers_and_idle_time_does_not_lower_rate() {
+        let pace = Pace::default();
+        let cap = 256 << 20;
+        let backlog = cap / 2;
+        let rate = pace.rate.load(Relaxed);
+        pace.queued(1 << 20, 16384, backlog, cap);
+        assert!(pace.limited());
+        pace.wrote(4096, 0, cap);
+        assert!(!pace.limited());
+
+        pace.queued(1 << 20, 16384, backlog, cap);
+        assert!(pace.limited());
+        pace.window.lock().unwrap().busy = true;
+        pace.idle();
+        assert!(!pace.limited());
+        // Simulate a long wait for the next epoch without sleeping.
+        pace.window.lock().unwrap().since -= Duration::from_secs(1);
+        pace.wrote(4096, backlog, cap);
+        assert_eq!(pace.rate.load(Relaxed), rate);
+    }
+}
