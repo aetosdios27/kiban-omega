@@ -53,7 +53,6 @@ def host(directory: str) -> int:
     """Serves the store in `directory` until nobody needs it."""
     import fcntl
     import signal
-    import threading
     from kiban_omega import KibanOmega
     from .embed import Embedder
     from .server import KibanOmegaMcpServer, answer

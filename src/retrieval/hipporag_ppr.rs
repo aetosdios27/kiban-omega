@@ -935,6 +935,48 @@ impl HippoRagGraph {
         )
     }
 
+    // Without edges every step redistributes all mass to the visible seeds.
+    // Avoid growing thread-local scratch to the size of the entire corpus.
+    fn dangling_hits(
+        &self,
+        seeds: &[(u64, f32)],
+        k: usize,
+        all_visible: bool,
+        vis_slice: Option<&[u8]>,
+        mut visible: impl FnMut(u64) -> bool,
+    ) -> Vec<PprHit> {
+        let mut hits: Vec<PprHit> = Vec::with_capacity(seeds.len());
+        let mut total = 0.0;
+        for &(memory_id, weight) in seeds {
+            if weight > 0.0 && let Some(slot) = self.lookup_mem_slot(memory_id) {
+                let i = slot as usize;
+                if !all_visible && !vis_slice.map_or_else(
+                    || self.mem_live[i] != 0 && visible(memory_id),
+                    |mask| mask[i] != 0,
+                ) {
+                    continue;
+                }
+                total += weight;
+                hits.push(PprHit { memory_id, score: weight });
+            }
+        }
+        let mut n = 0;
+        for i in 0..hits.len() {
+            let id = hits[i].memory_id;
+            let score = hits[i].score * total.recip();
+            if let Some(hit) = hits[..n].iter_mut().find(|hit| hit.memory_id == id) {
+                hit.score += score;
+            } else {
+                hits[n] = PprHit { memory_id: id, score };
+                n += 1;
+            }
+        }
+        hits.truncate(n);
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(k);
+        hits
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ppr_string_seeds<F>(
         &self,
@@ -955,6 +997,11 @@ impl HippoRagGraph {
         }
         let num_e = self.entity_adj.len();
         let num_m = self.mem_ext_ids.len();
+
+        // Keep the linear duplicate search bounded for large public seed lists.
+        if self.edge_count == 0 && seed_memories.len() <= 32 {
+            return self.dangling_hits(seed_memories, k, all_visible, vis_slice, is_visible);
+        }
 
         PPR_SCRATCH.with(|cell| {
             let mut guard = cell.borrow_mut();
@@ -1050,6 +1097,11 @@ impl HippoRagGraph {
         }
         let num_e = self.entity_adj.len();
         let num_m = self.mem_ext_ids.len();
+
+        // Keep the linear duplicate search bounded for large public seed lists.
+        if self.edge_count == 0 && seed_memories.len() <= 32 {
+            return self.dangling_hits(seed_memories, k, all_visible, vis_slice, is_visible);
+        }
 
         PPR_SCRATCH.with(|cell| {
             let mut guard = cell.borrow_mut();
@@ -1724,6 +1776,22 @@ mod tests {
             score_of(&hits_t2_view, 3) > 0.0,
             "Fact C must receive positive PPR mass at T2 via Fact B: {hits_t2_view:?}"
         );
+    }
+
+    #[test]
+    fn edgeless_walk_combines_visible_seeds_before_truncation() {
+        let mut graph = HippoRagGraph::new();
+        for id in [10, 20, 30] {
+            graph.upsert_memory(id, "", &[]);
+        }
+        graph.seal();
+        let hits = graph.personalized_pagerank_with_visibility(
+            &[], &[(10, 2.0), (20, 3.0), (10, 2.0), (30, 9.0), (99, 9.0)],
+            1, 10, 0.2, |id| id != 30,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory_id, 10);
+        assert!((hits[0].score - 4.0 / 7.0).abs() < 1e-6);
     }
 
     #[test]

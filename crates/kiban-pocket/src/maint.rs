@@ -748,19 +748,18 @@ unsafe fn exists_in_table(s: &Shared, h: u64, kk: u64, k: KeyRef<'_>) -> bool {
     loop {
         let p = s.view.load(Acquire);
         let v = &*p;
-        let matches = |t: &Table, slot: usize| -> bool {
+        let matches = |_: usize, loc: u64, _: u64| -> bool {
             if kk != K_LONG {
                 return true;
             }
-            let loc = t.load(slot).0;
             if loc == 0 || s.view.load(Acquire) != p {
                 return false;
             }
             s.arena.record(loc).0 == key_bytes
         };
-        let mut hit = matches!(v.new.probe(h, kk, |slot| matches(&v.new, slot)), Probe::Found(_));
+        let mut hit = matches!(v.new.probe(h, kk, matches), Probe::Found(..));
         if !hit && let Some(old) = &v.old {
-            hit = matches!(old.probe(h, kk, |slot| matches(old, slot)), Probe::Found(_));
+            hit = matches!(old.probe(h, kk, matches), Probe::Found(..));
         }
         compiler_fence(SeqCst);
         if s.view.load(Acquire) == p {
