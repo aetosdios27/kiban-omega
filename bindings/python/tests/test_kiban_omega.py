@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from kiban_omega import CausalTokenVec, KibanOmega, MemoryId
+from kiban_omega_mcp import shared
 from kiban_omega_mcp.embed import Embedder
 from kiban_omega_mcp.server import KibanOmegaMcpServer
 
@@ -254,6 +255,16 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
             self.assertEqual(recent, [f"note number{n - 1 - i}" for i in range(min(n, 10))])
             if hits:
                 self.assertEqual(len(hits), n)
+
+    def test_mcp_host_says_that_it_stops(self) -> None:
+        # Without this a client cannot know whether its last request was carried out.
+        with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as c:
+            c.request("ping")
+            idle = shared.Connection.open(tmp)
+            os.kill(host_of(tmp), signal.SIGTERM)
+            self.assertEqual(idle.replies.readline(), shared.STOPPING)
+            idle.close()
+            c.request("ping")
 
     def test_mcp_says_why_a_store_does_not_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,8 +6,8 @@ to it over a Unix socket in the store's directory. The first server starts the h
 when it has had no clients for a while.
 
 The protocol is one line per message. The host greets with a line, and then answers every line
-with one, which is empty if the message gets no reply. When it is stopping, it says so instead,
-and the server takes the message to the next host.
+with one, which is empty if the message gets no reply. When it stops, it says so to every client,
+as the last line. A server that gets this instead of a reply takes the message to the next host.
 """
 
 from __future__ import annotations
@@ -75,27 +75,30 @@ def host(directory: str) -> int:
         srv = KibanOmegaMcpServer(db, Embedder.from_env())
         busy = threading.Lock()
         clients: Dict[socket.socket, threading.Thread] = {}
+        # Held from taking up a request until its reply is sent.
+        replying: Dict[socket.socket, threading.Lock] = {}
         closed = False
 
-        def serve(conn: socket.socket) -> None:
+        def serve(conn: socket.socket, turn: threading.Lock) -> None:
             try:
                 with conn.makefile("rb") as requests:
                     conn.sendall(GREETING)
                     for line in requests:
                         if not line.endswith(b"\n"):
                             break  # Cut off. The client sends it again.
-                        with busy:
-                            if closed:
-                                conn.sendall(STOPPING)
-                                break
-                            reply = answer(srv, line)
-                        conn.sendall(reply + b"\n")
+                        with turn:
+                            with busy:
+                                if closed:
+                                    break  # The client is told below.
+                                reply = answer(srv, line)
+                            conn.sendall(reply + b"\n")
             except OSError:
                 pass  # The client is gone.
             finally:
                 with busy:
-                    clients.pop(conn, None)
-                conn.close()
+                    if not closed:  # Else that is done below, once the client was told.
+                        del clients[conn], replying[conn]
+                        conn.close()
 
         with _socket_path(directory) as path:
             with contextlib.suppress(FileNotFoundError):
@@ -122,20 +125,28 @@ def host(directory: str) -> int:
                         continue
                     conn.settimeout(None)
                     with busy:
-                        clients[conn] = threading.Thread(target=serve, args=(conn,), daemon=True)
+                        turn = replying[conn] = threading.Lock()
+                        clients[conn] = threading.Thread(
+                            target=serve, args=(conn, turn), daemon=True
+                        )
                         clients[conn].start()
                 return 0
             finally:
                 os.unlink(path)
                 with busy:
                     closed = True
-                    threads = list(clients.values())
-                    for conn in clients:
-                        # What was sent before this gets its answer, and nothing more arrives.
+                # From here on no request is carried out. The clients have to be told: a request may
+                # have arrived that nobody read, and macOS throws those away on a shutdown.
+                give_up = time.monotonic() + 2.0  # On clients that do not read their replies.
+                for conn, thread in clients.items():
+                    if replying[conn].acquire(timeout=max(0.0, give_up - time.monotonic())):
                         with contextlib.suppress(OSError):
-                            conn.shutdown(socket.SHUT_RD)
-                for thread in threads:
+                            conn.send(STOPPING, socket.MSG_DONTWAIT)
+                        replying[conn].release()
+                    with contextlib.suppress(OSError):
+                        conn.shutdown(socket.SHUT_RDWR)
                     thread.join(timeout=2.0)
+                    conn.close()
 
 
 # The clients
