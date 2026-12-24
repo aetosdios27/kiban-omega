@@ -26,13 +26,32 @@ pub fn len_of(loc: u64) -> usize {
     loc as usize & MAX_BLOCK
 }
 #[inline(always)]
-fn class(len: usize) -> usize {
-    let units = len.max(1).div_ceil(16);
-    if units == 1 {
+const fn class_const(units: usize) -> usize {
+    if units <= 1 {
         return 0;
     }
     let p = (units - 1).ilog2() as usize;
     2 * p + 1 - (p > 0 && units <= 3 << (p - 1)) as usize
+}
+const SMALL_UNITS: usize = 64;
+const SMALL_CLASS: [u8; SMALL_UNITS + 1] = {
+    let mut a = [0; SMALL_UNITS + 1];
+    let mut i = 0;
+    while i <= SMALL_UNITS {
+        a[i] = class_const(i) as u8;
+        i += 1;
+    }
+    a
+};
+#[inline(always)]
+fn class(len: usize) -> usize {
+    let units = (len + 15) >> 4;
+    if units <= SMALL_UNITS { SMALL_CLASS[units] as usize } else { class_large(units) }
+}
+#[cold]
+#[inline(never)]
+fn class_large(units: usize) -> usize {
+    class_const(units)
 }
 #[inline(always)]
 const fn block(class: usize) -> u64 {
@@ -56,8 +75,8 @@ const BLOCK: [u64; CLASSES] = {
 pub fn footprint(loc: u64) -> i64 {
     BLOCK[class(len_of(loc))] as i64
 }
-/// Blocks a session frees when it needs one: all at once could take milliseconds.
-const SOME: usize = 512;
+/// Blocks a session frees on a cold refill: small enough to avoid tail-latency spikes.
+const REFILL_REAP: usize = 16;
 
 /// Blocks of class `c` a session may hoard before it shares them.
 const HOARD: [usize; CLASSES] = {
@@ -97,6 +116,10 @@ impl Arena {
         self.next.fetch_update(Relaxed, Relaxed, fits).ok()
     }
     #[inline(always)]
+    pub fn ptr(&self) -> *mut u8 {
+        self.mem.ptr()
+    }
+    #[inline(always)]
     pub fn at(&self, loc: u64) -> *mut u8 {
         // SAFETY: locators only come from `Heap::alloc`.
         unsafe { self.mem.ptr().add((loc >> LEN_BITS << 4) as usize) }
@@ -133,11 +156,11 @@ impl Arena {
         let mut q = self.orphans.lock().unwrap();
         // Several sessions feed this queue, so it is not sorted: look at all of it.
         for _ in 0..q.len() {
-            let (e, loc) = q.pop_front().unwrap();
+            let (e, tagged) = q.pop_front().unwrap();
             if e < gathered {
-                self.share(class(len_of(loc)), [loc >> LEN_BITS]);
+                self.share((tagged & 0xff) as usize, [tagged >> 8]);
             } else {
-                q.push_back((e, loc));
+                q.push_back((e, tagged));
             }
         }
     }
@@ -164,28 +187,22 @@ impl Default for Heap {
 }
 
 impl Heap {
-    /// `gathered` = newest epoch whose readers are gone and whose bytes are logged.
-    #[inline]
-    pub fn alloc(&mut self, a: &Arena, len: usize, gathered: u64) -> Option<u64> {
+    /// Allocate a block for `len` bytes. Returns `(locator, footprint_bytes)`.
+    /// `gathered` is only loaded on the cold refill path.
+    #[inline(always)]
+    pub fn alloc(&mut self, a: &Arena, len: usize, gathered: &AtomicU64) -> Option<(u64, i64)> {
         debug_assert!(len <= MAX_BLOCK);
         let c = class(len);
-        if let Some(&(e, loc)) = self.retired.front()
-            && e < gathered
-            && class(len_of(loc)) == c
-        {
-            self.retired.pop_front();
-            self.waiting -= BLOCK[c];
-            return Some((loc >> LEN_BITS) << LEN_BITS | len as u64);
-        }
         let off = match self.free[c].pop() {
             Some(o) => o,
-            None => self.refill(a, c, gathered)?,
+            None => self.refill(a, c, gathered.load(std::sync::atomic::Ordering::Acquire))?,
         };
-        Some(off << LEN_BITS | len as u64)
+        Some((off << LEN_BITS | len as u64, BLOCK[c] as i64))
     }
     #[cold]
+    #[inline(never)]
     fn refill(&mut self, a: &Arena, c: usize, gathered: u64) -> Option<u64> {
-        self.reap(a, gathered, SOME);
+        self.reap(a, gathered, REFILL_REAP);
         if let Some(o) = self.free[c].pop() {
             return Some(o);
         }
@@ -221,19 +238,32 @@ impl Heap {
             *at = got;
             *end = *at + *step;
         }
-        *at += BLOCK[c];
-        Some((*at - BLOCK[c]) >> 4)
+        // Batch-carve a few blocks into the free list so steady fills don't call `refill` on every alloc.
+        let b = BLOCK[c];
+        let avail = ((*end - *at) / b) as usize;
+        let take = avail.min(64).min(HOARD[c] / 2).max(1);
+        let first = *at >> 4;
+        *at += b;
+        if take > 1 {
+            let f = &mut self.free[c];
+            f.reserve(take - 1);
+            for _ in 1..take {
+                f.push(*at >> 4);
+                *at += b;
+            }
+        }
+        Some(first)
     }
     /// Free every retired block whose readers are gone: retired in `r`, a reader in
     /// `r + 1` may still hold it, so `r + 1` must be gathered. At most `max` at a time.
     pub fn reap(&mut self, a: &Arena, gathered: u64, max: usize) -> usize {
         let mut done = 0;
         while done < max {
-            let Some(&(_, loc)) = self.retired.front().filter(|r| r.0 < gathered) else { break };
+            let Some(&(_, tagged)) = self.retired.front().filter(|r| r.0 < gathered) else { break };
             self.retired.pop_front();
-            let c = class(len_of(loc));
+            let c = (tagged & 0xff) as usize;
             self.waiting -= BLOCK[c];
-            self.release_class(a, c, loc >> LEN_BITS);
+            self.release_class(a, c, tagged >> 8);
             done += 1;
         }
         done
@@ -252,10 +282,14 @@ impl Heap {
     pub fn release(&mut self, a: &Arena, loc: u64) {
         self.release_class(a, class(len_of(loc)), loc >> LEN_BITS);
     }
-    #[inline]
-    pub fn retire(&mut self, epoch: u64, loc: u64) {
-        self.waiting += BLOCK[class(len_of(loc))];
-        self.retired.push_back((epoch, loc));
+    /// Retire a block replaced in `epoch`. Returns its footprint in bytes.
+    #[inline(always)]
+    pub fn retire(&mut self, epoch: u64, loc: u64) -> i64 {
+        let c = class(len_of(loc));
+        let b = BLOCK[c];
+        self.waiting += b;
+        self.retired.push_back((epoch, (loc >> LEN_BITS) << 8 | c as u64));
+        b as i64
     }
     /// The session is over: hand everything to the others.
     pub fn close(&mut self, a: &Arena) {

@@ -28,11 +28,11 @@ const FULL: u8 = 1;
 const FAILED: u8 = 2;
 
 /// A session and how much its user may write before looking at the budget again.
-#[repr(align(128))]
+#[repr(C, align(128))]
 struct Slot {
-    s: Session<'static>,
     credit: usize,
     owed_bytes: usize,
+    s: Session<'static>,
 }
 #[derive(Clone, Copy)]
 struct SlotPtr(*mut Slot);
@@ -70,16 +70,20 @@ thread_local! {
 }
 
 /// Read by every operation, so nothing that changes may share its cache line.
-#[repr(align(128))]
-struct Gate(AtomicU8);
+/// `id` is immutable and `gate` only flips at 100% full or log failure, so co-locating
+/// them keeps every hot op to one read-only cache line of `Hot`.
+#[repr(C, align(128))]
+struct Fast {
+    id: u64,
+    gate: AtomicU8,
+}
 
 /// Shared pacing deadline clock on its own cache line.
 #[repr(align(128))]
 struct Due(AtomicU64);
 
 pub(super) struct Hot {
-    id: u64,
-    gate: Gate,
+    fast: Fast,
     base: Instant,
     due: Due,
     /// Smoothed drain throughput in bytes/sec, used to pace writers smoothly before 100% full.
@@ -168,8 +172,7 @@ impl Hot {
         }
         static IDS: AtomicU64 = AtomicU64::new(1);
         let mut hot = Self {
-            id: IDS.fetch_add(1, Relaxed),
-            gate: Gate(AtomicU8::new(OPEN)),
+            fast: Fast { id: IDS.fetch_add(1, Relaxed), gate: AtomicU8::new(OPEN) },
             base: Instant::now(),
             due: Due(AtomicU64::new(0)),
             drain_rate: AtomicU64::new(128 << 20),
@@ -214,39 +217,48 @@ impl Hot {
         Some(p)
     }
 
-    /// Run `f` with this thread's session. `f` must not call the database.
-    #[inline(always)]
-    fn with<R>(&self, f: impl FnOnce(&mut Slot) -> R) -> R {
-        let (id, p) = LAST.get();
-        if id == self.id {
-            // SAFETY: this thread has the lease on the slot, and `f` does not get here.
-            return f(unsafe { &mut *p });
+    /// Acquire or fetch this thread's leased slot without touching the shared fallback.
+    #[cold]
+    #[inline(never)]
+    fn lease_fast(&self) -> Option<*mut Slot> {
+        if let Ok(Some(p)) = LEASED.try_with(|l| self.lease(&mut l.borrow_mut().0)) {
+            LAST.set((self.fast.id, p.0));
+            return Some(p.0);
         }
-        self.with_other(f)
+        None
     }
     #[cold]
     #[inline(never)]
-    fn with_other<R>(&self, f: impl FnOnce(&mut Slot) -> R) -> R {
-        if let Ok(Some(p)) = LEASED.try_with(|l| self.lease(&mut l.borrow_mut().0)) {
-            LAST.set((self.id, p.0));
-            // SAFETY: as in `with`.
-            return f(unsafe { &mut *p.0 });
-        }
+    fn with_shared<R>(&self, f: impl FnOnce(&mut Slot) -> R) -> R {
         // Too many threads, or this one is on its way out.
         let idle = self.shared.iter().find_map(|s| s.try_lock().ok());
         let mut p = idle.unwrap_or_else(|| self.shared[0].lock().unwrap());
         // SAFETY: we hold its lock.
         f(unsafe { &mut *p.0 })
     }
+    /// Run `f` with this thread's session. `f` must not call the database.
+    #[inline(always)]
+    fn with<R>(&self, f: impl FnOnce(&mut Slot) -> R) -> R {
+        let (id, mut p) = LAST.get();
+        if id != self.fast.id {
+            if let Some(leased) = self.lease_fast() {
+                p = leased;
+            } else {
+                return self.with_shared(f);
+            }
+        }
+        // SAFETY: this thread has the lease on the slot, and `f` does not get here.
+        f(unsafe { &mut *p })
+    }
     fn lease(&self, held: &mut Vec<Lease>) -> Option<SlotPtr> {
-        if let Some(l) = held.iter().find(|l| l.id == self.id) {
+        if let Some(l) = held.iter().find(|l| l.id == self.fast.id) {
             return Some(l.slot);
         }
         // Forget databases that are gone.
         held.retain(|l| l.home.strong_count() > 0);
         let free = self.free.lock().unwrap().pop();
         let slot = free.or_else(|| self.slot())?;
-        held.push(Lease { id: self.id, slot, home: Arc::downgrade(&self.free) });
+        held.push(Lease { id: self.fast.id, slot, home: Arc::downgrade(&self.free) });
         Some(slot)
     }
 
@@ -270,9 +282,9 @@ impl Hot {
     pub fn refresh(&self) -> f64 {
         let used = self.usage();
         let g = if self.eng.failed() { FAILED } else if used >= 1.0 { FULL } else { OPEN };
-        let prev = self.gate.0.load(Relaxed);
+        let prev = self.fast.gate.load(Relaxed);
         if prev != g {
-            self.gate.0.store(g, Relaxed);
+            self.fast.gate.store(g, Relaxed);
             if g != FULL {
                 self.room_cv.notify_all();
             }
@@ -311,7 +323,7 @@ impl Hot {
     fn wait_room(&self) -> io::Result<()> {
         loop {
             self.refresh();
-            match self.gate.0.load(Relaxed) {
+            match self.fast.gate.load(Relaxed) {
                 OPEN => return Ok(()),
                 FAILED => return Err(kiban_pocket::Error::Log.into()),
                 _ => {}
@@ -321,7 +333,7 @@ impl Hot {
             }
             self.wake_drainer();
             let g = self.room_mu.lock().unwrap();
-            if self.gate.0.load(Relaxed) == FULL {
+            if self.fast.gate.load(Relaxed) == FULL {
                 let _ = self.room_cv.wait_timeout(g, Duration::from_micros(250)).unwrap();
             }
         }
@@ -330,25 +342,29 @@ impl Hot {
     // ----------------------------------------------------------- operations
 
     #[inline(always)]
+    fn finish_write(&self, slot: &mut Slot, size: usize) -> io::Result<DurabilityToken> {
+        let cost = 1 + (size >> 8);
+        slot.owed_bytes += size + 8;
+        if slot.credit <= cost {
+            let owed = std::mem::take(&mut slot.owed_bytes);
+            slot.credit = self.look(owed);
+        } else {
+            slot.credit -= cost;
+        }
+        Ok(DurabilityToken { lane_id: L0_LANE, lsn: slot.s.last_write() })
+    }
+    #[inline(always)]
     fn write(
         &self,
         size: usize,
         f: impl FnOnce(&mut Session<'static>) -> Result<(), kiban_pocket::Error>,
     ) -> io::Result<DurabilityToken> {
-        if self.gate.0.load(Relaxed) != OPEN {
+        if self.fast.gate.load(Relaxed) != OPEN {
             self.wait_room()?;
         }
         self.with(|slot| {
             f(&mut slot.s)?;
-            let cost = 1 + size / 256;
-            slot.owed_bytes += size + 8;
-            if slot.credit <= cost {
-                let owed = std::mem::take(&mut slot.owed_bytes);
-                slot.credit = self.look(owed);
-            } else {
-                slot.credit -= cost;
-            }
-            Ok(DurabilityToken { lane_id: L0_LANE, lsn: slot.s.last_write() })
+            self.finish_write(slot, size)
         })
     }
     /// How much a thread may write before it looks again. Smoothly paces writers to the
@@ -402,9 +418,31 @@ impl Hot {
         }
         if full > 0.4 || behind > 0.4 { CHECK_TIGHT } else { CHECK_PACING }
     }
-    #[inline]
+    #[inline(always)]
     pub fn put(&self, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
-        self.write(value.len(), |s| s.put(key, value).map(drop))
+        if self.fast.gate.load(Relaxed) != OPEN {
+            self.wait_room()?;
+        }
+        let (id, mut p) = LAST.get();
+        if id != self.fast.id {
+            if let Some(leased) = self.lease_fast() {
+                p = leased;
+            } else {
+                return self.put_shared(key, value);
+            }
+        }
+        // SAFETY: this thread has the lease on the slot.
+        let slot = unsafe { &mut *p };
+        slot.s.put(key, value)?;
+        self.finish_write(slot, value.len())
+    }
+    #[cold]
+    #[inline(never)]
+    fn put_shared(&self, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
+        self.with_shared(|slot| {
+            slot.s.put(key, value)?;
+            self.finish_write(slot, value.len())
+        })
     }
     #[inline]
     pub fn bury(&self, key: &[u8]) -> io::Result<DurabilityToken> {
@@ -415,9 +453,23 @@ impl Hot {
         let size = pairs.iter().map(|p| 256 + p.1.len()).sum();
         self.write(size, |s| s.put_batch(pairs))
     }
-    #[inline]
+    #[inline(always)]
     pub fn find(&self, key: &[u8], out: &mut Vec<u8>) -> Found {
-        self.with(|slot| slot.s.find_into(key, out))
+        let (id, mut p) = LAST.get();
+        if id != self.fast.id {
+            if let Some(leased) = self.lease_fast() {
+                p = leased;
+            } else {
+                return self.find_shared(key, out);
+            }
+        }
+        // SAFETY: this thread has the lease on the slot.
+        unsafe { (*p).s.find_into(key, out) }
+    }
+    #[cold]
+    #[inline(never)]
+    fn find_shared(&self, key: &[u8], out: &mut Vec<u8>) -> Found {
+        self.with_shared(|slot| slot.s.find_into(key, out))
     }
     pub fn find_batch(&self, keys: &[&[u8]], out: &mut Batch) {
         self.with(|slot| slot.s.find_batch(keys, out))

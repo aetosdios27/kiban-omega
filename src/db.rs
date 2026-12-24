@@ -3013,6 +3013,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// With a pocket L0 tier the write goes there instead, `lane_id` is ignored, and the
     /// token must be waited for with [`Self::wait_durable`] or [`Self::output_gate`]:
     /// syncing a WAL lane does nothing for it.
+    #[inline]
     pub fn put_key(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
         if key.starts_with(COGNITIVE_WAL_PREFIX) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved cognitive key"));
@@ -3023,7 +3024,6 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.put_ordered(lane_id, key, value)
     }
 
-    #[inline]
     fn put_ordered(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
         Self::put_cold(&self.wal, &self.ordered, lane_id, key, value)
     }

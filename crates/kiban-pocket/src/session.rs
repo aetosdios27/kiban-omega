@@ -9,9 +9,9 @@ use crate::engine::{Error, IDLE, Shared, View, live_add, pause};
 use crate::format::{Item, KeyRef, ValRef, pack_short, unpack};
 use crate::hash::{hash_long, mix, mix4, unmix};
 use crate::order::Keys;
-use crate::region::{Big, Plain};
 use crate::pocket::*;
-use crate::region::Region;
+use crate::region::{Big, Plain, Region};
+use std::arch::x86_64::*;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*, compiler_fence};
@@ -268,20 +268,27 @@ enum Old {
 }
 
 pub struct Session<'a> {
+    t: Table,
     pub(crate) s: &'a Shared,
     ctx: &'a Ctx,
+    arena_ptr: *mut u8,
     seed: u64,
     /// Epoch the cached fields below belong to.
     pub(crate) e: u64,
-    tag: u64,
-    next_tag: u64,
     pub(crate) view: &'a View,
-    t: Table,
+    tag: u64,
+    tag_shifted: u64,
+    next_tag: u64,
+    retire_half: u64,
     /// The table is being replaced.
     moving: bool,
     logging: bool,
     /// New keys are to be noted.
     noting: bool,
+    /// Something is owed, or much memory is waiting for reclamation.
+    over: bool,
+    /// Adaptive 1-bit predictor: last 8-byte key read held an out-of-line (`V_LOC`) value.
+    expect_loc: bool,
     journal: *mut JEntry,
     jlen: usize,
     ops: u64,
@@ -294,8 +301,6 @@ pub struct Session<'a> {
     owed: usize,
     /// Pacing deadline deferred across writes, in ns since `pace.base`.
     pay_until: u64,
-    /// Something is owed, or much memory is waiting for reclamation.
-    over: bool,
     _not_sync: PhantomData<*mut ()>,
 }
 
@@ -317,17 +322,22 @@ impl<'a> Session<'a> {
         // SAFETY: views live as long as `s`.
         let view = unsafe { &*s.view.load(Acquire) };
         Some(Self {
+            t: view.new,
             s,
             ctx: s.ctx()?,
+            arena_ptr: s.arena.ptr(),
             seed: s.seed,
             e: IDLE,
-            tag: 0,
-            next_tag: u64::MAX,
             view,
-            t: view.new,
+            tag: 0,
+            tag_shifted: 0,
+            next_tag: u64::MAX,
+            retire_half: s.cfg.retire_cap / 2,
             moving: view.old.is_some(),
             logging: false,
             noting: false,
+            over: false,
+            expect_loc: false,
             journal: std::ptr::null_mut(),
             jlen: 0,
             ops: 0,
@@ -336,7 +346,6 @@ impl<'a> Session<'a> {
             fresh: 0,
             owed: 0,
             pay_until: 0,
-            over: false,
             _not_sync: PhantomData,
         })
     }
@@ -361,9 +370,30 @@ impl<'a> Session<'a> {
             }
         }
     }
+    /// Lightweight epoch announcement for reads: never journals so never waits on `stall`.
+    #[inline(always)]
+    fn enter_read(&mut self) {
+        loop {
+            let e = self.s.cur.load(Acquire);
+            self.ctx.active.store(e, Release);
+            compiler_fence(SeqCst);
+            if self.s.cur.load(Acquire) == e {
+                if e != self.e {
+                    self.new_epoch(e);
+                }
+                return;
+            }
+        }
+    }
     #[inline(always)]
     pub(crate) fn leave(&mut self) {
-        self.ctx.sides[(self.e & 1) as usize].ops.store(self.ops, Relaxed);
+        if self.logging {
+            self.ctx.sides[(self.e & 1) as usize].ops.store(self.ops, Relaxed);
+        }
+        self.ctx.active.store(IDLE, Release);
+    }
+    #[inline(always)]
+    fn leave_read(&self) {
         self.ctx.active.store(IDLE, Release);
     }
     #[cold]
@@ -386,7 +416,11 @@ impl<'a> Session<'a> {
         self.logging = e >= s.log_from.load(Acquire);
         if self.logging {
             self.tag = self.t.lay.tag_of_epoch(e);
+            self.tag_shifted = self.t.lay.shift_tag(self.tag);
             self.next_tag = self.t.lay.tag_of_epoch(e + 1);
+        } else {
+            self.tag = 0;
+            self.tag_shifted = 0;
         }
         let side = &self.ctx.sides[(e & 1) as usize];
         self.journal = side.journal;
@@ -424,15 +458,15 @@ impl<'a> Session<'a> {
         self.view.usage.fresh.fetch_add(std::mem::take(&mut self.fresh), Relaxed);
     }
 
-    /// Does `slot` of `t` hold the long key `key`?
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn holds(&self, t: &Table, slot: usize, key: &[u8]) -> bool {
-        self.s.arena.record(t.load(slot).0).0 == key
+    /// Does a long-key slot with `word` hold `key`?
+    #[inline(always)]
+    unsafe fn holds(&self, word: u64, key: &[u8]) -> bool {
+        self.s.arena.record(word).0 == key
     }
 
     /// The write path: one probe, one 128-bit CAS, one private journal append.
     /// `ok(word, kind)` may veto based on the current state.
+    /// `new_bytes` is the arena footprint of a freshly allocated `val.0`, or 0.
     #[inline]
     #[target_feature(enable = "avx2,cmpxchg16b")]
     unsafe fn swap<const LONG: bool>(
@@ -441,6 +475,7 @@ impl<'a> Session<'a> {
         kk: u64,
         key: &[u8],
         val: (u64, u64),
+        new_bytes: i64,
         ok: impl Fn(u64, u64) -> bool,
     ) -> Step {
         let t = self.t;
@@ -449,30 +484,27 @@ impl<'a> Session<'a> {
         // Set once the old table is known not to have the key.
         let mut settled = !self.moving;
         let (slot, old, ovk, new, first) = 'done: loop {
-            match t.probe(h, kk, |s| !LONG || self.holds(&t, s, key)) {
-                Probe::Found(slot) => {
-                    let (mut v, mut m) = t.load(slot);
-                    loop {
-                        let tag = t.lay.tag(m);
-                        if tag == self.next_tag {
-                            return Step::Refresh;
-                        }
-                        let ovk = t.lay.vk(m);
-                        if vk | ovk == V_NONE || !ok(v, ovk) {
-                            return Step::Done(NOTHING);
-                        }
-                        if ovk == V_NONE && self.noting && !noted {
-                            self.note(h, kk, key);
-                            noted = true;
-                        }
+            match t.probe(h, kk, |_, w, _| !LONG || self.holds(w, key)) {
+                Probe::Found(slot, mut v, mut m) => loop {
+                    let tag = t.lay.tag(m);
+                    if tag == self.next_tag {
+                        return Step::Refresh;
+                    }
+                    let ovk = t.lay.vk(m);
+                    if vk | ovk == V_NONE || !ok(v, ovk) {
+                        return Step::Done(NOTHING);
+                    }
+                    if ovk == V_NONE && self.noting && !noted {
+                        self.note(h, kk, key);
+                        noted = true;
+                    }
                         // A deleted long key keeps its record: the slot is still its own.
                         let new = if LONG && vk == V_NONE { v } else { word };
-                        match t.cas(slot, (v, m), (new, t.lay.meta(m, vk, self.tag))) {
+                        match t.cas(slot, (v, m), (new, t.lay.meta_pre(m, vk, self.tag_shifted))) {
                             Ok(()) => break 'done (slot, v, ovk, new, tag != self.tag),
                             Err(now) => (v, m) = now,
                         }
-                    }
-                }
+                },
                 Probe::Empty(slot, ident) => {
                     if !settled {
                         match self.pull::<LONG>(h, kk, key, slot, ident) {
@@ -495,7 +527,7 @@ impl<'a> Session<'a> {
                         self.note(h, kk, key);
                         noted = true;
                     }
-                    if t.cas(slot, (0, 0), (word, t.lay.meta(ident, vk, self.tag))).is_ok() {
+                    if t.cas(slot, (0, 0), (word, t.lay.meta_pre(ident, vk, self.tag_shifted))).is_ok() {
                         self.claimed();
                         break (slot, 0, V_NONE, word, true);
                     }
@@ -506,18 +538,49 @@ impl<'a> Session<'a> {
         if self.logging && first {
             self.first_touch(slot, old, ovk);
         }
-        if ovk == V_LOC && !LONG || LONG && old != 0 && old != new {
-            // While a table is replaced, a stale copy of the locator may be seen for
-            // one epoch longer (see `maint`).
-            let e = self.e + self.moving as u64;
-            self.heap().retire(e, old);
-            // A long key that was dead had its record counted apart.
-            live_add(if ovk == V_NONE { &self.ctx.dead } else { &self.ctx.bytes }, -footprint(old));
-            self.over = self.owed > 0 || self.pay_until > 0 || self.heap().waiting > self.s.cfg.retire_cap / 2;
-        }
-        if LONG && vk == V_NONE {
-            live_add(&self.ctx.bytes, -footprint(old));
-            live_add(&self.ctx.dead, footprint(old));
+        if !LONG {
+            let old_bytes = if ovk == V_LOC {
+                let e = self.e + self.moving as u64;
+                let heap = self.heap();
+                let b = heap.retire(e, old);
+                if heap.waiting > self.retire_half {
+                    self.over = true;
+                }
+                b
+            } else {
+                0
+            };
+            let delta = new_bytes - old_bytes;
+            if delta != 0 {
+                live_add(&self.ctx.bytes, delta);
+            }
+        } else if vk == V_NONE {
+            let f = footprint(old);
+            live_add(&self.ctx.bytes, -f);
+            live_add(&self.ctx.dead, f);
+        } else {
+            let old_bytes = if old != 0 && old != new {
+                let e = self.e + self.moving as u64;
+                let heap = self.heap();
+                let b = heap.retire(e, old);
+                if heap.waiting > self.retire_half {
+                    self.over = true;
+                }
+                b
+            } else {
+                0
+            };
+            if old_bytes != 0 && ovk == V_NONE {
+                live_add(&self.ctx.dead, -old_bytes);
+                if new_bytes != 0 {
+                    live_add(&self.ctx.bytes, new_bytes);
+                }
+            } else {
+                let delta = new_bytes - old_bytes;
+                if delta != 0 {
+                    live_add(&self.ctx.bytes, delta);
+                }
+            }
         }
         if ovk == V_NONE || vk == V_NONE {
             live_add(&self.ctx.live, (vk != V_NONE) as i64 - (ovk != V_NONE) as i64);
@@ -599,15 +662,10 @@ impl<'a> Session<'a> {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn probe_old<const LONG: bool>(&self, old: &Table, h: u64, kk: u64, key: &[u8]) -> Option<(usize, u64, u64)> {
-        let same = |s: usize| {
-            if !LONG {
-                return true;
-            }
-            let (v, m) = old.load(s);
-            old.lay.tag(m) != old.lay.moved && self.s.arena.record(v).0 == key
+        let same = |_: usize, v: u64, m: u64| {
+            !LONG || (old.lay.tag(m) != old.lay.moved && self.s.arena.record(v).0 == key)
         };
-        let Probe::Found(s) = old.probe(h, kk, same) else { return None };
-        let (v, m) = old.load(s);
+        let Probe::Found(s, v, m) = old.probe(h, kk, same) else { return None };
         Some((s, v, m))
     }
     /// Copy one live entry to `slot` of the new table, then mark it as moved. False if
@@ -653,16 +711,16 @@ impl<'a> Session<'a> {
                     // long key kept is retired once.
                     if self.mark(old, s, (v, m)) && kk == K_LONG {
                         let e = self.e + 1;
-                        self.heap().retire(e, v);
-                        live_add(&self.ctx.dead, -footprint(v));
+                        let b = self.heap().retire(e, v);
+                        live_add(&self.ctx.dead, -b);
                     }
                     continue;
                 }
                 let t = self.t;
                 loop {
-                    let same = |n: usize| kk != K_LONG || self.holds(&t, n, self.s.arena.record(v).0);
+                    let same = |_: usize, w: u64, _| kk != K_LONG || self.holds(w, self.s.arena.record(v).0);
                     match t.probe(h, kk, same) {
-                        Probe::Found(_) => {
+                        Probe::Found(..) => {
                             self.mark(old, s, (v, m));
                         }
                         Probe::Empty(slot, ident) if !self.bring(old, s, (v, m), slot, ident) => continue,
@@ -760,26 +818,23 @@ impl<'a> Session<'a> {
         unsafe { &mut *self.ctx.heap.get() }
     }
     #[inline(always)]
-    fn alloc(&self, len: usize) -> Option<u64> {
-        let loc = self.heap().alloc(&self.s.arena, len, self.s.gathered.load(Acquire))?;
-        live_add(&self.ctx.bytes, footprint(loc));
-        Some(loc)
+    fn alloc(&self, len: usize) -> Option<(u64, i64)> {
+        self.heap().alloc(&self.s.arena, len, &self.s.gathered)
     }
     /// Give back a block that was never published.
     #[cold]
     fn unalloc(&self, loc: u64) {
-        live_add(&self.ctx.bytes, -footprint(loc));
         self.heap().release(&self.s.arena, loc);
     }
-    /// Copy `parts` into a fresh block.
+    /// Copy `parts` into a fresh block. Returns `(locator, footprint)`.
     #[inline]
-    fn store(&mut self, parts: &[&[u8]]) -> Result<u64, Error> {
+    fn store(&mut self, parts: &[&[u8]]) -> Result<(u64, i64), Error> {
         let len = parts.iter().map(|p| p.len()).sum::<usize>();
         if len > MAX_BLOCK {
             return Err(Error::TooLarge);
         }
         let mut tries = 4;
-        let loc = loop {
+        let (loc, bytes) = loop {
             match self.alloc(len) {
                 Some(l) => break l,
                 None => self.wait_memory(&mut tries)?,
@@ -793,18 +848,38 @@ impl<'a> Session<'a> {
                 at = at.add(p.len());
             }
         }
-        Ok(loc)
+        Ok((loc, bytes))
+    }
+    /// Copy a single slice into a fresh block using inline AVX2 for `<= 64` B.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_one_avx2(&mut self, val: &[u8]) -> Result<(u64, i64), Error> {
+        let len = val.len();
+        if len > MAX_BLOCK {
+            return Err(Error::TooLarge);
+        }
+        let mut tries = 4;
+        let (loc, bytes) = loop {
+            match self.alloc(len) {
+                Some(l) => break l,
+                None => self.wait_memory(&mut tries)?,
+            }
+        };
+        copy_fast_avx2(val.as_ptr(), self.arena_ptr.add((loc >> 28 << 4) as usize), len);
+        Ok((loc, bytes))
     }
 
     // -------------------------------------------------------------- writes
 
     #[inline]
-    fn write<const LONG: bool>(
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn write_avx2<const LONG: bool>(
         &mut self,
         h: u64,
         kk: u64,
         key: &[u8],
         val: (u64, u64),
+        new_bytes: i64,
         ok: impl Fn(u64, u64) -> bool + Copy,
     ) -> Result<Swapped, Error> {
         if self.over {
@@ -812,8 +887,7 @@ impl<'a> Session<'a> {
         }
         self.enter();
         loop {
-            // SAFETY: CPU features checked at open; we are announced.
-            match unsafe { self.swap::<LONG>(h, kk, key, val, ok) } {
+            match self.swap::<LONG>(h, kk, key, val, new_bytes, ok) {
                 Step::Done(r) => {
                     self.leave();
                     return Ok(r);
@@ -827,54 +901,104 @@ impl<'a> Session<'a> {
             }
         }
     }
+    #[inline]
+    fn write<const LONG: bool>(
+        &mut self,
+        h: u64,
+        kk: u64,
+        key: &[u8],
+        val: (u64, u64),
+        new_bytes: i64,
+        ok: impl Fn(u64, u64) -> bool + Copy,
+    ) -> Result<Swapped, Error> {
+        // SAFETY: CPU features checked at open.
+        unsafe { self.write_avx2::<LONG>(h, kk, key, val, new_bytes, ok) }
+    }
     #[inline(always)]
     fn write_any(
         &mut self,
         key: &[u8],
         val: (u64, u64),
+        new_bytes: i64,
         ok: impl Fn(u64, u64) -> bool + Copy,
     ) -> Result<Swapped, Error> {
         let (kk, h) = classify(key, self.seed);
         if kk == K_LONG {
-            self.write::<true>(h, kk, key, val, ok)
+            self.write::<true>(h, kk, key, val, new_bytes, ok)
         } else {
-            self.write::<false>(h, kk, &[], val, ok)
+            self.write::<false>(h, kk, &[], val, new_bytes, ok)
         }
     }
 
     /// Same as [`put`](Self::put) with both sides as 8 little-endian bytes.
     #[inline]
     pub fn put_u64(&mut self, key: u64, val: u64) -> Result<Swapped, Error> {
-        self.write::<false>(mix(key ^ self.seed), K_WORD, &[], (val, V_WORD), |_, _| true)
+        self.write::<false>(mix(key ^ self.seed), K_WORD, &[], (val, V_WORD), 0, |_, _| true)
     }
     /// Same as [`delete`](Self::delete) for an 8-byte key.
     #[inline]
     pub fn delete_u64(&mut self, key: u64) -> Result<Swapped, Error> {
-        self.write::<false>(mix(key ^ self.seed), K_WORD, &[], (0, V_NONE), |_, _| true)
+        self.write::<false>(mix(key ^ self.seed), K_WORD, &[], (0, V_NONE), 0, |_, _| true)
     }
     /// Set `key` to `val`. Keys and values of up to 8 bytes stay inside the pocket.
-    #[inline]
+    #[inline(always)]
     pub fn put(&mut self, key: &[u8], val: &[u8]) -> Result<Swapped, Error> {
+        if key.len() == 8 {
+            let k = u64::from_le_bytes(key.try_into().unwrap());
+            // SAFETY: CPU features checked at open.
+            return match val.len() {
+                8 => unsafe { self.put_word_avx2(k, u64::from_le_bytes(val.try_into().unwrap())) },
+                0..8 => unsafe { self.put_short_val_avx2(k, pack_short(val)) },
+                _ => unsafe { self.put_loc_avx2(k, val) },
+            };
+        }
+        self.put_other(key, val)
+    }
+    #[inline]
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn put_word_avx2(&mut self, key: u64, val: u64) -> Result<Swapped, Error> {
+        self.write_avx2::<false>(mix(key ^ self.seed), K_WORD, &[], (val, V_WORD), 0, |_, _| true)
+    }
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn put_short_val_avx2(&mut self, key: u64, val: u64) -> Result<Swapped, Error> {
+        self.write_avx2::<false>(mix(key ^ self.seed), K_WORD, &[], (val, V_SHORT), 0, |_, _| true)
+    }
+    #[inline]
+    #[target_feature(enable = "avx2,cmpxchg16b")]
+    unsafe fn put_loc_avx2(&mut self, key: u64, val: &[u8]) -> Result<Swapped, Error> {
+        let h = mix(key ^ self.seed);
+        let (loc, bytes) = self.store_one_avx2(val)?;
+        let r = self.write_avx2::<false>(h, K_WORD, &[], (loc, V_LOC), bytes, |_, _| true);
+        if r.is_err() {
+            self.unalloc(loc);
+        }
+        r
+    }
+    #[cold]
+    #[inline(never)]
+    fn put_other(&mut self, key: &[u8], val: &[u8]) -> Result<Swapped, Error> {
         if key.len() > 8 {
             if key.len() > MAX_BLOCK {
                 return Err(Error::TooLarge);
             }
             let len = (key.len() as u32).to_le_bytes();
-            let loc = self.store(&[&len, key, val])?;
-            return self.put_loc(key, (loc, V_LOC));
+            let (loc, bytes) = self.store(&[&len, key, val])?;
+            return self.put_loc(key, (loc, V_LOC), bytes);
         }
         match val.len() {
-            8 => self.write_any(key, (u64::from_le_bytes(val.try_into().unwrap()), V_WORD), |_, _| true),
-            0..8 => self.write_any(key, (pack_short(val), V_SHORT), |_, _| true),
+            8 => self.write_any(key, (u64::from_le_bytes(val.try_into().unwrap()), V_WORD), 0, |_, _| true),
+            0..8 => self.write_any(key, (pack_short(val), V_SHORT), 0, |_, _| true),
             _ => {
-                let loc = self.store(&[val])?;
-                self.put_loc(key, (loc, V_LOC))
+                let (loc, bytes) = self.store(&[val])?;
+                self.put_loc(key, (loc, V_LOC), bytes)
             }
         }
     }
     #[inline]
-    fn put_loc(&mut self, key: &[u8], val: (u64, u64)) -> Result<Swapped, Error> {
-        let r = self.write_any(key, val, |_, _| true);
+    fn put_loc(&mut self, key: &[u8], val: (u64, u64), new_bytes: i64) -> Result<Swapped, Error> {
+        let r = self.write_any(key, val, new_bytes, |_, _| true);
         if r.is_err() {
             self.unalloc(val.0);
         }
@@ -898,18 +1022,18 @@ impl<'a> Session<'a> {
     #[inline]
     pub fn bury(&mut self, key: &[u8]) -> Result<Swapped, Error> {
         if key.len() <= 8 {
-            return self.write_any(key, (BURIED, V_SHORT), |_, _| true);
+            return self.write_any(key, (BURIED, V_SHORT), 0, |_, _| true);
         }
         if key.len() > MAX_BLOCK {
             return Err(Error::TooLarge);
         }
-        let loc = self.store(&[&(key.len() as u32).to_le_bytes(), key])?;
-        self.put_loc(key, (loc, V_SHORT))
+        let (loc, bytes) = self.store(&[&(key.len() as u32).to_le_bytes(), key])?;
+        self.put_loc(key, (loc, V_SHORT), bytes)
     }
     /// Forget `key`, so that a colder tier decides about it.
     #[inline]
     pub fn delete(&mut self, key: &[u8]) -> Result<Swapped, Error> {
-        self.write_any(key, (0, V_NONE), |_, _| true)
+        self.write_any(key, (0, V_NONE), 0, |_, _| true)
     }
     /// Remove `key` if its value is still exactly `val`.
     pub fn delete_if(&mut self, key: &[u8], val: &[u8]) -> Result<bool, Error> {
@@ -924,7 +1048,7 @@ impl<'a> Session<'a> {
             Some(val) => unsafe { with_value(arena, long, w, vk, |b| b == val).unwrap_or(false) },
             None => is_buried(long, w, vk),
         };
-        Ok(self.write_any(key, (0, V_NONE), same)?.epoch != 0)
+        Ok(self.write_any(key, (0, V_NONE), 0, same)?.epoch != 0)
     }
     pub(crate) fn apply(&mut self, k: KeyRef, v: ValRef) -> Result<(), Error> {
         let (kb, vb);
@@ -973,8 +1097,8 @@ impl<'a> Session<'a> {
     fn get_slow(&mut self, h: u64) -> Option<u64> {
         if !std::ptr::eq(self.s.view.load(Acquire), self.view) {
             // A session that only reads would never learn of a new table otherwise.
-            self.enter();
-            self.leave();
+            self.enter_read();
+            self.leave_read();
         }
         // SAFETY: CPU features checked at open.
         let (v, vk) = unsafe { self.peek(h, K_WORD) };
@@ -1005,11 +1129,8 @@ impl<'a> Session<'a> {
     #[target_feature(enable = "avx2")]
     unsafe fn lookup<const LONG: bool>(&self, h: u64, kk: u64, key: &[u8]) -> (u64, u64) {
         let t = &self.t;
-        let look = || match t.probe(h, kk, |s| !LONG || self.holds(t, s, key)) {
-            Probe::Found(s) => {
-                let (v, m) = t.load(s);
-                Some((v, t.lay.vk(m)))
-            }
+        let look = || match t.probe(h, kk, |_, w, _| !LONG || self.holds(w, key)) {
+            Probe::Found(_, v, m) => Some((v, t.lay.vk(m))),
             _ => None,
         };
         if let Some(r) = look() {
@@ -1029,39 +1150,123 @@ impl<'a> Session<'a> {
         self.find_into(key, out) == Found::Live
     }
     /// Like [`get_into`](Self::get_into), but tells a buried key from an unknown one.
-    #[inline]
+    #[inline(always)]
     pub fn find_into(&mut self, key: &[u8], out: &mut Vec<u8>) -> Found {
-        let (kk, h) = classify(key, self.seed);
-        if kk == K_WORD
-            && let Some(w) = self.home_word(h) {
-                out.clear();
-                out.extend_from_slice(&w.to_le_bytes());
-                return Found::Live;
-            }
-        if kk != K_LONG {
+        if key.len() == 8 {
+            let k = u64::from_le_bytes(key.try_into().unwrap());
             // SAFETY: CPU features checked at open.
-            let (w, vk) = unsafe { self.peek(h, kk) };
+            return if self.expect_loc {
+                unsafe { self.find_into_loc_avx2(k, out) }
+            } else {
+                unsafe { self.find_into_word_avx2(k, out) }
+            };
+        }
+        // SAFETY: CPU features checked at open.
+        unsafe { self.find_into_nonword(key, out) }
+    }
+    /// Fast path for 8-byte keys with inline 8-byte values: one home-pocket probe,
+    /// zero epoch announcement, zero extra calls.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn find_into_word_avx2(&mut self, key: u64, out: &mut Vec<u8>) -> Found {
+        let h = mix(key ^ self.seed);
+        let r = self.t.home_word(h);
+        if std::ptr::eq(self.s.view.load(Acquire), self.view)
+            && let Some(w) = r
+        {
+            write_vec_u64(out, w);
+            return Found::Live;
+        }
+        self.find_into_kword_slow(h, out)
+    }
+    /// Fast path for 8-byte keys with out-of-line (`V_LOC`) values: single announcement,
+    /// single home-pocket `V_LOC` probe, inlined AVX2 copy, single store on leave.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn find_into_loc_avx2(&mut self, key: u64, out: &mut Vec<u8>) -> Found {
+        let h = mix(key ^ self.seed);
+        self.enter_read();
+        if let Some(w) = self.t.home_loc(h) {
+            let ptr = self.arena_ptr.add((w >> 28 << 4) as usize);
+            let len = len_of(w);
+            if out.capacity() < len {
+                reserve_vec(out, len);
+            }
+            copy_fast_avx2(ptr, out.as_mut_ptr(), len);
+            out.set_len(len);
+            self.leave_read();
+            return Found::Live;
+        }
+        self.find_into_loc_miss(h, out)
+    }
+    /// Called while announced when `home_loc` missed (displaced key, moving table, or non-`V_LOC`).
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn find_into_loc_miss(&mut self, h: u64, out: &mut Vec<u8>) -> Found {
+        let (w, vk) = self.lookup::<false>(h, K_WORD, &[]);
+        let hit = if vk == V_LOC {
+            write_vec_bytes_avx2(out, self.s.arena.bytes(w));
+            Found::Live
+        } else {
+            if vk == V_WORD {
+                self.expect_loc = false;
+            }
+            finish_inline_short(w, vk, out)
+        };
+        self.leave_read();
+        hit
+    }
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn find_into_kword_slow(&mut self, h: u64, out: &mut Vec<u8>) -> Found {
+        if !std::ptr::eq(self.s.view.load(Acquire), self.view) {
+            // Refresh stale view so read-only sessions do not stay on `peek` after a resize.
+            self.enter_read();
+            self.leave_read();
+        }
+        let (w, vk) = self.peek(h, K_WORD);
+        if vk != V_LOC {
+            return finish_inline_short(w, vk, out);
+        }
+        self.expect_loc = true;
+        self.enter_read();
+        let (w, vk) = self.lookup::<false>(h, K_WORD, &[]);
+        let hit = if vk == V_LOC {
+            write_vec_bytes_avx2(out, self.s.arena.bytes(w));
+            Found::Live
+        } else {
+            finish_inline_short(w, vk, out)
+        };
+        self.leave_read();
+        hit
+    }
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn find_into_nonword(&mut self, key: &[u8], out: &mut Vec<u8>) -> Found {
+        let (kk, h) = classify(key, self.seed);
+        if kk != K_LONG {
+            let (w, vk) = self.peek(h, kk);
             if vk != V_LOC {
-                out.clear();
-                if vk == V_NONE {
-                    return Found::Absent;
-                }
-                if is_buried(false, w, vk) {
-                    return Found::Buried;
-                }
-                out.extend_from_slice(unpack(&w.to_le_bytes(), vk == V_WORD));
-                return Found::Live;
+                return finish_inline_short(w, vk, out);
             }
         }
-        self.enter();
-        // SAFETY: announced, so what we find is not reused until we leave.
-        let hit = unsafe {
-            let long = kk == K_LONG;
-            let (w, vk) = if long { self.lookup::<true>(h, kk, key) } else { self.lookup::<false>(h, kk, key) };
+        self.enter_read();
+        let long = kk == K_LONG;
+        let (w, vk) = if long { self.lookup::<true>(h, kk, key) } else { self.lookup::<false>(h, kk, key) };
+        let hit = if vk == V_LOC {
+            let bytes = if long { self.s.arena.record(w).1 } else { self.s.arena.bytes(w) };
+            write_vec_bytes_avx2(out, bytes);
+            Found::Live
+        } else if long {
             out.clear();
-            found(&self.s.arena, long, w, vk, out)
+            found(&self.s.arena, true, w, vk, out)
+        } else {
+            finish_inline_short(w, vk, out)
         };
-        self.leave();
+        self.leave_read();
         hit
     }
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
@@ -1079,7 +1284,7 @@ impl<'a> Session<'a> {
             for (k, at) in c.iter().zip(&mut at) {
                 *at = classify(k.as_ref(), self.seed);
             }
-            self.enter();
+            self.enter_read();
             for (_, h) in &at[..c.len()] {
                 self.t.prefetch::<false>(*h);
             }
@@ -1099,7 +1304,7 @@ impl<'a> Session<'a> {
                 let f = unsafe { found(&self.s.arena, k.as_ref().len() > 8, w, vk, &mut out.bytes) };
                 out.ends.push((out.bytes.len(), f));
             }
-            self.leave();
+            self.leave_read();
         }
     }
 
@@ -1152,14 +1357,13 @@ impl<'a> Session<'a> {
         // their protection, so `finish` always runs first.
         let mut locs = [0u64; BATCH];
         for i in 0..n {
-            let val = match &ops[i] {
+            let (val, new_bytes) = match &ops[i] {
                 Op::Get { .. } => {
                     let (v, vk) = loop {
                         let t = &self.t;
-                        let Probe::Found(slot) = t.probe(h[i], K_WORD, |_| true) else {
+                        let Probe::Found(_, v, m) = t.probe(h[i], K_WORD, |_, _, _| true) else {
                             break if self.moving { self.lookup::<false>(h[i], K_WORD, &[]) } else { (0, 0) };
                         };
-                        let (v, m) = t.load(slot);
                         if t.lay.tag(m) != self.next_tag {
                             break (v, t.lay.vk(m));
                         }
@@ -1182,20 +1386,20 @@ impl<'a> Session<'a> {
                     }
                     continue;
                 }
-                Op::Put { val, .. } if L == 8 => (u64::from_le_bytes(val[..8].try_into().unwrap()), V_WORD),
+                Op::Put { val, .. } if L == 8 => ((u64::from_le_bytes(val[..8].try_into().unwrap()), V_WORD), 0),
                 Op::Put { val, .. } => {
-                    let Some(loc) = self.alloc(L) else {
+                    let Some((loc, bytes)) = self.alloc(L) else {
                         self.finish(ops, &mut locs);
                         return Err((i, Halt::Memory));
                     };
                     // SAFETY: a private block of `L` bytes until the CAS publishes it.
                     std::ptr::copy_nonoverlapping(val.as_ptr(), s.arena.at(loc), L);
-                    (loc, V_LOC)
+                    ((loc, V_LOC), bytes)
                 }
-                Op::Delete { .. } => (0, V_NONE),
+                Op::Delete { .. } => ((0, V_NONE), 0),
             };
             loop {
-                match self.swap::<false>(h[i], K_WORD, &[], val, |_, _| true) {
+                match self.swap::<false>(h[i], K_WORD, &[], val, new_bytes, |_, _| true) {
                     Step::Done(_) => break,
                     Step::Refresh => {
                         self.finish(ops, &mut locs);
@@ -1303,9 +1507,82 @@ impl Drop for Session<'_> {
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn find(t: &Table, h: u64, kk: u64) -> Option<(u64, u64)> {
-    let Probe::Found(s) = t.probe(h, kk, |_| true) else { return None };
-    let (v, m) = t.load(s);
+    let Probe::Found(_, v, m) = t.probe(h, kk, |_, _, _| true) else { return None };
     Some((v, t.lay.vk(m)))
+}
+#[cold]
+#[inline(never)]
+fn reserve_vec(out: &mut Vec<u8>, need: usize) {
+    out.clear();
+    out.reserve(need);
+}
+/// Overwrite `out` with an 8-byte little-endian word without redundant `clear` + `len` stores.
+#[inline(always)]
+fn write_vec_u64(out: &mut Vec<u8>, w: u64) {
+    if out.capacity() < 8 {
+        reserve_vec(out, 8);
+    }
+    // SAFETY: capacity >= 8, `u8` has no Drop.
+    unsafe {
+        out.as_mut_ptr().cast::<u64>().write_unaligned(w.to_le());
+        out.set_len(8);
+    }
+}
+/// Inline AVX2 copy for small/medium values (avoiding indirect GOT calls to glibc `memcpy`
+/// and `vzeroupper` transitions on 9..=64-byte values).
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_fast_avx2(src: *const u8, dst: *mut u8, n: usize) {
+    if n <= 64 {
+        if n >= 32 {
+            let v0 = _mm256_loadu_si256(src.cast());
+            let v1 = _mm256_loadu_si256(src.add(n - 32).cast());
+            _mm256_storeu_si256(dst.cast(), v0);
+            _mm256_storeu_si256(dst.add(n - 32).cast(), v1);
+        } else if n >= 16 {
+            let v0 = _mm_loadu_si128(src.cast());
+            let v1 = _mm_loadu_si128(src.add(n - 16).cast());
+            _mm_storeu_si128(dst.cast(), v0);
+            _mm_storeu_si128(dst.add(n - 16).cast(), v1);
+        } else if n >= 8 {
+            let v0 = src.cast::<u64>().read_unaligned();
+            let v1 = src.add(n - 8).cast::<u64>().read_unaligned();
+            dst.cast::<u64>().write_unaligned(v0);
+            dst.add(n - 8).cast::<u64>().write_unaligned(v1);
+        } else {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+        }
+    } else {
+        std::ptr::copy_nonoverlapping(src, dst, n);
+    }
+}
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn write_vec_bytes_avx2(out: &mut Vec<u8>, src: &[u8]) {
+    let n = src.len();
+    if out.capacity() < n {
+        reserve_vec(out, n);
+    }
+    copy_fast_avx2(src.as_ptr(), out.as_mut_ptr(), n);
+    out.set_len(n);
+}
+#[inline(always)]
+fn finish_inline_short(w: u64, vk: u64, out: &mut Vec<u8>) -> Found {
+    if vk == V_NONE {
+        out.clear();
+        return Found::Absent;
+    }
+    if vk == V_WORD {
+        write_vec_u64(out, w);
+        return Found::Live;
+    }
+    if w == BURIED {
+        out.clear();
+        return Found::Buried;
+    }
+    out.clear();
+    out.extend_from_slice(unpack(&w.to_le_bytes(), false));
+    Found::Live
 }
 /// Append a slot's value to `out`.
 ///
