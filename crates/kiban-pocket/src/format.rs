@@ -11,10 +11,10 @@
 //! number and the previous record's digest, so a torn, corrupt, reordered or recycled
 //! record cannot verify.
 
-use crate::region::Big;
 use crate::arena::{Arena, len_of};
 use crate::hash::unmix;
 use crate::pocket::{BURIED, K_LONG, K_WORD, V_LOC, V_NONE, V_SHORT};
+use crate::region::Big;
 
 pub const BLOCK: usize = 4096;
 pub const HEADER: usize = 128;
@@ -28,6 +28,11 @@ pub type Digest = [u8; 32];
 #[derive(Default)]
 pub struct Buf(Big);
 impl Buf {
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut b = Big::default();
+        b.reserve(cap);
+        Self(b)
+    }
     pub fn clear(&mut self) {
         self.0.clear();
     }
@@ -89,47 +94,71 @@ pub struct Item {
 ///
 /// # Safety
 /// See [`Arena::bytes`].
+#[inline]
 pub unsafe fn emit_run(buf: &mut Buf, arena: &Arena, seed: u64, items: &[Item]) {
+    const ARENA_AHEAD: usize = 16;
     let n = items.len();
     debug_assert!(n <= RUN);
     if n == 0 {
         return;
     }
     let (kinds, words) = (n, n * 16);
-    let extra = |i: &Item| match (i.kk as u64, i.vk as u64) {
-        (K_LONG, V_LOC) => len_of(i.word) - 4,
-        (K_LONG, _) => arena.record(i.word).0.len(),
-        (_, V_LOC) => len_of(i.word),
-        _ => 0,
-    };
-    let payload: usize = items.iter().map(extra).sum();
+    let mut payload = 0usize;
+    for i in items {
+        payload += match (i.kk as u64, i.vk as u64) {
+            (K_LONG, V_LOC) => len_of(i.word) - 4,
+            (K_LONG, _) => arena.record(i.word).0.len(),
+            (_, V_LOC) => len_of(i.word),
+            _ => 0,
+        };
+    }
     let b = buf.grow(16 + kinds + words + payload);
     set_word(b, 0, n as u64);
     set_word(b, 8, (kinds + words + payload) as u64);
     let (ks, rest) = b[16..].split_at_mut(kinds);
-    let (ws, mut pay) = rest.split_at_mut(words);
-    for ((i, k), w) in items.iter().zip(ks).zip(ws.as_chunks_mut::<16>().0) {
+    let (ws, pay) = rest.split_at_mut(words);
+    if payload == 0 {
+        for ((i, k), w) in items.iter().zip(ks).zip(ws.as_chunks_mut::<16>().0) {
+            *k = i.kk << 2 | i.vk;
+            set_word(w, 0, unmix(i.h) ^ seed);
+            set_word(w, 8, i.word);
+        }
+        return;
+    }
+    let mut pay_ptr = pay.as_mut_ptr();
+    for i in items.iter().take(ARENA_AHEAD) {
+        i.prefetch(arena);
+    }
+    for (idx, ((i, k), w)) in items.iter().zip(ks).zip(ws.as_chunks_mut::<16>().0).enumerate() {
+        if let Some(ahead) = items.get(idx + ARENA_AHEAD) {
+            ahead.prefetch(arena);
+        }
         *k = i.kk << 2 | i.vk;
         let (a, v) = if i.kk as u64 == K_LONG {
             let (key, val) = arena.record(i.word);
             let val = if i.vk as u64 == V_LOC { val } else { &[] };
-            let (now, later) = pay.split_at_mut(key.len() + val.len());
-            now[..key.len()].copy_from_slice(key);
-            now[key.len()..].copy_from_slice(val);
-            pay = later;
+            std::ptr::copy_nonoverlapping(key.as_ptr(), pay_ptr, key.len());
+            pay_ptr = pay_ptr.add(key.len());
+            std::ptr::copy_nonoverlapping(val.as_ptr(), pay_ptr, val.len());
+            pay_ptr = pay_ptr.add(val.len());
             (key.len() as u64, if i.vk as u64 == V_SHORT { BURIED } else { val.len() as u64 })
         } else if i.vk as u64 == V_LOC {
-            let val = arena.bytes(i.word);
-            let (now, later) = pay.split_at_mut(val.len());
-            now.copy_from_slice(val);
-            pay = later;
-            (unmix(i.h) ^ seed, val.len() as u64)
+            let len = len_of(i.word);
+            let src = arena.at(i.word);
+            if len == 64 {
+                std::ptr::copy_nonoverlapping(src, pay_ptr, 64);
+            } else {
+                std::ptr::copy_nonoverlapping(src, pay_ptr, len);
+            }
+            pay_ptr = pay_ptr.add(len);
+            (unmix(i.h) ^ seed, len as u64)
         } else {
             (unmix(i.h) ^ seed, i.word)
         };
         set_word(w, 0, a);
         set_word(w, 8, v);
     }
+    debug_assert_eq!(pay_ptr.offset_from(pay.as_ptr()) as usize, payload);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -310,12 +339,20 @@ pub fn read_head(b: &[u8]) -> Option<Head> {
     })
 }
 
+/// Fast vectorized check that every byte in `b` is zero.
+#[inline]
+pub(crate) fn is_all_zero(b: &[u8]) -> bool {
+    // SAFETY: `u128` has no invalid bit patterns; `align_to` handles alignment.
+    let (pre, mid, suf) = unsafe { b.align_to::<u128>() };
+    pre.iter().all(|&x| x == 0) && mid.iter().all(|&x| x == 0) && suf.iter().all(|&x| x == 0)
+}
+
 impl Head {
     /// Check part `i` of the record at the start of `b`, padding included.
     pub fn part_ok(&self, b: &[u8], i: usize) -> bool {
         let (from, to, d) = &self.parts[i];
         let pad = &b[*to..to.next_multiple_of(BLOCK)];
-        blake3::hash(&b[*from..*to]).as_bytes() == d && pad.iter().all(|&x| x == 0)
+        blake3::hash(&b[*from..*to]).as_bytes() == d && is_all_zero(pad)
     }
 }
 

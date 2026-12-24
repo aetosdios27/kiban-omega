@@ -11,7 +11,10 @@
 //! every instant the newest checkpoint plus the segments from its `seq` on (or, with
 //! no checkpoint, all segments from 1) are the whole store.
 
-use crate::format::{BLOCK, Buf, Digest, Head, KeyRef, ValRef, read_head, read_runs, set_word, word};
+use crate::format::{
+    BLOCK, Buf, Digest, Head, KeyRef, ValRef, is_all_zero, pack_short, read_head, read_runs, set_word, word,
+};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Error, ErrorKind::InvalidData};
 use std::os::fd::AsRawFd;
@@ -56,10 +59,12 @@ pub fn open_rw(path: &Path, direct: bool) -> io::Result<File> {
     o.read(true).write(true);
     let f = o.open(path)?;
     // Direct writes to copy-on-write files are far slower than buffered ones.
-    if direct && (!is_btrfs(&f) || flags(&f) & NOCOW != 0)
-        && let Ok(f) = o.custom_flags(libc::O_DIRECT).open(path) {
-            return Ok(f);
-        }
+    if direct
+        && (!is_btrfs(&f) || flags(&f) & NOCOW != 0)
+        && let Ok(f) = o.custom_flags(libc::O_DIRECT).open(path)
+    {
+        return Ok(f);
+    }
     Ok(f)
 }
 const NOCOW: libc::c_int = 0x0080_0000;
@@ -111,9 +116,7 @@ impl Map {
             return Ok(Self(std::ptr::null_mut(), 0));
         }
         // SAFETY: read-only private mapping of an open file.
-        let p = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0)
-        };
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
         if p == libc::MAP_FAILED { Err(Error::last_os_error()) } else { Ok(Self(p, len)) }
     }
     fn bytes(&self) -> &[u8] {
@@ -122,6 +125,18 @@ impl Map {
         }
         // SAFETY: mapped for `self`'s lifetime; the lock file keeps other engines away.
         unsafe { std::slice::from_raw_parts(self.0.cast(), self.1) }
+    }
+    /// Ask the kernel to read ahead the mapped range asynchronously so cold header
+    /// walks do not serialize on QD=1 NVMe page faults.
+    fn willneed(&self, from: usize, len: usize) {
+        if self.1 == 0 || len == 0 {
+            return;
+        }
+        let end = from.saturating_add(len).min(self.1);
+        if end > from {
+            // SAFETY: range is within the active mapping.
+            unsafe { libc::madvise(self.0.add(from), end - from, libc::MADV_WILLNEED) };
+        }
     }
 }
 impl Drop for Map {
@@ -250,18 +265,36 @@ pub fn recover(dir: &Path, threads: usize) -> io::Result<Recovered> {
             return Err(bad(format!("log segment {seq} is damaged or does not continue the one before it")));
         }
         t.epoch = t.epoch.max(word(b, 16));
-        // Headers form a chain and are cheap; then check the bodies side by side.
+        // Kick off kernel readahead in parallel with the header chain walk so cold
+        // header pages are already in cache instead of stalling at QD=1 on NVMe.
         let (mut at, mut prev, mut epoch) = (BLOCK, t.digest, t.epoch);
         let mut recs: Vec<(usize, Head)> = Vec::new();
-        while let Some(h) = read_head(&b[at..]) {
-            if h.seq != seq || h.prev != prev || h.epoch <= epoch {
-                break;
+        std::thread::scope(|sc| {
+            let ra = (b.len() >= 4 << 20 && threads > 1).then(|| {
+                let m = &map;
+                sc.spawn(move || {
+                    const STRIPE: usize = 32 << 20;
+                    let mut off = 0;
+                    while off < m.1 {
+                        m.willneed(off, STRIPE);
+                        off += STRIPE;
+                    }
+                })
+            });
+            while let Some(h) = read_head(&b[at..]) {
+                if h.seq != seq || h.prev != prev || h.epoch <= epoch {
+                    break;
+                }
+                (prev, epoch) = (h.digest, h.epoch);
+                at += h.size;
+                recs.push((at - h.size, h));
             }
-            (prev, epoch) = (h.digest, h.epoch);
-            at += h.size;
-            recs.push((at - h.size, h));
-        }
-        let parts: Vec<_> = recs.iter().enumerate().flat_map(|(r, x)| (0..x.1.parts.len()).map(move |p| (r, p))).collect();
+            if let Some(ra) = ra {
+                let _ = ra.join();
+            }
+        });
+        let parts: Vec<_> =
+            recs.iter().enumerate().flat_map(|(r, x)| (0..x.1.parts.len()).map(move |p| (r, p))).collect();
         let good: Vec<_> = recs.iter().map(|_| AtomicBool::new(true)).collect();
         parallel(threads, parts.len(), |i| {
             let (r, p) = parts[i];
@@ -276,7 +309,7 @@ pub fn recover(dir: &Path, threads: usize) -> io::Result<Recovered> {
             (t.epoch, t.digest) = (h.epoch, h.digest);
         }
         t.epochs += recs.len();
-        let torn = b[end..].iter().any(|&x| x != 0);
+        let torn = !is_all_zero(&b[end..]);
         if torn && i + 1 < segs.len() {
             return Err(bad(format!("log segment {seq} is damaged at byte {end}")));
         }
@@ -318,6 +351,88 @@ impl Recovered {
     /// `(epoch, ops, distinct keys, file bytes)` of every record.
     pub fn epochs(&self) -> Vec<(u64, u64, u64, usize)> {
         self.segs.iter().flat_map(|s| &s.recs).map(|(_, h)| (h.epoch, h.ops, h.entries, h.size)).collect()
+    }
+    /// Verified records in reverse order (newest first), for deduplicated parallel replay.
+    pub(crate) fn rev_epochs(&self) -> Vec<(&[u8], usize, &Head, u64)> {
+        let mut out = Vec::with_capacity(self.tail.epochs);
+        for s in self.segs.iter().rev() {
+            let b = s.map.bytes();
+            for (at, h) in s.recs.iter().rev() {
+                out.push((b, *at, h, s.seq));
+            }
+        }
+        out
+    }
+    /// Estimate distinct keys across checkpoint and log in <1 ms via run sampling +
+    /// birthday-collision inversion, so `Engine::open` avoids repeated table resizes.
+    pub(crate) fn estimate_distinct_keys(&self) -> usize {
+        let ckpt = self.checkpoint.as_ref().map_or(0, |c| c.entries);
+        let log_total: u64 = self.segs.iter().flat_map(|s| &s.recs).map(|(_, h)| h.entries).sum();
+        if log_total == 0 {
+            return ckpt as usize;
+        }
+        let max_ep = self.segs.iter().flat_map(|s| &s.recs).map(|(_, h)| h.entries).max().unwrap_or(0);
+        if log_total <= 65_536 {
+            return (ckpt + log_total) as usize;
+        }
+        let mut all_parts: Vec<&[u8]> = Vec::new();
+        for s in &self.segs {
+            let bytes = s.map.bytes();
+            for (at, h) in &s.recs {
+                for &(from, to, _) in &h.parts {
+                    if to > from {
+                        all_parts.push(&bytes[at + from..at + to]);
+                    }
+                }
+            }
+        }
+        if all_parts.is_empty() {
+            return ckpt.max(max_ep) as usize;
+        }
+        let target_parts = 128usize.min(all_parts.len());
+        let step = (all_parts.len() / target_parts).max(1);
+        let mut seen = HashSet::with_capacity(target_parts * 256);
+        let mut sampled = 0usize;
+        for idx in (0..all_parts.len()).step_by(step).take(target_parts) {
+            let b = all_parts[idx];
+            if b.len() < 16 {
+                continue;
+            }
+            let len = usize::try_from(word(b, 8)).unwrap_or(usize::MAX);
+            if let Some(one_run) = b.get(..16usize.saturating_add(len)) {
+                let _ = read_runs(one_run, |k, _| {
+                    let h = match k {
+                        KeyRef::Word(kk, w) => crate::hash::mix(w ^ (kk << 60)),
+                        KeyRef::Long(bytes) if bytes.len() > 8 => crate::hash::hash_long(bytes, 0),
+                        KeyRef::Long(bytes) => crate::hash::mix(pack_short(bytes)),
+                    };
+                    seen.insert(h);
+                    sampled += 1;
+                });
+            }
+        }
+        let unique = seen.len();
+        let est_log = if sampled == 0 {
+            max_ep as usize
+        } else if unique == sampled {
+            log_total as usize
+        } else {
+            let k = sampled as f64;
+            let u = unique as f64;
+            let mut n = (k * k / (2.0 * (k - u))).max(u);
+            for _ in 0..8 {
+                let x = k / n;
+                let e = (-x).exp();
+                let f = n * (1.0 - e) - u;
+                let df = 1.0 - e * (1.0 + x);
+                if df.abs() < 1e-12 {
+                    break;
+                }
+                n = (n - f / df).max(u);
+            }
+            n as usize
+        };
+        est_log.clamp(ckpt.max(max_ep) as usize, (ckpt + log_total) as usize)
     }
 }
 
@@ -392,16 +507,40 @@ impl Checkpoint {
             return Err(err());
         }
         let (mut at, mut chunks, mut heads) = (0, Vec::new(), blake3::Hasher::new());
-        for i in 0..word(foot, 8) {
-            let h = b.get(at..at + CHUNK_HEAD).ok_or_else(err)?;
-            let end = at + CHUNK_HEAD + word(h, 16) as usize;
-            if (word(h, 0), word(h, 8)) != (CHUNK_MAGIC, i) || end > b.len() - BLOCK {
-                return Err(err());
+        let n_chunks = word(foot, 8);
+        let res = std::thread::scope(|sc| {
+            let ra = (b.len() >= 4 << 20 && threads > 1).then(|| {
+                let m = &map;
+                sc.spawn(move || {
+                    const STRIPE: usize = 32 << 20;
+                    let mut off = 0;
+                    while off < m.1 {
+                        m.willneed(off, STRIPE);
+                        off += STRIPE;
+                    }
+                })
+            });
+            let mut r = Ok(());
+            for i in 0..n_chunks {
+                let Some(h) = b.get(at..at + CHUNK_HEAD) else {
+                    r = Err(err());
+                    break;
+                };
+                let end = at + CHUNK_HEAD + word(h, 16) as usize;
+                if (word(h, 0), word(h, 8)) != (CHUNK_MAGIC, i) || end > b.len() - BLOCK {
+                    r = Err(err());
+                    break;
+                }
+                heads.update(h);
+                chunks.push((at + CHUNK_HEAD, end));
+                at = end.next_multiple_of(BLOCK);
             }
-            heads.update(h);
-            chunks.push((at + CHUNK_HEAD, end));
-            at = end.next_multiple_of(BLOCK);
-        }
+            if let Some(ra) = ra {
+                let _ = ra.join();
+            }
+            r
+        });
+        res?;
         if heads.finalize().as_bytes()[..] != foot[96..128] {
             return Err(err());
         }
@@ -425,5 +564,9 @@ impl Checkpoint {
     pub fn read<'a>(&'a self, chunk: usize, f: impl FnMut(KeyRef<'a>, ValRef<'a>)) -> io::Result<()> {
         let (from, to) = self.chunks[chunk];
         read_runs(&self.map.bytes()[from..to], f).map(drop).ok_or_else(|| bad("verified checkpoint does not decode"))
+    }
+    pub(crate) fn chunk_slice(&self, chunk: usize) -> &[u8] {
+        let (from, to) = self.chunks[chunk];
+        &self.map.bytes()[from..to]
     }
 }

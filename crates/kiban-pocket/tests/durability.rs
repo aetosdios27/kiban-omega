@@ -464,3 +464,49 @@ fn drop_during_automatic_checkpoint() {
     );
     h.join().unwrap();
 }
+
+#[test]
+fn parallel_replay_preserves_deletes_and_reinsertions_across_checkpoint() {
+    let dir = Dir::new("reverse-replay");
+    let cfg = Config {
+        interval: Duration::from_secs(1),
+        journal_cap: 16384,
+        ..small(&dir.0)
+    };
+    let key = |i: u64| {
+        let mut bytes = i.to_le_bytes().to_vec();
+        match i % 3 {
+            0 => bytes.truncate(4),
+            1 => bytes.extend_from_slice(b"long key"),
+            _ => {}
+        }
+        bytes
+    };
+    let eng = Engine::open(cfg.clone()).unwrap();
+    let mut s = eng.session();
+    for i in 0..6000 {
+        s.put(&key(i), b"old").unwrap();
+    }
+    eng.checkpoint().unwrap();
+    for i in (0..6000).step_by(2) {
+        s.delete(&key(i)).unwrap();
+    }
+    eng.wait_durable(eng.epoch()).unwrap();
+    for i in (0..6000).step_by(5) {
+        s.put(&key(i), b"new value").unwrap();
+    }
+    drop(s);
+    drop(eng);
+    let eng = Engine::open(cfg).unwrap();
+    let mut s = eng.session();
+    for i in 0..6000 {
+        let want = if i % 5 == 0 {
+            Some(b"new value".to_vec())
+        } else if i % 2 == 0 {
+            None
+        } else {
+            Some(b"old".to_vec())
+        };
+        assert_eq!(s.get(&key(i)), want, "key {i}");
+    }
+}
