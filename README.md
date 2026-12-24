@@ -5,7 +5,7 @@
 <h1 align="center">kiban-omega</h1>
 
 <p align="center">
-  <b>259 million operations a second, synced to disk every 5 ms.</b>
+  <b>500 writes to the same key in one epoch. One log entry.</b>
   <br>
   An embedded database in Rust: a key-value store, and a long-term memory for AI agents.
   <br><br>
@@ -24,9 +24,11 @@
 
 <br>
 
-Storage engines usually make you pick. Log every write, and the log becomes the bottleneck. Take a checkpoint now and then, and a crash costs you everything since the last one.
+**For key-value workloads**, the hot tier reached **259 million operations per second** in the original 16-thread benchmark with 95% reads and 5% writes. The 5 ms epoch is a scheduling target. Use [durability tokens](#durability) to confirm a write has reached disk.
 
-kiban-omega logs the *final value* of each key once per 5 ms window, however many times and from however many cores it was written. Writing the same key 500 times in one window costs one log entry.
+kiban-omega logs the *final value* of each key once per 5 ms window, however many times and from however many cores it was written. This saves the most log space when writes concentrate on a small set of keys.
+
+**For agent memory**, search combines vectors, BM25, an entity graph and time. On 24 held-out [HERB products](#how-it-compares), the top 20 results contained **52.2% of the requested answer items**. See [recent measurements](#recent-measurements) for retrieval latency and crash recovery.
 
 <p align="center">
   <picture>
@@ -40,7 +42,7 @@ kiban-omega logs the *final value* of each key once per 5 ms window, however man
   <i>Operations per second against Microsoft's <a href="https://github.com/microsoft/FASTER">FASTER</a> and its successor <a href="https://github.com/microsoft/garnet/tree/main/libs/storage/Tsavorite">Tsavorite</a>. 95% reads, 5% writes, 8-byte values, 16 threads on a laptop. With half writes it is 139 million, against 111 for FASTER in memory only and 36 with checkpoints. <a href="#in-memory">Details</a>.</i>
 </p>
 
-Data can also be larger than memory. With 4.3 GB of it and 1 GB of RAM, kiban-omega loads 1.5 times as fast as a tuned RocksDB and does 1.4 to 1.5 times as many mixed reads and writes. RocksDB is 7% ahead at plain reads from 16 threads, and uses less memory. [All results](#larger-than-memory).
+Data can also be larger than memory. In the original disk benchmark, with 4.3 GB of it and 1 GB of RAM, kiban-omega loads 1.5 times as fast as a tuned RocksDB and does 1.4 to 1.5 times as many mixed reads and writes. RocksDB is 7% ahead at plain reads from 16 threads, and uses less memory. [All results](#larger-than-memory).
 
 ## Getting started
 
@@ -110,7 +112,7 @@ The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 
 ### How it compares
 
-2,640 memories, text and 768-dimensional vector, stored one at a time and searched by vector from Python. Median of 3 runs:
+The original Python comparison predates the SIMD and buffer changes. It used 2,640 memories, each with text and a 768-dimensional vector, stored one at a time and searched by vector from Python. Median of 3 runs:
 
 | | stored per second | search | true top 5 found |
 | --- | ---: | ---: | ---: |
@@ -151,6 +153,8 @@ $ claude mcp add memory --scope user -e KIBAN_OMEGA_EMBED_MODEL=nomic-embed-text
 ```
 
 `KIBAN_OMEGA_EMBED_MODEL` is a model in [Ollama](https://ollama.com) (`ollama pull nomic-embed-text`), which runs on your machine. With it, "how should I talk to this user" finds "wants answers in plain English". Without it, or while Ollama is not running, search goes by words and by the people and things the agent names. Memories stored in the meantime get their vectors later. Setting another model replaces the vectors in the store.
+
+The Python method [`put_memories_cognitive_batch`](bindings/python/kiban_omega/__init__.py) accepts a contiguous NumPy `float32` matrix with one row per memory. Keep the buffer unchanged until the call returns. Batch writes are **non-atomic**. If one item fails, earlier items may already be stored.
 
 ### Not there yet
 
@@ -203,7 +207,33 @@ kill -9 #3     5630000 writes confirmed   back in 154.1 ms   0 lost
 
 ## Performance
 
+### Recent measurements
+
+The integrated changes are in [9056170](https://github.com/aetosdios27/kiban-omega/commit/9056170). Each row compares a development branch with its own baseline on the same workload. Machine load varied across runs. These figures show where time went, and the speedups do not compound.
+
+| Workload | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| Rust semantic search, 2,640 × 768 | 1,993 µs | 94 µs | 21.2× |
+| Exact BM25, 38,600 synthetic documents | 2,437 µs | 174 µs | 14.0× |
+| Graph search, same corpus | 10.68 ms | 4.08 ms | 2.6× |
+| Combined search, same corpus | 20.72 ms | 6.21 ms | 3.3× |
+| Python ingest, lists of 768 floats | 3,088/s | 6,746/s | 2.18× |
+| Cold crash recovery, 5 million 64-byte values | 3.29 s | 1.39 s | 2.37× |
+
+Small vector collections can use an exact scan of the stored half-precision vectors. Larger collections can use an approximate inverted file index (IVF) to skip unlikely clusters. The 94 µs result measures Rust vector search alone. Python search latency and 50%-write throughput varied too much to claim a consistent improvement.
+
+Run the two retrieval benchmarks separately on an idle machine.
+
+```sh
+cargo bench --bench cognitive_vector_perf
+cargo bench --bench hybrid_cognitive_perf
+```
+
+The [HERB evaluation](tools/herb/run_herb.py) uses real questions and searches one product at a time. In a separate stress test, we searched all 32,984 chunks from the held-out products together. Across 648 questions, top-10 citation recall went from 5.27% to 5.32% and answer coverage from 31.52% to 31.91%. This harder workload has a different search space, so compare it only with its own baseline.
+
 ### In memory
+
+The remaining performance tables and the chart above report the original comparison runs, before the changes measured above.
 
 Millions of operations per second. 5 million keys, 16 threads, one operation at a time, median of 5 runs. [FASTER](https://github.com/microsoft/FASTER) is the C++ version. [Tsavorite](https://github.com/microsoft/garnet/tree/main/libs/storage/Tsavorite) is its successor in C#, the store inside Microsoft Garnet.
 
@@ -277,6 +307,8 @@ Opening replays the log written since the last checkpoint. For a small store tha
 Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt. The slower ordered tier and the other components have their own results in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Limits
+
+* **Disk format upgrades are one-way.** The disk tier reads existing `KIBANRN2` runs and writes `KIBANRN3` runs. Once new runs are written, older readers cannot open the store. Back up the closed store before upgrading. Experimental v3 files written before `857de12` use an incompatible checksum.
 
 * **It is young.** All results come from one laptop, and there are no known production users. If you run [`tools/hotrace`](tools/hotrace) or [`tools/diskrace`](tools/diskrace) on other hardware, please [open an issue](https://github.com/aetosdios27/kiban-omega/issues) with what you get, whoever wins.
 * **Data larger than RAM is opt-in.** By default the ordered tier keeps its keys and values in memory. `cold_on_disk: true` keeps them on disk instead, at about 2.4 bytes of memory per key. There is no way back, merging needs up to twice the space, and a read panics if the disk fails or a file is damaged.
