@@ -13,6 +13,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::manifold::MemoryId;
+use crate::simd::vector::{
+    batch_dot_f16_f32_contiguous, batch_dot_f16_f32_indexed, dot_and_norm_sq_f16_f32, dot_f16_f32,
+    dot_f32, f16_to_f32_slice, f32_to_f16_slice,
+};
 use crate::retrieval::{
     AbstentionDecision, AnchorSession, AnchorVerifier, ArtifactMeta, ConstraintSchema,
     FeedbackReceipt, HippoRagGraph, KernelFeedbackMemory, Reason, SeismicIndex, SessionSegmenter,
@@ -65,59 +69,6 @@ impl TimeTravel {
     pub fn is_active(&self) -> bool {
         self.as_of_valid.is_some() || self.as_of_tx.is_some() || self.valid_between.is_some()
     }
-}
-
-#[inline]
-fn f32_to_f16_bits(x: f32) -> u16 {
-    let b = x.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xff) as i32;
-    let man = b & 0x7f_ffff;
-    if exp == 0xff {
-        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let m = (man | 0x80_0000) >> (1 - e);
-        let round = (m >> 12) & 1;
-        return sign | ((m >> 13) + round) as u16;
-    }
-    let mut h = sign as u32 | ((e as u32) << 10) | (man >> 13);
-    if (man >> 12) & 1 == 1 {
-        h += 1; // round-to-nearest; carry into the exponent is the correct overflow behaviour
-    }
-    h as u16
-}
-
-#[inline]
-fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = ((h & 0x8000) as u32) << 16;
-    let exp = ((h >> 10) & 0x1f) as u32;
-    let man = (h & 0x3ff) as u32;
-    let bits = if exp == 0 {
-        if man == 0 {
-            sign
-        } else {
-            let mut e: i32 = -14;
-            let mut m = man;
-            while m & 0x400 == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | (((e + 127) as u32) << 23) | ((m & 0x3ff) << 13)
-        }
-    } else if exp == 0x1f {
-        sign | 0x7f80_0000 | (man << 13)
-    } else {
-        sign | ((exp + 127 - 15) << 23) | (man << 13)
-    };
-    f32::from_bits(bits)
 }
 
 /// Fusion weights and calibration knobs for [`KibanOmega::search_cognitive`](crate::db::KibanOmega::search_cognitive).
@@ -385,7 +336,6 @@ struct MemMeta {
 /// Per-agent hybrid cognitive index (TurboQuant+QJL + Seismic + HippoRAG-2 PPR + Decay +
 /// bitemporal fact versioning + f16 exact rerank + gated kernel online feedback +
 /// session-burst retrieval + typed anchor-then-verify abstention).
-#[derive(Default)]
 pub struct AgentCognitiveIndex {
     vector: Option<TurboQuantIndex>,
     seismic: SeismicIndex,
@@ -399,6 +349,11 @@ pub struct AgentCognitiveIndex {
     exact: Vec<u16>,
     exact_dim: usize,
     exact_off: Vec<u32>,
+    /// Number of live slots currently holding an f16 embedding (`exact_off[slot] != u32::MAX`).
+    exact_live_count: usize,
+    /// `true` iff every slot `0..slots.len()` is non-deleted and stored contiguously at
+    /// `exact_off[slot] == slot as u32` (enables zero-gather contiguous SIMD exact scan).
+    exact_contiguous: bool,
     /// Mean of the stored embeddings, subtracted before quantization. Embedding models put most of
     /// every vector's mass on one shared direction; quantizing `x - mean` spends the 2-bit budget on
     /// the part that tells documents apart. `q . (x - mean)` differs from `q . x` by the same constant
@@ -419,6 +374,16 @@ pub struct AgentCognitiveIndex {
 const RECENTER_FIRST: usize = 64;
 const RECENTER_LAST: usize = 1 << 17;
 
+/// Maximum `f16` element count (`live_vectors * dim`) eligible for the direct AVX2+F16C exact
+/// scan fast path when `TurboQuantIndex`'s IVF coarse-cluster layer is active (`4,096 * 768` =
+/// 6.0 MiB in `f16`, measured crossover point where IVF + Stage-1 FastScan + F16C rerank
+/// becomes faster than scanning all `f16` rows).
+const EXACT_SCAN_MAX_ELEMS_WITH_IVF: usize = 4_096 * 768;
+
+/// Maximum `f16` element count eligible for the direct AVX2+F16C exact scan fast path when IVF
+/// is inactive (small or unclustered isotropic corpora, `6,144 * 768` = 9.0 MiB in `f16`).
+const EXACT_SCAN_MAX_ELEMS_NO_IVF: usize = 6_144 * 768;
+
 /// Total order of fact versions: later valid_from wins, then later tx_time, then later insert.
 #[inline]
 fn version_key(m: &MemMeta, slot: usize) -> (f64, f64, usize) {
@@ -436,9 +401,32 @@ fn version_newer(a: (f64, f64, usize), b: (f64, f64, usize)) -> bool {
     }
 }
 
+impl Default for AgentCognitiveIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AgentCognitiveIndex {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            vector: None,
+            seismic: SeismicIndex::default(),
+            graph: HippoRagGraph::default(),
+            slots: Vec::new(),
+            id_to_slot: HashMap::new(),
+            fact_versions: HashMap::new(),
+            exact: Vec::new(),
+            exact_dim: 0,
+            exact_off: Vec::new(),
+            exact_live_count: 0,
+            exact_contiguous: true,
+            center: Vec::new(),
+            feedback_memory: KernelFeedbackMemory::default(),
+            feedback_lsn: 0,
+            constraint_schema: None,
+            hyperbolic: None,
+        }
     }
 
     /// Returns `(quantized_vector_bytes, fp16_rerank_bytes)` currently held in RAM.
@@ -542,6 +530,8 @@ impl AgentCognitiveIndex {
         self.exact_off.push(u32::MAX);
         if self.fits(embedding.len()) {
             self.store_embedding(slot, embedding);
+        } else {
+            self.exact_contiguous = false;
         }
 
         if !text.is_empty() {
@@ -562,9 +552,19 @@ impl AgentCognitiveIndex {
             self.exact = Vec::new();
             self.center = Vec::new();
             self.vector = None;
+            self.exact_live_count = 0;
+            self.exact_contiguous = slot == 0 && self.slots.len() == 1;
         }
-        self.exact_off[slot] = (self.exact.len() / self.exact_dim) as u32;
-        self.exact.extend(embedding.iter().map(|&x| f32_to_f16_bits(x)));
+        let row_idx = self.exact.len() / self.exact_dim;
+        self.exact_off[slot] = row_idx as u32;
+        self.exact_live_count += 1;
+        if self.exact_contiguous {
+            self.exact_contiguous =
+                row_idx == slot && self.exact_live_count == self.slots.len();
+        }
+        let start = self.exact.len();
+        self.exact.resize(start + self.exact_dim, 0);
+        f32_to_f16_slice(embedding, &mut self.exact[start..start + self.exact_dim]);
         let stored = self.exact.len() / self.exact_dim;
         if (RECENTER_FIRST..=RECENTER_LAST).contains(&stored) && stored.is_power_of_two() {
             self.recenter();
@@ -582,6 +582,8 @@ impl AgentCognitiveIndex {
         }
         let off = std::mem::replace(&mut self.exact_off[slot], u32::MAX);
         if off != u32::MAX {
+            self.exact_live_count = self.exact_live_count.saturating_sub(1);
+            self.exact_contiguous = false;
             let start = off as usize * self.exact_dim;
             self.exact[start..start + self.exact_dim].fill(0);
         }
@@ -691,6 +693,7 @@ impl AgentCognitiveIndex {
 
         let m = &mut self.slots[slot];
         m.deleted = true;
+        self.exact_contiguous = false;
         m.text_raw = String::new();
         m.channel = String::new();
         m.typed_entities = HashMap::new();
@@ -977,29 +980,36 @@ impl AgentCognitiveIndex {
         let d = self.exact_dim;
         let mut rows = 0;
         let mut mean = vec![0.0f64; d];
+        let mut buf = vec![0.0f32; d];
         for &off in self.exact_off.iter().filter(|&&off| off != u32::MAX) {
             rows += 1;
             let row = &self.exact[off as usize * d..(off as usize + 1) * d];
-            for (m, &h) in mean.iter_mut().zip(row) {
-                *m += f16_bits_to_f32(h) as f64;
+            f16_to_f32_slice(row, &mut buf);
+            for (m, &x) in mean.iter_mut().zip(&buf) {
+                *m += x as f64;
             }
+        }
+        if rows == 0 {
+            return;
         }
         self.center = mean.into_iter().map(|m| (m / rows as f64) as f32).collect();
         let mut idx = TurboQuantIndex::new(TurboQuantConfig::new(d, 2, true));
-        let mut buf = vec![0.0f32; d];
         for (slot, &off) in self.exact_off.iter().enumerate() {
             if off == u32::MAX {
                 continue;
             }
             let row = &self.exact[off as usize * d..(off as usize + 1) * d];
-            for ((b, &h), m) in buf.iter_mut().zip(row).zip(&self.center) {
-                *b = f16_bits_to_f32(h) - m;
+            f16_to_f32_slice(row, &mut buf);
+            for (b, &m) in buf.iter_mut().zip(&self.center) {
+                *b -= m;
             }
-            idx.upsert(slot as u64, &buf);
+            idx.upsert_deferred_ivf(slot as u64, &buf);
         }
+        idx.finalize_ivf();
         self.vector = Some(idx);
     }
 
+    #[allow(dead_code)]
     fn exact_dot(&self, slot: usize, q: &[f32]) -> Option<f32> {
         let off = *self.exact_off.get(slot)?;
         if off == u32::MAX || q.len() != self.exact_dim {
@@ -1007,7 +1017,7 @@ impl AgentCognitiveIndex {
         }
         let base = off as usize * self.exact_dim;
         let v = &self.exact[base..base + self.exact_dim];
-        Some(v.iter().zip(q).map(|(&h, &x)| f16_bits_to_f32(h) * x).sum())
+        Some(dot_f16_f32(v, q))
     }
 
     fn exact_vec_f32(&self, slot: usize) -> Option<Vec<f32>> {
@@ -1017,7 +1027,9 @@ impl AgentCognitiveIndex {
         }
         let base = off as usize * self.exact_dim;
         let row = &self.exact[base..base + self.exact_dim];
-        Some(row.iter().map(|&h| f16_bits_to_f32(h)).collect())
+        let mut out = vec![0.0f32; self.exact_dim];
+        f16_to_f32_slice(row, &mut out);
+        Some(out)
     }
 
     fn exact_cosine(&self, slot: usize, q: &[f32], q_norm: f32) -> Option<f32> {
@@ -1027,18 +1039,131 @@ impl AgentCognitiveIndex {
         }
         let base = off as usize * self.exact_dim;
         let v = &self.exact[base..base + self.exact_dim];
-        let mut dot = 0.0f32;
-        let mut v_sq = 0.0f32;
-        for (&h, &x) in v.iter().zip(q) {
-            let vf = f16_bits_to_f32(h);
-            dot += vf * x;
-            v_sq += vf * vf;
-        }
+        let (dot, v_sq) = dot_and_norm_sq_f16_f32(v, q);
         let v_norm = v_sq.sqrt();
         if v_norm <= 1e-12 {
             return None;
         }
         Some((dot / (v_norm * q_norm)).clamp(-1.0, 1.0))
+    }
+
+    /// Direct AVX2+F16C+FMA exact scan over all visible stored `f16` embeddings, returning the
+    /// top `cand_k` `(slot, dot_score)` pairs sorted descending by score (tie-broken by slot).
+    fn exact_scan_semantic(&self, q: &[f32], cand_k: usize, tt: &TimeTravel) -> Vec<(usize, f32)> {
+        const CHUNK: usize = 256;
+        let dim = self.exact_dim;
+        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(cand_k * 2 + CHUNK);
+        let mut min_score = f32::NEG_INFINITY;
+        let mut scores_buf = [0.0f32; CHUNK];
+
+        #[inline]
+        fn push_chunk(
+            scored: &mut Vec<(usize, f32)>,
+            min_score: &mut f32,
+            cand_k: usize,
+            slots: &[usize],
+            scores: &[f32],
+        ) {
+            for (&slot, &sc) in slots.iter().zip(scores.iter()) {
+                if scored.len() < cand_k || sc >= *min_score {
+                    scored.push((slot, sc));
+                }
+            }
+            if scored.len() >= cand_k * 2 + 128 {
+                scored.select_nth_unstable_by(cand_k - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                scored.truncate(cand_k);
+                *min_score = scored.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+            }
+        }
+
+        if self.exact_contiguous && !tt.is_active() {
+            let n_rows = self.exact_live_count;
+            let mut row = 0usize;
+            while row < n_rows {
+                let take = (n_rows - row).min(CHUNK);
+                let mat_start = row * dim;
+                let mat_end = (row + take) * dim;
+                batch_dot_f16_f32_contiguous(
+                    &self.exact[mat_start..mat_end],
+                    dim,
+                    q,
+                    &mut scores_buf[..take],
+                );
+                for (j, &sc) in scores_buf.iter().take(take).enumerate() {
+                    if scored.len() < cand_k || sc >= min_score {
+                        scored.push((row + j, sc));
+                    }
+                }
+                if scored.len() >= cand_k * 2 + 128 {
+                    scored.select_nth_unstable_by(cand_k - 1, |a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    scored.truncate(cand_k);
+                    min_score = scored.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+                }
+                row += take;
+            }
+        } else {
+            let mut slot_buf = [0usize; CHUNK];
+            let mut off_buf = [0u32; CHUNK];
+            let mut len = 0usize;
+            let tt_active = tt.is_active();
+            for (slot, &off) in self.exact_off.iter().enumerate() {
+                if off == u32::MAX {
+                    continue;
+                }
+                if tt_active && !self.visible(slot, tt) {
+                    continue;
+                }
+                slot_buf[len] = slot;
+                off_buf[len] = off;
+                len += 1;
+                if len == CHUNK {
+                    batch_dot_f16_f32_indexed(
+                        &self.exact,
+                        dim,
+                        &off_buf[..len],
+                        q,
+                        &mut scores_buf[..len],
+                    );
+                    push_chunk(
+                        &mut scored,
+                        &mut min_score,
+                        cand_k,
+                        &slot_buf[..len],
+                        &scores_buf[..len],
+                    );
+                    len = 0;
+                }
+            }
+            if len > 0 {
+                batch_dot_f16_f32_indexed(
+                    &self.exact,
+                    dim,
+                    &off_buf[..len],
+                    q,
+                    &mut scores_buf[..len],
+                );
+                push_chunk(
+                    &mut scored,
+                    &mut min_score,
+                    cand_k,
+                    &slot_buf[..len],
+                    &scores_buf[..len],
+                );
+            }
+        }
+
+        if scored.len() > cand_k {
+            scored.select_nth_unstable_by(cand_k - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            scored.truncate(cand_k);
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored
     }
 
     pub fn search(
@@ -1089,35 +1214,82 @@ impl AgentCognitiveIndex {
         };
         let effective_query: &[f32] = warped_buf.as_deref().unwrap_or(query_embedding);
 
-        // 1. Semantic (TurboQuant + QJL)
-        let mut sem_scores: HashMap<usize, f32> = HashMap::new();
+        // 1. Semantic: adaptive exact AVX2+F16C scan on small/medium corpora, or
+        //    TurboQuant + QJL candidate generation + batched AVX2+F16C exact rerank on large corpora.
+        let mut sem_ranked: Vec<(usize, f32)> = Vec::new();
         let mut max_sem = 0.0f32;
         let mut max_cosine = 0.0f32;
-        if let Some(ref vidx) = self.vector
-            && !effective_query.is_empty()
-            && vidx.dim() == effective_query.len()
+        if !effective_query.is_empty()
+            && self.exact_live_count > 0
+            && self.exact_dim == effective_query.len()
         {
-            // Quantized scan over-fetches a pool; f16 exact dot products then decide the order,
-            // so 2-bit quantization error cannot evict a true nearest neighbour from the pool head.
-            let pool = (cand_k * 4).max(256);
-            let offset: f32 = if self.center.len() == effective_query.len() {
-                effective_query.iter().zip(&self.center).map(|(q, m)| q * m).sum()
+            let ivf_active = self
+                .vector
+                .as_ref()
+                .is_some_and(|v| v.ivf_cluster_count() > 0);
+            let max_exact_elems = if ivf_active {
+                EXACT_SCAN_MAX_ELEMS_WITH_IVF
             } else {
-                0.0
+                EXACT_SCAN_MAX_ELEMS_NO_IVF
             };
-            let mut scored: Vec<(usize, f32)> = vidx
-                .search(effective_query, pool, pool * 2)
-                .into_iter()
-                .map(|h| {
-                    let slot = h.id as usize;
-                    (slot, self.exact_dot(slot, effective_query).unwrap_or(h.score + offset))
-                })
-                .filter(|&(slot, _)| self.visible(slot, &tt))
-                .collect();
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-            scored.truncate(cand_k);
+            let use_exact_scan =
+                self.exact_live_count.saturating_mul(self.exact_dim) <= max_exact_elems;
 
-            let q_norm = effective_query.iter().map(|&x| x * x).sum::<f32>().sqrt();
+            let scored: Vec<(usize, f32)> = if use_exact_scan {
+                self.exact_scan_semantic(effective_query, cand_k, &tt)
+            } else if let Some(ref vidx) = self.vector {
+                // Quantized Stage-1 FastScan over-fetches a candidate pool (skipping redundant
+                // Stage-2 QJL reranking because batched AVX2+F16C exact dot products immediately
+                // rescore the full pool in ~10us with zero quantization error).
+                let pool = (cand_k * 8).max(256);
+                let offset: f32 = if self.center.len() == effective_query.len() {
+                    dot_f32(effective_query, &self.center)
+                } else {
+                    0.0
+                };
+                let raw_hits = vidx.search_stage1(effective_query, pool);
+                let mut vis_slots: Vec<usize> = Vec::with_capacity(raw_hits.len());
+                let mut vis_offs: Vec<u32> = Vec::with_capacity(raw_hits.len());
+                let mut fallback_scored: Vec<(usize, f32)> = Vec::new();
+                for h in raw_hits {
+                    let slot = h.id as usize;
+                    if !self.visible(slot, &tt) {
+                        continue;
+                    }
+                    let off = self.exact_off.get(slot).copied().unwrap_or(u32::MAX);
+                    if off != u32::MAX {
+                        vis_slots.push(slot);
+                        vis_offs.push(off);
+                    } else {
+                        fallback_scored.push((slot, h.score + offset));
+                    }
+                }
+                let mut rerank_dots = vec![0.0f32; vis_offs.len()];
+                batch_dot_f16_f32_indexed(
+                    &self.exact,
+                    self.exact_dim,
+                    &vis_offs,
+                    effective_query,
+                    &mut rerank_dots,
+                );
+                let mut out: Vec<(usize, f32)> = vis_slots
+                    .into_iter()
+                    .zip(rerank_dots)
+                    .chain(fallback_scored)
+                    .collect();
+                if out.len() > cand_k {
+                    out.select_nth_unstable_by(cand_k - 1, |a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    out.truncate(cand_k);
+                }
+                out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                out
+            } else {
+                Vec::new()
+            };
+
+            let q_norm = dot_f32(effective_query, effective_query).sqrt();
             for &(slot, _) in scored.iter().take(4) {
                 if let Some(cos) = self.exact_cosine(slot, effective_query, q_norm)
                     && cos > max_cosine
@@ -1126,78 +1298,92 @@ impl AgentCognitiveIndex {
                 }
             }
 
-            for (slot, sc) in scored {
-                let s = sc.max(0.0);
+            sem_ranked = scored;
+            for (_, sc) in &mut sem_ranked {
+                let s = (*sc).max(0.0);
                 if s > max_sem {
                     max_sem = s;
                 }
-                sem_scores.insert(slot, s);
+                *sc = s;
             }
         }
 
         // 2. Lexical (Seismic BM25 over Elias-Fano)
-        let mut lex_scores: HashMap<usize, f32> = HashMap::new();
+        let mut lex_ranked: Vec<(usize, f32)> = Vec::new();
         let mut max_lex = 0.0f32;
-        if !query_text.is_empty() {
+        if !query_text.is_empty()
+            && (weights.lexical != 0.0
+                || weights.graph != 0.0
+                || weights.abstention_threshold > 0.0)
+        {
             let (hits, _) = self.seismic.search(query_text, cand_k, true);
+            lex_ranked.reserve(hits.len());
             for h in hits {
-                if !self.visible(h.id as usize, &tt) {
+                let slot = h.id as usize;
+                if !self.visible(slot, &tt) {
                     continue;
                 }
                 if h.score > max_lex {
                     max_lex = h.score;
                 }
-                lex_scores.insert(h.id as usize, h.score);
+                lex_ranked.push((slot, h.score));
             }
+            lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
 
         // 3. Multi-hop Associative Graph (HippoRAG-2 Sparse PPR)
-        // Enforce bitemporal visibility and historical fact_key supersession *inside* the random
-        // walk so invisible/future/expired/superseded passages can never bridge probability mass.
-        let graph_visible = |doc_id: u64| -> bool {
-            let slot = doc_id as usize;
-            slot < self.slots.len()
-                && self.visible(slot, &tt)
-                && !self.superseded_under(slot, &tt)
-        };
-        let seed_ents = extract_entities(query_text);
-        let any_ent_matched = seed_ents
-            .iter()
-            .any(|e| self.graph.contains_visible_entity(e, graph_visible));
-        let mut seed_mems: Vec<(u64, f32)> = Vec::new();
-        // Only seed PPR from semantic/lexical hits when they clear minimal relevance,
-        // and keep their weight modest when explicit query entities matched the graph
-        // so 2-hop/3-hop entity paths aren't drowned out by generic lexical matches.
-        let mem_seed_weight = if any_ent_matched { 0.15 } else { 0.5 };
-        if max_sem >= 0.30 {
-            let mut top_sem: Vec<(usize, f32)> = sem_scores.iter().map(|(&i, &s)| (i, s)).collect();
-            top_sem.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (slot, s) in top_sem.into_iter().take(3) {
-                seed_mems.push((slot as u64, mem_seed_weight * (s / max_sem)));
-            }
-        }
-        if max_lex > 0.0 {
-            let mut top_lex: Vec<(usize, f32)> = lex_scores.iter().map(|(&i, &s)| (i, s)).collect();
-            top_lex.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (slot, s) in top_lex.into_iter().take(3) {
-                seed_mems.push((slot as u64, mem_seed_weight * (s / max_lex)));
-            }
-        }
-        let ppr_hits = self.graph.personalized_pagerank_with_visibility(
-            &seed_ents,
-            &seed_mems,
-            cand_k,
-            10,
-            0.20,
-            graph_visible,
-        );
-        let mut graph_scores: HashMap<usize, f32> = HashMap::new();
+        // Skip entirely when graph weight is zero and calibrated abstention is disabled.
+        let mut graph_ranked: Vec<(usize, f32)> = Vec::new();
         let mut max_graph = 0.0f32;
-        for h in ppr_hits {
-            if h.score > max_graph {
-                max_graph = h.score;
+        let mut any_ent_matched = false;
+        if weights.graph != 0.0 || (weights.abstention_threshold > 0.0 && !query_text.is_empty()) {
+            // Enforce bitemporal visibility and historical fact_key supersession *inside* the
+            // random walk so invisible/future/expired/superseded passages cannot bridge mass.
+            let graph_visible = |doc_id: u64| -> bool {
+                let slot = doc_id as usize;
+                slot < self.slots.len()
+                    && self.visible(slot, &tt)
+                    && !self.superseded_under(slot, &tt)
+            };
+            let seed_ents = if query_text.is_empty() {
+                Vec::new()
+            } else {
+                extract_entities(query_text)
+            };
+            any_ent_matched = seed_ents
+                .iter()
+                .any(|e| self.graph.contains_visible_entity(e, graph_visible));
+            let mut seed_mems: Vec<(u64, f32)> = Vec::with_capacity(6);
+            // Only seed PPR from semantic/lexical hits when they clear minimal relevance,
+            // and keep their weight modest when explicit query entities matched the graph
+            // so 2-hop/3-hop entity paths aren't drowned out by generic lexical matches.
+            let mem_seed_weight = if any_ent_matched { 0.15 } else { 0.5 };
+            if max_sem >= 0.30 {
+                for &(slot, s) in sem_ranked.iter().take(3) {
+                    seed_mems.push((slot as u64, mem_seed_weight * (s / max_sem)));
+                }
             }
-            graph_scores.insert(h.memory_id as usize, h.score);
+            if max_lex > 0.0 {
+                for &(slot, s) in lex_ranked.iter().take(3) {
+                    seed_mems.push((slot as u64, mem_seed_weight * (s / max_lex)));
+                }
+            }
+            let ppr_hits = self.graph.personalized_pagerank_with_visibility(
+                &seed_ents,
+                &seed_mems,
+                cand_k,
+                10,
+                0.20,
+                graph_visible,
+            );
+            graph_ranked.reserve(ppr_hits.len());
+            for h in ppr_hits {
+                if h.score > max_graph {
+                    max_graph = h.score;
+                }
+                graph_ranked.push((h.memory_id as usize, h.score));
+            }
+            graph_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
 
         // Calibrated abstention check: if raw evidence across all modalities is below floor, abstain!
@@ -1210,65 +1396,134 @@ impl AgentCognitiveIndex {
             }
         }
 
-        // Gather union of all candidate slots
-        let mut cands: HashMap<usize, ()> = HashMap::new();
-        for &s in sem_scores.keys() {
-            cands.insert(s, ());
-        }
-        for &s in lex_scores.keys() {
-            cands.insert(s, ());
-        }
-        for &s in graph_scores.keys() {
-            cands.insert(s, ());
-        }
-
-        // Compute heterogeneous exponential temporal decay score for candidates
-        let mut temp_scores: HashMap<usize, f32> = HashMap::with_capacity(cands.len());
-        let mut max_temp = 0.0f32;
-        for &slot in cands.keys() {
-            let m = &self.slots[slot];
-            let dt = (now_t - m.t0).max(0.0);
-            let decayed = (m.s0 * (-m.lambda * dt).exp()) as f32;
-            if decayed > max_temp {
-                max_temp = decayed;
-            }
-            temp_scores.insert(slot, decayed);
-        }
-
         // Scale-invariant Reciprocal Rank Fusion (RRF, k = 60) across semantic, lexical, and
-        // HippoRAG-2 PPR modalities so anisotropic cosine bands and power-law PPR hop decay
-        // combine cleanly on the same [0, 1] scale without drowning out multi-hop graph hits.
+        // HippoRAG-2 PPR modalities without HashMap heap churn.
         const RRF_K: f32 = 60.0;
-        let to_rrf = |scores: &HashMap<usize, f32>| -> HashMap<usize, f32> {
-            let mut ranked: Vec<(usize, f32)> = scores
-                .iter()
-                .filter(|&(_, &sc)| sc > 0.0)
-                .map(|(&slot, &sc)| (slot, sc))
-                .collect();
-            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let mut map = HashMap::with_capacity(ranked.len());
-            for (rank, (slot, _)) in ranked.into_iter().enumerate() {
-                map.insert(slot, RRF_K / (RRF_K + rank as f32));
-            }
-            map
-        };
-        let sem_rrf = to_rrf(&sem_scores);
-        let lex_rrf = to_rrf(&lex_scores);
-        let graph_rrf = to_rrf(&graph_scores);
 
-        // Fuse normalized scores + apply knowledge-update superseding penalty
-        let mut out: Vec<CognitiveHit> = Vec::with_capacity(cands.len());
-        for slot in cands.into_keys() {
-            let m = &self.slots[slot];
-            let s_sem = sem_rrf.get(&slot).copied().unwrap_or(0.0);
-            let s_lex = lex_rrf.get(&slot).copied().unwrap_or(0.0);
-            let s_graph = graph_rrf.get(&slot).copied().unwrap_or(0.0);
-            let s_temp = if max_temp > 0.0 {
-                temp_scores.get(&slot).copied().unwrap_or(0.0) / max_temp
+        // Zero-merge fast path when only semantic hits are present.
+        if lex_ranked.is_empty() && graph_ranked.is_empty() {
+            let mut max_temp = 0.0f32;
+            let mut raw_temps: Vec<f32> = if weights.temporal != 0.0 {
+                let mut v = Vec::with_capacity(sem_ranked.len());
+                for &(slot, _) in &sem_ranked {
+                    let m = &self.slots[slot];
+                    let dt = (now_t - m.t0).max(0.0);
+                    let decayed = (m.s0 * (-m.lambda * dt).exp()) as f32;
+                    if decayed > max_temp {
+                        max_temp = decayed;
+                    }
+                    v.push(decayed);
+                }
+                v
+            } else {
+                Vec::new()
+            };
+
+            let mut out: Vec<CognitiveHit> = Vec::with_capacity(sem_ranked.len());
+            let mut pos_rank = 0usize;
+            for (i, &(slot, raw_sc)) in sem_ranked.iter().enumerate() {
+                let m = &self.slots[slot];
+                let s_sem = if raw_sc > 0.0 {
+                    let r = RRF_K / (RRF_K + pos_rank as f32);
+                    pos_rank += 1;
+                    r
+                } else {
+                    0.0
+                };
+                let s_temp = if max_temp > 0.0 {
+                    raw_temps[i] / max_temp
+                } else {
+                    0.0
+                };
+                let mut total = weights.semantic * s_sem + weights.temporal * s_temp;
+                let superseded = self.superseded_under(slot, &tt);
+                if superseded {
+                    total *= weights.supersede_penalty;
+                }
+                out.push(CognitiveHit {
+                    memory_id: m.memory_id,
+                    score: total,
+                    semantic_score: s_sem,
+                    lexical_score: 0.0,
+                    graph_score: 0.0,
+                    temporal_score: s_temp,
+                    superseded,
+                });
+            }
+            raw_temps.clear();
+            out.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.memory_id.0.cmp(&b.memory_id.0))
+            });
+            out.truncate(k);
+            return (out, max_cosine);
+        }
+
+        // General multi-modality fusion: pack (slot, modality_tag, rrf_score) into one small
+        // Vec, sort by slot, and group linearly — zero HashMaps.
+        let total_entries = sem_ranked.len() + lex_ranked.len() + graph_ranked.len();
+        let mut entries: Vec<(usize, u8, f32)> = Vec::with_capacity(total_entries);
+
+        let mut push_rrf = |ranked: &[(usize, f32)], tag: u8| {
+            let mut pos_rank = 0usize;
+            for &(slot, sc) in ranked {
+                let rrf = if sc > 0.0 {
+                    let r = RRF_K / (RRF_K + pos_rank as f32);
+                    pos_rank += 1;
+                    r
+                } else {
+                    0.0
+                };
+                entries.push((slot, tag, rrf));
+            }
+        };
+        push_rrf(&sem_ranked, 0);
+        push_rrf(&lex_ranked, 1);
+        push_rrf(&graph_ranked, 2);
+
+        entries.sort_unstable_by_key(|x| x.0);
+
+        // Collapse duplicate slots and compute temporal decay in one linear scan.
+        let mut merged: Vec<(usize, f32, f32, f32, f32)> = Vec::with_capacity(entries.len());
+        let mut max_temp = 0.0f32;
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            let slot = entries[idx].0;
+            let mut s_sem = 0.0f32;
+            let mut s_lex = 0.0f32;
+            let mut s_graph = 0.0f32;
+            while idx < entries.len() && entries[idx].0 == slot {
+                match entries[idx].1 {
+                    0 => s_sem = s_sem.max(entries[idx].2),
+                    1 => s_lex = s_lex.max(entries[idx].2),
+                    _ => s_graph = s_graph.max(entries[idx].2),
+                }
+                idx += 1;
+            }
+            let decayed = if weights.temporal != 0.0 {
+                let m = &self.slots[slot];
+                let dt = (now_t - m.t0).max(0.0);
+                let d = (m.s0 * (-m.lambda * dt).exp()) as f32;
+                if d > max_temp {
+                    max_temp = d;
+                }
+                d
             } else {
                 0.0
             };
+            merged.push((slot, s_sem, s_lex, s_graph, decayed));
+        }
 
+        // Fuse normalized scores + apply knowledge-update superseding penalty.
+        let mut out: Vec<CognitiveHit> = Vec::with_capacity(merged.len());
+        for (slot, s_sem, s_lex, s_graph, decayed) in merged {
+            let m = &self.slots[slot];
+            let s_temp = if max_temp > 0.0 {
+                decayed / max_temp
+            } else {
+                0.0
+            };
             let mut total = weights.semantic * s_sem
                 + weights.lexical * s_lex
                 + weights.graph * s_graph
@@ -1755,13 +2010,14 @@ mod bitemporal_tests {
 
     #[test]
     fn f16_codec_matches_reference_within_half_ulp() {
+        use crate::simd::vector::{f16_bits_to_f32_scalar, f32_to_f16_bits_scalar};
         for &x in &[0.0f32, -0.0, 1.0, -2.5, 0.1, 1e-3, 6.1e-5, 1e-7, 65504.0, -0.333_333_34] {
-            let y = f16_bits_to_f32(f32_to_f16_bits(x));
+            let y = f16_bits_to_f32_scalar(f32_to_f16_bits_scalar(x));
             let tol = (x.abs() * 4.9e-4).max(6e-8);
             assert!((x - y).abs() <= tol, "{x} -> {y}");
         }
-        assert!(f16_bits_to_f32(f32_to_f16_bits(1e9)).is_infinite());
-        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+        assert!(f16_bits_to_f32_scalar(f32_to_f16_bits_scalar(1e9)).is_infinite());
+        assert!(f16_bits_to_f32_scalar(f32_to_f16_bits_scalar(f32::NAN)).is_nan());
     }
 
     #[test]
