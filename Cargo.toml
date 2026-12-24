@@ -99,6 +99,10 @@ harness = false
 name = "cognitive_vector_perf"
 harness = false
 
+[[bench]]
+name = "hybrid_cognitive_perf"
+harness = false
+
 [workspace]
 members = ["crates/kiban-omega-ffi", "crates/kiban-pocket"]
 default-members = ["."]
