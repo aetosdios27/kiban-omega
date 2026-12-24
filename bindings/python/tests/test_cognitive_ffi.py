@@ -366,19 +366,37 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
             del pin
             vec.append(0)
 
-    def test_zero_copy_embedding_buffer_protocols(self) -> None:
-        class _FakeNdArray:
-            def __init__(self, arr: array.array, shape: tuple[int, ...], readonly: bool = False) -> None:
-                self._arr = arr
-                addr, _ = arr.buffer_info()
-                self.__array_interface__ = {
-                    "shape": shape,
-                    "typestr": "<f4",
-                    "data": (addr, readonly),
-                    "strides": None,
-                    "version": 3,
-                }
+    def test_short_batch_inputs_rejected_before_write(self) -> None:
+        class Short(list):
+            def __len__(self):
+                return 2
 
+        with tempfile.TemporaryDirectory() as tmp, KibanOmega(tmp) as db:
+            for texts, kwargs in [
+                (Short(["a"]), {}),
+                (["a", "b"], {"importance": Short([1.0])}),
+                (["a", "b"], {"embeddings": [Short([1.0]), Short([2.0])]}),
+            ]:
+                with self.assertRaises(ValueError):
+                    db.put_memories_cognitive_batch(1, texts, **kwargs)
+            self.assertEqual(db.recent_for_agent(1, 2), [])
+
+    def test_numpy_embeddings(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is optional")
+        with tempfile.TemporaryDirectory() as tmp, KibanOmega(tmp) as db:
+            matrix = np.eye(4, dtype=np.float32)
+            ids = db.put_memories_cognitive_batch(1, ["a", "b"], embeddings=matrix[:2])
+            matrix.flags.writeable = False
+            unaligned = np.frombuffer(bytearray(17), offset=1, dtype=np.float32)
+            unaligned[:] = matrix[0]
+            for query in (matrix[0], matrix[:, 0], matrix[0].astype(">f8"), unaligned):
+                hits = db.search_cognitive(1, "", query_embedding=query, k=1)
+                self.assertEqual(hits[0]["memory_id"], ids[0][0])
+
+    def test_zero_copy_embedding_buffer_protocols(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with KibanOmega(tmp, num_lanes=2) as db:
                 agent = 55
@@ -396,8 +414,8 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                 v_mv_ro_slice = memoryview(padded_bytes)[4:20]
                 unaligned_ba = bytearray(b"\x7f" + v_bytes)
                 v_unaligned_mv = memoryview(unaligned_ba)[1:17]
-                v_np_rw = _FakeNdArray(v_arr, (4,), readonly=False)
-                v_np_ro = _FakeNdArray(v_arr, (4,), readonly=True)
+                interleaved = bytearray(2 * len(v_bytes))
+                interleaved[::2] = v_bytes
 
                 # Store an orthogonal distractor and our target using different buffer types
                 m_other, _ = db.put_memory_cognitive(
@@ -408,8 +426,8 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                 )
                 m_target, _ = db.put_memory_cognitive(
                     agent,
-                    "Target memory stored via readonly numpy-style buffer",
-                    embedding=v_np_ro,
+                    "Target memory stored via readonly view",
+                    embedding=v_mv_ro,
                     entities=[f"ent{i}" for i in range(20)],  # > 16 entities exercises heap spill
                     ts_secs=100.0,
                 )
@@ -427,8 +445,7 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                     v_mv_slice,
                     v_mv_ro_slice,
                     v_unaligned_mv,
-                    v_np_rw,
-                    v_np_ro,
+                    memoryview(interleaved)[::2],
                 ]
                 baseline_score = None
                 for q in variants:
@@ -450,7 +467,7 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                 # set_embeddings accepts 2D numpy-style matrix and flat buffer with embedding_dim
                 mat = array.array("f", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0])
                 changed = db.set_embeddings(
-                    agent, [m_other, m_target], _FakeNdArray(mat, (2, 4), readonly=True)
+                    agent, [m_other, m_target], memoryview(mat).cast("B").cast("f", (2, 4)).toreadonly()
                 )
                 self.assertEqual(changed, 2)
                 hits = db.search_cognitive(

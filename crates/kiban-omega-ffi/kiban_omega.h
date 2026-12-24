@@ -196,7 +196,11 @@ KoStatus ko_put_memory_cognitive(
 );
 
 /* Batch variant of ko_put_memory_cognitive taking packed UTF-8 slices with (count + 1) offset
- * arrays and a single contiguous count * emb_dim float buffer. */
+ * arrays and a single contiguous count * emb_dim float buffer. Each offsets array starts
+ * at zero and ends at the byte length of its UTF-8 buffer. Inputs must remain unchanged
+ * during the call. Supply non-overlapping output arrays of count entries. Writes run in
+ * order and are not atomic. On error earlier writes may persist, and callers must not
+ * consume the output arrays or blindly retry the batch. */
 KoStatus ko_put_memories_cognitive_batch(
     KoDb *db,
     uint32_t agent_id,

@@ -270,9 +270,9 @@ def _get_scratch() -> _ThreadScratch:
 def _as_f32_buf(vec: Any) -> Tuple[Any, int, Any]:
     """Convert a 1D float vector to ``(c_void_p_arg, count, keepalive_owner)``.
 
-    Zero-copy for ``array('f')``, contiguous float32 NumPy arrays (writable or readonly),
+    Zero-copy for ``array('f')``, writable contiguous float32 NumPy arrays,
     4-byte-aligned ``bytes``/``bytearray``/``memoryview`` buffers, and ``ctypes.c_float`` arrays.
-    Fast C-loop conversion via ``array('f', vec)`` for Python ``list``/``tuple``/iterables.
+    Fast C-loop conversion via struct or array for Python ``list``/``tuple``/iterables.
     """
     if vec is None:
         return None, 0, None
@@ -307,7 +307,8 @@ def _as_f32_buf(vec: Any) -> Tuple[Any, int, Any]:
         return vec, nbytes >> 2, vec
 
     if t is bytearray:
-        nbytes = len(vec)
+        view = memoryview(vec)
+        nbytes = view.nbytes
         if nbytes == 0:
             return None, 0, None
         if nbytes & 3:
@@ -326,7 +327,7 @@ def _as_f32_buf(vec: Any) -> Tuple[Any, int, Any]:
         if nbytes == 0:
             return None, 0, None
         fmt = vec.format
-        if fmt == "f" or fmt in ("B", "b", "c"):
+        if fmt in ("f", "=f", "@f", "B", "b", "c"):
             if nbytes & 3:
                 raise ValueError("float32 memoryview byte length must be a multiple of 4")
             if vec.c_contiguous:
@@ -337,34 +338,22 @@ def _as_f32_buf(vec: Any) -> Tuple[Any, int, Any]:
                         return addr, nbytes >> 2, pin
                 elif type(vec.obj) is bytes and len(vec.obj) == nbytes:
                     return vec.obj, nbytes >> 2, vec.obj
-                raw = vec.tobytes()
-                return raw, nbytes >> 2, raw
+            raw = vec.tobytes()
+            return raw, nbytes >> 2, raw
         buf = _ARRAY("f", vec)
         addr, n = buf.buffer_info()
         return (addr, n, buf) if n else (None, 0, None)
 
     ai = getattr(vec, "__array_interface__", None)
     if ai is not None:
-        shape = ai["shape"]
-        n = 1
-        for d in shape:
-            n *= d
-        if n == 0:
-            return None, 0, None
-        if ai.get("typestr") in _NATIVE_F32_TYPESTRS and ai.get("strides") is None:
-            addr = ai["data"][0]
-            if (addr & 3) == 0:
-                return addr, n, vec
-        astype = getattr(vec, "astype", None)
-        if astype is not None:
-            converted = astype(_NATIVE_F32_DTYPE, copy=False)
-            ai2 = converted.__array_interface__
-            if ai2.get("strides") is None:
-                addr = ai2["data"][0]
-                if (addr & 3) == 0:
-                    return addr, n, converted
-            raw = converted.tobytes()
-            return raw, len(raw) >> 2, raw
+        # Export the actual storage instead of trusting an address supplied by
+        # __array_interface__. The export stays alive while ctypes releases the GIL.
+        if ai.get("typestr") not in _NATIVE_F32_TYPESTRS:
+            vec = vec.astype(_NATIVE_F32_DTYPE, copy=False)
+        view = memoryview(vec)
+        if view.format not in ("f", "=f", "@f") or view.itemsize != 4:
+            raise ValueError("expected a native float32 buffer")
+        return _as_f32_buf(view)
 
     if isinstance(vec, ctypes.Array) and vec._type_ is ctypes.c_float:
         n = len(vec)
@@ -415,7 +404,9 @@ def _as_f32_matrix(
                 )
             if embedding_dim == 0:
                 return None, 0, None
-            ptr, _, owner = _as_f32_buf(embeddings)
+            ptr, total, owner = _as_f32_buf(embeddings)
+            if total != expected_rows * embedding_dim:
+                raise ValueError("embedding buffer size mismatch")
             return ptr, embedding_dim, owner
 
     # 2. Flat 1D buffer (array('f'), bytes, bytearray, memoryview)
@@ -474,6 +465,8 @@ def _as_f32_matrix(
                 raise ValueError("need one embedding for each item, all of the same length")
             pack_into(buf, off, *e)
             off += step
+        if off != len(buf):
+            raise ValueError("embedding row count changed")
         addr = _ADDRESSOF(_C_CHAR_FROM_BUF(buf))
         if (addr & 3) == 0:
             return addr, dim, buf
@@ -485,6 +478,8 @@ def _as_f32_matrix(
         if e is None or len(e) != dim:
             raise ValueError("need one embedding for each item, all of the same length")
         extend(e)
+    if len(flat) != expected_rows * dim:
+        raise ValueError("embedding buffer size mismatch")
     addr, _ = flat.buffer_info()
     return addr, dim, flat
 
@@ -498,12 +493,16 @@ def _pack_memory_ids(ids: Sequence[MemoryId]) -> Tuple[Any, int, Any]:
     for m in ids:
         append(m.lo)
         append(m.hi)
+    if len(arr) != 2 * n:
+        raise ValueError("memory ID count changed")
     addr, _ = arr.buffer_info()
     return addr, n, arr
 
 
-def _pack_utf8_sequence(items: Sequence[str]) -> Tuple[bytes, array.array, int]:
+def _pack_utf8_sequence(items: Sequence[str], expected: int) -> Tuple[bytes, array.array, int]:
     encoded = [s.encode("utf-8") for s in items]
+    if len(encoded) != expected:
+        raise ValueError("string count changed")
     offsets = _ARRAY(_SIZE_T_CODE, itertools.accumulate(map(len, encoded), initial=0))
     buf = b"".join(encoded)
     off_addr, _ = offsets.buffer_info()
@@ -515,9 +514,13 @@ def _pack_f64_sequence(vals: Sequence[float], expected: int, name: str) -> Tuple
         raise ValueError(f"{name} length {len(vals)} != {expected}")
     if type(vals) is _ARRAY and vals.typecode == "d":
         pin = memoryview(vals)
+        if len(pin) != expected:
+            raise ValueError(f"{name} length changed")
         addr, _ = vals.buffer_info()
         return addr, pin
     arr = _ARRAY("d", vals)
+    if len(arr) != expected:
+        raise ValueError(f"{name} length changed")
     addr, _ = arr.buffer_info()
     return addr, arr
 
@@ -1198,9 +1201,13 @@ class KibanOmega:
         ``embeddings`` may be a sequence of per-memory float sequences/arrays, a 2D contiguous
         float32 array (e.g. NumPy ``ndarray``), or a flat 1D buffer with ``embedding_dim`` set.
         """
+        if embeddings is None:
+            raise ValueError("need one embedding for each id")
         n_ids = len(mem_ids)
         emb_ptr, dim, _emb_keep = _as_f32_matrix(embeddings, n_ids, embedding_dim)
-        ids_ptr, _, _ids_keep = _pack_memory_ids(mem_ids)
+        ids_ptr, packed_count, _ids_keep = _pack_memory_ids(mem_ids)
+        if packed_count != n_ids:
+            raise ValueError("memory ID count changed")
         s = _get_scratch()
         rc = self._lib.ko_set_embeddings(
             self._ptr,
@@ -1291,7 +1298,7 @@ class KibanOmega:
         (default ``ts_secs``). Writes sharing a ``fact_key`` form a version chain.
 
         ``embedding`` accepts ``None``, ``array('f')``, ``memoryview``, raw float32 ``bytes`` /
-        ``bytearray``, contiguous float32 NumPy ``ndarray`` (zero-copy), or Python ``list[float]``.
+        ``bytearray``, float32 NumPy ``ndarray`` (zero-copy when writable and C-contiguous), or Python ``list[float]``.
         """
         ts = time.time() if ts_secs is None else ts_secs
         text_b = text.encode("utf-8")
@@ -1364,14 +1371,14 @@ class KibanOmega:
         if count == 0:
             return []
 
-        texts_buf, _text_offs, text_off_ptr = _pack_utf8_sequence(texts)
+        texts_buf, _text_offs, text_off_ptr = _pack_utf8_sequence(texts, count)
         emb_ptr, dim, _emb_keep = _as_f32_matrix(embeddings, count, embedding_dim)
 
         if entities_list is not None:
             if len(entities_list) != count:
                 raise ValueError(f"entities_list length {len(entities_list)} != {count}")
             ent_strs = [",".join(es) if es else "" for es in entities_list]
-            ent_buf, _ent_offs, ent_off_ptr = _pack_utf8_sequence(ent_strs)
+            ent_buf, _ent_offs, ent_off_ptr = _pack_utf8_sequence(ent_strs, count)
         else:
             ent_buf, _ent_offs, ent_off_ptr = None, None, None
 
@@ -1379,7 +1386,7 @@ class KibanOmega:
             if len(fact_keys) != count:
                 raise ValueError(f"fact_keys length {len(fact_keys)} != {count}")
             fk_strs = [fk or "" for fk in fact_keys]
-            fk_buf, _fk_offs, fk_off_ptr = _pack_utf8_sequence(fk_strs)
+            fk_buf, _fk_offs, fk_off_ptr = _pack_utf8_sequence(fk_strs, count)
         else:
             fk_buf, _fk_offs, fk_off_ptr = None, None, None
 
@@ -1467,7 +1474,7 @@ class KibanOmega:
         point in [a, b]; ``weights``: override fusion weights (semantic/lexical/graph/temporal).
 
         ``query_embedding`` accepts ``None``, ``array('f')``, ``memoryview``, raw float32
-        ``bytes``/``bytearray``, contiguous float32 NumPy ``ndarray`` (zero-copy), or
+        ``bytes``/``bytearray``, float32 NumPy ``ndarray`` (zero-copy when writable and C-contiguous), or
         Python ``list[float]``.
         """
         if k <= 0:
