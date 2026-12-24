@@ -157,6 +157,18 @@ const fn mix_offset_64(at: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+// Stripe contributions are added until the next scramble. Distinct masks
+// within each group make the sum sensitive to reordered 64-byte regions.
+const STRIPE_MASKS: [[u64; 8]; 16] = {
+    let mut masks = [[0; 8]; 16];
+    let mut i = 0;
+    while i < 128 {
+        masks[i / 8][i % 8] = mix_offset_64(i as u64);
+        i += 1;
+    }
+    masks
+};
+
 #[inline(always)]
 fn mul128_fold(a: u64, b: u64) -> u64 {
     let p = (a as u128).wrapping_mul(b as u128);
@@ -200,7 +212,7 @@ fn raw_block_checksum64_scalar(payload: &[u8]) -> u64 {
         let (words, _) = stripe.as_chunks::<8>();
         let w = std::array::from_fn::<u64, 8, _>(|j| u64::from_le_bytes(words[j]));
         for j in 0..8 {
-            let mixed = w[j] ^ XXH_SECRET[j];
+            let mixed = w[j] ^ STRIPE_MASKS[idx & 15][j];
             let prod = (mixed & 0xffff_ffff).wrapping_mul(mixed >> 32);
             acc[j] = acc[j].wrapping_add(w[j ^ 1]).wrapping_add(prod);
         }
@@ -213,16 +225,14 @@ fn raw_block_checksum64_scalar(payload: &[u8]) -> u64 {
     finalize_xxh64(acc, tail, payload.len())
 }
 
-/// AVX2-accelerated 64-bit XXH3-style checksum (~65 ns / 4 KiB, >60 GB/s).
+/// AVX2-accelerated 64-bit XXH3-style checksum.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn raw_block_checksum64_avx2(payload: &[u8]) -> u64 {
     use std::arch::x86_64::*;
     // SAFETY: constants are 8-element u64 arrays (64 bytes); unaligned 32-byte loads stay in-bounds.
-    let (k0, k1, s0, s1, mut acc0, mut acc1) = unsafe {
+    let (s0, s1, mut acc0, mut acc1) = unsafe {
         (
-            _mm256_loadu_si256(XXH_SECRET.as_ptr().cast()),
-            _mm256_loadu_si256(XXH_SECRET.as_ptr().add(4).cast()),
             _mm256_loadu_si256(XXH_SCRAMBLE_SECRET.as_ptr().cast()),
             _mm256_loadu_si256(XXH_SCRAMBLE_SECRET.as_ptr().add(4).cast()),
             _mm256_loadu_si256(XXH_INIT.as_ptr().cast()),
@@ -239,6 +249,11 @@ unsafe fn raw_block_checksum64_avx2(payload: &[u8]) -> u64 {
                 _mm256_loadu_si256(ptr.cast()),
                 _mm256_loadu_si256(ptr.add(32).cast()),
             )
+        };
+        let mask = STRIPE_MASKS[idx & 15].as_ptr();
+        // SAFETY: each mask has two complete 32-byte halves.
+        let (k0, k1) = unsafe {
+            (_mm256_loadu_si256(mask.cast()), _mm256_loadu_si256(mask.add(4).cast()))
         };
         let m0 = _mm256_xor_si256(v0, k0);
         let p0 = _mm256_mul_epu32(m0, _mm256_srli_epi64::<32>(m0));
@@ -2456,6 +2471,12 @@ mod tests {
         }
         let base = raw_block_checksum64(&buf);
         assert_eq!(base, raw_block_checksum64_scalar(&buf));
+        for other in 1..16 {
+            let mut swapped = buf;
+            let (first, rest) = swapped.split_at_mut(other * 64);
+            first[..64].swap_with_slice(&mut rest[..64]);
+            assert_ne!(raw_block_checksum64(&swapped), base);
+        }
         // Offset binding detects misplaced/swapped blocks.
         assert_ne!(block_checksum64(&buf, 0), block_checksum64(&buf, BLOCK as u64));
         // Arbitrary lengths (small, odd, oversized V3Var) match scalar identically.
