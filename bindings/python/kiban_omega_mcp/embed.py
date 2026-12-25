@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 TIMEOUT_SECS = 20.0  # The first request loads the model.
 RETRY_SECS = 30.0
+KEEP_ALIVE = "1h"  # Ollama itself unloads a model after 5 minutes, and then has to load it again.
 
 # What models want in front of a (stored text, query) to tell them apart.
 PREFIXES = {
@@ -20,13 +21,29 @@ _HEADERS = {"Content-Type": "application/json", "Connection": "keep-alive"}
 
 
 class Embedder:
-    def __init__(self, model: str, url: str = "http://127.0.0.1:11434") -> None:
+    """Any number of threads can use one at the same time."""
+
+    def __init__(
+        self, model: str, url: str = "http://127.0.0.1:11434", keep_alive: str = KEEP_ALIVE
+    ) -> None:
+        """`keep_alive` is how long Ollama keeps the model loaded after a request, like "30m", or
+        a number of seconds. With "" or "0" the requests do not say, and Ollama decides."""
         import http.client
         import urllib.parse
 
         self.model, self.url = model, url.rstrip("/")
         self.prefixes = PREFIXES.get(model.split(":")[0], ("", ""))
+        # What went wrong last. It stays when a later request works: another thread may be about
+        # to tell why its own did not.
         self.problem: Optional[str] = None
+        keep_alive = keep_alive.strip()
+        self._options: Dict[str, Any] = {"model": model}
+        if keep_alive not in ("", "0"):
+            # Ollama takes a number, or a string with a unit, but not a number in a string.
+            try:
+                self._options["keep_alive"] = int(keep_alive)
+            except ValueError:
+                self._options["keep_alive"] = keep_alive
         self._retry_at = 0.0
 
         parsed = urllib.parse.urlsplit(self.url)
@@ -38,22 +55,23 @@ class Embedder:
         base_path = parsed.path.rstrip("/")
         self._path = f"{base_path}/api/embed"
         self._http_client = http.client
-        # Persistent direct connection (no proxy: the texts are private).
-        self._conn: Optional[Any] = None
+        # Open direct connections (no proxy: the texts are private) that no request is using. Each
+        # request has one to itself, so a slow one holds up no other.
+        self._idle: List[Any] = []
 
     @classmethod
     def from_env(cls) -> Optional["Embedder"]:
         model = os.environ.get("KIBAN_OMEGA_EMBED_MODEL", "")
         url = os.environ.get("KIBAN_OMEGA_EMBED_URL", "")
-        return (cls(model, url) if url else cls(model)) if model else None
+        if not model:
+            return None
+        embedder = {"keep_alive": os.environ.get("KIBAN_OMEGA_OLLAMA_KEEP_ALIVE", KEEP_ALIVE)}
+        return cls(model, url, **embedder) if url else cls(model, **embedder)
 
     def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except OSError:
-                pass
-            self._conn = None
+        """Closes the connections that are not in use."""
+        while self._idle:
+            self._idle.pop().close()
 
     def _new_conn(self) -> Any:
         hc = self._http_client
@@ -63,27 +81,32 @@ class Embedder:
 
     def _post(self, body: bytes) -> bytes:
         hc = self._http_client
-        reused = self._conn is not None
-        conn = self._conn if reused else self._new_conn()
-        self._conn = conn
         try:
-            conn.request("POST", self._path, body=body, headers=_HEADERS)
-            resp = conn.getresponse()
-        except (hc.RemoteDisconnected, hc.BadStatusLine, BrokenPipeError, ConnectionResetError):
-            self.close()
-            if not reused:
-                raise
-            # Stale keep-alive socket closed by server; reconnect once cleanly.
-            conn = self._new_conn()
-            self._conn = conn
-            conn.request("POST", self._path, body=body, headers=_HEADERS)
-            resp = conn.getresponse()
-        raw = resp.read()
-        status = resp.status
+            conn, reused = self._idle.pop(), True
+        except IndexError:
+            conn, reused = self._new_conn(), False
+        try:
+            try:
+                conn.request("POST", self._path, body=body, headers=_HEADERS)
+                resp = conn.getresponse()
+            except (hc.RemoteDisconnected, hc.BadStatusLine, BrokenPipeError, ConnectionResetError):
+                conn.close()
+                if not reused:
+                    raise
+                # Stale keep-alive socket closed by server; reconnect once cleanly.
+                conn = self._new_conn()
+                conn.request("POST", self._path, body=body, headers=_HEADERS)
+                resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                raise OSError(f"HTTP {resp.status}")
+        except BaseException:
+            conn.close()
+            raise
         if resp.will_close:
-            self.close()
-        if status != 200:
-            raise OSError(f"HTTP {status}")
+            conn.close()
+        else:
+            self._idle.append(conn)
         return raw
 
     def query(self, text: str) -> Optional[List[float]]:
@@ -98,7 +121,7 @@ class Embedder:
     def _embed(self, texts: List[str]) -> Optional[List[List[float]]]:
         if time.monotonic() < self._retry_at:
             return None
-        body = json.dumps({"model": self.model, "input": texts}, separators=(",", ":")).encode()
+        body = json.dumps({**self._options, "input": texts}, separators=(",", ":")).encode()
         try:
             raw = self._post(body)
             embeddings = json.loads(raw)["embeddings"]
@@ -106,9 +129,7 @@ class Embedder:
             if len(got) != len(texts) or not got[0] or any(len(e) != len(got[0]) for e in got):
                 raise ValueError("unexpected reply")
         except (OSError, self._http_client.HTTPException, ValueError, KeyError, TypeError) as e:
-            self.close()
             self.problem = f"no embeddings from {self.model} at {self.url}: {e}"
             self._retry_at = time.monotonic() + RETRY_SECS
             return None
-        self.problem = None
         return got
