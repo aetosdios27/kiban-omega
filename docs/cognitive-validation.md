@@ -84,7 +84,7 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 15. **`KibanOmega::delete_memory` and `purge_deleted`** (`tests/memory_delete.rs`)
     - A deleted memory is gone from `get_id`, every search including time travel and sessions, and the top and recent lists, which refill. An earlier version of the fact becomes current. This holds after a reopen from a checkpoint, from a checkpoint and log, and from the log alone, and after 900 simulated power cuts.
     - After `purge_deleted`, no file of the store contains the text, its compressed form, its entities or its embedding, for records in the log and in cold segments, with and without a codec.
-    - Not covered: copies the store does not own (backups, file system snapshots, flash blocks not yet reused), and process memory. The deduplication cache and recorded feedback may hold copies until the store is closed.
+    - Not covered: copies the store does not own (backups, file system snapshots, flash blocks not yet reused), and process memory. Recorded feedback may hold copies until the store is closed, and so may the deduplication cache if `enable_dedup` is on with `InlineRans`.
     - Raw WAL deletion of a `\x00cog:` key is not a supported way to delete a memory (`gap_wal_delete_of_cog_sidecar_leaves_live_index_stale_and_reopen_drops_it`).
 
 ## Not Tested Here

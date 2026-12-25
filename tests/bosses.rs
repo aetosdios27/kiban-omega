@@ -329,7 +329,8 @@ fn tiled_compaction_and_batch_boundaries() {
     let before = db.snapshot();
     let report = db.compact();
     assert_eq!(report.cold_compressed_records, keys.len());
-    assert_eq!(db.dedup_stats().logical_writes, keys.len() as u64);
+    // Compacting copies no values into the deduplication cache, even with it turned on.
+    assert_eq!(db.dedup_stats().logical_writes, 0);
     assert!(report.lthash_verified && report.crc_combine_verified);
     let after = KibanOmega::open_with_backend(Arc::new(disk.crash_and_reboot(42)), config).unwrap();
     assert_eq!(after.snapshot().lthash, before.lthash);

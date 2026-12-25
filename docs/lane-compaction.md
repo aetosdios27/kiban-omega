@@ -45,7 +45,7 @@ Scope: `WalEngine` only (`StorageBackend` trait and all public APIs are unchange
      3. Clear `fronts[lane_idx]` pending/ready batches and advance `next_lsn` and `buffered_lsn`.
      4. Advance `durability[lane_idx].durable_lsn` (`fetch_max`) and notify waiters.
    - If `verify_compacted_lane_image()` or `replace_lane_atomic()` fails, `shards[lane_idx].manifold`, `io_states[lane_idx]`, `fronts[lane_idx]`, and `durable_lsn` remain completely untouched. Retrying compaction sees the lane's records still uncompressed and compacts them on disk and in memory.
-   - Phase 3 (`feed_dedup_read_only`) runs only after `compaction_mu` and all lane barriers are released and only when every compacted lane succeeded.
+   - Phase 3 (`feed_dedup_read_only`) runs only if the caller passes a `DedupManifold`, which `KibanOmega::compact()` does not, and only after `compaction_mu` and all lane barriers are released and only when every compacted lane succeeded.
 
 ## Invariants Preserved
 

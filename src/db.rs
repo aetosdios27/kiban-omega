@@ -64,7 +64,7 @@ use crate::wal::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressionPolicy {
     /// Default: store hot foreground writes raw in `ValueManifold` for sub-microsecond
-    /// `get_id()` and high-throughput `put_new()`; compress & deduplicate cold records
+    /// `get_id()` and high-throughput `put_new()`; compress cold records
     /// asynchronously/explicitly during `compact()` while preserving immutable `MemoryId`s.
     HotRawColdRans,
     /// Space-first opt-in profile: run Order-1 rANS + MinHash/LSH dedup inline on every
@@ -81,6 +81,10 @@ pub struct KibanOmegaOptions {
     pub arena_capacity: usize,
     pub decay_half_life_secs: f64,
     pub pk_slice_bytes: usize,
+    /// With [`CompressionPolicy::InlineRans`], also put every new memory into an in-memory
+    /// `DedupManifold`, which only feeds [`KibanOmega::dedup_stats`] (default: false). It keeps
+    /// a copy of each distinct value, also of deleted memories, until the store is closed.
+    /// No effect with other policies.
     pub enable_dedup: bool,
     pub lang_codec: Option<LangCodec>,
     pub compression_policy: CompressionPolicy,
@@ -111,7 +115,7 @@ impl Default for KibanOmegaOptions {
             arena_capacity: 4 * 1024 * 1024,
             decay_half_life_secs: 86_400.0 * 7.0,
             pk_slice_bytes: 256 * 1024, // 256 KiB Pareto knee from B10
-            enable_dedup: true,
+            enable_dedup: false,
             lang_codec: None,
             compression_policy: CompressionPolicy::HotRawColdRans,
             sieve_cache_bytes: 32 * 1024 * 1024,
@@ -3788,23 +3792,15 @@ impl<B: StorageBackend> KibanOmega<B> {
                 &mut aux.verify_cursor_shard,
             );
 
-            // 3. Run verified cold-tier rANS and dedup compaction with ZERO ordered locks held.
+            // 3. Run verified cold-tier rANS compaction with ZERO ordered locks held.
             //    The returned `LtHash` delta covers every record modified in place from the exact
             //    same snapshot under the WAL compaction barrier, avoiding false positives under
             //    concurrent `put_key` / `put_new` writes.
             let compress = self.opts.compression_policy == CompressionPolicy::HotRawColdRans;
-            let cold_stats = if (compress
-                && (self.opts.lang_codec.is_some() || self.opts.enable_dedup))
-                || self.wal.has_pending_erase()
-            {
+            //    Without a codec this still syncs all lanes.
+            let cold_stats = if compress || self.wal.has_pending_erase() {
                 let codec = self.opts.lang_codec.as_ref().filter(|_| compress);
-                let dedup_opt = if compress && self.opts.enable_dedup {
-                    Some(&mut aux.dedup)
-                } else {
-                    None
-                };
-                self.wal
-                    .compact_cold_records_verified(codec, dedup_opt)?
+                self.wal.compact_cold_records_verified(codec, None)?
             } else {
                 ColdCompactStats::empty()
             };
@@ -3880,6 +3876,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     }
 
     /// Returns A6 `DedupManifold` statistics (measured WA, exact/near-dup hit rates).
+    /// All zero unless [`KibanOmegaOptions::enable_dedup`] applies.
     pub fn dedup_stats(&self) -> crate::manifold::DedupStats {
         self.aux.lock().unwrap().dedup.stats()
     }
