@@ -647,6 +647,165 @@ pub fn compose_hybrid_result(
     result
 }
 
+/// Same as [`compose_hybrid_result`], using a precomputed entity document-frequency table and a
+/// direct typed-entity lookup closure to avoid rebuilding corpus-wide maps per query.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_hybrid_result_cached<'a>(
+    ranked_candidates: &[u64],
+    corpus_len: usize,
+    df: Option<&HashMap<String, usize>>,
+    typed_entities_of: impl Fn(u64) -> Option<&'a HashMap<String, Vec<String>>>,
+    ranked_unit_indices: &[usize],
+    units: &[SessionUnit],
+    external_threshold: f32,
+    allow_external: bool,
+    coverage_config: &TypedCoverageConfig,
+    limit: usize,
+) -> Vec<u64> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let prefix_k = coverage_config.prefix_k.min(limit);
+    let prefix = if prefix_k == 0 || coverage_config.pool_size == 0 || ranked_candidates.is_empty()
+    {
+        Vec::new()
+    } else {
+        let target_type = coverage_config.target_entity_type.as_deref();
+        let rank_exp = if coverage_config.rank_exponent.is_finite()
+            && coverage_config.rank_exponent >= 0.0
+        {
+            coverage_config.rank_exponent
+        } else {
+            0.5
+        };
+        let eps = if coverage_config.gain_epsilon.is_finite() && coverage_config.gain_epsilon > 0.0
+        {
+            coverage_config.gain_epsilon
+        } else {
+            1e-6
+        };
+
+        let mut pool_ids: Vec<(u64, usize)> =
+            Vec::with_capacity(coverage_config.pool_size.min(ranked_candidates.len()));
+        let mut seen_pool: HashSet<u64> =
+            HashSet::with_capacity(coverage_config.pool_size.min(ranked_candidates.len()));
+        for (rank, &aid) in ranked_candidates.iter().enumerate() {
+            if pool_ids.len() >= coverage_config.pool_size {
+                break;
+            }
+            if seen_pool.insert(aid) {
+                pool_ids.push((aid, rank));
+            }
+        }
+
+        let select_count = prefix_k.min(pool_ids.len());
+        let corpus_n = corpus_len.max(pool_ids.len()).max(1) as f64;
+
+        let mut pool_entities: Vec<Vec<&'a str>> = Vec::with_capacity(pool_ids.len());
+        let mut pool_denoms: Vec<f64> = Vec::with_capacity(pool_ids.len());
+        for &(aid, rank) in &pool_ids {
+            let mut set: HashSet<&'a str> = HashSet::new();
+            if let Some(te) = typed_entities_of(aid) {
+                match target_type {
+                    Some(ty) => {
+                        if let Some(vals) = te.get(ty) {
+                            for v in vals {
+                                set.insert(v.as_str());
+                            }
+                        }
+                    }
+                    None => {
+                        for vals in te.values() {
+                            for v in vals {
+                                set.insert(v.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+            pool_entities.push(set.into_iter().collect());
+            pool_denoms.push((1.0 + rank as f64).powf(rank_exp));
+        }
+
+        let mut chosen_mask = vec![false; pool_ids.len()];
+        let mut covered: HashSet<&'a str> = HashSet::new();
+        let mut selected = Vec::with_capacity(select_count);
+
+        for _ in 0..select_count {
+            let mut best_idx: Option<usize> = None;
+            let mut best_gain = f64::NEG_INFINITY;
+
+            for i in 0..pool_ids.len() {
+                if chosen_mask[i] {
+                    continue;
+                }
+                let mut idf_sum = 0.0_f64;
+                for &ent in &pool_entities[i] {
+                    if !covered.contains(ent) {
+                        let doc_freq = df.and_then(|m| m.get(ent)).copied().unwrap_or(0) as f64;
+                        let idf = (corpus_n / (1.0 + doc_freq)).ln().max(0.0);
+                        idf_sum += idf;
+                    }
+                }
+                let gain = (idf_sum + eps) / pool_denoms[i];
+
+                let is_better = match best_idx {
+                    None => true,
+                    Some(prev) => {
+                        gain > best_gain
+                            || (gain == best_gain && pool_ids[i].1 < pool_ids[prev].1)
+                            || (gain == best_gain
+                                && pool_ids[i].1 == pool_ids[prev].1
+                                && pool_ids[i].0 < pool_ids[prev].0)
+                    }
+                };
+                if is_better {
+                    best_gain = gain;
+                    best_idx = Some(i);
+                }
+            }
+
+            let Some(winner) = best_idx else {
+                break;
+            };
+            chosen_mask[winner] = true;
+            selected.push(pool_ids[winner].0);
+            for &ent in &pool_entities[winner] {
+                covered.insert(ent);
+            }
+        }
+
+        selected
+    };
+
+    let mut result = Vec::with_capacity(limit);
+    let mut seen: HashSet<u64> = HashSet::with_capacity(limit);
+    for aid in prefix {
+        if seen.insert(aid) {
+            result.push(aid);
+            if result.len() >= limit {
+                return result;
+            }
+        }
+    }
+
+    let partitioned =
+        partition_by_boundary(ranked_unit_indices, units, external_threshold, allow_external);
+    let expanded = expand_sessions(&partitioned, units, limit.saturating_add(result.len()));
+
+    for aid in expanded {
+        if seen.insert(aid) {
+            result.push(aid);
+            if result.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    result
+}
+
 // ---------------------------------------------------------------------------
 // 5. Spectral-Entropy Adaptive Prefix Sizing
 // ---------------------------------------------------------------------------

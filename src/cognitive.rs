@@ -1,8 +1,8 @@
 //! Phase V3 — Unified Per-Agent Cognitive Memory Index & Hybrid Retrieval Fusion.
 //!
 //! Combines all Kiban-Ω cognitive retrieval engines behind one crash-safe facade:
-//! - **V1 TurboQuant + QJL** (online `3 b/dim` unbiased vector search)
-//! - **V2.1 Seismic** (SIGIR '24 block-summary sparse BM25 over B5 Elias-Fano)
+//! - **V1 TurboQuant** (online 2-bit centered block-quantized vector search + `f16` exact rerank)
+//! - **V2.1 Seismic** (BM25 text search)
 //! - **V2.2 HippoRAG-2** (ICML '25 sparse Personalized PageRank for multi-hop recall)
 //! - **Tropical Multi-`λ` Decay** (heterogeneous per-memory exponential decay)
 //! - **Knowledge-Update Superseding** (`fact_key` demotion of outdated facts)
@@ -10,7 +10,8 @@
 //! - **Bitemporal Memory** (valid time × transaction time; time-travel queries on both axes)
 //! - **Exact Rerank** (f16 full-precision rescoring of quantized semantic candidates)
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::sync::{Arc, RwLock};
 
 use crate::manifold::MemoryId;
 use crate::simd::vector::{
@@ -20,9 +21,13 @@ use crate::simd::vector::{
 use crate::retrieval::{
     AbstentionDecision, AnchorSession, AnchorVerifier, ArtifactMeta, ConstraintSchema,
     FeedbackReceipt, HippoRagGraph, KernelFeedbackMemory, Reason, SeismicIndex, SessionSegmenter,
-    SessionUnit, TypedCoverageConfig, VerificationOutcome, cascade_abstain, compose_hybrid_result,
-    extract_entities, score_sessions_rrf,
-    session_burst::{DEFAULT_BURST_KINDS, DEFAULT_EXTERNAL_THRESHOLD, DEFAULT_RRF_K, DEFAULT_SESSION_GAP_SECS},
+    SessionUnit, TypedCoverageConfig, VerificationOutcome, cascade_abstain, extract_entities,
+    score_sessions_rrf,
+    seismic::FxBuildHasher,
+    session_burst::{
+        DEFAULT_BURST_KINDS, DEFAULT_EXTERNAL_THRESHOLD, DEFAULT_RRF_K, DEFAULT_SESSION_GAP_SECS,
+        compose_hybrid_result_cached,
+    },
 };
 use crate::vector::{HyperbolicConfig, HyperbolicIndex, TurboQuantConfig, TurboQuantIndex};
 
@@ -68,6 +73,23 @@ impl TimeTravel {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.as_of_valid.is_some() || self.as_of_tx.is_some() || self.valid_between.is_some()
+    }
+
+    /// Whether a memory with these times is part of the world as seen through this.
+    #[inline]
+    fn sees(&self, bt: &Bitemporal) -> bool {
+        self.knows(bt)
+            && self.valid_between.is_none_or(|(a, b)| {
+                a <= b && bt.valid_from < bt.valid_to && bt.valid_from <= b && bt.valid_to > a
+            })
+    }
+
+    /// Whether a version of a fact with these times replaces the older ones.
+    #[inline]
+    fn knows(&self, bt: &Bitemporal) -> bool {
+        !self.as_of_tx.is_some_and(|t| bt.tx_time > t)
+            && self.as_of_valid.is_none_or(|at| bt.valid_from <= at && at < bt.valid_to)
+            && !self.valid_between.is_some_and(|(_, b)| bt.valid_from > b)
     }
 }
 
@@ -205,6 +227,18 @@ impl CognitiveRecord {
         }
 
         out.extend_from_slice(&(self.embedding.len() as u16).to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `f32` has no invalid bit patterns and matches little-endian wire layout.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.embedding.as_ptr().cast::<u8>(),
+                    self.embedding.len() * std::mem::size_of::<f32>(),
+                )
+            };
+            out.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
         for &v in &self.embedding {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -272,14 +306,34 @@ impl CognitiveRecord {
         }
         let dim = u16::from_le_bytes(data[off..off + 2].try_into().ok()?) as usize;
         off += 2;
-        if off + dim * 4 > data.len() {
+        let emb_bytes = dim * 4;
+        if off + emb_bytes > data.len() {
             return None;
         }
-        let mut embedding = Vec::with_capacity(dim);
-        for _ in 0..dim {
-            embedding.push(f32::from_le_bytes(data[off..off + 4].try_into().ok()?));
-            off += 4;
-        }
+        #[cfg(target_endian = "little")]
+        let embedding = {
+            let mut v = vec![0.0f32; dim];
+            // SAFETY: `v` has `dim * 4` writable bytes and `data[off..off + emb_bytes]` is valid,
+            // non-overlapping, and matches little-endian `f32` wire layout.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(off),
+                    v.as_mut_ptr().cast::<u8>(),
+                    emb_bytes,
+                );
+            }
+            off += emb_bytes;
+            v
+        };
+        #[cfg(not(target_endian = "little"))]
+        let embedding = {
+            let mut v = Vec::with_capacity(dim);
+            for _ in 0..dim {
+                v.push(f32::from_le_bytes(data[off..off + 4].try_into().ok()?));
+                off += 4;
+            }
+            v
+        };
         let bitemporal = if v2 {
             if off + 24 > data.len() {
                 return None;
@@ -310,9 +364,6 @@ struct MemMeta {
     lambda: f64,
     s0: f64,
     t0: f64,
-    /// Superseded under the *default* view (latest knowledge, latest validity).
-    superseded: bool,
-    bt: Bitemporal,
     /// Normalized `fact_key`, if this memory is one version of a versioned fact.
     fact_key: Option<String>,
     /// Optional logical channel / thread identifier for session burst segmentation.
@@ -333,73 +384,432 @@ struct MemMeta {
     revision: u32,
 }
 
-/// Per-agent hybrid cognitive index (TurboQuant+QJL + Seismic + HippoRAG-2 PPR + Decay +
+/// When a memory holds and which versions of the same fact are next to it. Kept apart from the rest
+/// of the memory, because a search may have to look at this for all of them.
+#[derive(Clone, Copy, Debug)]
+struct Version {
+    bt: Bitemporal,
+    /// The slot of the next newer version, or `NONE`. The newest is the current one, and all others
+    /// are superseded unless a search looks at the past.
+    newer: u32,
+    older: u32,
+}
+
+const NONE: u32 = u32::MAX;
+
+/// Total order of fact versions: later valid_from wins, then later tx_time, then later insert.
+fn is_newer(versions: &[Version], a: u32, b: u32) -> bool {
+    let (x, y) = (&versions[a as usize].bt, &versions[b as usize].bt);
+    x.valid_from
+        .total_cmp(&y.valid_from)
+        .then_with(|| x.tx_time.total_cmp(&y.tx_time))
+        .then(a.cmp(&b))
+        .is_gt()
+}
+
+/// Per-agent hybrid cognitive index (2-bit TurboQuant + Seismic + HippoRAG-2 PPR + Decay +
 /// bitemporal fact versioning + f16 exact rerank + gated kernel online feedback +
 /// session-burst retrieval + typed anchor-then-verify abstention).
 pub struct AgentCognitiveIndex {
+    /// Around the mean of the embeddings: models put most of every vector's mass on one shared
+    /// direction, and without it the 2-bit budget is spent on the part that tells them apart.
     vector: Option<TurboQuantIndex>,
     seismic: SeismicIndex,
     graph: HippoRagGraph,
     slots: Vec<MemMeta>,
+    versions: Vec<Version>,
     /// Fast `MemoryId -> slot` lookup for feedback receipt extraction and context attachment.
     id_to_slot: HashMap<MemoryId, usize>,
-    /// Every version (slot) of every `fact_key`, in insertion order.
-    fact_versions: HashMap<String, Vec<usize>>,
+    /// The slot of the newest version of every `fact_key`.
+    facts: HashMap<String, u32>,
     /// f16 copies of the embeddings for exact rescoring of quantized candidates.
     exact: Vec<u16>,
     exact_dim: usize,
     exact_off: Vec<u32>,
     /// Number of live slots currently holding an f16 embedding (`exact_off[slot] != u32::MAX`).
     exact_live_count: usize,
+    /// The sum of those embeddings, and that of their squared lengths.
+    exact_sum: Vec<f64>,
+    exact_squares: f64,
     /// `true` iff every slot `0..slots.len()` is non-deleted and stored contiguously at
     /// `exact_off[slot] == slot as u32` (enables zero-gather contiguous SIMD exact scan).
     exact_contiguous: bool,
-    /// Mean of the stored embeddings, subtracted before quantization. Embedding models put most of
-    /// every vector's mass on one shared direction; quantizing `x - mean` spends the 2-bit budget on
-    /// the part that tells documents apart. `q . (x - mean)` differs from `q . x` by the same constant
-    /// for every document, so the scan order is unaffected by the shift itself.
-    center: Vec<f32>,
     /// Commutative set-union online query-warp feedback memory (zero-rebuild adaptation).
     feedback_memory: KernelFeedbackMemory,
     /// Monotonic logical sequence number for recorded feedback receipts.
     feedback_lsn: u64,
     /// Optional workspace constraint schema for Stage-2 (`OOD-B`) anchor-then-verify abstention.
     constraint_schema: Option<ConstraintSchema>,
+    /// Cached Stage-2 [`AnchorVerifier`] maintained incrementally on in-order inserts.
+    anchor_cache: RwLock<AnchorCacheSlot>,
+    /// Cached session segmentation, BM25 postings, and entity DFs for [`Self::search_session_hybrid`],
+    /// maintained incrementally on in-order inserts.
+    session_cache: RwLock<SessionCacheSlot>,
     /// Opt-in Lorentz-Hyperbolic (`H^d`) hierarchical memory index (lazily initialized on first use).
     hyperbolic: Option<HyperbolicIndex>,
 }
 
-/// Re-centre (and rebuild the quantized index) when the embedding count reaches these sizes:
-/// doubling checkpoints keep the total rebuild work under 2x the insert work.
-const RECENTER_FIRST: usize = 64;
-const RECENTER_LAST: usize = 1 << 17;
-
-/// Maximum `f16` element count (`live_vectors * dim`) eligible for the direct AVX2+F16C exact
-/// scan fast path when `TurboQuantIndex`'s IVF coarse-cluster layer is active (`4,096 * 768` =
-/// 6.0 MiB in `f16`, measured crossover point where IVF + Stage-1 FastScan + F16C rerank
-/// becomes faster than scanning all `f16` rows).
-const EXACT_SCAN_MAX_ELEMS_WITH_IVF: usize = 4_096 * 768;
-
-/// Maximum `f16` element count eligible for the direct AVX2+F16C exact scan fast path when IVF
-/// is inactive (small or unclustered isotropic corpora, `6,144 * 768` = 9.0 MiB in `f16`).
-const EXACT_SCAN_MAX_ELEMS_NO_IVF: usize = 6_144 * 768;
-
-/// Total order of fact versions: later valid_from wins, then later tx_time, then later insert.
-#[inline]
-fn version_key(m: &MemMeta, slot: usize) -> (f64, f64, usize) {
-    (m.bt.valid_from, m.bt.tx_time, slot)
+struct SessionCacheSlot {
+    dirty: bool,
+    cache: Option<Arc<SessionCache>>,
 }
 
-#[inline]
-fn version_newer(a: (f64, f64, usize), b: (f64, f64, usize)) -> bool {
-    match a.0.total_cmp(&b.0) {
-        std::cmp::Ordering::Equal => match a.1.total_cmp(&b.1) {
-            std::cmp::Ordering::Equal => a.2 > b.2,
-            o => o == std::cmp::Ordering::Greater,
-        },
-        o => o == std::cmp::Ordering::Greater,
+struct AnchorCacheSlot {
+    dirty: bool,
+    cache: Option<Arc<AnchorCache>>,
+}
+
+/// Cached Stage-2 [`AnchorVerifier`] together with the tail session per `(channel, kind)` for
+/// O(1) incremental updates on in-order inserts.
+struct AnchorCache {
+    verifier: AnchorVerifier,
+    /// `(channel, kind)` -> `(session_idx, last_t0, next_burst_idx)`.
+    last_by_channel_kind: HashMap<(String, String), (usize, f64, usize)>,
+}
+
+impl AnchorCache {
+    fn build(schema: ConstraintSchema, slots: &[MemMeta]) -> Self {
+        let (sessions, last_by_channel_kind) = build_anchor_sessions(slots);
+        Self {
+            verifier: AnchorVerifier::new(schema, sessions),
+            last_by_channel_kind,
+        }
+    }
+
+    /// Incrementally applies a newly inserted memory at `meta`. Returns `false` if the insert is
+    /// out of timestamp order for an existing `(channel, kind)`, signalling a lazy rebuild.
+    fn try_insert(&mut self, meta: &MemMeta) -> bool {
+        if meta.channel.is_empty() {
+            self.verifier.push_session(AnchorSession {
+                id: format!("mem:{}", meta.memory_id.0),
+                kind: meta.kind.clone(),
+                text: meta.text_raw.clone(),
+                speakers: meta.speakers.clone(),
+                doc_author: None,
+            });
+            return true;
+        }
+        let key = (meta.channel.clone(), meta.kind.clone());
+        if let Some((sess_idx, last_t0, next_burst)) = self.last_by_channel_kind.get_mut(&key) {
+            if meta.t0.total_cmp(last_t0).is_lt() {
+                return false;
+            }
+            let delta = meta.t0 - *last_t0;
+            if delta.is_finite() && delta <= DEFAULT_SESSION_GAP_SECS {
+                self.verifier
+                    .append_to_session(*sess_idx, &meta.text_raw, &meta.speakers);
+                *last_t0 = meta.t0;
+            } else {
+                let burst_idx = *next_burst;
+                let new_idx = self.verifier.push_session(AnchorSession {
+                    id: format!("{}:{}:{burst_idx}", meta.channel, meta.kind),
+                    kind: meta.kind.clone(),
+                    text: meta.text_raw.clone(),
+                    speakers: meta.speakers.clone(),
+                    doc_author: None,
+                });
+                *sess_idx = new_idx;
+                *last_t0 = meta.t0;
+                *next_burst = burst_idx + 1;
+            }
+        } else {
+            let new_idx = self.verifier.push_session(AnchorSession {
+                id: format!("{}:{}:0", meta.channel, meta.kind),
+                kind: meta.kind.clone(),
+                text: meta.text_raw.clone(),
+                speakers: meta.speakers.clone(),
+                doc_author: None,
+            });
+            self.last_by_channel_kind.insert(key, (new_idx, meta.t0, 1));
+        }
+        true
     }
 }
+
+/// Cached corpus-wide structures for [`AgentCognitiveIndex::search_session_hybrid`], updated
+/// incrementally on in-order inserts and rebuilt lazily after deletes, context edits, or
+/// out-of-order timestamps.
+struct SessionCache {
+    effective_gap: f64,
+    live_count: usize,
+    total_len: usize,
+    units: Vec<SessionUnit>,
+    /// Number of external artifacts in each unit (parallel to `units`).
+    unit_ext_count: Vec<usize>,
+    /// Chronologically last burst unit index for each burst-eligible channel.
+    last_burst_by_channel: HashMap<String, usize>,
+    art_to_unit: HashMap<u64, usize>,
+    avgdl: f64,
+    unit_dl: Vec<usize>,
+    /// Lowercased session token -> sorted `(unit_idx, term_freq)` postings for exact Okapi BM25.
+    postings: HashMap<String, Vec<(usize, u32)>>,
+    /// Per-entity-type document frequencies across live memories.
+    entity_df_by_type: HashMap<String, HashMap<String, usize>>,
+    /// Untyped union document frequencies across live memories.
+    entity_df_all: HashMap<String, usize>,
+}
+
+impl SessionCache {
+    fn build(slots: &[MemMeta], effective_gap: f64) -> Self {
+        let mut artifacts: Vec<ArtifactMeta> = Vec::with_capacity(slots.len());
+        let mut entity_df_by_type: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut entity_df_all: HashMap<String, usize> = HashMap::new();
+        let mut seen_all: HashSet<&str> = HashSet::new();
+        let mut seen_ty: HashSet<&str> = HashSet::new();
+
+        for (slot, meta) in slots.iter().enumerate().filter(|(_, m)| !m.deleted) {
+            artifacts.push(ArtifactMeta {
+                id: slot as u64,
+                channel: meta.channel.clone(),
+                kind: meta.kind.clone(),
+                timestamp_secs: meta.t0,
+                is_external: meta.is_external,
+                typed_entities: HashMap::new(),
+            });
+            if !meta.typed_entities.is_empty() {
+                seen_all.clear();
+                for (ty, vals) in &meta.typed_entities {
+                    seen_ty.clear();
+                    let df_map = entity_df_by_type.entry(ty.clone()).or_default();
+                    for v in vals {
+                        if seen_ty.insert(v.as_str()) {
+                            *df_map.entry(v.clone()).or_insert(0) += 1;
+                        }
+                        if seen_all.insert(v.as_str()) {
+                            *entity_df_all.entry(v.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let live_count = artifacts.len();
+        let units = SessionSegmenter::segment(&artifacts, effective_gap, DEFAULT_BURST_KINDS);
+        let art_to_unit = SessionSegmenter::artifact_to_unit_map(&units);
+
+        let mut unit_ext_count: Vec<usize> = Vec::with_capacity(units.len());
+        let mut last_burst_by_channel: HashMap<String, usize> = HashMap::new();
+        let mut unit_dl: Vec<usize> = Vec::with_capacity(units.len());
+        let mut postings: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        let mut total_len = 0usize;
+        let mut unit_tf: HashMap<String, u32> = HashMap::new();
+
+        for (unit_idx, unit) in units.iter().enumerate() {
+            if unit.is_burst {
+                last_burst_by_channel.insert(unit.channel.clone(), unit_idx);
+            }
+            unit_tf.clear();
+            let mut dl = 0usize;
+            let mut ext_count = 0usize;
+            for &aid in &unit.artifact_ids {
+                if let Some(meta) = slots.get(aid as usize) {
+                    if meta.is_external {
+                        ext_count += 1;
+                    }
+                    for tok in tokenize_session_text(&meta.text_raw) {
+                        dl += 1;
+                        *unit_tf.entry(tok).or_insert(0) += 1;
+                    }
+                }
+            }
+            unit_ext_count.push(ext_count);
+            total_len += dl;
+            unit_dl.push(dl);
+            for (term, freq) in unit_tf.drain() {
+                postings.entry(term).or_default().push((unit_idx, freq));
+            }
+        }
+
+        let avgdl = if units.is_empty() {
+            1.0
+        } else {
+            (total_len as f64 / units.len() as f64).max(1.0)
+        };
+
+        Self {
+            effective_gap,
+            live_count,
+            total_len,
+            units,
+            unit_ext_count,
+            last_burst_by_channel,
+            art_to_unit,
+            avgdl,
+            unit_dl,
+            postings,
+            entity_df_by_type,
+            entity_df_all,
+        }
+    }
+
+    /// Incrementally updates the cache for a newly inserted memory at `slot`. Returns `false` if
+    /// the timestamp is older than the last burst in the same channel, signalling a lazy rebuild.
+    fn try_insert(&mut self, slot: usize, meta: &MemMeta) -> bool {
+        let is_burst = DEFAULT_BURST_KINDS.contains(&meta.kind.as_str());
+        let (unit_idx, is_new_unit) = if is_burst {
+            if let Some(&uid) = self.last_burst_by_channel.get(&meta.channel) {
+                if meta.t0.total_cmp(&self.units[uid].end_ts).is_lt() {
+                    return false;
+                }
+                let delta = meta.t0 - self.units[uid].end_ts;
+                if delta.is_finite() && delta <= self.effective_gap {
+                    self.units[uid].artifact_ids.push(slot as u64);
+                    self.units[uid].end_ts = meta.t0;
+                    if meta.is_external {
+                        self.unit_ext_count[uid] += 1;
+                    }
+                    self.units[uid].external_ratio = (self.unit_ext_count[uid] as f64
+                        / self.units[uid].artifact_ids.len() as f64)
+                        as f32;
+                    (uid, false)
+                } else {
+                    let uid = self.units.len();
+                    self.units.push(SessionUnit {
+                        unit_id: uid,
+                        channel: meta.channel.clone(),
+                        kind: meta.kind.clone(),
+                        artifact_ids: vec![slot as u64],
+                        start_ts: meta.t0,
+                        end_ts: meta.t0,
+                        external_ratio: if meta.is_external { 1.0 } else { 0.0 },
+                        is_burst: true,
+                    });
+                    self.unit_ext_count.push(usize::from(meta.is_external));
+                    self.last_burst_by_channel.insert(meta.channel.clone(), uid);
+                    (uid, true)
+                }
+            } else {
+                let uid = self.units.len();
+                self.units.push(SessionUnit {
+                    unit_id: uid,
+                    channel: meta.channel.clone(),
+                    kind: meta.kind.clone(),
+                    artifact_ids: vec![slot as u64],
+                    start_ts: meta.t0,
+                    end_ts: meta.t0,
+                    external_ratio: if meta.is_external { 1.0 } else { 0.0 },
+                    is_burst: true,
+                });
+                self.unit_ext_count.push(usize::from(meta.is_external));
+                self.last_burst_by_channel.insert(meta.channel.clone(), uid);
+                (uid, true)
+            }
+        } else {
+            let uid = self.units.len();
+            self.units.push(SessionUnit {
+                unit_id: uid,
+                channel: meta.channel.clone(),
+                kind: meta.kind.clone(),
+                artifact_ids: vec![slot as u64],
+                start_ts: meta.t0,
+                end_ts: meta.t0,
+                external_ratio: if meta.is_external { 1.0 } else { 0.0 },
+                is_burst: false,
+            });
+            self.unit_ext_count.push(usize::from(meta.is_external));
+            (uid, true)
+        };
+
+        self.live_count += 1;
+        self.art_to_unit.insert(slot as u64, unit_idx);
+
+        let mut unit_tf: HashMap<String, u32> = HashMap::new();
+        let mut dl = 0usize;
+        for tok in tokenize_session_text(&meta.text_raw) {
+            dl += 1;
+            *unit_tf.entry(tok).or_insert(0) += 1;
+        }
+        self.total_len += dl;
+        if is_new_unit {
+            self.unit_dl.push(dl);
+            for (term, freq) in unit_tf {
+                self.postings.entry(term).or_default().push((unit_idx, freq));
+            }
+        } else {
+            self.unit_dl[unit_idx] += dl;
+            for (term, freq) in unit_tf {
+                let posting = self.postings.entry(term).or_default();
+                match posting.binary_search_by_key(&unit_idx, |&(u, _)| u) {
+                    Ok(pos) => posting[pos].1 += freq,
+                    Err(pos) => posting.insert(pos, (unit_idx, freq)),
+                }
+            }
+        }
+        self.avgdl = (self.total_len as f64 / self.units.len() as f64).max(1.0);
+
+        if !meta.typed_entities.is_empty() {
+            let mut seen_all: HashSet<&str> = HashSet::new();
+            let mut seen_ty: HashSet<&str> = HashSet::new();
+            for (ty, vals) in &meta.typed_entities {
+                seen_ty.clear();
+                let df_map = self.entity_df_by_type.entry(ty.clone()).or_default();
+                for v in vals {
+                    if seen_ty.insert(v.as_str()) {
+                        *df_map.entry(v.clone()).or_insert(0) += 1;
+                    }
+                    if seen_all.insert(v.as_str()) {
+                        *self.entity_df_all.entry(v.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Exact Okapi BM25 over cached segmented [`SessionUnit`] postings.
+    fn bm25_score(&self, query_text: &str) -> Vec<(usize, f32)> {
+        if query_text.is_empty() || self.units.is_empty() {
+            return Vec::new();
+        }
+        let query_terms: HashSet<String> = tokenize_session_text(query_text).into_iter().collect();
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+
+        let n = self.units.len() as f64;
+        let avgdl = self.avgdl;
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+
+        let mut acc: HashMap<usize, f64, FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
+        for term in &query_terms {
+            let Some(posting) = self.postings.get(term.as_str()) else {
+                continue;
+            };
+            let doc_freq = posting.len() as f64;
+            let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln().max(0.0);
+            if idf == 0.0 {
+                continue;
+            }
+            for &(unit_idx, freq) in posting {
+                let f = freq as f64;
+                let dl = self.unit_dl[unit_idx] as f64;
+                let denom = f + K1 * (1.0 - B + B * (dl / avgdl));
+                if denom > 0.0 {
+                    *acc.entry(unit_idx).or_insert(0.0) += idf * (f * (K1 + 1.0)) / denom;
+                }
+            }
+        }
+
+        acc.into_iter()
+            .filter_map(|(unit_idx, score)| {
+                (score > 0.0 && score.is_finite()).then_some((unit_idx, score as f32))
+            })
+            .collect()
+    }
+}
+
+/// Whether the mean of the embeddings has moved is checked whenever their number is a power of two,
+/// from the first of these to the last. By then the mean is that of a large sample.
+const RECENTER_FIRST: usize = 32;
+const RECENTER_LAST: usize = 1 << 14;
+/// The square of how far the mean may move before everything is quantized again, as a part of the
+/// mean square of how far the embeddings are from it.
+const RECENTER_MOVED: f64 = 0.2;
+
+/// Up to so many embeddings are all compared exactly. Of more, the quantized index picks the
+/// `candidates` that are.
+const EXACT_SCAN_MAX: usize = 512;
 
 impl Default for AgentCognitiveIndex {
     fn default() -> Self {
@@ -414,42 +824,82 @@ impl AgentCognitiveIndex {
             seismic: SeismicIndex::default(),
             graph: HippoRagGraph::default(),
             slots: Vec::new(),
+            versions: Vec::new(),
             id_to_slot: HashMap::new(),
-            fact_versions: HashMap::new(),
+            facts: HashMap::new(),
             exact: Vec::new(),
             exact_dim: 0,
             exact_off: Vec::new(),
             exact_live_count: 0,
+            exact_sum: Vec::new(),
+            exact_squares: 0.0,
             exact_contiguous: true,
-            center: Vec::new(),
             feedback_memory: KernelFeedbackMemory::default(),
             feedback_lsn: 0,
             constraint_schema: None,
+            anchor_cache: RwLock::new(AnchorCacheSlot {
+                dirty: false,
+                cache: None,
+            }),
+            session_cache: RwLock::new(SessionCacheSlot {
+                dirty: false,
+                cache: None,
+            }),
             hyperbolic: None,
+        }
+    }
+
+    #[inline]
+    fn mark_caches_dirty(&mut self) {
+        self.anchor_cache.get_mut().unwrap().dirty = true;
+        self.session_cache.get_mut().unwrap().dirty = true;
+    }
+
+    #[inline]
+    fn update_caches_on_insert(&mut self, slot: usize) {
+        let meta = &self.slots[slot];
+        {
+            let sc = self.session_cache.get_mut().unwrap();
+            if !sc.dirty
+                && let Some(arc) = sc.cache.as_mut()
+                && !Arc::get_mut(arc).is_some_and(|c| c.try_insert(slot, meta))
+            {
+                sc.dirty = true;
+            }
+        }
+        {
+            let ac = self.anchor_cache.get_mut().unwrap();
+            if !ac.dirty
+                && let Some(arc) = ac.cache.as_mut()
+                && !Arc::get_mut(arc).is_some_and(|c| c.try_insert(meta))
+            {
+                ac.dirty = true;
+            }
         }
     }
 
     /// Returns `(quantized_vector_bytes, fp16_rerank_bytes)` currently held in RAM.
     ///
-    /// Note: `TurboQuantIndex` alone is `~392 B/vec` at `d = 768` (`7.8x` smaller than `f32`),
-    /// while `AgentCognitiveIndex` also retains `f16` copies (`2 * dim` bytes/vec) in `self.exact`
-    /// for full-precision candidate rescoring (`~1,928 B/vec` combined, `1.59x` smaller than `f32`).
+    /// `TurboQuantIndex` stores centered 2-bit quantized codes in 32-vector blocks (without
+    /// Stage-2 QJL sketches, since `AgentCognitiveIndex` rescores candidates in exact `f16`).
+    /// `quantized_vector_bytes` comes from [`TurboQuantIndex::memory_bytes`] (excluding its
+    /// `HashMap`), and `fp16_rerank_bytes` covers `self.exact` (`2 * dim` bytes/vec) and offsets.
     pub fn vector_ram_bytes(&self) -> (usize, usize) {
         let q_bytes = self
             .vector
             .as_ref()
-            .map(|v| (v.len() as f64 * v.quantized_bytes_per_vector()).round() as usize)
+            .map(TurboQuantIndex::memory_bytes)
             .unwrap_or(0);
         let fp16_bytes = self.exact.len() * std::mem::size_of::<u16>()
-            + self.exact_off.len() * std::mem::size_of::<u32>()
-            + self.center.len() * std::mem::size_of::<f32>();
+            + self.exact_off.len() * std::mem::size_of::<u32>();
         (q_bytes, fp16_bytes)
     }
 
     /// Total estimated vector + slot metadata RAM in bytes (explicitly including the `f16` rerank store).
     pub fn estimated_ram_bytes(&self) -> usize {
         let (q_bytes, fp16_bytes) = self.vector_ram_bytes();
-        let meta_bytes = self.slots.len() * std::mem::size_of::<MemMeta>();
+        let meta_bytes =
+            self.slots.len() * (std::mem::size_of::<MemMeta>() + std::mem::size_of::<Version>());
         q_bytes + fp16_bytes + meta_bytes
     }
 
@@ -484,6 +934,42 @@ impl AgentCognitiveIndex {
         fact_key: Option<&str>,
         bt: Bitemporal,
     ) {
+        self.insert_inner(
+            memory_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            String::new(),
+            String::new(),
+            false,
+            HashMap::new(),
+            Vec::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_inner(
+        &mut self,
+        memory_id: MemoryId,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        channel: String,
+        kind: String,
+        is_external: bool,
+        typed_entities: HashMap<String, Vec<String>>,
+        speakers: Vec<String>,
+    ) {
         let slot = self.slots.len();
         let key = fact_key
             .map(|fk| fk.trim().to_lowercase())
@@ -493,39 +979,18 @@ impl AgentCognitiveIndex {
             lambda,
             s0,
             t0,
-            superseded: false,
-            bt,
             fact_key: key.clone(),
-            channel: String::new(),
-            kind: String::new(),
-            is_external: false,
-            typed_entities: HashMap::new(),
-            speakers: Vec::new(),
+            channel,
+            kind,
+            is_external,
+            typed_entities,
+            speakers,
             text_raw: text.to_string(),
             deleted: false,
             revision: 0,
         });
+        self.versions.push(Version { bt, newer: NONE, older: NONE });
         self.id_to_slot.insert(memory_id, slot);
-
-        // Default-view superseding: only the newest version of a fact chain is "current".
-        if let Some(key) = key {
-            let versions = self.fact_versions.entry(key).or_default();
-            let me = version_key(&self.slots[slot], slot);
-            let mut newest_other: Option<usize> = None;
-            for &v in versions.iter() {
-                if !self.slots[v].superseded {
-                    newest_other = Some(v);
-                }
-            }
-            match newest_other {
-                Some(v) if version_newer(version_key(&self.slots[v], v), me) => {
-                    self.slots[slot].superseded = true;
-                }
-                Some(v) => self.slots[v].superseded = true,
-                None => {}
-            }
-            versions.push(slot);
-        }
 
         self.exact_off.push(u32::MAX);
         if self.fits(embedding.len()) {
@@ -538,6 +1003,59 @@ impl AgentCognitiveIndex {
             self.seismic.insert(slot as u64, text);
         }
         self.graph.upsert_memory(slot as u64, text, entities);
+        if let Some(key) = key {
+            self.link_version(key, slot as u32);
+        }
+        self.update_caches_on_insert(slot);
+    }
+
+    /// Puts a new memory where it belongs among the versions of its fact.
+    fn link_version(&mut self, key: String, slot: u32) {
+        let mut newest = match self.facts.entry(key) {
+            Entry::Vacant(first) => {
+                first.insert(slot);
+                return;
+            }
+            Entry::Occupied(newest) => newest,
+        };
+        // A new version is nearly always the newest one.
+        let (mut newer, mut older) = (NONE, *newest.get());
+        while older != NONE && is_newer(&self.versions, older, slot) {
+            (newer, older) = (older, self.versions[older as usize].older);
+        }
+        let me = &mut self.versions[slot as usize];
+        (me.newer, me.older) = (newer, older);
+        if newer == NONE {
+            newest.insert(slot);
+        } else {
+            self.versions[newer as usize].older = slot;
+            self.graph.set_hidden(slot.into(), true);
+        }
+        if older != NONE {
+            self.versions[older as usize].newer = slot;
+            self.graph.set_hidden(older.into(), true);
+        }
+    }
+
+    /// Takes a memory out from among the versions of its fact. If it was the current one, the next
+    /// older one is again.
+    fn unlink_version(&mut self, key: &str, slot: u32) {
+        let me = &mut self.versions[slot as usize];
+        let (newer, older) =
+            (std::mem::replace(&mut me.newer, NONE), std::mem::replace(&mut me.older, NONE));
+        if older != NONE {
+            self.versions[older as usize].newer = newer;
+        }
+        if newer != NONE {
+            self.versions[newer as usize].older = older;
+        } else if older == NONE {
+            self.facts.remove(key);
+        } else {
+            self.graph.set_hidden(older.into(), false);
+            if let Some(newest) = self.facts.get_mut(key) {
+                *newest = older;
+            }
+        }
     }
 
     /// Whether an embedding of `dim` numbers can be searched together with the ones here.
@@ -550,8 +1068,9 @@ impl AgentCognitiveIndex {
         if embedding.len() != self.exact_dim {
             self.exact_dim = embedding.len();
             self.exact = Vec::new();
-            self.center = Vec::new();
-            self.vector = None;
+            self.exact_sum = vec![0.0; embedding.len()];
+            self.exact_squares = 0.0;
+            self.vector = Some(TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, false)));
             self.exact_live_count = 0;
             self.exact_contiguous = slot == 0 && self.slots.len() == 1;
         }
@@ -564,15 +1083,14 @@ impl AgentCognitiveIndex {
         }
         let start = self.exact.len();
         self.exact.resize(start + self.exact_dim, 0);
-        f32_to_f16_slice(embedding, &mut self.exact[start..start + self.exact_dim]);
-        let stored = self.exact.len() / self.exact_dim;
-        if (RECENTER_FIRST..=RECENTER_LAST).contains(&stored) && stored.is_power_of_two() {
-            self.recenter();
-        } else {
-            let centered = self.centered(embedding);
-            self.vector
-                .get_or_insert_with(|| TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, true)))
-                .upsert(slot as u64, &centered);
+        f32_to_f16_slice(embedding, &mut self.exact[start..]);
+        self.count_embedding(row_idx, 1.0);
+        if let Some(index) = &mut self.vector {
+            index.upsert(slot as u64, embedding);
+        }
+        let n = self.exact_live_count;
+        if n.is_power_of_two() && (RECENTER_FIRST..=RECENTER_LAST).contains(&n) {
+            self.recenter_if_moved();
         }
     }
 
@@ -582,10 +1100,24 @@ impl AgentCognitiveIndex {
         }
         let off = std::mem::replace(&mut self.exact_off[slot], u32::MAX);
         if off != u32::MAX {
+            self.count_embedding(off as usize, -1.0);
             self.exact_live_count = self.exact_live_count.saturating_sub(1);
             self.exact_contiguous = false;
             let start = off as usize * self.exact_dim;
             self.exact[start..start + self.exact_dim].fill(0);
+        }
+    }
+
+    /// Adds an embedding `times` times to the sums. One that is not finite would spoil them.
+    fn count_embedding(&mut self, row: usize, times: f64) {
+        let mut embedding = vec![0.0; self.exact_dim];
+        f16_to_f32_slice(&self.exact[row * self.exact_dim..][..self.exact_dim], &mut embedding);
+        let square = dot_f32(&embedding, &embedding);
+        if square.is_finite() {
+            self.exact_squares += times * f64::from(square);
+            for (sum, x) in self.exact_sum.iter_mut().zip(embedding) {
+                *sum += times * f64::from(x);
+            }
         }
     }
 
@@ -612,7 +1144,7 @@ impl AgentCognitiveIndex {
 
     /// Whether a newer version of the same fact has replaced this memory.
     pub fn is_superseded(&self, memory_id: MemoryId) -> bool {
-        self.id_to_slot.get(&memory_id).is_some_and(|&slot| self.slots[slot].superseded)
+        self.id_to_slot.get(&memory_id).is_some_and(|&slot| self.versions[slot].newer != NONE)
     }
 
     /// Every memory, oldest first, with the length of the embedding it is searched by (0 if
@@ -642,7 +1174,7 @@ impl AgentCognitiveIndex {
         typed_entities: HashMap<String, Vec<String>>,
         speakers: Vec<String>,
     ) {
-        self.insert_bitemporal(
+        self.insert_inner(
             memory_id,
             text,
             embedding,
@@ -652,8 +1184,12 @@ impl AgentCognitiveIndex {
             t0,
             fact_key,
             Bitemporal::point(t0),
+            channel.to_string(),
+            kind.to_string(),
+            is_external,
+            typed_entities,
+            speakers,
         );
-        self.attach_context(memory_id, channel, kind, is_external, typed_entities, speakers);
     }
 
     /// Attaches session, boundary, typed-entity, and speaker context to an already-inserted memory.
@@ -674,6 +1210,7 @@ impl AgentCognitiveIndex {
             meta.is_external = is_external;
             meta.typed_entities = typed_entities;
             meta.speakers = speakers;
+            self.mark_caches_dirty();
         }
     }
 
@@ -698,21 +1235,10 @@ impl AgentCognitiveIndex {
         m.channel = String::new();
         m.typed_entities = HashMap::new();
         m.speakers = Vec::new();
-        if let Some(key) = m.fact_key.take()
-            && let Some(versions) = self.fact_versions.get_mut(&key)
-        {
-            versions.retain(|&v| v != slot);
-            let newest = versions.iter().copied().reduce(|a, b| {
-                let key = |v: usize| version_key(&self.slots[v], v);
-                if version_newer(key(b), key(a)) { b } else { a }
-            });
-            for &v in versions.iter() {
-                self.slots[v].superseded = Some(v) != newest;
-            }
-            if newest.is_none() {
-                self.fact_versions.remove(&key);
-            }
+        if let Some(key) = m.fact_key.take() {
+            self.unlink_version(&key, slot as u32);
         }
+        self.mark_caches_dirty();
         true
     }
 
@@ -773,6 +1299,7 @@ impl AgentCognitiveIndex {
     /// Configures the workspace [`ConstraintSchema`] used by [`Self::search_with_abstention`].
     pub fn set_constraint_schema(&mut self, schema: ConstraintSchema) {
         self.constraint_schema = Some(schema);
+        self.anchor_cache.get_mut().unwrap().dirty = true;
     }
 
     /// Inserts a cognitive memory (participating in Seismic, HippoRAG-2 PPR, bitemporal versioning,
@@ -896,117 +1423,42 @@ impl AgentCognitiveIndex {
             .collect()
     }
 
-    pub fn seal(&mut self) {
-        self.seismic.seal();
-    }
-
-    /// Is this memory part of the world as seen through `tt`?
+    /// Is this memory replaced by a newer version of the same fact, as seen through `tt`?
     #[inline]
-    fn visible(&self, slot: usize, tt: &TimeTravel) -> bool {
-        if self.slots[slot].deleted {
-            return false;
-        }
-        let bt = &self.slots[slot].bt;
-        if let Some(t) = tt.as_of_tx
-            && bt.tx_time > t
-        {
-            return false;
-        }
-        if let Some(v) = tt.as_of_valid
-            && !(bt.valid_from <= v && v < bt.valid_to)
-        {
-            return false;
-        }
-        if let Some((a, b)) = tt.valid_between
-            && !(a <= b && bt.valid_from < bt.valid_to && bt.valid_from <= b && bt.valid_to > a)
-        {
-            return false;
-        }
-        true
-    }
-
-    /// Is this version replaced by a newer version of the same fact, as seen through `tt`?
     fn superseded_under(&self, slot: usize, tt: &TimeTravel) -> bool {
+        let newer = |slot: u32| Some(self.versions[slot as usize].newer).filter(|&v| v != NONE);
+        let mut newer_ones = std::iter::successors(newer(slot as u32), |&v| newer(v));
         if !tt.is_active() {
-            return self.slots[slot].superseded;
-        }
-        let Some(key) = self.slots[slot].fact_key.as_ref() else {
-            return false;
-        };
-        let Some(versions) = self.fact_versions.get(key) else {
-            return false;
-        };
-        let mut best: Option<(f64, f64, usize)> = None;
-        for &v in versions {
-            let m = &self.slots[v];
-            if let Some(t) = tt.as_of_tx
-                && m.bt.tx_time > t
-            {
-                continue; // not yet known at this transaction time
-            }
-            if let Some(at) = tt.as_of_valid
-                && !(m.bt.valid_from <= at && at < m.bt.valid_to)
-            {
-                continue; // not valid at the instant being asked about
-            }
-            if let Some((_, b)) = tt.valid_between
-                && m.bt.valid_from > b
-            {
-                continue;
-            }
-            let kv = version_key(m, v);
-            if best.is_none_or(|b| version_newer(kv, b)) {
-                best = Some(kv);
-            }
+            return newer_ones.next().is_some();
         }
         // In an interval query every version that overlaps the interval was true at some point.
         if tt.valid_between.is_some() && tt.as_of_valid.is_none() {
             return false;
         }
-        best.is_some_and(|b| b.2 != slot)
+        newer_ones.any(|v| tt.knows(&self.versions[v as usize].bt))
     }
 
-    #[inline]
-    fn centered(&self, v: &[f32]) -> Vec<f32> {
-        if self.center.len() == v.len() {
-            v.iter().zip(&self.center).map(|(x, m)| x - m).collect()
-        } else {
-            v.to_vec()
-        }
-    }
-
-    /// Recomputes the mean from the f16 copies and rebuilds the quantized index on centred vectors.
-    fn recenter(&mut self) {
-        let d = self.exact_dim;
-        let mut rows = 0;
-        let mut mean = vec![0.0f64; d];
-        let mut buf = vec![0.0f32; d];
-        for &off in self.exact_off.iter().filter(|&&off| off != u32::MAX) {
-            rows += 1;
-            let row = &self.exact[off as usize * d..(off as usize + 1) * d];
-            f16_to_f32_slice(row, &mut buf);
-            for (m, &x) in mean.iter_mut().zip(&buf) {
-                *m += x as f64;
-            }
-        }
-        if rows == 0 {
+    /// Quantizes everything again if the mean of the embeddings is no longer close to the one that
+    /// was subtracted, compared with how far the embeddings are from it.
+    fn recenter_if_moved(&mut self) {
+        let Some(old) = &self.vector else {
+            return;
+        };
+        let (d, n) = (self.exact_dim, self.exact_live_count as f64);
+        let mean: Vec<f32> = self.exact_sum.iter().map(|sum| (sum / n) as f32).collect();
+        let square = |x: f32| f64::from(x) * f64::from(x);
+        let moved: f64 = mean.iter().zip(old.center()).map(|(x, m)| square(x - m)).sum();
+        let spread = self.exact_squares / n - mean.iter().map(|&x| square(x)).sum::<f64>();
+        if moved <= spread * RECENTER_MOVED {
             return;
         }
-        self.center = mean.into_iter().map(|m| (m / rows as f64) as f32).collect();
-        let mut idx = TurboQuantIndex::new(TurboQuantConfig::new(d, 2, true));
-        for (slot, &off) in self.exact_off.iter().enumerate() {
-            if off == u32::MAX {
-                continue;
-            }
-            let row = &self.exact[off as usize * d..(off as usize + 1) * d];
-            f16_to_f32_slice(row, &mut buf);
-            for (b, &m) in buf.iter_mut().zip(&self.center) {
-                *b -= m;
-            }
-            idx.upsert_deferred_ivf(slot as u64, &buf);
+        let mut index = TurboQuantIndex::with_center(TurboQuantConfig::new(d, 2, false), mean);
+        let mut buf = vec![0.0f32; d];
+        for (slot, &off) in self.exact_off.iter().enumerate().filter(|(_, off)| **off != u32::MAX) {
+            f16_to_f32_slice(&self.exact[off as usize * d..][..d], &mut buf);
+            index.upsert(slot as u64, &buf);
         }
-        idx.finalize_ivf();
-        self.vector = Some(idx);
+        self.vector = Some(index);
     }
 
     #[allow(dead_code)]
@@ -1109,12 +1561,9 @@ impl AgentCognitiveIndex {
             let mut slot_buf = [0usize; CHUNK];
             let mut off_buf = [0u32; CHUNK];
             let mut len = 0usize;
-            let tt_active = tt.is_active();
-            for (slot, &off) in self.exact_off.iter().enumerate() {
-                if off == u32::MAX {
-                    continue;
-                }
-                if tt_active && !self.visible(slot, tt) {
+            for (slot, (&off, version)) in self.exact_off.iter().zip(&self.versions).enumerate() {
+                // A deleted memory has no embedding.
+                if off == u32::MAX || !tt.sees(&version.bt) {
                     continue;
                 }
                 slot_buf[len] = slot;
@@ -1201,8 +1650,10 @@ impl AgentCognitiveIndex {
         if k == 0 || self.slots.is_empty() {
             return (Vec::new(), 0.0);
         }
-        // Time-travel filters discard candidates after retrieval, so over-fetch when active.
-        let cand_k = (k * 6).max(32) * if tt.is_active() { 4 } else { 1 };
+        let cand_k = (k * 6).max(32);
+        // Nothing outside the world as seen through `tt` may take the place of what is in it.
+        let sees = |slot: u64| tt.sees(&self.versions[slot as usize].bt);
+        let among: Option<&dyn Fn(u64) -> bool> = if tt.is_active() { Some(&sees) } else { None };
 
         // Apply gated kernel online feedback query warp only when feedback or static offset exists.
         let warped_buf: Option<Vec<f32>> = if !query_embedding.is_empty()
@@ -1215,7 +1666,7 @@ impl AgentCognitiveIndex {
         let effective_query: &[f32] = warped_buf.as_deref().unwrap_or(query_embedding);
 
         // 1. Semantic: adaptive exact AVX2+F16C scan on small/medium corpora, or
-        //    TurboQuant + QJL candidate generation + batched AVX2+F16C exact rerank on large corpora.
+        //    2-bit centered TurboQuant candidate generation + batched AVX2+F16C exact rerank on large corpora.
         let mut sem_ranked: Vec<(usize, f32)> = Vec::new();
         let mut max_sem = 0.0f32;
         let mut max_cosine = 0.0f32;
@@ -1223,45 +1674,21 @@ impl AgentCognitiveIndex {
             && self.exact_live_count > 0
             && self.exact_dim == effective_query.len()
         {
-            let ivf_active = self
-                .vector
-                .as_ref()
-                .is_some_and(|v| v.ivf_cluster_count() > 0);
-            let max_exact_elems = if ivf_active {
-                EXACT_SCAN_MAX_ELEMS_WITH_IVF
-            } else {
-                EXACT_SCAN_MAX_ELEMS_NO_IVF
-            };
-            let use_exact_scan =
-                self.exact_live_count.saturating_mul(self.exact_dim) <= max_exact_elems;
-
-            let scored: Vec<(usize, f32)> = if use_exact_scan {
+            let scored: Vec<(usize, f32)> = if self.exact_live_count <= EXACT_SCAN_MAX {
                 self.exact_scan_semantic(effective_query, cand_k, &tt)
             } else if let Some(ref vidx) = self.vector {
                 // Quantized Stage-1 FastScan over-fetches a candidate pool (skipping redundant
                 // Stage-2 QJL reranking because batched AVX2+F16C exact dot products immediately
                 // rescore the full pool in ~10us with zero quantization error).
-                let pool = (cand_k * 8).max(256);
-                let offset: f32 = if self.center.len() == effective_query.len() {
-                    dot_f32(effective_query, &self.center)
-                } else {
-                    0.0
-                };
-                let raw_hits = vidx.search_stage1(effective_query, pool);
-                let mut vis_slots: Vec<usize> = Vec::with_capacity(raw_hits.len());
-                let mut vis_offs: Vec<u32> = Vec::with_capacity(raw_hits.len());
-                let mut fallback_scored: Vec<(usize, f32)> = Vec::new();
-                for h in raw_hits {
+                let pool = cand_k + 64;
+                let mut vis_slots: Vec<usize> = Vec::with_capacity(pool);
+                let mut vis_offs: Vec<u32> = Vec::with_capacity(pool);
+                for h in vidx.candidates(effective_query, cand_k, pool, among) {
                     let slot = h.id as usize;
-                    if !self.visible(slot, &tt) {
-                        continue;
-                    }
-                    let off = self.exact_off.get(slot).copied().unwrap_or(u32::MAX);
-                    if off != u32::MAX {
+                    // A deleted memory is in neither index.
+                    if self.exact_off[slot] != u32::MAX {
                         vis_slots.push(slot);
-                        vis_offs.push(off);
-                    } else {
-                        fallback_scored.push((slot, h.score + offset));
+                        vis_offs.push(self.exact_off[slot]);
                     }
                 }
                 let mut rerank_dots = vec![0.0f32; vis_offs.len()];
@@ -1275,7 +1702,6 @@ impl AgentCognitiveIndex {
                 let mut out: Vec<(usize, f32)> = vis_slots
                     .into_iter()
                     .zip(rerank_dots)
-                    .chain(fallback_scored)
                     .collect();
                 if out.len() > cand_k {
                     out.select_nth_unstable_by(cand_k - 1, |a, b| {
@@ -1308,7 +1734,7 @@ impl AgentCognitiveIndex {
             }
         }
 
-        // 2. Lexical (Seismic BM25 over Elias-Fano)
+        // 2. Lexical (BM25)
         let mut lex_ranked: Vec<(usize, f32)> = Vec::new();
         let mut max_lex = 0.0f32;
         if !query_text.is_empty()
@@ -1316,19 +1742,9 @@ impl AgentCognitiveIndex {
                 || weights.graph != 0.0
                 || weights.abstention_threshold > 0.0)
         {
-            let (hits, _) = self.seismic.search(query_text, cand_k, true);
-            lex_ranked.reserve(hits.len());
-            for h in hits {
-                let slot = h.id as usize;
-                if !self.visible(slot, &tt) {
-                    continue;
-                }
-                if h.score > max_lex {
-                    max_lex = h.score;
-                }
-                lex_ranked.push((slot, h.score));
-            }
-            lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let hits = self.seismic.search_among(query_text, cand_k, among);
+            max_lex = hits.first().map_or(0.0, |h| h.score);
+            lex_ranked = hits.into_iter().map(|h| (h.id as usize, h.score)).collect();
         }
 
         // 3. Multi-hop Associative Graph (HippoRAG-2 Sparse PPR)
@@ -1339,20 +1755,20 @@ impl AgentCognitiveIndex {
         if weights.graph != 0.0 || (weights.abstention_threshold > 0.0 && !query_text.is_empty()) {
             // Enforce bitemporal visibility and historical fact_key supersession *inside* the
             // random walk so invisible/future/expired/superseded passages cannot bridge mass.
-            let graph_visible = |doc_id: u64| -> bool {
-                let slot = doc_id as usize;
-                slot < self.slots.len()
-                    && self.visible(slot, &tt)
-                    && !self.superseded_under(slot, &tt)
-            };
+            // The graph itself knows which memories are deleted, and which ones are superseded
+            // when nobody asks about the past.
+            let past = tt
+                .is_active()
+                .then_some(|slot: u64| sees(slot) && !self.superseded_under(slot as usize, &tt));
             let seed_ents = if query_text.is_empty() {
                 Vec::new()
             } else {
                 extract_entities(query_text)
             };
-            any_ent_matched = seed_ents
-                .iter()
-                .any(|e| self.graph.contains_visible_entity(e, graph_visible));
+            any_ent_matched = seed_ents.iter().any(|e| match past {
+                Some(sees) => self.graph.contains_visible_entity(e, sees),
+                None => self.graph.contains_seen_entity(e),
+            });
             let mut seed_mems: Vec<(u64, f32)> = Vec::with_capacity(6);
             // Only seed PPR from semantic/lexical hits when they clear minimal relevance,
             // and keep their weight modest when explicit query entities matched the graph
@@ -1368,14 +1784,14 @@ impl AgentCognitiveIndex {
                     seed_mems.push((slot as u64, mem_seed_weight * (s / max_lex)));
                 }
             }
-            let ppr_hits = self.graph.personalized_pagerank_with_visibility(
-                &seed_ents,
-                &seed_mems,
-                cand_k,
-                10,
-                0.20,
-                graph_visible,
-            );
+            let ppr_hits = match past {
+                Some(sees) => self.graph.personalized_pagerank_with_visibility(
+                    &seed_ents, &seed_mems, cand_k, 10, 0.20, sees,
+                ),
+                None => {
+                    self.graph.personalized_pagerank(&seed_ents, &seed_mems, cand_k, 10, 0.20)
+                }
+            };
             graph_ranked.reserve(ppr_hits.len());
             for h in ppr_hits {
                 if h.score > max_graph {
@@ -1451,12 +1867,16 @@ impl AgentCognitiveIndex {
                 });
             }
             raw_temps.clear();
-            out.sort_by(|a, b| {
+            let cmp = |a: &CognitiveHit, b: &CognitiveHit| {
                 b.score
                     .total_cmp(&a.score)
                     .then_with(|| a.memory_id.0.cmp(&b.memory_id.0))
-            });
-            out.truncate(k);
+            };
+            if out.len() > k {
+                out.select_nth_unstable_by(k - 1, cmp);
+                out.truncate(k);
+            }
+            out.sort_unstable_by(cmp);
             return (out, max_cosine);
         }
 
@@ -1545,12 +1965,16 @@ impl AgentCognitiveIndex {
             });
         }
 
-        out.sort_by(|a, b| {
+        let cmp = |a: &CognitiveHit, b: &CognitiveHit| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.memory_id.0.cmp(&b.memory_id.0))
-        });
-        out.truncate(k);
+        };
+        if out.len() > k {
+            out.select_nth_unstable_by(k - 1, cmp);
+            out.truncate(k);
+        }
+        out.sort_unstable_by(cmp);
         (out, max_cosine)
     }
 
@@ -1593,28 +2017,34 @@ impl AgentCognitiveIndex {
             }
         }
 
-        let mut artifacts: Vec<ArtifactMeta> = Vec::with_capacity(self.slots.len());
-        let mut artifacts_map: HashMap<u64, ArtifactMeta> = HashMap::with_capacity(self.slots.len());
-        for (slot, meta) in self.slots.iter().enumerate().filter(|(_, m)| !m.deleted) {
-            let art = ArtifactMeta {
-                id: slot as u64,
-                channel: meta.channel.clone(),
-                kind: meta.kind.clone(),
-                timestamp_secs: meta.t0,
-                is_external: meta.is_external,
-                typed_entities: meta.typed_entities.clone(),
-            };
-            artifacts_map.insert(slot as u64, art.clone());
-            artifacts.push(art);
-        }
+        let effective_gap = if gap_secs.is_finite() && gap_secs >= 0.0 {
+            gap_secs
+        } else {
+            DEFAULT_SESSION_GAP_SECS
+        };
 
-        let units = SessionSegmenter::segment(&artifacts, gap_secs, DEFAULT_BURST_KINDS);
-        let art_to_unit = SessionSegmenter::artifact_to_unit_map(&units);
-        let bm25_session_ranks = bm25_score_sessions(query_text, &units, &self.slots);
+        let cache: Arc<SessionCache> = {
+            let guard = self.session_cache.read().unwrap();
+            if !guard.dirty
+                && let Some(c) = guard.cache.as_ref()
+                && c.effective_gap.to_bits() == effective_gap.to_bits()
+            {
+                Arc::clone(c)
+            } else {
+                drop(guard);
+                let built = Arc::new(SessionCache::build(&self.slots, effective_gap));
+                let mut w = self.session_cache.write().unwrap();
+                w.cache = Some(Arc::clone(&built));
+                w.dirty = false;
+                built
+            }
+        };
+
+        let bm25_session_ranks = cache.bm25_score(query_text);
         let scored_sessions = score_sessions_rrf(
             &bm25_session_ranks,
             &chunk_rankings,
-            &art_to_unit,
+            &cache.art_to_unit,
             DEFAULT_RRF_K,
         );
 
@@ -1644,11 +2074,22 @@ impl AgentCognitiveIndex {
             }
         };
 
-        let composed_slots = compose_hybrid_result(
+        let df = match coverage_cfg.target_entity_type.as_deref() {
+            Some(ty) => cache.entity_df_by_type.get(ty),
+            None => Some(&cache.entity_df_all),
+        };
+        let composed_slots = compose_hybrid_result_cached(
             &prefix_candidates,
-            &artifacts_map,
+            cache.live_count,
+            df,
+            |aid| {
+                self.slots
+                    .get(aid as usize)
+                    .filter(|m| !m.deleted)
+                    .map(|m| &m.typed_entities)
+            },
             &ranked_unit_indices,
-            &units,
+            &cache.units,
             DEFAULT_EXTERNAL_THRESHOLD,
             allow_external,
             coverage_cfg,
@@ -1661,7 +2102,8 @@ impl AgentCognitiveIndex {
             if let Some(hit) = hit_by_slot.get(&slot) {
                 out.push(hit.clone());
             } else if let Some(meta) = self.slots.get(slot) {
-                let sess_score = art_to_unit
+                let sess_score = cache
+                    .art_to_unit
                     .get(&slot_u64)
                     .and_then(|uid| session_score_by_unit.get(uid))
                     .copied()
@@ -1673,7 +2115,7 @@ impl AgentCognitiveIndex {
                     lexical_score: 0.0,
                     graph_score: 0.0,
                     temporal_score: 0.0,
-                    superseded: meta.superseded,
+                    superseded: self.versions[slot].newer != NONE,
                 });
             }
         }
@@ -1703,9 +2145,22 @@ impl AgentCognitiveIndex {
 
         match &self.constraint_schema {
             Some(schema) => {
-                let sessions = build_anchor_sessions(&self.slots);
-                let verifier = AnchorVerifier::new(schema.clone(), sessions);
-                let outcome = verifier.verify_default(query_text);
+                let cache: Arc<AnchorCache> = {
+                    let guard = self.anchor_cache.read().unwrap();
+                    if !guard.dirty
+                        && let Some(c) = guard.cache.as_ref()
+                    {
+                        Arc::clone(c)
+                    } else {
+                        drop(guard);
+                        let built = Arc::new(AnchorCache::build(schema.clone(), &self.slots));
+                        let mut w = self.anchor_cache.write().unwrap();
+                        w.cache = Some(Arc::clone(&built));
+                        w.dirty = false;
+                        built
+                    }
+                };
+                let outcome = cache.verifier.verify_default(query_text);
                 let decision = cascade_abstain(max_cosine, cosine_threshold, &outcome);
                 CognitiveSearchOutcome {
                     hits,
@@ -1739,74 +2194,12 @@ fn tokenize_session_text(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Pure-`std` Okapi BM25 over segmented [`SessionUnit`] texts.
-fn bm25_score_sessions(
-    query_text: &str,
-    units: &[SessionUnit],
-    slots: &[MemMeta],
-) -> Vec<(usize, f32)> {
-    if query_text.is_empty() || units.is_empty() {
-        return Vec::new();
-    }
-    let query_terms: HashSet<String> = tokenize_session_text(query_text).into_iter().collect();
-    if query_terms.is_empty() {
-        return Vec::new();
-    }
-
-    let n = units.len() as f64;
-    let mut doc_tfs: Vec<(usize, HashMap<String, usize>, usize)> = Vec::with_capacity(units.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
-    let mut total_len = 0usize;
-
-    for (unit_idx, unit) in units.iter().enumerate() {
-        let mut tf: HashMap<String, usize> = HashMap::new();
-        let mut dl = 0usize;
-        for &aid in &unit.artifact_ids {
-            if let Some(meta) = slots.get(aid as usize) {
-                for tok in tokenize_session_text(&meta.text_raw) {
-                    dl += 1;
-                    if query_terms.contains(&tok) {
-                        *tf.entry(tok).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        total_len += dl;
-        for term in tf.keys() {
-            *df.entry(term.clone()).or_insert(0) += 1;
-        }
-        doc_tfs.push((unit_idx, tf, dl));
-    }
-
-    let avgdl = (total_len as f64 / n).max(1.0);
-    const K1: f64 = 1.2;
-    const B: f64 = 0.75;
-
-    let mut scores = Vec::new();
-    for (unit_idx, tf, dl) in doc_tfs {
-        if tf.is_empty() {
-            continue;
-        }
-        let mut score = 0.0_f64;
-        for (term, &freq) in &tf {
-            let doc_freq = df.get(term).copied().unwrap_or(0) as f64;
-            let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln().max(0.0);
-            let f = freq as f64;
-            let denom = f + K1 * (1.0 - B + B * (dl as f64 / avgdl));
-            if denom > 0.0 {
-                score += idf * (f * (K1 + 1.0)) / denom;
-            }
-        }
-        if score > 0.0 && score.is_finite() {
-            scores.push((unit_idx, score as f32));
-        }
-    }
-    scores
-}
-
 /// Groups indexed memories into [`AnchorSession`]s by `(channel, 24h-session)` when `channel` is
-/// non-empty, or as singleton sessions otherwise.
-fn build_anchor_sessions(slots: &[MemMeta]) -> Vec<AnchorSession> {
+/// non-empty, or as singleton sessions otherwise, and returns the tail session per `(channel, kind)`.
+#[allow(clippy::type_complexity)]
+fn build_anchor_sessions(
+    slots: &[MemMeta],
+) -> (Vec<AnchorSession>, HashMap<(String, String), (usize, f64, usize)>) {
     let mut by_channel_kind: BTreeMap<(&str, &str), Vec<(usize, &MemMeta)>> = BTreeMap::new();
     let mut singletons: Vec<(usize, &MemMeta)> = Vec::new();
 
@@ -1822,6 +2215,8 @@ fn build_anchor_sessions(slots: &[MemMeta]) -> Vec<AnchorSession> {
     }
 
     let mut sessions = Vec::with_capacity(by_channel_kind.len() + singletons.len());
+    let mut last_by_channel_kind: HashMap<(String, String), (usize, f64, usize)> =
+        HashMap::with_capacity(by_channel_kind.len());
 
     for ((channel, kind), mut group) in by_channel_kind {
         group.sort_by(|a, b| a.1.t0.total_cmp(&b.1.t0).then_with(|| a.0.cmp(&b.0)));
@@ -1840,11 +2235,17 @@ fn build_anchor_sessions(slots: &[MemMeta]) -> Vec<AnchorSession> {
                 start = i;
             }
         }
+        let last_idx = sessions.len();
+        let last_t0 = group[group.len() - 1].1.t0;
         sessions.push(build_anchor_session_from_slice(
             format!("{channel}:{kind}:{burst_idx}"),
             kind,
             &group[start..],
         ));
+        last_by_channel_kind.insert(
+            (channel.to_string(), kind.to_string()),
+            (last_idx, last_t0, burst_idx + 1),
+        );
     }
 
     for (_slot, meta) in singletons {
@@ -1857,7 +2258,7 @@ fn build_anchor_sessions(slots: &[MemMeta]) -> Vec<AnchorSession> {
         });
     }
 
-    sessions
+    (sessions, last_by_channel_kind)
 }
 
 fn build_anchor_session_from_slice(
@@ -1983,6 +2384,78 @@ mod bitemporal_tests {
     }
 
     #[test]
+    fn versions_are_judged_as_if_all_of_them_were_compared() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        for _ in 0..60 {
+            let mut idx = AgentCognitiveIndex::new();
+            let mut model: Vec<Option<(u64, Bitemporal)>> = Vec::new();
+            for slot in 0..1 + below(40) {
+                // Few different times, so that many are equal.
+                let from = below(8) as f64;
+                let to = if below(3) == 0 { from + below(5) as f64 } else { f64::INFINITY };
+                let bt = Bitemporal { valid_from: from, valid_to: to, tx_time: below(8) as f64 };
+                let fact = below(5);
+                let key = (fact != 0).then(|| format!(" Fact {fact} "));
+                idx.insert_bitemporal(
+                    mid(slot.into()), "note", &one_hot(slot as usize), &["Hub"], 1e-9, 1.0, 1.0,
+                    key.as_deref(), bt,
+                );
+                model.push(Some((fact, bt)));
+                if below(4) == 0 {
+                    let gone = below(slot + 1);
+                    assert_eq!(idx.delete(mid(gone.into())), model[gone as usize].take().is_some());
+                }
+            }
+            for _ in 0..12 {
+                let mut some = |n| (below(2) == 0).then(|| below(n) as f64);
+                let (as_of_valid, as_of_tx, start) = (some(10), some(10), some(10));
+                let valid_between = start.map(|a| (a, a + below(4) as f64));
+                let tt = TimeTravel { as_of_valid, as_of_tx, valid_between };
+                let known = |bt: &Bitemporal| {
+                    as_of_tx.is_none_or(|t| bt.tx_time <= t)
+                        && as_of_valid.is_none_or(|v| bt.valid_from <= v && v < bt.valid_to)
+                };
+                let overlaps = |bt: &Bitemporal, a: f64, b: f64| {
+                    bt.valid_from < bt.valid_to && bt.valid_from <= b && bt.valid_to > a
+                };
+                let mut want = Vec::new();
+                for (slot, memory) in model.iter().enumerate() {
+                    let Some((fact, bt)) = memory else { continue };
+                    if !known(bt) || valid_between.is_some_and(|(a, b)| !overlaps(bt, a, b)) {
+                        continue;
+                    }
+                    let rank = |slot: usize, bt: &Bitemporal| {
+                        (bt.valid_from as u64, bt.tx_time as u64, slot)
+                    };
+                    let newer = model.iter().enumerate().any(|(other, m)| {
+                        m.as_ref().is_some_and(|(f, o)| {
+                            f == fact && known(o) && rank(other, o) > rank(slot, bt)
+                                && valid_between.is_none_or(|(_, b)| o.valid_from <= b)
+                        })
+                    });
+                    let all_count = valid_between.is_some() && as_of_valid.is_none();
+                    want.push((slot as u128, *fact != 0 && newer && !all_count));
+                }
+                let everything = HybridWeights { graph: 1.0, ..Default::default() };
+                let hits = idx.search_time_travel("note", &one_hot(0), 9.0, 100, everything, tt);
+                let mut got: Vec<_> = hits.iter().map(|h| (h.memory_id.0, h.superseded)).collect();
+                got.sort_unstable();
+                assert_eq!(got, want, "{tt:?} in {model:?}");
+                // Walks go through what is not superseded, and all of it shares one entity.
+                for hit in idx.search_time_travel("Hub", &[], 9.0, 100, everything, tt) {
+                    assert_eq!(hit.graph_score > 0.0, !hit.superseded, "{tt:?} in {model:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn record_roundtrips_and_v1_records_still_decode() {
         let rec = CognitiveRecord {
             agent_id: 4,
@@ -2100,7 +2573,6 @@ mod bitemporal_tests {
             None,
             Bitemporal::point(t2),
         );
-        idx.seal();
 
         let weights = HybridWeights {
             semantic: 0.0,
@@ -2230,7 +2702,6 @@ mod bitemporal_tests {
             Some("route"),
             Bitemporal::point(t2),
         );
-        idx.seal();
 
         let weights = HybridWeights {
             semantic: 0.0,
@@ -2280,5 +2751,287 @@ mod bitemporal_tests {
             0.0,
             "Superseded Version 1 must not bridge PPR mass to Gamma at T2"
         );
+    }
+
+    #[test]
+    fn session_and_abstention_caches_invalidate_on_all_mutations() {
+        use crate::retrieval::{PredicateRule, Reason};
+
+        let mut idx = AgentCognitiveIndex::new();
+        let w = HybridWeights::default();
+        let cov = TypedCoverageConfig {
+            target_entity_type: Some("person".into()),
+            ..Default::default()
+        };
+
+        // 1. Insert first memory in #eng slack burst, warm session cache.
+        idx.insert_with_context(
+            mid(1),
+            "alpha rollout planning",
+            &one_hot(0),
+            &[],
+            1e-9,
+            1.0,
+            100.0,
+            None,
+            "#eng",
+            "slack",
+            false,
+            HashMap::from([("person".into(), vec!["alice".into()])]),
+            vec!["alice".into()],
+        );
+        let h1 = idx.search_session_hybrid("alpha rollout", &one_hot(0), 200.0, 5, w, &cov, false, 3600.0);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].memory_id, mid(1));
+
+        // 2. Insert a second memory in the same burst -> cache must invalidate and expand it.
+        idx.insert_with_context(
+            mid(2),
+            "unrelated follow up message",
+            &one_hot(1),
+            &[],
+            1e-9,
+            1.0,
+            200.0,
+            None,
+            "#eng",
+            "slack",
+            false,
+            HashMap::new(),
+            vec!["bob".into()],
+        );
+        let h2 = idx.search_session_hybrid("alpha rollout", &one_hot(0), 300.0, 5, w, &cov, false, 3600.0);
+        assert!(h2.iter().any(|h| h.memory_id == mid(2)), "cached session missed new burst member");
+
+        // 3. Different gap_secs (50s < 100s gap) must re-segment without stale cache.
+        let h_tight = idx.search_session_hybrid("alpha rollout", &one_hot(0), 300.0, 5, w, &cov, false, 50.0);
+        assert_eq!(h_tight[0].memory_id, mid(1));
+
+        // 4. attach_context flipping mid(2) to external must take effect on cached session search.
+        idx.attach_context(mid(2), "#other", "doc", true, HashMap::new(), vec![]);
+        let h_after_ctx =
+            idx.search_session_hybrid("alpha rollout", &one_hot(0), 300.0, 5, w, &cov, false, 3600.0);
+        assert_eq!(h_after_ctx[0].memory_id, mid(1));
+
+        // 5. Delete mid(2) -> must disappear from cached session search.
+        assert!(idx.delete(mid(2)));
+        let h_after_del =
+            idx.search_session_hybrid("alpha rollout", &one_hot(0), 300.0, 5, w, &cov, false, 3600.0);
+        assert!(h_after_del.iter().all(|h| h.memory_id != mid(2)));
+
+        // 6. Warm anchor cache with a constraint schema: "reverted" not yet present -> Abstain(UnsatisfiedConstraint).
+        let mut schema = ConstraintSchema::with_default_stopwords();
+        schema.predicates.push(PredicateRule::new(
+            "reverted",
+            vec!["reverted".into()],
+            vec![vec!["reverted".into()]],
+        ));
+        idx.set_constraint_schema(schema.clone());
+        let o1 = idx.search_with_abstention("was alpha rollout reverted?", &one_hot(0), 300.0, 5, w, 0.2);
+        assert_eq!(o1.decision, AbstentionDecision::Abstain(Reason::UnsatisfiedConstraint));
+
+        // 7. Insert supporting memory in same channel -> anchor cache must invalidate and Answer.
+        idx.insert_with_context(
+            mid(3),
+            "alpha rollout was reverted after latency spike",
+            &one_hot(0),
+            &[],
+            1e-9,
+            1.0,
+            250.0,
+            None,
+            "#eng",
+            "slack",
+            false,
+            HashMap::new(),
+            vec!["alice".into(), "bob".into()],
+        );
+        let o2 = idx.search_with_abstention("was alpha rollout reverted?", &one_hot(0), 300.0, 5, w, 0.2);
+        assert_eq!(o2.decision, AbstentionDecision::Answer);
+
+        // 8. Updating schema (add role directory) must invalidate anchor cache.
+        schema.role_directory.insert("carol".into(), "QA Specialist".into());
+        idx.set_constraint_schema(schema);
+        let o3 = idx.search_with_abstention(
+            "what did the QA Specialist say about alpha rollout?",
+            &one_hot(0),
+            300.0,
+            5,
+            w,
+            0.2,
+        );
+        assert_eq!(o3.decision, AbstentionDecision::Abstain(Reason::UnsatisfiedConstraint));
+
+        // 9. attach_context adding carol as speaker must invalidate anchor cache -> Answer.
+        idx.attach_context(
+            mid(3),
+            "#eng",
+            "slack",
+            false,
+            HashMap::new(),
+            vec!["alice".into(), "carol".into()],
+        );
+        let o4 = idx.search_with_abstention(
+            "what did the QA Specialist say about alpha rollout?",
+            &one_hot(0),
+            300.0,
+            5,
+            w,
+            0.2,
+        );
+        assert_eq!(o4.decision, AbstentionDecision::Answer);
+
+        // 10. Deleting mid(3) must invalidate anchor cache -> back to Abstain.
+        assert!(idx.delete(mid(3)));
+        let o5 = idx.search_with_abstention(
+            "what did the QA Specialist say about alpha rollout?",
+            &one_hot(0),
+            300.0,
+            5,
+            w,
+            0.2,
+        );
+        assert_eq!(o5.decision, AbstentionDecision::Abstain(Reason::UnsatisfiedConstraint));
+    }
+
+    #[test]
+    fn incremental_session_and_anchor_caches_match_fresh_rebuild_and_isolate_gaps() {
+        use crate::retrieval::{ConstraintSchema, PredicateRule};
+        use std::sync::Arc;
+
+        let mut schema = ConstraintSchema::with_default_stopwords();
+        schema.predicates.push(PredicateRule::new(
+            "reverted",
+            vec!["reverted".into()],
+            vec![vec!["reverted".into()]],
+        ));
+        let w = HybridWeights::default();
+        let cov = TypedCoverageConfig::default();
+
+        // Warm both caches on an initial memory, then append in-order burst members, a new burst
+        // past the gap, a singleton non-burst doc, and an out-of-order memory.
+        let mut inc = AgentCognitiveIndex::new();
+        inc.set_constraint_schema(schema.clone());
+        let rows: Vec<(u128, &str, usize, f64, &str, &str, bool)> = vec![
+            (1, "alpha rollout started cleanly", 0, 100.0, "#eng", "slack", false),
+            (2, "second message in same burst", 1, 200.0, "#eng", "slack", false),
+            (3, "later burst after gap with reverted note", 2, 5000.0, "#eng", "slack", true),
+            (4, "standalone design doc on alpha", 3, 5100.0, "#docs", "doc", false),
+            (5, "out of order backfill message", 4, 150.0, "#eng", "slack", false),
+        ];
+
+        for (step, &(id, text, dim_i, t0, ch, kind, ext)) in rows.iter().enumerate() {
+            inc.insert_with_context(
+                mid(id),
+                text,
+                &one_hot(dim_i),
+                &[],
+                1e-9,
+                1.0,
+                t0,
+                None,
+                ch,
+                kind,
+                ext,
+                HashMap::from([("topic".into(), vec![format!("t{dim_i}")])]),
+                vec!["alice".into()],
+            );
+            // Query after every single insert to keep both caches warm and exercise incremental updates.
+            let got_sess: Vec<u128> = inc
+                .search_session_hybrid("alpha rollout", &one_hot(0), 6000.0, 5, w, &cov, true, 1000.0)
+                .into_iter()
+                .map(|h| h.memory_id.0)
+                .collect();
+            let got_abst = inc.search_with_abstention(
+                "was alpha rollout reverted?",
+                &one_hot(0),
+                6000.0,
+                5,
+                w,
+                0.1,
+            );
+
+            // Compare against a freshly built index with the exact same prefix of rows.
+            let mut fresh = AgentCognitiveIndex::new();
+            fresh.set_constraint_schema(schema.clone());
+            for &(fid, ftext, fdim_i, ft0, fch, fkind, fext) in &rows[..=step] {
+                fresh.insert_with_context(
+                    mid(fid),
+                    ftext,
+                    &one_hot(fdim_i),
+                    &[],
+                    1e-9,
+                    1.0,
+                    ft0,
+                    None,
+                    fch,
+                    fkind,
+                    fext,
+                    HashMap::from([("topic".into(), vec![format!("t{fdim_i}")])]),
+                    vec!["alice".into()],
+                );
+            }
+            let exp_sess: Vec<u128> = fresh
+                .search_session_hybrid("alpha rollout", &one_hot(0), 6000.0, 5, w, &cov, true, 1000.0)
+                .into_iter()
+                .map(|h| h.memory_id.0)
+                .collect();
+            let exp_abst = fresh.search_with_abstention(
+                "was alpha rollout reverted?",
+                &one_hot(0),
+                6000.0,
+                5,
+                w,
+                0.1,
+            );
+            assert_eq!(got_sess, exp_sess, "session mismatch at step {step}");
+            assert_eq!(got_abst.decision, exp_abst.decision, "abstention mismatch at step {step}");
+        }
+
+        // Concurrent readers with different gap_secs must never observe each other's segmentation.
+        let shared = Arc::new(inc);
+        let cov_expand = TypedCoverageConfig {
+            prefix_k: 1,
+            ..TypedCoverageConfig::default()
+        };
+        let exp_tight: Vec<u128> = shared
+            .search_session_hybrid("alpha rollout", &one_hot(0), 6000.0, 5, w, &cov_expand, true, 10.0)
+            .into_iter()
+            .map(|h| h.memory_id.0)
+            .collect();
+        let exp_wide: Vec<u128> = shared
+            .search_session_hybrid("alpha rollout", &one_hot(0), 6000.0, 5, w, &cov_expand, true, 10_000.0)
+            .into_iter()
+            .map(|h| h.memory_id.0)
+            .collect();
+        assert_ne!(exp_tight, exp_wide, "test requires tight and wide gaps to differ");
+
+        std::thread::scope(|s| {
+            let a = Arc::clone(&shared);
+            let b = Arc::clone(&shared);
+            let cov_ref = &cov_expand;
+            let t1 = s.spawn(move || {
+                for _ in 0..40 {
+                    let got: Vec<u128> = a
+                        .search_session_hybrid("alpha rollout", &one_hot(0), 6000.0, 5, w, cov_ref, true, 10.0)
+                        .into_iter()
+                        .map(|h| h.memory_id.0)
+                        .collect();
+                    assert_eq!(got, exp_tight);
+                }
+            });
+            let t2 = s.spawn(move || {
+                for _ in 0..40 {
+                    let got: Vec<u128> = b
+                        .search_session_hybrid("alpha rollout", &one_hot(0), 6000.0, 5, w, cov_ref, true, 10_000.0)
+                        .into_iter()
+                        .map(|h| h.memory_id.0)
+                        .collect();
+                    assert_eq!(got, exp_wide);
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
     }
 }

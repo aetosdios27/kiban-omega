@@ -191,43 +191,105 @@ struct IndexedSession {
     session: AnchorSession,
     text_lower: String,
     kind_lower: String,
-    terms: HashSet<String>,
+}
+
+/// Pre-lowercased [`PredicateRule`] for zero-allocation query and session matching.
+#[derive(Debug, Clone)]
+struct CompiledPredicate {
+    name: String,
+    query_triggers_lower: Vec<(String, Vec<String>)>,
+    required_session_groups_lower: Vec<Vec<String>>,
+}
+
+impl CompiledPredicate {
+    fn from_rule(rule: &PredicateRule) -> Self {
+        let query_triggers_lower = rule
+            .query_triggers
+            .iter()
+            .map(|t| {
+                let lower = t.to_lowercase();
+                let toks = if lower.is_empty() {
+                    Vec::new()
+                } else {
+                    tokenize(&lower)
+                };
+                (lower, toks)
+            })
+            .filter(|(lower, _)| !lower.is_empty())
+            .collect();
+        let required_session_groups_lower = rule
+            .required_session_groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|p| p.to_lowercase())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .collect();
+        Self {
+            name: rule.name.clone(),
+            query_triggers_lower,
+            required_session_groups_lower,
+        }
+    }
+
+    fn matches_query(&self, query_lower: &str) -> bool {
+        self.query_triggers_lower
+            .iter()
+            .any(|(t, _)| query_lower.contains(t.as_str()))
+    }
+
+    fn satisfied_by_text(&self, session_text_lower: &str) -> bool {
+        self.required_session_groups_lower.iter().all(|group| {
+            group
+                .iter()
+                .any(|p| session_text_lower.contains(p.as_str()))
+        })
+    }
 }
 
 /// IDF-indexed workspace verifier for typed anchor-then-verify abstention.
 #[derive(Debug, Clone)]
 pub struct AnchorVerifier {
-    schema: ConstraintSchema,
+    predicates: Vec<CompiledPredicate>,
     sessions: Vec<IndexedSession>,
-    doc_freq: HashMap<String, usize>,
+    /// Inverted index mapping lowercased term -> sorted distinct session indices containing it.
+    postings: HashMap<String, Vec<usize>>,
     stopwords_lower: HashSet<String>,
     excluded_role_kinds_lower: HashSet<String>,
     /// Lowercased `user_id` -> lowercased role name for case-insensitive lookup.
     role_directory_lower: HashMap<String, String>,
-    /// Distinct `(role_lower, canonical_role)` pairs sorted by descending length then lexicographically.
-    distinct_roles: Vec<(String, String)>,
+    /// Distinct `(role_lower, canonical_role, role_tokens)` tuples sorted by descending length then lexicographically.
+    distinct_roles: Vec<(String, String, Vec<String>)>,
 }
 
 impl AnchorVerifier {
     /// Builds an [`AnchorVerifier`] over the provided `schema` and workspace `sessions`.
     pub fn new(schema: ConstraintSchema, sessions: Vec<AnchorSession>) -> Self {
-        let mut doc_freq: HashMap<String, usize> = HashMap::new();
+        let mut postings: HashMap<String, Vec<usize>> = HashMap::new();
         let mut indexed = Vec::with_capacity(sessions.len());
 
-        for session in sessions {
+        for (idx, session) in sessions.into_iter().enumerate() {
             let text_lower = session.text.to_lowercase();
             let kind_lower = session.kind.to_lowercase();
             let terms: HashSet<String> = tokenize(&text_lower).into_iter().collect();
-            for term in &terms {
-                *doc_freq.entry(term.clone()).or_insert(0) += 1;
+            for term in terms {
+                postings.entry(term).or_default().push(idx);
             }
             indexed.push(IndexedSession {
                 session,
                 text_lower,
                 kind_lower,
-                terms,
             });
         }
+
+        let predicates: Vec<CompiledPredicate> = schema
+            .predicates
+            .iter()
+            .map(CompiledPredicate::from_rule)
+            .collect();
 
         let stopwords_lower: HashSet<String> = schema
             .stopwords
@@ -256,13 +318,19 @@ impl AnchorVerifier {
                     .or_insert_with(|| role.clone());
             }
         }
-        let mut distinct_roles: Vec<(String, String)> = canonical_by_lower.into_iter().collect();
+        let mut distinct_roles: Vec<(String, String, Vec<String>)> = canonical_by_lower
+            .into_iter()
+            .map(|(lower, canon)| {
+                let toks = tokenize(&lower);
+                (lower, canon, toks)
+            })
+            .collect();
         distinct_roles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
         Self {
-            schema,
+            predicates,
             sessions: indexed,
-            doc_freq,
+            postings,
             stopwords_lower,
             excluded_role_kinds_lower,
             role_directory_lower,
@@ -275,11 +343,50 @@ impl AnchorVerifier {
         self.sessions.len()
     }
 
+    /// Incrementally adds a new [`AnchorSession`] to the verifier and returns its index.
+    pub(crate) fn push_session(&mut self, session: AnchorSession) -> usize {
+        let idx = self.sessions.len();
+        let text_lower = session.text.to_lowercase();
+        let kind_lower = session.kind.to_lowercase();
+        let terms: HashSet<String> = tokenize(&text_lower).into_iter().collect();
+        for term in terms {
+            self.postings.entry(term).or_default().push(idx);
+        }
+        self.sessions.push(IndexedSession {
+            session,
+            text_lower,
+            kind_lower,
+        });
+        idx
+    }
+
+    /// Incrementally appends a new memory's text and speakers to an existing session.
+    pub(crate) fn append_to_session(&mut self, idx: usize, text: &str, speakers: &[String]) {
+        let entry = &mut self.sessions[idx];
+        if !text.is_empty() {
+            let lower = text.to_lowercase();
+            if !entry.session.text.is_empty() {
+                entry.session.text.push('\n');
+                entry.text_lower.push('\n');
+            }
+            entry.session.text.push_str(text);
+            entry.text_lower.push_str(&lower);
+            let terms: HashSet<String> = tokenize(&lower).into_iter().collect();
+            for term in terms {
+                let p = self.postings.entry(term).or_default();
+                if let Err(pos) = p.binary_search(&idx) {
+                    p.insert(pos, idx);
+                }
+            }
+        }
+        entry.session.speakers.extend(speakers.iter().cloned());
+    }
+
     /// Computes the smooth IDF weight for a term: `ln((N + 1) / (df + 1)) + 1.0`.
     /// Always returns a finite, strictly positive value.
     pub fn idf(&self, term: &str) -> f64 {
         let n = self.sessions.len() as f64;
-        let df = self.doc_freq.get(term).copied().unwrap_or(0) as f64;
+        let df = self.postings.get(term).map_or(0, Vec::len) as f64;
         ((n + 1.0) / (df + 1.0)).ln() + 1.0
     }
 
@@ -301,19 +408,18 @@ impl AnchorVerifier {
 
         // 1. Extract triggered predicates and collect their trigger tokens so they do not
         //    pollute IDF anchor term retrieval.
-        let mut matched_rules: Vec<&PredicateRule> = Vec::new();
+        let mut matched_rules: Vec<&CompiledPredicate> = Vec::new();
         let mut matched_predicates: Vec<String> = Vec::new();
-        let mut constraint_tokens: HashSet<String> = HashSet::new();
+        let mut constraint_tokens: HashSet<&str> = HashSet::new();
 
-        for rule in &self.schema.predicates {
+        for rule in &self.predicates {
             if rule.matches_query(&query_lower) {
                 matched_rules.push(rule);
                 matched_predicates.push(rule.name.clone());
-                for trigger in &rule.query_triggers {
-                    let t = trigger.to_lowercase();
-                    if !t.is_empty() && query_lower.contains(&t) {
-                        for tok in tokenize(&t) {
-                            constraint_tokens.insert(tok);
+                for (trigger, toks) in &rule.query_triggers_lower {
+                    if query_lower.contains(trigger.as_str()) {
+                        for tok in toks {
+                            constraint_tokens.insert(tok.as_str());
                         }
                     }
                 }
@@ -321,15 +427,14 @@ impl AnchorVerifier {
         }
 
         // 2. Extract optional queried role (longest match first for specificity).
-        let matched_role_pair: Option<(String, String)> = self
+        let matched_role_entry = self
             .distinct_roles
             .iter()
-            .find(|(role_lower, _)| query_lower.contains(role_lower.as_str()))
-            .cloned();
+            .find(|(role_lower, _, _)| query_lower.contains(role_lower.as_str()));
 
-        let matched_role: Option<String> = matched_role_pair.as_ref().map(|(role_lower, canon)| {
-            for tok in tokenize(role_lower) {
-                constraint_tokens.insert(tok);
+        let matched_role: Option<String> = matched_role_entry.map(|(_, canon, toks)| {
+            for tok in toks {
+                constraint_tokens.insert(tok.as_str());
             }
             canon.clone()
         });
@@ -341,7 +446,7 @@ impl AnchorVerifier {
         let mut anchor_terms: Vec<String> = Vec::new();
         for tok in tokenize(&query_lower) {
             if !self.stopwords_lower.contains(&tok)
-                && !constraint_tokens.contains(&tok)
+                && !constraint_tokens.contains(tok.as_str())
                 && seen_terms.insert(tok.clone())
             {
                 anchor_terms.push(tok);
@@ -349,31 +454,36 @@ impl AnchorVerifier {
         }
 
         // 4. Select anchor sessions by IDF overlap (or all sessions if no anchor terms remain).
+        //    Accumulate over `anchor_terms` in exact query order so floating-point sums match
+        //    per-session scans identically.
         let anchor_indices: Vec<usize> = if self.sessions.is_empty() {
             Vec::new()
         } else if anchor_terms.is_empty() {
             (0..self.sessions.len()).collect()
         } else {
-            let mut scored: Vec<(usize, f64)> = self
-                .sessions
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, indexed)| {
-                    let score: f64 = anchor_terms
-                        .iter()
-                        .filter(|term| indexed.terms.contains(term.as_str()))
-                        .map(|term| self.idf(term))
-                        .sum();
-                    if score > 0.0 && score.is_finite() {
-                        Some((idx, score))
-                    } else {
-                        None
+            let n = self.sessions.len() as f64;
+            let mut acc: HashMap<usize, f64> = HashMap::new();
+            for term in &anchor_terms {
+                if let Some(posting) = self.postings.get(term.as_str()) {
+                    let w = ((n + 1.0) / (posting.len() as f64 + 1.0)).ln() + 1.0;
+                    for &idx in posting {
+                        *acc.entry(idx).or_insert(0.0) += w;
                     }
-                })
+                }
+            }
+            let mut scored: Vec<(usize, f64)> = acc
+                .into_iter()
+                .filter(|&(_, score)| score > 0.0 && score.is_finite())
                 .collect();
-
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            scored.into_iter().take(k).map(|(idx, _)| idx).collect()
+            let cmp = |a: &(usize, f64), b: &(usize, f64)| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            };
+            if scored.len() > k {
+                scored.select_nth_unstable_by(k - 1, cmp);
+                scored.truncate(k);
+            }
+            scored.sort_by(cmp);
+            scored.into_iter().map(|(idx, _)| idx).collect()
         };
 
         let anchor_session_ids: Vec<String> = anchor_indices
@@ -396,9 +506,9 @@ impl AnchorVerifier {
                 })
             };
 
-            let role_ok = match &matched_role_pair {
+            let role_ok = match matched_role_entry {
                 None => true,
-                Some((role_lower, _)) => anchor_indices
+                Some((role_lower, _, _)) => anchor_indices
                     .iter()
                     .any(|&idx| self.session_supports_role(&self.sessions[idx], role_lower)),
             };

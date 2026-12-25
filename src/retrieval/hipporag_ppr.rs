@@ -9,14 +9,17 @@
 //!   -> Entity("hyperion_labs") -> Memory 2 ("Hyperion Labs moved HQ to Zurich")
 //! ```
 //!
-//! Uses adaptive sparse-to-fused-dense Personalized PageRank (`p_{t+1} = alpha * s + (1 - alpha) * A^T p_t`)
-//! over bipartite `Entity <-> MemoryId` adjacency lists / CSR with thread-local zero-allocation scratch.
+//! Uses parity-split bipartite Personalized PageRank (`p_{t+1} = alpha * s + (1 - alpha) * A^T p_t`)
+//! with lone-entity collapsing and active-frontier pruning over flat `Entity <-> MemoryId`
+//! adjacency lists and thread-local zero-allocation scratch.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use super::seismic::FxBuildHasher;
+use crate::simd::pocket::prefetch_read;
+use crate::simd::select::find_at_least;
 
 #[inline]
 fn is_entity_split_byte(b: u8) -> bool {
@@ -333,233 +336,234 @@ pub struct PprHit {
     pub score: f32,
 }
 
-/// Reusable thread-local scratch buffers so PPR executes with zero per-query allocations.
-struct PprScratch {
-    p_e: Vec<f32>,
-    next_e: Vec<f32>,
-    p_m: Vec<f32>,
-    next_m: Vec<f32>,
-    scaled_m: Vec<f32>,
-    active_e: Vec<u32>,
-    next_active_e: Vec<u32>,
-    active_m: Vec<u32>,
-    next_active_m: Vec<u32>,
-    vis_cache: Vec<u8>,
-    vis_stamp: Vec<u32>,
-    ent_degree: Vec<f32>,
-    ent_deg_stamp: Vec<u32>,
-    epoch: u32,
-    seed_e: Vec<(u32, f32)>,
-    seed_m: Vec<(u32, f32)>,
+/// Mass below this is not passed on, which keeps a walk near its seeds.
+const EPS: f32 = 1e-5;
+
+/// Set in `entity_to_id` for an entity that is in one memory only. The other bits are the slot of
+/// that memory. Without it they are the number of the entity among the shared ones.
+const LONE: u32 = 1 << 31;
+
+/// How much shares may grow from one round to the next before a carried bound has to be raised.
+const SLACK: f32 = 1.05;
+/// Takes more off a bound than rounding can have.
+const ROUNDING: f32 = 0.999;
+
+/// Adds `share` to every node in `links`.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+#[inline(always)]
+unsafe fn push(links: &[u32], share: f32, at: &mut [f32]) {
+    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+    let (fours, rest) = links.as_chunks::<4>();
+    // SAFETY: the caller's promise.
+    unsafe {
+        for l in fours {
+            *at.get_unchecked_mut(l[0] as usize) += share;
+            *at.get_unchecked_mut(l[1] as usize) += share;
+            *at.get_unchecked_mut(l[2] as usize) += share;
+            *at.get_unchecked_mut(l[3] as usize) += share;
+        }
+        for &l in rest {
+            *at.get_unchecked_mut(l as usize) += share;
+        }
+    }
 }
 
-impl PprScratch {
-    fn new() -> Self {
-        Self {
-            p_e: Vec::new(),
-            next_e: Vec::new(),
-            p_m: Vec::new(),
-            next_m: Vec::new(),
-            scaled_m: Vec::new(),
-            active_e: Vec::with_capacity(256),
-            next_active_e: Vec::with_capacity(256),
-            active_m: Vec::with_capacity(256),
-            next_active_m: Vec::with_capacity(256),
-            vis_cache: Vec::new(),
-            vis_stamp: Vec::new(),
-            ent_degree: Vec::new(),
-            ent_deg_stamp: Vec::new(),
-            epoch: 0,
-            seed_e: Vec::with_capacity(16),
-            seed_m: Vec::with_capacity(16),
+/// The sum over all nodes in `links`.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+#[inline(always)]
+unsafe fn pull(links: &[u32], at: &[f32]) -> f32 {
+    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+    let (fours, rest) = links.as_chunks::<4>();
+    // Two sums, so that an addition need not wait for the one before.
+    let (mut a, mut b) = (0.0, 0.0);
+    // SAFETY: the caller's promise.
+    unsafe {
+        for l in fours {
+            a += *at.get_unchecked(l[0] as usize) + *at.get_unchecked(l[1] as usize);
+            b += *at.get_unchecked(l[2] as usize) + *at.get_unchecked(l[3] as usize);
+        }
+        for &l in rest {
+            a += *at.get_unchecked(l as usize);
+        }
+    }
+    a + b
+}
+
+/// The mass on one side of the graph. All zero between walks, and as long as the largest graph
+/// this thread has seen needs it.
+#[derive(Default)]
+struct Mass {
+    at: Vec<f32>,
+    nodes: usize,
+    /// The nodes with mass, unless `everywhere`.
+    touched: Vec<u32>,
+    /// Too many nodes were about to be touched to note each one: they are searched for instead.
+    everywhere: bool,
+}
+
+impl Mass {
+    /// Empties it, for a graph with this many nodes and about this many additions to come.
+    fn start(&mut self, nodes: usize, additions: usize) {
+        self.clear();
+        if self.at.len() < nodes {
+            self.at.resize(nodes, 0.0);
+        }
+        self.nodes = nodes;
+        self.everywhere = additions * 8 >= nodes;
+    }
+
+    fn clear(&mut self) {
+        if self.everywhere {
+            self.at[..self.nodes].fill(0.0);
+        } else {
+            for &node in &self.touched {
+                self.at[node as usize] = 0.0;
+            }
+        }
+        self.touched.clear();
+        self.everywhere = false;
+    }
+
+    #[inline(always)]
+    fn add(&mut self, node: u32, mass: f32) {
+        let at = &mut self.at[node as usize];
+        if !self.everywhere && *at == 0.0 {
+            self.touched.push(node);
+        }
+        *at += mass;
+    }
+
+    /// Adds `share` to every node in `links`.
+    ///
+    /// # Safety
+    /// Every link is a node.
+    #[inline(always)]
+    unsafe fn spread(&mut self, links: &[u32], share: f32) {
+        if self.everywhere {
+            // SAFETY: the caller's promise.
+            unsafe { push(links, share, &mut self.at) }
+        } else {
+            for &l in links {
+                self.add(l, share);
+            }
         }
     }
 
-    #[inline]
-    fn prepare(&mut self, num_e: usize, num_m: usize) -> u32 {
-        if self.p_e.len() < num_e {
-            self.p_e.resize(num_e, 0.0);
-            self.next_e.resize(num_e, 0.0);
-            self.ent_degree.resize(num_e, 0.0);
-            self.ent_deg_stamp.resize(num_e, 0);
+    /// Finds the nodes with at least `min`, among those in `seen` if there is one.
+    fn at_least(&self, min: f32, seen: Option<&[bool]>, found: &mut Vec<u32>) {
+        found.clear();
+        if self.everywhere {
+            find_at_least(&self.at[..self.nodes], min, seen, found);
+        } else {
+            let sees = |node: usize| seen.is_none_or(|s| s[node]);
+            let over = |node: &u32| self.at[*node as usize] >= min && sees(*node as usize);
+            found.extend(self.touched.iter().copied().filter(over));
         }
-        if self.p_m.len() < num_m {
-            self.p_m.resize(num_m, 0.0);
-            self.next_m.resize(num_m, 0.0);
-            self.scaled_m.resize(num_m, 0.0);
-            self.vis_cache.resize(num_m, 0);
-            self.vis_stamp.resize(num_m, 0);
-        }
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.vis_stamp.fill(0);
-            self.ent_deg_stamp.fill(0);
-            self.epoch = 1;
-        }
-        self.active_e.clear();
-        self.next_active_e.clear();
-        self.active_m.clear();
-        self.next_active_m.clear();
-        self.epoch
     }
+}
+
+/// A memory the walk starts from, or one with a lone entity the walk starts from. Its mass is
+/// added up in every round.
+struct Seed {
+    memory: u32,
+    weight: f32,
+    /// How many lone entities it has that the walk does not start from.
+    own: f32,
+    /// What each of its entities gets from it.
+    gives: f32,
+    /// What its lone entities return.
+    back: f32,
+}
+
+/// Reused between walks, so that they allocate nothing.
+#[derive(Default)]
+struct Walk {
+    entities: Mass,
+    /// The entities that pass mass on in this round and did in the last one, and what each of
+    /// their memories gets.
+    active: Vec<u32>,
+    before: Vec<u32>,
+    share: Vec<f32>,
+    /// The entities whose share grew by more than `SLACK`, and by how much more.
+    risen: Vec<(u32, f32)>,
+    /// The mass on each memory, or something above it: see `walk_from`.
+    memories: Mass,
+    order: Vec<u32>,
+    /// What the lone entities of a memory return to it in this round and in the next.
+    back: Mass,
+    next_back: Mass,
+    /// Which memories take part and how many of them each entity is in (0 if not counted yet), for
+    /// a walk that does not see what a normal one sees.
+    seen: Vec<bool>,
+    degree: Vec<u32>,
 }
 
 thread_local! {
-    static PPR_SCRATCH: RefCell<PprScratch> = RefCell::new(PprScratch::new());
+    static WALK: Cell<Walk> = Cell::default();
 }
 
-#[inline]
-fn ppr_hit_is_worse(a: PprHit, b: PprHit) -> bool {
-    match a.score.total_cmp(&b.score) {
-        Ordering::Less => true,
-        Ordering::Greater => false,
-        Ordering::Equal => a.memory_id > b.memory_id,
+/// The memories that take part in a walk, and how many of them each shared entity is in.
+enum View<'a> {
+    Normal { seen: &'a [bool], degree: &'a [u32] },
+    /// Counted when the walk gets to an entity: most walks do not get to all of them.
+    Own { seen: &'a [bool], degree: &'a mut [u32] },
+}
+
+impl View<'_> {
+    fn seen(&self) -> &[bool] {
+        let (Self::Normal { seen, .. } | Self::Own { seen, .. }) = self;
+        seen
     }
-}
 
-#[inline]
-fn ppr_heap_push(heap: &mut Vec<PprHit>, k: usize, cand: PprHit) {
-    if heap.len() < k {
-        let mut idx = heap.len();
-        heap.push(cand);
-        while idx > 0 {
-            let parent = (idx - 1) >> 1;
-            if ppr_hit_is_worse(heap[idx], heap[parent]) {
-                heap.swap(idx, parent);
-                idx = parent;
-            } else {
-                break;
-            }
-        }
-    } else if ppr_hit_is_worse(heap[0], cand) {
-        heap[0] = cand;
-        let len = heap.len();
-        let mut idx = 0usize;
-        loop {
-            let left = (idx << 1) + 1;
-            if left >= len {
-                break;
-            }
-            let right = left + 1;
-            let smallest = if right < len && ppr_hit_is_worse(heap[right], heap[left]) {
-                right
-            } else {
-                left
-            };
-            if ppr_hit_is_worse(heap[smallest], heap[idx]) {
-                heap.swap(idx, smallest);
-                idx = smallest;
-            } else {
-                break;
-            }
+    fn degree(&self) -> &[u32] {
+        match self {
+            Self::Normal { degree, .. } => degree,
+            Self::Own { degree, .. } => degree,
         }
     }
 }
 
-/// Fused single-pass CSR/slice kernel for one entity: pulls `scaled_m` into `acc` while
-/// scattering `share_e` into `next_m` (4x unrolled, branchless).
-#[inline]
-fn fused_pull_push(nbrs: &[u32], scaled_m: &[f32], next_m: &mut [f32], share_e: f32) -> f32 {
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
-    let (chunks, rem) = nbrs.as_chunks::<4>();
-    for ch in chunks {
-        let m0 = ch[0] as usize;
-        let m1 = ch[1] as usize;
-        let m2 = ch[2] as usize;
-        let m3 = ch[3] as usize;
-        {
-            acc0 += scaled_m[m0];
-            acc1 += scaled_m[m1];
-            acc2 += scaled_m[m2];
-            acc3 += scaled_m[m3];
-            next_m[m0] += share_e;
-            next_m[m1] += share_e;
-            next_m[m2] += share_e;
-            next_m[m3] += share_e;
-        }
-    }
-    let mut acc = (acc0 + acc1) + (acc2 + acc3);
-    for &m in rem {
-        let mi = m as usize;
-        {
-            acc += scaled_m[mi];
-            next_m[mi] += share_e;
-        }
-    }
-    acc
+/// Where in `mem_links` the shared entities of a memory are. Behind them is room for its lone ones
+/// to become shared.
+#[derive(Clone, Copy, Debug, Default)]
+struct Span {
+    start: u32,
+    shared: u32,
+    lone: u32,
 }
 
-/// Read-only 4x-unrolled pull of `scaled_m` for an entity with `p_e[e] < eps`.
-#[inline]
-fn pull_only(nbrs: &[u32], scaled_m: &[f32]) -> f32 {
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
-    let (chunks, rem) = nbrs.as_chunks::<4>();
-    for ch in chunks {
-        {
-            acc0 += scaled_m[ch[0] as usize];
-            acc1 += scaled_m[ch[1] as usize];
-            acc2 += scaled_m[ch[2] as usize];
-            acc3 += scaled_m[ch[3] as usize];
-        }
-    }
-    let mut acc = (acc0 + acc1) + (acc2 + acc3);
-    for &m in rem {
-        {
-            acc += scaled_m[m as usize];
-        }
-    }
-    acc
-}
-
-/// Write-only 4x-unrolled push of `share_e` into `next_m` (used on final iteration when `next_e` is unused).
-#[inline]
-fn push_only(nbrs: &[u32], next_m: &mut [f32], share_e: f32) {
-    let (chunks, rem) = nbrs.as_chunks::<4>();
-    for ch in chunks {
-        {
-            next_m[ch[0] as usize] += share_e;
-            next_m[ch[1] as usize] += share_e;
-            next_m[ch[2] as usize] += share_e;
-            next_m[ch[3] as usize] += share_e;
-        }
-    }
-    for &m in rem {
-        {
-            next_m[m as usize] += share_e;
-        }
-    }
-}
-
-/// Schemaless bipartite `Entity <-> MemoryId` graph with adaptive sparse/fused-CSR Personalized PageRank.
+/// Schemaless bipartite `Entity <-> MemoryId` graph with Personalized PageRank.
+///
+/// Three things keep a walk short, and none changes its result:
+///
+/// - Mass only ever moves from entities to memories and back, so a walk is two independent ones
+///   taking turns: the mass on memories after ten steps comes from the entities after nine, those
+///   from the memories after eight, and so on. Only that half is walked.
+/// - Most entities are in one memory only. What goes there comes back in the next step, so they
+///   are just a number on that memory.
+/// - After a few steps most masses hardly change. Then it is enough to know which memories may
+///   have enough mass to pass on, and to add up only those: see `walk_from`.
 #[derive(Clone, Debug)]
 pub struct HippoRagGraph {
     entity_to_id: HashMap<String, u32, FxBuildHasher>,
-    entity_adj: Vec<Vec<u32>>,
-    /// Precomputed `1.0 / entity_adj[e].len() as f32` (exact when all memories are visible).
-    entity_degree: Vec<f32>,
+    /// The memories each shared entity is in.
+    entity_links: Vec<Vec<u32>>,
+    /// How many of those a normal walk sees.
+    entity_degree: Vec<u32>,
     mem_ext_ids: Vec<u64>,
-    /// `1` if live, `0` if deleted.
-    mem_live: Vec<u8>,
-    dead_count: usize,
-    mem_adj: Vec<Vec<u32>>,
-    /// Precomputed `1.0 / mem_adj[m].len() as f32` (or `0.0` if degree 0).
-    mem_degree: Vec<f32>,
+    mem_span: Vec<Span>,
+    mem_links: Vec<u32>,
+    mem_live: Vec<bool>,
+    /// Which memories a normal walk sees: the live ones that are not hidden.
+    mem_seen: Vec<bool>,
     mem_id_to_slot: HashMap<u64, u32, FxBuildHasher>,
     /// True while `mem_ext_ids[slot] == slot as u64` for every inserted slot.
     sequential_ids: bool,
     edge_count: usize,
-    /// Compact CSR representation populated by [`Self::seal`] for zero-pointer-chase PPR.
-    csr_valid: bool,
-    entity_csr_off: Vec<u32>,
-    entity_csr_nbrs: Vec<u32>,
-    mem_csr_off: Vec<u32>,
-    mem_csr_nbrs: Vec<u32>,
     /// Reusable scratch buffer for `upsert_memory`.
     upsert_scratch: Vec<u32>,
 }
@@ -574,28 +578,23 @@ impl HippoRagGraph {
     pub fn new() -> Self {
         Self {
             entity_to_id: HashMap::with_hasher(FxBuildHasher),
-            entity_adj: Vec::new(),
+            entity_links: Vec::new(),
             entity_degree: Vec::new(),
             mem_ext_ids: Vec::new(),
+            mem_span: Vec::new(),
+            mem_links: Vec::new(),
             mem_live: Vec::new(),
-            dead_count: 0,
-            mem_adj: Vec::new(),
-            mem_degree: Vec::new(),
+            mem_seen: Vec::new(),
             mem_id_to_slot: HashMap::with_hasher(FxBuildHasher),
             sequential_ids: true,
             edge_count: 0,
-            csr_valid: false,
-            entity_csr_off: Vec::new(),
-            entity_csr_nbrs: Vec::new(),
-            mem_csr_off: Vec::new(),
-            mem_csr_nbrs: Vec::new(),
             upsert_scratch: Vec::new(),
         }
     }
 
     #[inline]
     pub fn num_entities(&self) -> usize {
-        self.entity_adj.len()
+        self.entity_to_id.len()
     }
 
     #[inline]
@@ -608,66 +607,20 @@ impl HippoRagGraph {
         self.edge_count
     }
 
-    /// Builds flat CSR adjacency arrays so subsequent PPR queries avoid pointer chasing across
-    /// per-node `Vec<u32>` allocations.
-    pub fn seal(&mut self) {
-        if self.csr_valid {
-            return;
-        }
-        let num_e = self.entity_adj.len();
-        let num_m = self.mem_adj.len();
-
-        self.entity_csr_off.clear();
-        self.entity_csr_off.reserve(num_e + 1);
-        self.entity_csr_nbrs.clear();
-        self.entity_csr_nbrs.reserve(self.edge_count);
-        self.entity_csr_off.push(0);
-        for adj in &self.entity_adj {
-            self.entity_csr_nbrs.extend_from_slice(adj);
-            self.entity_csr_off.push(self.entity_csr_nbrs.len() as u32);
-        }
-
-        self.mem_csr_off.clear();
-        self.mem_csr_off.reserve(num_m + 1);
-        self.mem_csr_nbrs.clear();
-        self.mem_csr_nbrs.reserve(self.edge_count);
-        self.mem_csr_off.push(0);
-        for adj in &self.mem_adj {
-            self.mem_csr_nbrs.extend_from_slice(adj);
-            self.mem_csr_off.push(self.mem_csr_nbrs.len() as u32);
-        }
-
-        self.csr_valid = true;
+    /// The shared entities of a memory.
+    #[inline(always)]
+    fn links_of(&self, slot: u32) -> &[u32] {
+        let Span { start, shared, .. } = self.mem_span[slot as usize];
+        &self.mem_links[start as usize..][..shared as usize]
     }
 
+    /// The number of an entity, in the one place where it is written down.
     #[inline]
-    fn entity_neighbors(&self, e_id: usize) -> &[u32] {
-        if self.csr_valid {
-            let s = self.entity_csr_off[e_id] as usize;
-            let e = self.entity_csr_off[e_id + 1] as usize;
-            self.entity_csr_nbrs.get(s..e).unwrap()
-        } else {
-            self.entity_adj.get(e_id).unwrap()
-        }
-    }
-
-    #[inline]
-    fn mem_neighbors(&self, m_slot: usize) -> &[u32] {
-        if self.csr_valid {
-            let s = self.mem_csr_off[m_slot] as usize;
-            let e = self.mem_csr_off[m_slot + 1] as usize;
-            self.mem_csr_nbrs.get(s..e).unwrap()
-        } else {
-            self.mem_adj.get(m_slot).unwrap()
-        }
-    }
-
-    #[inline]
-    fn lookup_entity(&self, name: &str) -> Option<u32> {
+    fn lookup_entity(&self, name: &str) -> Option<&u32> {
         let trimmed = name.trim();
         if trimmed.is_ascii() {
             if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-                return self.entity_to_id.get(trimmed).copied();
+                return self.entity_to_id.get(trimmed);
             }
             if trimmed.len() <= 256 {
                 let mut buf = [0u8; 256];
@@ -675,11 +628,10 @@ impl HippoRagGraph {
                     *dst = src.to_ascii_lowercase();
                 }
                 let key = unsafe { std::str::from_utf8_unchecked(&buf[..trimmed.len()]) };
-                return self.entity_to_id.get(key).copied();
+                return self.entity_to_id.get(key);
             }
         }
-        let key = trimmed.to_lowercase();
-        self.entity_to_id.get(&key).copied()
+        self.entity_to_id.get(&trimmed.to_lowercase())
     }
 
     #[inline]
@@ -701,18 +653,27 @@ impl HippoRagGraph {
         self.lookup_entity(name).is_some()
     }
 
+    /// Whether a normal walk sees a memory with the entity `name`.
+    pub fn contains_seen_entity(&self, name: &str) -> bool {
+        self.lookup_entity(name).is_some_and(|&e| match e & LONE {
+            0 => self.entity_degree[e as usize] != 0,
+            _ => self.mem_seen[(e ^ LONE) as usize],
+        })
+    }
+
     /// Returns `true` if `name` exists in the graph and is linked to at least one live,
     /// visible memory according to `is_visible`.
     pub fn contains_visible_entity<F>(&self, name: &str, mut is_visible: F) -> bool
     where
         F: FnMut(u64) -> bool,
     {
-        let Some(e_id) = self.lookup_entity(name) else {
-            return false;
-        };
-        self.entity_neighbors(e_id as usize).iter().any(|&m_slot| {
-            self.mem_live[m_slot as usize] != 0 && is_visible(self.mem_ext_ids[m_slot as usize])
-        })
+        let mut sees =
+            |m: u32| self.mem_live[m as usize] && is_visible(self.mem_ext_ids[m as usize]);
+        match self.lookup_entity(name) {
+            Some(&e) if e & LONE != 0 => sees(e ^ LONE),
+            Some(&e) => self.entity_links[e as usize].iter().any(|&m| sees(m)),
+            None => false,
+        }
     }
 
     fn materialize_mem_map(&mut self) {
@@ -726,58 +687,63 @@ impl HippoRagGraph {
         }
     }
 
-    #[inline]
-    fn intern_entity_normalized(&mut self, norm: &str) -> u32 {
-        if let Some(&id) = self.entity_to_id.get(norm) {
-            return id;
-        }
-        let id = self.entity_adj.len() as u32;
-        self.entity_to_id.insert(norm.to_string(), id);
-        self.entity_adj.push(Vec::new());
-        self.entity_degree.push(0.0);
-        id
+    fn new_slot(&mut self, memory_id: u64) -> u32 {
+        let slot = self.mem_ext_ids.len() as u32;
+        assert!(slot < LONE, "too many memories in one graph");
+        self.mem_ext_ids.push(memory_id);
+        self.mem_live.push(true);
+        self.mem_seen.push(true);
+        self.mem_span.push(Span::default());
+        slot
     }
 
     /// Links `memory_id` to both auto-extracted entities from `text` and explicit `entities`.
     pub fn upsert_memory(&mut self, memory_id: u64, text: &str, explicit_entities: &[&str]) {
-        self.csr_valid = false;
-        let (m_slot, is_new) = if self.sequential_ids && memory_id == self.mem_ext_ids.len() as u64
-        {
-            let s = self.mem_ext_ids.len() as u32;
-            self.mem_ext_ids.push(memory_id);
-            self.mem_live.push(1);
-            self.mem_adj.push(Vec::new());
-            self.mem_degree.push(0.0);
-            (s, true)
+        let m_slot = if self.sequential_ids && memory_id == self.mem_ext_ids.len() as u64 {
+            self.new_slot(memory_id)
         } else {
             if self.sequential_ids {
                 self.materialize_mem_map();
             }
             if let Some(&existing) = self.mem_id_to_slot.get(&memory_id) {
-                if self.mem_live[existing as usize] == 0 {
-                    self.mem_live[existing as usize] = 1;
-                    self.dead_count -= 1;
+                if !self.mem_live[existing as usize] {
+                    self.mem_live[existing as usize] = true;
+                    self.see(existing, true);
                 }
-                (existing, false)
+                existing
             } else {
-                let s = self.mem_ext_ids.len() as u32;
-                self.mem_ext_ids.push(memory_id);
-                self.mem_live.push(1);
-                self.mem_adj.push(Vec::new());
-                self.mem_degree.push(0.0);
-                self.mem_id_to_slot.insert(memory_id, s);
-                (s, true)
+                let slot = self.new_slot(memory_id);
+                self.mem_id_to_slot.insert(memory_id, slot);
+                slot
             }
         };
 
-        let mut scratch = std::mem::take(&mut self.upsert_scratch);
-        scratch.clear();
+        let mut shared = std::mem::take(&mut self.upsert_scratch);
+        shared.clear();
+        let mut lone = 0;
+        let mut link = |graph: &mut Self, name: &str| match graph.entity_to_id.get_mut(name) {
+            None => {
+                graph.entity_to_id.insert(name.to_string(), LONE | m_slot);
+                lone += 1;
+            }
+            Some(&mut at) if at == LONE | m_slot => {}
+            Some(at) => {
+                if *at & LONE != 0 {
+                    let host = *at ^ LONE;
+                    *at = graph.entity_links.len() as u32;
+                    graph.entity_links.push(vec![host]);
+                    graph.entity_degree.push(u32::from(graph.mem_seen[host as usize]));
+                    let span = &mut graph.mem_span[host as usize];
+                    graph.mem_links[(span.start + span.shared) as usize] = *at;
+                    span.shared += 1;
+                    span.lone -= 1;
+                }
+                shared.push(*at);
+            }
+        };
 
         if !text.is_empty() {
-            for_each_entity(text, |ent| {
-                let e_id = self.intern_entity_normalized(ent);
-                scratch.push(e_id);
-            });
+            for_each_entity(text, |ent| link(self, ent));
         }
         let mut norm_buf = [0u8; 256];
         for &e in explicit_entities {
@@ -785,70 +751,79 @@ impl HippoRagGraph {
             if trimmed.len() < 2 {
                 continue;
             }
-            let e_id = if trimmed.is_ascii() {
-                if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-                    self.intern_entity_normalized(trimmed)
-                } else if trimmed.len() <= norm_buf.len() {
-                    for (dst, &src) in norm_buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes())
-                    {
-                        *dst = src.to_ascii_lowercase();
-                    }
-                    let s = unsafe { std::str::from_utf8_unchecked(&norm_buf[..trimmed.len()]) };
-                    self.intern_entity_normalized(s)
-                } else {
-                    let low = trimmed.to_lowercase();
-                    self.intern_entity_normalized(&low)
-                }
-            } else {
+            if !trimmed.is_ascii() || trimmed.len() > norm_buf.len() {
                 let low = trimmed.to_lowercase();
-                if low.len() < 2 {
-                    continue;
+                if low.len() >= 2 {
+                    link(self, &low);
                 }
-                self.intern_entity_normalized(&low)
-            };
-            scratch.push(e_id);
-        }
-
-        if !scratch.is_empty() {
-            scratch.sort_unstable();
-            scratch.dedup();
-
-            if is_new {
-                let m_list = &mut self.mem_adj[m_slot as usize];
-                m_list.extend_from_slice(&scratch);
-                self.mem_degree[m_slot as usize] = m_list.len() as f32;
-                for &e_id in &scratch {
-                    let e_list = &mut self.entity_adj[e_id as usize];
-                    e_list.push(m_slot);
-                    self.entity_degree[e_id as usize] = e_list.len() as f32;
-                }
-                self.edge_count += scratch.len();
+            } else if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                link(self, trimmed);
             } else {
-                let m_list = &mut self.mem_adj[m_slot as usize];
-                for &e_id in &scratch {
-                    if !m_list.contains(&e_id) {
-                        m_list.push(e_id);
-                        let e_list = &mut self.entity_adj[e_id as usize];
-                        e_list.push(m_slot);
-                        self.entity_degree[e_id as usize] = e_list.len() as f32;
-                        self.edge_count += 1;
-                    }
+                for (dst, &src) in norm_buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
                 }
-                if !m_list.is_empty() {
-                    self.mem_degree[m_slot as usize] = m_list.len() as f32;
-                }
+                link(self, unsafe { std::str::from_utf8_unchecked(&norm_buf[..trimmed.len()]) });
             }
         }
-        self.upsert_scratch = scratch;
+
+        shared.sort_unstable();
+        shared.dedup();
+        let old = self.mem_span[m_slot as usize];
+        if old.shared > 0 {
+            let links = self.links_of(m_slot);
+            shared.retain(|e| !links.contains(e));
+        }
+        if lone > 0 || !shared.is_empty() {
+            // The links of a memory are in one piece, so more of them means a new place.
+            let start = self.mem_links.len();
+            let from = old.start as usize;
+            let span = Span {
+                start: start as u32,
+                shared: old.shared + shared.len() as u32,
+                lone: old.lone + lone,
+            };
+            self.mem_links.extend_from_within(from..from + old.shared as usize);
+            self.mem_links.extend_from_slice(&shared);
+            self.mem_links.resize(start + (span.shared + span.lone) as usize, 0);
+            assert!(self.mem_links.len() <= u32::MAX as usize, "too many links in one graph");
+            self.mem_span[m_slot as usize] = span;
+            self.edge_count += shared.len() + lone as usize;
+            let seen = u32::from(self.mem_seen[m_slot as usize]);
+            for &e in &shared {
+                self.entity_links[e as usize].push(m_slot);
+                self.entity_degree[e as usize] += seen;
+            }
+        }
+        self.upsert_scratch = shared;
     }
 
-    /// Marks `memory_id` as deleted in `O(1)`.
+    fn see(&mut self, slot: u32, seen: bool) {
+        if std::mem::replace(&mut self.mem_seen[slot as usize], seen) == seen {
+            return;
+        }
+        let Span { start, shared, .. } = self.mem_span[slot as usize];
+        for &e in &self.mem_links[start as usize..][..shared as usize] {
+            let degree = &mut self.entity_degree[e as usize];
+            *degree = if seen { *degree + 1 } else { *degree - 1 };
+        }
+    }
+
+    /// Takes a live memory out of normal walks, or puts it back. Walks that bring their own idea
+    /// of what is visible still reach it.
+    pub fn set_hidden(&mut self, memory_id: u64, hidden: bool) {
+        if let Some(slot) = self.lookup_mem_slot(memory_id)
+            && self.mem_live[slot as usize]
+        {
+            self.see(slot, !hidden);
+        }
+    }
+
+    /// Takes `memory_id` out of every walk.
     pub fn delete_memory(&mut self, memory_id: u64) -> bool {
         if let Some(slot) = self.lookup_mem_slot(memory_id)
-            && self.mem_live[slot as usize] != 0
+            && std::mem::replace(&mut self.mem_live[slot as usize], false)
         {
-            self.mem_live[slot as usize] = 0;
-            self.dead_count += 1;
+            self.see(slot, false);
             return true;
         }
         false
@@ -866,7 +841,7 @@ impl HippoRagGraph {
     where
         F: FnMut(u64) -> bool,
     {
-        self.ppr_str_seeds(seed_entities, &[], top_k, 10, 0.20, false, None, is_visible)
+        self.walk(seed_entities, &[], top_k, 10, 0.20, Some(is_visible))
     }
 
     /// Runs `iterations` (default 10) of active-frontier sparse Personalized PageRank
@@ -884,31 +859,14 @@ impl HippoRagGraph {
         iterations: usize,
         alpha: f32,
     ) -> Vec<PprHit> {
-        let all_visible = self.dead_count == 0;
-        let vis_slice = if all_visible {
-            None
-        } else {
-            Some(self.mem_live.as_slice())
-        };
-        self.ppr_string_seeds(
-            seed_entities,
-            seed_memories,
-            k,
-            iterations,
-            alpha,
-            all_visible,
-            vis_slice,
-            |_| true,
-        )
+        self.walk(seed_entities, seed_memories, k, iterations, alpha, None::<fn(u64) -> bool>)
     }
 
     /// Visibility-gated sparse Personalized PageRank over the bipartite `Entity <-> Memory` graph.
     ///
     /// Any memory `doc_id` with `!is_visible(doc_id)` is completely excluded from the random walk:
     /// - It is never seeded and receives strictly `0.0` probability mass,
-    /// - Entity -> Memory transitions are re-normalized strictly over visible neighbor memories
-    ///   (entities with zero visible memories teleport back to the seed distribution like dangling
-    ///   nodes),
+    /// - Entity -> Memory transitions are re-normalized strictly over visible neighbor memories,
     /// - Seed entity degrees are computed strictly over visible neighbors so future/invisible
     ///   memories cannot perturb historical PPR scores or bridge mass across entities.
     pub fn personalized_pagerank_with_visibility<F>(
@@ -923,750 +881,399 @@ impl HippoRagGraph {
     where
         F: FnMut(u64) -> bool,
     {
-        self.ppr_string_seeds(
-            seed_entities,
-            seed_memories,
-            k,
-            iterations,
-            alpha,
-            false,
-            None,
-            is_visible,
-        )
+        self.walk(seed_entities, seed_memories, k, iterations, alpha, Some(is_visible))
     }
 
-    // Without edges every step redistributes all mass to the visible seeds.
-    // Avoid growing thread-local scratch to the size of the entire corpus.
-    fn dangling_hits(
+    fn walk<S: AsRef<str>, F: FnMut(u64) -> bool>(
         &self,
-        seeds: &[(u64, f32)],
+        seed_entities: &[S],
+        seed_memories: &[(u64, f32)],
         k: usize,
-        all_visible: bool,
-        vis_slice: Option<&[u8]>,
-        mut visible: impl FnMut(u64) -> bool,
+        iterations: usize,
+        alpha: f32,
+        is_visible: Option<F>,
     ) -> Vec<PprHit> {
-        let mut hits: Vec<PprHit> = Vec::with_capacity(seeds.len());
-        let mut total = 0.0;
-        for &(memory_id, weight) in seeds {
-            if weight > 0.0 && let Some(slot) = self.lookup_mem_slot(memory_id) {
-                let i = slot as usize;
-                if !all_visible && !vis_slice.map_or_else(
-                    || self.mem_live[i] != 0 && visible(memory_id),
-                    |mask| mask[i] != 0,
-                ) {
-                    continue;
-                }
-                total += weight;
-                hits.push(PprHit { memory_id, score: weight });
-            }
+        if k == 0 || (self.edge_count == 0 && seed_memories.is_empty()) {
+            return Vec::new();
         }
-        let mut n = 0;
-        for i in 0..hits.len() {
-            let id = hits[i].memory_id;
-            let score = hits[i].score * total.recip();
-            if let Some(hit) = hits[..n].iter_mut().find(|hit| hit.memory_id == id) {
-                hit.score += score;
-            } else {
-                hits[n] = PprHit { memory_id: id, score };
-                n += 1;
+        // Not borrowed but taken: `is_visible` may well run a walk of its own.
+        let mut w = WALK.take();
+        let (mut seen, mut degree) = (std::mem::take(&mut w.seen), std::mem::take(&mut w.degree));
+        let view = match is_visible {
+            None => View::Normal { seen: &self.mem_seen, degree: &self.entity_degree },
+            Some(mut is_visible) => {
+                let ids = self.mem_live.iter().zip(&self.mem_ext_ids);
+                seen.clear();
+                seen.extend(ids.map(|(&live, &id)| live && is_visible(id)));
+                degree.clear();
+                degree.resize(self.entity_links.len(), 0);
+                View::Own { seen: &seen, degree: &mut degree }
             }
-        }
-        hits.truncate(n);
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        hits.truncate(k);
+        };
+        let hits = self.walk_among(view, seed_entities, seed_memories, k, iterations, alpha, &mut w);
+        (w.seen, w.degree) = (seen, degree);
+        WALK.set(w);
         hits
     }
 
+    /// Makes sure that the degrees of `entities` are counted.
+    fn count_degrees(&self, view: &mut View, entities: &[u32]) {
+        if let View::Own { seen, degree } = view {
+            for &e in entities {
+                let degree = &mut degree[e as usize];
+                if *degree == 0 {
+                    let links = &self.entity_links[e as usize];
+                    *degree = links.iter().map(|&m| u32::from(seen[m as usize])).sum();
+                }
+            }
+        }
+    }
+
+    /// Weighs the seeds, walks and names the best.
     #[allow(clippy::too_many_arguments)]
-    fn ppr_string_seeds<F>(
+    fn walk_among<S: AsRef<str>>(
         &self,
-        seed_entities: &[String],
+        mut view: View,
+        seed_entities: &[S],
         seed_memories: &[(u64, f32)],
         k: usize,
         iterations: usize,
         alpha: f32,
-        all_visible: bool,
-        vis_slice: Option<&[u8]>,
-        mut is_visible: F,
-    ) -> Vec<PprHit>
-    where
-        F: FnMut(u64) -> bool,
-    {
-        // Isolated memory seeds still receive dangling mass on every iteration.
-        if k == 0
-            || self.mem_ext_ids.is_empty()
-            || (self.edge_count == 0 && seed_memories.is_empty())
-        {
-            return Vec::new();
-        }
-        let num_e = self.entity_adj.len();
-        let num_m = self.mem_ext_ids.len();
-
-        // Keep the linear duplicate search bounded for large public seed lists.
-        if self.edge_count == 0 && seed_memories.len() <= 32 {
-            return self.dangling_hits(seed_memories, k, all_visible, vis_slice, is_visible);
-        }
-
-        PPR_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let s = &mut *guard;
-            let epoch = s.prepare(num_e, num_m);
-            let mut seed_e = std::mem::take(&mut s.seed_e);
-            let mut seed_m = std::mem::take(&mut s.seed_m);
-            seed_e.clear();
-            seed_m.clear();
-
-            let mut total_seed = 0.0f32;
-            for e in seed_entities {
-                if let Some(e_id) = self.lookup_entity(e) {
-                    let degree = self.compute_entity_visible_degree(
-                        e_id,
-                        all_visible,
-                        vis_slice,
-                        &mut is_visible,
-                        s,
-                        epoch,
-                    );
-                    if degree > 0.0 {
-                        let w = 1.0 / degree.sqrt();
-                        seed_e.push((e_id, w));
-                        total_seed += w;
-                    }
-                }
-            }
-            for &(m_ext, w) in seed_memories {
-                if w > 0.0
-                    && let Some(m_slot) = self.lookup_mem_slot(m_ext)
-                    && self.check_vis_cached(
-                        m_slot,
-                        all_visible,
-                        vis_slice,
-                        &mut is_visible,
-                        s,
-                        epoch,
-                    )
-                {
-                    seed_m.push((m_slot, w));
-                    total_seed += w;
-                }
-            }
-
-            let hits = if total_seed <= 0.0 {
-                Vec::new()
-            } else {
-                let inv_tot = 1.0 / total_seed;
-                for (_, w) in &mut seed_e {
-                    *w *= inv_tot;
-                }
-                for (_, w) in &mut seed_m {
-                    *w *= inv_tot;
-                }
-                self.run_ppr_core(
-                    &seed_e,
-                    &seed_m,
-                    k,
-                    iterations,
-                    alpha,
-                    all_visible,
-                    vis_slice,
-                    &mut is_visible,
-                    s,
-                    epoch,
-                )
-            };
-
-            s.seed_e = seed_e;
-            s.seed_m = seed_m;
-            hits
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn ppr_str_seeds<F>(
-        &self,
-        seed_entities: &[&str],
-        seed_memories: &[(u64, f32)],
-        k: usize,
-        iterations: usize,
-        alpha: f32,
-        all_visible: bool,
-        vis_slice: Option<&[u8]>,
-        mut is_visible: F,
-    ) -> Vec<PprHit>
-    where
-        F: FnMut(u64) -> bool,
-    {
-        // Isolated memory seeds still receive dangling mass on every iteration.
-        if k == 0
-            || self.mem_ext_ids.is_empty()
-            || (self.edge_count == 0 && seed_memories.is_empty())
-        {
-            return Vec::new();
-        }
-        let num_e = self.entity_adj.len();
-        let num_m = self.mem_ext_ids.len();
-
-        // Keep the linear duplicate search bounded for large public seed lists.
-        if self.edge_count == 0 && seed_memories.len() <= 32 {
-            return self.dangling_hits(seed_memories, k, all_visible, vis_slice, is_visible);
-        }
-
-        PPR_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let s = &mut *guard;
-            let epoch = s.prepare(num_e, num_m);
-            let mut seed_e = std::mem::take(&mut s.seed_e);
-            let mut seed_m = std::mem::take(&mut s.seed_m);
-            seed_e.clear();
-            seed_m.clear();
-
-            let mut total_seed = 0.0f32;
-            for &e in seed_entities {
-                if let Some(e_id) = self.lookup_entity(e) {
-                    let degree = self.compute_entity_visible_degree(
-                        e_id,
-                        all_visible,
-                        vis_slice,
-                        &mut is_visible,
-                        s,
-                        epoch,
-                    );
-                    if degree > 0.0 {
-                        let w = 1.0 / degree.sqrt();
-                        seed_e.push((e_id, w));
-                        total_seed += w;
-                    }
-                }
-            }
-            for &(m_ext, w) in seed_memories {
-                if w > 0.0
-                    && let Some(m_slot) = self.lookup_mem_slot(m_ext)
-                    && self.check_vis_cached(
-                        m_slot,
-                        all_visible,
-                        vis_slice,
-                        &mut is_visible,
-                        s,
-                        epoch,
-                    )
-                {
-                    seed_m.push((m_slot, w));
-                    total_seed += w;
-                }
-            }
-
-            let hits = if total_seed <= 0.0 {
-                Vec::new()
-            } else {
-                let inv_tot = 1.0 / total_seed;
-                for (_, w) in &mut seed_e {
-                    *w *= inv_tot;
-                }
-                for (_, w) in &mut seed_m {
-                    *w *= inv_tot;
-                }
-                self.run_ppr_core(
-                    &seed_e,
-                    &seed_m,
-                    k,
-                    iterations,
-                    alpha,
-                    all_visible,
-                    vis_slice,
-                    &mut is_visible,
-                    s,
-                    epoch,
-                )
-            };
-
-            s.seed_e = seed_e;
-            s.seed_m = seed_m;
-            hits
-        })
-    }
-
-    #[inline]
-    fn check_vis_cached<F: FnMut(u64) -> bool>(
-        &self,
-        m_slot: u32,
-        all_visible: bool,
-        vis_slice: Option<&[u8]>,
-        is_visible: &mut F,
-        s: &mut PprScratch,
-        epoch: u32,
-    ) -> bool {
-        if all_visible {
-            return true;
-        }
-        let idx = m_slot as usize;
-        if let Some(vs) = vis_slice {
-            return vs[idx] != 0;
-        }
-        if self.mem_live[idx] == 0 {
-            return false;
-        }
-        if s.vis_stamp[idx] == epoch {
-            return s.vis_cache[idx] != 0;
-        }
-        let v = is_visible(self.mem_ext_ids[idx]);
-        {
-            s.vis_stamp[idx] = epoch;
-            s.vis_cache[idx] = u8::from(v);
-        }
-        v
-    }
-
-    #[inline]
-    fn compute_entity_visible_degree<F: FnMut(u64) -> bool>(
-        &self,
-        e_id: u32,
-        all_visible: bool,
-        vis_slice: Option<&[u8]>,
-        is_visible: &mut F,
-        s: &mut PprScratch,
-        epoch: u32,
-    ) -> f32 {
-        let ei = e_id as usize;
-        if all_visible {
-            return self.entity_degree[ei];
-        }
-        if s.ent_deg_stamp[ei] == epoch {
-            return s.ent_degree[ei];
-        }
-        let nbrs = self.entity_neighbors(ei);
-        let mut vis_count = 0usize;
-        if let Some(vs) = vis_slice {
-            for &m_slot in nbrs {
-                vis_count += usize::from(vs[m_slot as usize] != 0);
-            }
-        } else {
-            for &m_slot in nbrs {
-                if self.check_vis_cached(m_slot, false, None, is_visible, s, epoch) {
-                    vis_count += 1;
-                }
-            }
-        }
-        s.ent_deg_stamp[ei] = epoch;
-        s.ent_degree[ei] = vis_count as f32;
-        vis_count as f32
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_ppr_core<F: FnMut(u64) -> bool>(
-        &self,
-        seed_e: &[(u32, f32)],
-        seed_m: &[(u32, f32)],
-        k: usize,
-        iterations: usize,
-        alpha: f32,
-        all_visible: bool,
-        vis_slice: Option<&[u8]>,
-        is_visible: &mut F,
-        s: &mut PprScratch,
-        epoch: u32,
+        w: &mut Walk,
     ) -> Vec<PprHit> {
-        let num_e = self.entity_adj.len();
-        let num_m = self.mem_ext_ids.len();
-
-        for &(e_id, w) in seed_e {
-            let slot = s.p_e.get_mut(e_id as usize).unwrap();
-            if *slot == 0.0 {
-                s.active_e.push(e_id);
-            }
-            *slot += w;
-        }
-        for &(m_slot, w) in seed_m {
-            let slot = s.p_m.get_mut(m_slot as usize).unwrap();
-            if *slot == 0.0 {
-                s.active_m.push(m_slot);
-            }
-            *slot += w;
-        }
-
-        let stay = 1.0 - alpha;
-        const EPS: f32 = 1e-5;
-        let mut went_dense = false;
-        let mut dense_first = true;
-
-        for iter in 0..iterations {
-            let is_last = iter + 1 == iterations;
-
-            // Adaptive switch to branchless single-pass fused CSR kernel once frontier reaches ~16%.
-            if !went_dense
-                && num_e > 0
-                && num_m > 0
-                && (s.active_e.len() * 6 >= num_e || s.active_m.len() * 6 >= num_m)
-            {
-                went_dense = true;
-            }
-
-            if !went_dense {
-                // SPARSE FRONTIER MODE: O(active_edges) with cached visible_degree.
-                s.next_active_e.clear();
-                s.next_active_m.clear();
-
-                for &(e_id, w) in seed_e {
-                    let slot = s.next_e.get_mut(e_id as usize).unwrap();
-                    if *slot == 0.0 {
-                        s.next_active_e.push(e_id);
-                    }
-                    *slot += alpha * w;
-                }
-                for &(m_slot, w) in seed_m {
-                    let slot = s.next_m.get_mut(m_slot as usize).unwrap();
-                    if *slot == 0.0 {
-                        s.next_active_m.push(m_slot);
-                    }
-                    *slot += alpha * w;
-                }
-
-                let mut dangling_mass = 0.0f32;
-                let n_ae = s.active_e.len();
-                for ai in 0..n_ae {
-                    let e_id = s.active_e[ai];
-                    let ei = e_id as usize;
-                    let mass = s.p_e[ei];
-                    s.p_e[ei] = 0.0;
-                    if mass < EPS {
-                        continue;
-                    }
-                    let degree = self.compute_entity_visible_degree(
-                        e_id,
-                        all_visible,
-                        vis_slice,
-                        is_visible,
-                        s,
-                        epoch,
-                    );
-                    if degree == 0.0 {
-                        dangling_mass += stay * mass;
-                        continue;
-                    }
-                    let share = stay * mass / degree;
-                    let nbrs = self.entity_neighbors(ei);
-                    if all_visible {
-                        for &m_slot in nbrs {
-                            let dst = s.next_m.get_mut(m_slot as usize).unwrap();
-                            if *dst == 0.0 {
-                                s.next_active_m.push(m_slot);
-                            }
-                            *dst += share;
-                        }
-                    } else if let Some(vs) = vis_slice {
-                        for &m_slot in nbrs {
-                            let mi = m_slot as usize;
-                            if vs[mi] != 0 {
-                                let dst = s.next_m.get_mut(mi).unwrap();
-                                if *dst == 0.0 {
-                                    s.next_active_m.push(m_slot);
-                                }
-                                *dst += share;
-                            }
-                        }
-                    } else {
-                        for &m_slot in nbrs {
-                            if self.check_vis_cached(m_slot, false, None, is_visible, s, epoch) {
-                                let dst = s.next_m.get_mut(m_slot as usize).unwrap();
-                                if *dst == 0.0 {
-                                    s.next_active_m.push(m_slot);
-                                }
-                                *dst += share;
-                            }
-                        }
-                    }
-                }
-
-                let n_am = s.active_m.len();
-                for ai in 0..n_am {
-                    let m_slot = s.active_m[ai];
-                    let mi = m_slot as usize;
-                    let mass = s.p_m[mi];
-                    s.p_m[mi] = 0.0;
-                    if mass < EPS {
-                        continue;
-                    }
-                    let degree = self.mem_degree[mi];
-                    if degree == 0.0 {
-                        dangling_mass += stay * mass;
-                        continue;
-                    }
-                    if is_last && seed_m.is_empty() {
-                        // On the final iteration, next_e is discarded and dangling_mass only
-                        // affects next_m if seed_m is non-empty.
-                        continue;
-                    }
-                    if !is_last {
-                        let share = stay * mass / degree;
-                        let nbrs = self.mem_neighbors(mi);
-                        for &e_id in nbrs {
-                            let dst = s.next_e.get_mut(e_id as usize).unwrap();
-                            if *dst == 0.0 {
-                                s.next_active_e.push(e_id);
-                            }
-                            *dst += share;
-                        }
-                    }
-                }
-
-                if dangling_mass > 0.0 {
-                    if !is_last {
-                        for &(e_id, w) in seed_e {
-                            let slot = s.next_e.get_mut(e_id as usize).unwrap();
-                            if *slot == 0.0 {
-                                s.next_active_e.push(e_id);
-                            }
-                            *slot += dangling_mass * w;
-                        }
-                    }
-                    for &(m_slot, w) in seed_m {
-                        let slot = s.next_m.get_mut(m_slot as usize).unwrap();
-                        if *slot == 0.0 {
-                            s.next_active_m.push(m_slot);
-                        }
-                        *slot += dangling_mass * w;
-                    }
-                }
-
-                std::mem::swap(&mut s.p_e, &mut s.next_e);
-                std::mem::swap(&mut s.p_m, &mut s.next_m);
-                std::mem::swap(&mut s.active_e, &mut s.next_active_e);
-                std::mem::swap(&mut s.active_m, &mut s.next_active_m);
-            } else {
-                // FUSED SINGLE-PASS DENSE CSR MODE:
-                // Reads ONLY `entity_csr` / `entity_adj` once per iteration, zero branches in
-                // inner loop, zero visibility checks in inner loop, zero `mem_adj` reads!
-                if !dense_first {
-                    s.next_m[..num_m].fill(0.0);
-                }
-                dense_first = false;
-
-                for &(m_slot, w) in seed_m {
-                    s.next_m[m_slot as usize] += alpha * w;
-                }
-
-                let mut dangling_mass = 0.0f32;
-                let need_next_e = !is_last;
-
-                // Preprocess `p_m` -> `scaled_m` (invisible memories get `0.0` so garbage mass
-                // written into `next_m` for invisible slots is completely ignored!).
-                if need_next_e || !seed_m.is_empty() {
-                    if all_visible {
-                        for m in 0..num_m {
-                            let mass = s.p_m[m];
-                            if mass >= EPS {
-                                let degree = self.mem_degree[m];
-                                if degree > 0.0 {
-                                    s.scaled_m[m] = stay * mass / degree;
-                                } else {
-                                    dangling_mass += stay * mass;
-                                    s.scaled_m[m] = 0.0;
-                                }
-                            } else {
-                                s.scaled_m[m] = 0.0;
-                            }
-                        }
-                    } else if let Some(vs) = vis_slice {
-                        for m in 0..num_m {
-                            if vs[m] == 0 {
-                                s.scaled_m[m] = 0.0;
-                                continue;
-                            }
-                            let mass = s.p_m[m];
-                            if mass >= EPS {
-                                let degree = self.mem_degree[m];
-                                if degree > 0.0 {
-                                    s.scaled_m[m] = stay * mass / degree;
-                                } else {
-                                    dangling_mass += stay * mass;
-                                    s.scaled_m[m] = 0.0;
-                                }
-                            } else {
-                                s.scaled_m[m] = 0.0;
-                            }
-                        }
-                    } else {
-                        for m in 0..num_m {
-                            if !self.check_vis_cached(m as u32, false, None, is_visible, s, epoch) {
-                                s.scaled_m[m] = 0.0;
-                                continue;
-                            }
-                            let mass = s.p_m[m];
-                            if mass >= EPS {
-                                let degree = self.mem_degree[m];
-                                if degree > 0.0 {
-                                    s.scaled_m[m] = stay * mass / degree;
-                                } else {
-                                    dangling_mass += stay * mass;
-                                    s.scaled_m[m] = 0.0;
-                                }
-                            } else {
-                                s.scaled_m[m] = 0.0;
-                            }
-                        }
-                    }
-                }
-
-                // Ensure all entity visible_degree are populated when not `all_visible` (done ONCE per query!).
-                if !all_visible {
-                    for e in 0..num_e {
-                        if s.ent_deg_stamp[e] != epoch {
-                            self.compute_entity_visible_degree(
-                                e as u32, false, vis_slice, is_visible, s, epoch,
-                            );
-                        }
-                    }
-                }
-
-                let degrees: &[f32] = if all_visible {
-                    &self.entity_degree[..num_e]
+        let seed = |memory, weight| Seed { memory, weight, own: 0.0, gives: 0.0, back: 0.0 };
+        let mut seeds: Vec<Seed> = Vec::with_capacity(seed_memories.len());
+        let mut entities: Vec<(&u32, f32)> = Vec::with_capacity(seed_entities.len());
+        let mut total = 0.0f32;
+        for name in seed_entities {
+            if let Some(e) = self.lookup_entity(name.as_ref()) {
+                let degree = if e & LONE != 0 {
+                    u32::from(view.seen()[(e ^ LONE) as usize])
                 } else {
-                    &s.ent_degree[..num_e]
+                    self.count_degrees(&mut view, &[*e]);
+                    view.degree()[*e as usize]
                 };
-
-                if need_next_e {
-                    for e in 0..num_e {
-                        let mass_e = s.p_e[e];
-                        let degree = degrees[e];
-                        if degree == 0.0 {
-                            if mass_e >= EPS {
-                                dangling_mass += stay * mass_e;
-                            }
-                            s.next_e[e] = 0.0;
-                            continue;
-                        }
-                        let nbrs = self.entity_neighbors(e);
-                        let acc = if mass_e >= EPS {
-                            let share_e = stay * mass_e / degree;
-                            fused_pull_push(nbrs, &s.scaled_m, &mut s.next_m, share_e)
-                        } else {
-                            pull_only(nbrs, &s.scaled_m)
-                        };
-                        s.next_e[e] = acc;
-                    }
-                    for &(e_id, w) in seed_e {
-                        s.next_e[e_id as usize] += alpha * w;
-                    }
-                } else {
-                    // Final iteration: only push `entity -> mem` (no pull, no `next_e`!).
-                    for e in 0..num_e {
-                        let mass_e = s.p_e[e];
-                        if mass_e < EPS {
-                            continue;
-                        }
-                        let degree = degrees[e];
-                        if degree == 0.0 {
-                            dangling_mass += stay * mass_e;
-                            continue;
-                        }
-                        let share_e = stay * mass_e / degree;
-                        let nbrs = self.entity_neighbors(e);
-                        push_only(nbrs, &mut s.next_m, share_e);
-                    }
+                if degree > 0 {
+                    let weight = 1.0 / (degree as f32).sqrt();
+                    entities.push((e, weight));
+                    total += weight;
                 }
-
-                if dangling_mass > 0.0 {
-                    if need_next_e {
-                        for &(e_id, w) in seed_e {
-                            s.next_e[e_id as usize] += dangling_mass * w;
-                        }
-                    }
-                    for &(m_slot, w) in seed_m {
-                        s.next_m[m_slot as usize] += dangling_mass * w;
-                    }
-                }
-
-                std::mem::swap(&mut s.p_e, &mut s.next_e);
-                std::mem::swap(&mut s.p_m, &mut s.next_m);
             }
         }
+        for &(id, weight) in seed_memories {
+            if weight > 0.0
+                && let Some(slot) = self.lookup_mem_slot(id)
+                && view.seen()[slot as usize]
+            {
+                seeds.push(seed(slot, weight));
+                total += weight;
+            }
+        }
+        if total <= 0.0 {
+            return Vec::new();
+        }
 
-        // Extract top-k live visible memories with an O(N log k) binary min-heap.
-        let mut heap: Vec<PprHit> = Vec::with_capacity(k);
-        if !went_dense {
-            let n_am = s.active_m.len();
-            for ai in 0..n_am {
-                let slot = s.active_m[ai];
-                let mi = slot as usize;
-                let score = s.p_m[mi];
-                s.p_m[mi] = 0.0;
-                if score > 0.0
-                    && self.check_vis_cached(slot, all_visible, vis_slice, is_visible, s, epoch)
-                {
-                    ppr_heap_push(
-                        &mut heap,
-                        k,
-                        PprHit {
-                            memory_id: self.mem_ext_ids[mi],
-                            score,
-                        },
-                    );
+        // Every seed once. The place of an entity's number tells it from all others.
+        let share = |weight: &mut f32| *weight /= total;
+        entities.iter_mut().for_each(|(_, weight)| share(weight));
+        entities.sort_unstable_by_key(|&(e, _)| std::ptr::from_ref(e));
+        entities.dedup_by(|b, a| std::ptr::eq(a.0, b.0) && { a.1 += b.1; true });
+        let (lone, shared): (Vec<_>, Vec<_>) =
+            entities.into_iter().map(|(&e, weight)| (e, weight)).partition(|(e, _)| e & LONE != 0);
+        seeds.iter_mut().for_each(|s| share(&mut s.weight));
+        seeds.extend(lone.iter().map(|&(e, _)| seed(e ^ LONE, 0.0)));
+        seeds.sort_unstable_by_key(|s| s.memory);
+        seeds.dedup_by(|b, a| a.memory == b.memory && { a.weight += b.weight; true });
+        for s in &mut seeds {
+            s.own = self.mem_span[s.memory as usize].lone as f32;
+        }
+        let lone: Vec<(usize, f32)> = lone
+            .into_iter()
+            .map(|(e, weight)| {
+                let host = seeds.binary_search_by_key(&(e ^ LONE), |s| s.memory).unwrap();
+                seeds[host].own -= 1.0;
+                (host, weight)
+            })
+            .collect();
+
+        self.walk_from(view, seeds, &lone, &shared, k, iterations, alpha, w)
+            .into_iter()
+            .map(|(m, score)| PprHit { memory_id: self.mem_ext_ids[m as usize], score })
+            .collect()
+    }
+
+    /// The walk itself: `iterations` steps from `seeds`, from the lone entities in `lone` (which
+    /// seed has it, and its weight) and from the shared ones in `shared`.
+    ///
+    /// Two steps are a round, first into the entities and then into the memories. In a round that
+    /// starts from nothing, every entity gives its share to all its memories, and what they get is
+    /// their mass. In one that carries on, `memories` keeps an upper bound from the last round:
+    /// it may grow by `SLACK`, and only the entities whose share grew by more than that add the
+    /// rest. The memories whose bound reaches `EPS` then ask all their entities what they really
+    /// get. Seeds do that in every round, and count as nothing in `memories`.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_from(
+        &self,
+        mut view: View,
+        mut seeds: Vec<Seed>,
+        lone: &[(usize, f32)],
+        shared: &[(u32, f32)],
+        k: usize,
+        iterations: usize,
+        alpha: f32,
+        w: &mut Walk,
+    ) -> Vec<(u32, f32)> {
+        let Walk { entities, active, before, share, risen, memories, order, back, next_back, .. } = w;
+        let num_e = self.entity_links.len();
+        // Without shared entities nothing leaves the seeds, and nothing else needs room.
+        let num_m = if num_e == 0 { 0 } else { self.mem_ext_ids.len() };
+        if share.len() < num_e {
+            share.resize(num_e, 0.0);
+        }
+        let stay = 1.0 - alpha;
+        let total = |m: u32| {
+            let span = self.mem_span[m as usize];
+            (span.shared + span.lone) as f32
+        };
+        // SAFETY (for all of `push`, `pull` and `spread` below): links are only ever made to
+        // memories and shared entities that exist, and every array has room for all of them.
+        let asked = |m: u32, share: &[f32]| unsafe { pull(self.links_of(m), share) };
+        // What a memory with mass `x` gives to each of its entities, and what lone ones return.
+        let gives = |m: u32, x: f32| if x >= EPS { stay * x / total(m).max(1.0) } else { 0.0 };
+        let returns = |lone: f32, x: f32| if x >= EPS { lone * (stay * x) } else { 0.0 };
+
+        // What the seeds hold of their weight, apart from what the walk brings them. A memory
+        // without entities returns its mass to the seeds, and only seeds ever reach one, so all
+        // of that is known without walking.
+        let idle: Vec<f32> =
+            seeds.iter().filter(|s| total(s.memory) == 0.0).map(|s| s.weight).collect();
+        let hold = |held: f32| {
+            let left = idle.iter().map(|x| x * held).filter(|&x| x >= EPS).map(|x| stay * x);
+            alpha + left.sum::<f32>()
+        };
+        let mut held = 1.0;
+
+        let seed_links = seeds.iter().map(|s| self.links_of(s.memory).len()).sum::<usize>();
+        let seed_links = seed_links + shared.len();
+        entities.start(num_e, seed_links);
+        if iterations.is_multiple_of(2) && iterations > 0 {
+            for s in &mut seeds {
+                s.gives = gives(s.memory, s.weight);
+                if s.gives > 0.0 {
+                    unsafe { entities.spread(self.links_of(s.memory), s.gives) };
                 }
             }
-            for &e_id in &s.active_e {
-                s.p_e[e_id as usize] = 0.0;
+            held = hold(held);
+        }
+        memories.start(num_m, 0);
+        back.start(num_m, 0);
+        next_back.start(num_m, 0);
+        let mut carried = false;
+        // How many links the memories have that passed mass on in the last round.
+        let mut last_links = 0;
+        for left in (0..iterations.div_ceil(2)).rev() {
+            for s in &mut seeds {
+                s.back = returns(s.own, s.gives);
+            }
+            for &(host, weight) in lone {
+                seeds[host].back += returns(1.0, seeds[host].gives + held * weight);
+            }
+            for &(e, weight) in shared {
+                entities.add(e, held * weight);
+            }
+            held = hold(held);
+
+            std::mem::swap(active, before);
+            entities.at_least(EPS, None, active);
+            for &e in before.iter() {
+                if entities.at[e as usize] < EPS {
+                    share[e as usize] = 0.0;
+                }
+            }
+            self.count_degrees(&mut view, active);
+            let degree = view.degree();
+            risen.clear();
+            let (mut links, mut risen_links) = (0, 0);
+            for &e in active.iter() {
+                let degree = degree[e as usize];
+                let now = stay * entities.at[e as usize] / degree as f32;
+                let more = now - SLACK * std::mem::replace(&mut share[e as usize], now);
+                links += degree as usize;
+                if more > 0.0 {
+                    risen.push((e, more));
+                    risen_links += degree as usize;
+                }
+            }
+
+            carried = memories.everywhere && risen_links + last_links < links;
+            if carried {
+                for x in &mut memories.at[..num_m] {
+                    *x *= SLACK;
+                }
+                for (i, &(e, more)) in risen.iter().enumerate() {
+                    if let Some(&(next, _)) = risen.get(i + 4) {
+                        prefetch_read(self.entity_links[next as usize].as_ptr());
+                    }
+                    unsafe { memories.spread(&self.entity_links[e as usize], more) };
+                }
+            } else {
+                memories.start(num_m, links + back.touched.len());
+                if back.everywhere {
+                    for (x, b) in memories.at[..num_m].iter_mut().zip(&back.at) {
+                        *x += b;
+                    }
+                }
+                for &m in &back.touched {
+                    memories.add(m, back.at[m as usize]);
+                }
+                for (i, &e) in active.iter().enumerate() {
+                    if let Some(&next) = active.get(i + 4) {
+                        prefetch_read(self.entity_links[next as usize].as_ptr());
+                    }
+                    unsafe { memories.spread(&self.entity_links[e as usize], share[e as usize]) };
+                }
+            }
+            for s in &seeds {
+                if let Some(x) = memories.at.get_mut(s.memory as usize) {
+                    *x = 0.0;
+                }
+            }
+            if left == 0 {
+                break;
+            }
+
+            memories.at_least(if carried { EPS * ROUNDING } else { EPS }, Some(view.seen()), order);
+            entities.start(num_e, seed_links + self.sort_by_links(order, before));
+            next_back.start(num_m, order.len());
+            last_links = 0;
+            for (i, &m) in order.iter().enumerate() {
+                if let Some(&next) = order.get(i + 6) {
+                    prefetch_read(&self.mem_links[self.mem_span[next as usize].start as usize]);
+                }
+                let returned = back.at[m as usize];
+                let x = if carried { returned + asked(m, share) } else { memories.at[m as usize] };
+                let gives = gives(m, x);
+                memories.at[m as usize] = x;
+                if gives > 0.0 {
+                    let links = self.links_of(m);
+                    unsafe { entities.spread(links, gives) };
+                    last_links += links.len();
+                    let returns = returns(self.mem_span[m as usize].lone as f32, gives);
+                    if returns > 0.0 {
+                        next_back.add(m, returns);
+                        // The bound of the next round has to include it.
+                        memories.at[m as usize] += (returns / SLACK - returned).max(0.0);
+                    }
+                }
+            }
+            for s in &mut seeds {
+                s.gives = gives(s.memory, held * s.weight + s.back + asked(s.memory, share));
+                if s.gives > 0.0 {
+                    unsafe { entities.spread(self.links_of(s.memory), s.gives) };
+                }
+            }
+            held = hold(held);
+            std::mem::swap(back, next_back);
+        }
+
+        let mut hits: Vec<(u32, f32)> = Vec::new();
+        self.find_best(memories, view.seen(), k, &mut hits);
+        if carried {
+            // There are `k` memories with at least the lowest of these masses. Others need a bound
+            // of as much to be better.
+            let mass = |m: u32| back.at[m as usize] + asked(m, share);
+            let lowest = if hits.len() < k {
+                0.0
+            } else {
+                hits.iter().map(|&(m, _)| mass(m)).fold(f32::INFINITY, f32::min)
+            };
+            let least = (lowest * ROUNDING).max(f32::MIN_POSITIVE);
+            memories.at_least(least, Some(view.seen()), order);
+            hits.clear();
+            hits.extend(order.iter().map(|&m| (m, mass(m))));
+        }
+        let mass = |s: &Seed| held * s.weight + s.back + asked(s.memory, share);
+        hits.extend(seeds.iter().map(|s| (s.memory, mass(s))));
+        hits.retain(|hit| hit.1 > 0.0);
+        self.keep_best(&mut hits, k);
+        hits.sort_unstable_by(|a, b| self.best_first(a, b));
+
+        for e in active.drain(..) {
+            share[e as usize] = 0.0;
+        }
+        for mass in [entities, memories, back, next_back] {
+            mass.clear();
+        }
+        hits
+    }
+
+    /// Puts memories with the same number of links next to each other, so that the CPU can guess
+    /// where each loop over them ends. Returns how many links they have.
+    fn sort_by_links(&self, memories: &mut Vec<u32>, spare: &mut Vec<u32>) -> usize {
+        let len = |m: u32| self.mem_span[m as usize].shared as usize;
+        let mut ends = [0usize; 64];
+        let mut links = 0;
+        for &m in memories.iter() {
+            ends[len(m).min(63)] += 1;
+            links += len(m);
+        }
+        let mut end = 0;
+        for x in &mut ends {
+            end += *x;
+            *x = end;
+        }
+        spare.clear();
+        spare.resize(memories.len(), 0);
+        for &m in memories.iter().rev() {
+            let at = &mut ends[len(m).min(63)];
+            *at -= 1;
+            spare[*at] = m;
+        }
+        std::mem::swap(memories, spare);
+        links
+    }
+
+    fn best_first(&self, a: &(u32, f32), b: &(u32, f32)) -> Ordering {
+        let id = |m: u32| self.mem_ext_ids[m as usize];
+        b.1.total_cmp(&a.1).then_with(|| id(a.0).cmp(&id(b.0)))
+    }
+
+    /// Keeps the `k` memories with the most mass, the last of them in the last place.
+    fn keep_best(&self, hits: &mut Vec<(u32, f32)>, k: usize) {
+        if hits.len() > k {
+            hits.select_nth_unstable_by(k - 1, |a, b| self.best_first(a, b));
+            hits.truncate(k);
+        }
+    }
+
+    /// Finds the `k` memories in `seen` with the most mass.
+    fn find_best(&self, mass: &Mass, seen: &[bool], k: usize, hits: &mut Vec<(u32, f32)>) {
+        let enough = k.saturating_mul(2).saturating_add(64);
+        // With less than this a memory is not among the best.
+        let mut min = f32::MIN_POSITIVE;
+        let mut offer = |min: &mut f32, m: u32, x: f32| {
+            if x >= *min && seen[m as usize] {
+                hits.push((m, x));
+                if hits.len() >= enough {
+                    self.keep_best(hits, k);
+                    *min = hits[k - 1].1;
+                }
+            }
+        };
+        if mass.everywhere {
+            for (c, chunk) in mass.at[..mass.nodes].chunks(16).enumerate() {
+                if chunk.iter().fold(false, |any, &x| any | (x >= min)) {
+                    for (i, &x) in chunk.iter().enumerate() {
+                        offer(&mut min, (c * 16 + i) as u32, x);
+                    }
+                }
             }
         } else {
-            if all_visible {
-                for m in 0..num_m {
-                    let score = s.p_m[m];
-                    if score > 0.0 {
-                        ppr_heap_push(
-                            &mut heap,
-                            k,
-                            PprHit {
-                                memory_id: self.mem_ext_ids[m],
-                                score,
-                            },
-                        );
-                    }
-                }
-            } else if let Some(vs) = vis_slice {
-                for m in 0..num_m {
-                    if vs[m] == 0 {
-                        continue;
-                    }
-                    let score = s.p_m[m];
-                    if score > 0.0 {
-                        ppr_heap_push(
-                            &mut heap,
-                            k,
-                            PprHit {
-                                memory_id: self.mem_ext_ids[m],
-                                score,
-                            },
-                        );
-                    }
-                }
-            } else {
-                for m in 0..num_m {
-                    let score = s.p_m[m];
-                    if score > 0.0
-                        && self.check_vis_cached(m as u32, false, None, is_visible, s, epoch)
-                    {
-                        ppr_heap_push(
-                            &mut heap,
-                            k,
-                            PprHit {
-                                memory_id: self.mem_ext_ids[m],
-                                score,
-                            },
-                        );
-                    }
-                }
+            for &m in &mass.touched {
+                offer(&mut min, m, mass.at[m as usize]);
             }
-            // Restore zero-filled scratch invariant for the next query.
-            s.p_e[..num_e].fill(0.0);
-            s.next_e[..num_e].fill(0.0);
-            s.p_m[..num_m].fill(0.0);
-            s.next_m[..num_m].fill(0.0);
         }
-
-        heap.sort_unstable_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.memory_id.cmp(&b.memory_id))
-        });
-        heap
+        self.keep_best(hits, k);
     }
 }
 
@@ -1785,7 +1392,6 @@ mod tests {
         for id in [10, 20, 30] {
             graph.upsert_memory(id, "", &[]);
         }
-        graph.seal();
         let hits = graph.personalized_pagerank_with_visibility(
             &[], &[(10, 2.0), (20, 3.0), (10, 2.0), (30, 9.0), (99, 9.0)],
             1, 10, 0.2, |id| id != 30,
@@ -1795,15 +1401,162 @@ mod tests {
         assert!((hits[0].score - 4.0 / 7.0).abs() < 1e-6);
     }
 
+    /// The walk spelled out: both sides at every step, nothing left out.
+    #[allow(clippy::too_many_arguments)]
+    fn plain_walk(
+        links: &[Vec<usize>],
+        entities: usize,
+        seen: &[bool],
+        seed_e: &[usize],
+        seed_m: &[(usize, f32)],
+        iterations: usize,
+        alpha: f32,
+    ) -> Vec<f32> {
+        let mut degree = vec![0.0f32; entities];
+        for (_, l) in links.iter().enumerate().filter(|(m, _)| seen[*m]) {
+            l.iter().for_each(|&e| degree[e] += 1.0);
+        }
+        let (mut se, mut sm) = (vec![0.0f32; entities], vec![0.0f32; links.len()]);
+        for &e in seed_e.iter().filter(|&&e| degree[e] > 0.0) {
+            se[e] += 1.0 / degree[e].sqrt();
+        }
+        for &(m, w) in seed_m.iter().filter(|(m, _)| seen[*m]) {
+            sm[m] += w;
+        }
+        let total = se.iter().chain(&sm).sum::<f32>();
+        if total <= 0.0 {
+            return vec![0.0; links.len()];
+        }
+        se.iter_mut().chain(&mut sm).for_each(|x| *x /= total);
+        let (mut pe, mut pm) = (se.clone(), sm.clone());
+        for _ in 0..iterations {
+            let (mut ne, mut nm) = (vec![0.0f32; entities], vec![0.0f32; links.len()]);
+            let mut lost = 0.0;
+            for (m, l) in links.iter().enumerate().filter(|(m, _)| seen[*m]) {
+                if pm[m] >= EPS && l.is_empty() {
+                    lost += (1.0 - alpha) * pm[m];
+                }
+                for &e in l {
+                    if pm[m] >= EPS {
+                        ne[e] += (1.0 - alpha) * pm[m] / l.len() as f32;
+                    }
+                    if pe[e] >= EPS {
+                        nm[m] += (1.0 - alpha) * pe[e] / degree[e];
+                    }
+                }
+            }
+            ne.iter_mut().zip(&se).for_each(|(x, s)| *x += (alpha + lost) * s);
+            nm.iter_mut().zip(&sm).for_each(|(x, s)| *x += (alpha + lost) * s);
+            (pe, pm) = (ne, nm);
+        }
+        pm
+    }
+
     #[test]
-    fn sealed_graph_accepts_an_isolated_memory() {
-        let mut graph = HippoRagGraph::new();
-        graph.upsert_memory(0, "", &["lake"]);
-        graph.seal();
-        graph.upsert_memory(1, "", &[]);
-        assert!(graph.mem_neighbors(1).is_empty());
-        graph.seal();
-        assert!(graph.mem_neighbors(1).is_empty());
+    fn half_the_walk_gives_the_scores_of_all_of_it() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for case in 0..400 {
+            let (memories, entities) = (1 + below(120), 1 + below(60));
+            let mut graph = HippoRagGraph::new();
+            let mut links = vec![Vec::new(); memories];
+            // Some memories get their entities in two goes, and ids are not always in order.
+            let id = |m: usize| if case % 3 == 0 { m as u64 * 7 + 5 } else { m as u64 };
+            for round in 0..2 {
+                for (m, l) in links.iter_mut().enumerate() {
+                    if round == 1 && below(4) != 0 {
+                        continue;
+                    }
+                    let n = if below(8) == 0 { 0 } else { below(9) };
+                    // Low numbers more often: some entities are in many memories.
+                    let mut few = || {
+                        let most = 1 + below(entities);
+                        below(most)
+                    };
+                    let new: Vec<usize> = (0..n).map(|_| few()).collect();
+                    let names: Vec<String> = new.iter().map(|e| format!("e_{e}")).collect();
+                    graph.upsert_memory(id(m), "", &names.iter().map(String::as_str).collect::<Vec<_>>());
+                    for e in new {
+                        if !l.contains(&e) {
+                            l.push(e);
+                        }
+                    }
+                }
+            }
+            assert_eq!(graph.num_edges(), links.iter().map(Vec::len).sum::<usize>());
+            let mut seen = vec![true; memories];
+            let mut live = vec![true; memories];
+            for _ in 0..below(memories) {
+                let m = below(memories);
+                match below(3) {
+                    0 => {
+                        assert_eq!(graph.delete_memory(id(m)), live[m]);
+                        (live[m], seen[m]) = (false, false);
+                    }
+                    // Hiding or showing a deleted memory changes nothing.
+                    1 => {
+                        graph.set_hidden(id(m), true);
+                        seen[m] = false;
+                    }
+                    _ => {
+                        graph.set_hidden(id(m), false);
+                        seen[m] = live[m];
+                    }
+                }
+            }
+            let seed_e: Vec<usize> = (0..below(4)).map(|_| below(entities)).collect();
+            let seed_m: Vec<(usize, f32)> =
+                (0..below(5)).map(|_| (below(memories), 0.05 + below(100) as f32 / 100.0)).collect();
+            let names: Vec<String> = seed_e.iter().map(|e| format!("E_{e}")).collect();
+            let known: Vec<usize> = seed_e
+                .iter()
+                .copied()
+                .filter(|&e| links.iter().any(|l| l.contains(&e)))
+                .collect();
+            let seeds: Vec<(u64, f32)> = seed_m.iter().map(|&(m, w)| (id(m), w)).collect();
+            let iterations = below(12);
+            let alpha = [0.2, 0.25, 0.5][below(3)];
+            let own: Vec<bool> = live.iter().map(|&l| l && below(3) != 0).collect();
+
+            for (seen, hits) in [
+                (&seen, graph.personalized_pagerank(&names, &seeds, memories, iterations, alpha)),
+                (
+                    &own,
+                    graph.personalized_pagerank_with_visibility(
+                        &names, &seeds, memories, iterations, alpha,
+                        |i| own[(0..memories).find(|&m| id(m) == i).unwrap()],
+                    ),
+                ),
+            ] {
+                let want = plain_walk(&links, entities, seen, &known, &seed_m, iterations, alpha);
+                for name in &names {
+                    let e: usize = name[2..].parse().unwrap();
+                    let visible = |s: &[bool]| (0..memories).any(|m| s[m] && links[m].contains(&e));
+                    assert_eq!(graph.contains_visible_entity(name, |i| {
+                        seen[(0..memories).find(|&m| id(m) == i).unwrap()]
+                    }), visible(seen));
+                }
+                assert_eq!(hits.len(), want.iter().filter(|&&s| s > 0.0).count(), "case {case}");
+                assert!(hits.is_sorted_by(|a, b| a.score >= b.score));
+                for h in hits {
+                    let m = (0..memories).find(|&m| id(m) == h.memory_id).unwrap();
+                    assert!(
+                        (h.score - want[m]).abs() <= 1e-6 + want[m] * 1e-5,
+                        "case {case}, memory {m}: {} instead of {}", h.score, want[m],
+                    );
+                }
+            }
+            for e in 0..entities {
+                let name = format!("e_{e}");
+                let found = (0..memories).any(|m| seen[m] && links[m].contains(&e));
+                assert_eq!(graph.contains_seen_entity(&name), found);
+            }
+        }
     }
 
     #[test]
@@ -1812,7 +1565,6 @@ mod tests {
         for id in 0..3 {
             graph.upsert_memory(id, "", &[]);
         }
-        graph.seal();
         let entities = ["absent".to_owned()];
         assert!(
             graph

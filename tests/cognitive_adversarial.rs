@@ -529,10 +529,10 @@ fn valid_between_respects_exclusive_valid_to() {
 }
 
 #[test]
-fn gap_time_travel_lexical_filter_happens_after_top_cand_k() {
-    // GAP: `SeismicIndex::search` truncates to `cand_k` (`max(k*6, 32) * 4 = 128` for `k = 1`)
-    // before time-travel visibility filtering. 150 invisible newer docs with higher BM25 crowd
-    // out the single visible historical doc completely.
+fn time_travel_lexical_filter_runs_before_top_cand_k() {
+    // `SeismicIndex::search_among` applies time-travel visibility filtering inside the posting
+    // scan before top-`cand_k` truncation, so 150 invisible newer docs with higher BM25 no longer
+    // crowd out the single visible historical doc.
     let backend = Arc::new(SimBackend::new(2));
     let db = open_sim(backend);
     let agent = 5;
@@ -564,7 +564,6 @@ fn gap_time_travel_lexical_filter_happens_after_top_cand_k() {
         )
         .unwrap();
     }
-    db.seal_cognitive_index(agent);
 
     let lex_only = HybridWeights {
         semantic: 0.0,
@@ -585,11 +584,11 @@ fn gap_time_travel_lexical_filter_happens_after_top_cand_k() {
             ..Default::default()
         },
     );
-    assert!(
-        !hits.iter().any(|h| h.memory_id == old_id),
-        "expected gap: historical doc dropped behind 150 invisible newer BM25 hits"
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].memory_id, old_id,
+        "visible historical doc must survive 150 invisible newer BM25 hits"
     );
-    assert!(hits.is_empty());
 }
 
 #[test]
@@ -627,7 +626,6 @@ fn gap_supersession_flood_crowds_active_version_out_of_lexical_pool() {
             Some("deploy_status"),
         )
         .unwrap();
-    db.seal_cognitive_index(agent);
 
     let lex_only = HybridWeights {
         semantic: 0.0,
@@ -1139,7 +1137,6 @@ fn cognitive_core_persists_across_reopen_compact_and_crash_reboot() {
 
     let crashed = Arc::new(backend.crash_and_reboot(42));
     let reopened = open_sim(crashed);
-    // Do NOT call seal_cognitive_index — reopen must auto-seal.
     let hits = reopened.search_cognitive(
         agent,
         "Atlas",
@@ -1742,7 +1739,7 @@ fn low_level_hyperbolic_delete_and_reupsert() {
 }
 
 #[test]
-fn low_level_seismic_delete_seal_and_exact_equivalence() {
+fn low_level_seismic_delete_and_revive() {
     let mut idx = SeismicIndex::new();
     for i in 0..140u64 {
         let text = if i % 2 == 0 {
@@ -1759,25 +1756,16 @@ fn low_level_seismic_delete_seal_and_exact_equivalence() {
         assert!(!idx.delete(i));
     }
     assert!(!idx.delete(9999));
-    idx.seal();
 
-    let (exact_hits, _) = idx.search("distributed storage delta", 15, true);
-    let (approx_hits, _) = idx.search("distributed storage delta", 15, false);
-    let baseline = idx.search_exact_bm25("distributed storage delta", 15);
-
-    assert!(exact_hits.iter().all(|h| h.id % 2 == 1));
-    assert!(approx_hits.iter().all(|h| h.id % 2 == 1));
-    assert!(baseline.iter().all(|h| h.id % 2 == 1));
-    assert_eq!(exact_hits.len(), baseline.len());
-    for (a, b) in exact_hits.iter().zip(&baseline) {
-        assert_eq!(a.id, b.id);
-        assert!((a.score - b.score).abs() < 1e-5);
-    }
+    let hits = idx.search("distributed storage delta", 15);
+    let first_odd: Vec<u64> = (0..15).map(|i| i * 2 + 1).collect();
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), first_odd);
+    assert!(hits.iter().all(|h| h.score == hits[0].score));
+    assert!(idx.search("delta", 15).is_empty());
 
     // Re-inserting a deleted ID revives it with updated text.
     idx.insert(2, "unique revived phoenix token");
-    idx.seal();
-    let (revived, _) = idx.search("phoenix", 5, true);
+    let revived = idx.search("phoenix", 5);
     assert_eq!(revived.len(), 1);
     assert_eq!(revived[0].id, 2);
 }

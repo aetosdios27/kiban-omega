@@ -481,7 +481,6 @@ fn decay_crystals_and_cognitive_state_consistent_across_checkpoint_reopen() {
             },
         )
         .unwrap();
-        db.seal_cognitive_index(7);
         db.flush_checkpoint().unwrap().unwrap();
 
         top_before = db.top_important(7, 10);

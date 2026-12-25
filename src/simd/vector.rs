@@ -4,6 +4,9 @@
 //! Every SIMD kernel is dynamically dispatched via `is_x86_feature_detected!` and
 //! verified against its scalar reference in differential tests.
 
+#[cfg(target_arch = "x86_64")]
+use crate::simd::pocket::prefetch_read;
+
 /// Portable scalar IEEE-754 `f32` to `f16` (binary16) conversion using round-to-nearest-even.
 #[inline]
 pub fn f32_to_f16_bits_scalar(x: f32) -> u16 {
@@ -315,10 +318,11 @@ unsafe fn dot_f16_f32_4x_avx2_f16c(
     r2: &[u16],
     r3: &[u16],
     q: &[f32],
+    next: Option<[*const u16; 4]>,
 ) -> [f32; 4] {
     use std::arch::x86_64::{
-        __m128i, _mm_loadu_si128, _mm256_cvtph_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
-        _mm256_setzero_ps,
+        __m128i, _MM_HINT_T0, _mm_loadu_si128, _mm_prefetch, _mm256_cvtph_ps, _mm256_fmadd_ps,
+        _mm256_loadu_ps, _mm256_setzero_ps,
     };
 
     let n = q.len();
@@ -335,6 +339,13 @@ unsafe fn dot_f16_f32_4x_avx2_f16c(
     let mut i = 0usize;
 
     while i + 16 <= n {
+        if let Some(next) = next
+            && i.is_multiple_of(32)
+        {
+            for row in next {
+                _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(i).cast());
+            }
+        }
         let vq0 = unsafe { _mm256_loadu_ps(qp.add(i)) };
         let v0a = _mm256_cvtph_ps(unsafe { _mm_loadu_si128(p0.add(i) as *const __m128i) });
         acc0 = _mm256_fmadd_ps(v0a, vq0, acc0);
@@ -488,7 +499,7 @@ pub fn dot_f16_f32_4x(
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2, F16C, and FMA verified at runtime; all slice lengths asserted above.
-            return unsafe { dot_f16_f32_4x_avx2_f16c(r0, r1, r2, r3, q) };
+            return unsafe { dot_f16_f32_4x_avx2_f16c(r0, r1, r2, r3, q, None) };
         }
     }
     [
@@ -543,7 +554,10 @@ unsafe fn batch_dot_f16_f32_indexed_avx2_f16c(
         let r1 = &matrix_f16[o1 * dim..(o1 + 1) * dim];
         let r2 = &matrix_f16[o2 * dim..(o2 + 1) * dim];
         let r3 = &matrix_f16[o3 * dim..(o3 + 1) * dim];
-        let s = unsafe { dot_f16_f32_4x_avx2_f16c(r0, r1, r2, r3, q) };
+        // These rows are all over a large matrix, so the next ones are asked for in time.
+        let next = row_offsets[i + 4..].first_chunk::<4>();
+        let next = next.map(|next| next.map(|o| matrix_f16[o as usize * dim..].as_ptr()));
+        let s = unsafe { dot_f16_f32_4x_avx2_f16c(r0, r1, r2, r3, q, next) };
         out_scores[i] = s[0];
         out_scores[i + 1] = s[1];
         out_scores[i + 2] = s[2];
@@ -618,7 +632,7 @@ unsafe fn batch_dot_f16_f32_contiguous_avx2_f16c(
         let r1 = &matrix_f16[base + dim..base + 2 * dim];
         let r2 = &matrix_f16[base + 2 * dim..base + 3 * dim];
         let r3 = &matrix_f16[base + 3 * dim..base + 4 * dim];
-        let s = unsafe { dot_f16_f32_4x_avx2_f16c(r0, r1, r2, r3, q) };
+        let s = unsafe { dot_f16_f32_4x_avx2_f16c(r0, r1, r2, r3, q, None) };
         out_scores[i] = s[0];
         out_scores[i + 1] = s[1];
         out_scores[i + 2] = s[2];
@@ -932,61 +946,259 @@ pub fn fastscan_4bit_lut_32_scalar(
     }
 }
 
-/// AVX2 `VPSHUFB` 4-bit LUT FastScan kernel: evaluates 32 vectors × 2 coordinates per
-/// 32-byte code group in ~4 AVX2 instructions (zero branches, 100% bit-identical to
-/// [`fastscan_4bit_lut_32_scalar`]).
+/// AVX2 `VPSHUFB` 4-bit LUT FastScan kernel, 100% bit-identical to
+/// [`fastscan_4bit_lut_32_scalar`].
+///
+/// Two table lookups give 32 bytes each, one per vector, and 32 `u16` sums do not fit in one
+/// register. Widening every lookup would take most of the time. Instead `both` adds pairs of bytes
+/// as if they were one `u16`, so it ends up with the sum of the low ones plus 256 times that of the
+/// high ones, and `high` adds the high ones alone. All of it is modulo 2^16, like the sums.
 ///
 /// # Safety
-/// Caller must ensure AVX2 is available, `luts.len()` is even, and
+/// Caller must ensure AVX2 is available, `luts.len()` is even and
 /// `packed_codes.len() == (luts.len() / 2) * 32`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fastscan_4bit_lut_32_avx2(
+unsafe fn fastscan_4bit_lut_32_avx2(packed_codes: &[u8], luts: &[[u8; 16]], out: &mut [u16; 32]) {
+    use std::arch::x86_64::*;
+
+    let low_mask = _mm256_set1_epi8(0x0F);
+    let mut both = _mm256_setzero_si256();
+    let mut high = _mm256_setzero_si256();
+    for (codes, lut) in packed_codes.as_chunks::<32>().0.iter().zip(luts.as_chunks::<2>().0) {
+        // SAFETY: 32 bytes are there to read.
+        let codes = unsafe { _mm256_loadu_si256(codes.as_ptr().cast()) };
+        let lo_nib = _mm256_and_si256(codes, low_mask);
+        let hi_nib = _mm256_and_si256(_mm256_srli_epi16::<4>(codes), low_mask);
+        let res0 = _mm256_shuffle_epi8(table_avx2(&lut[0]), lo_nib);
+        let res1 = _mm256_shuffle_epi8(table_avx2(&lut[1]), hi_nib);
+        both = _mm256_add_epi16(both, res0);
+        both = _mm256_add_epi16(both, res1);
+        high = _mm256_add_epi16(high, _mm256_srli_epi16::<8>(res0));
+        high = _mm256_add_epi16(high, _mm256_srli_epi16::<8>(res1));
+    }
+    both_and_high_avx2(both, high, out);
+}
+
+/// A table for both halves of a register.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn table_avx2(lut: &[u8; 16]) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // SAFETY: 16 bytes are there to read.
+    _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(lut.as_ptr().cast()) })
+}
+
+/// The 32 sums, if every `u16` of `both` is the one of an even vector plus 256 times that of the
+/// next, and those of `high` are the ones of the odd vectors.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn both_and_high_avx2(
+    both: std::arch::x86_64::__m256i,
+    high: std::arch::x86_64::__m256i,
+    out: &mut [u16; 32],
+) {
+    use std::arch::x86_64::*;
+    let low = _mm256_sub_epi16(both, _mm256_slli_epi16::<8>(high));
+    // `low` has vectors 0, 2, .. and `high` 1, 3, .., the first 16 in the lower half of both.
+    let a = _mm256_unpacklo_epi16(low, high);
+    let b = _mm256_unpackhi_epi16(low, high);
+    // SAFETY: `out` is 64 bytes.
+    unsafe {
+        let out: *mut __m256i = out.as_mut_ptr().cast();
+        _mm256_storeu_si256(out, _mm256_permute2x128_si256::<0x20>(a, b));
+        _mm256_storeu_si256(out.add(1), _mm256_permute2x128_si256::<0x31>(a, b));
+    }
+}
+
+/// Defines [`fastscan_4bit_small_lut_32`] for a kind of CPU. `$upper` gets the upper 4 bits of
+/// every byte.
+#[cfg(target_arch = "x86_64")]
+macro_rules! fastscan_4bit_small_lut_32 {
+    ($name:ident, $features:literal, $upper:expr) => {
+        #[target_feature(enable = $features)]
+        fn $name(packed_codes: &[u8], next: &[u8], luts: &[[u8; 16]], out: &mut [u16; 32]) {
+            use std::arch::x86_64::*;
+            let lower = |codes| _mm256_and_si256(codes, _mm256_set1_epi8(0x0F));
+            let upper = $upper;
+            let mut both = _mm256_setzero_si256();
+            let mut high = _mm256_setzero_si256();
+            let (rows, rest) = packed_codes.as_chunks::<32>().0.as_chunks::<4>();
+            let rows = rows.iter().map(|four| &four[..]).chain([rest]);
+            for (i, (rows, luts)) in rows.zip(luts.chunks(8)).enumerate() {
+                prefetch_read(next.as_ptr().wrapping_add(i * 128));
+                prefetch_read(next.as_ptr().wrapping_add(i * 128 + 64));
+                let mut sum = _mm256_setzero_si256();
+                for (row, lut) in rows.iter().zip(luts.as_chunks::<2>().0) {
+                    // SAFETY: 32 bytes are there to read.
+                    let codes = unsafe { _mm256_loadu_si256(row.as_ptr().cast()) };
+                    let a = _mm256_shuffle_epi8(table_avx2(&lut[0]), lower(codes));
+                    let b = _mm256_shuffle_epi8(table_avx2(&lut[1]), upper(codes));
+                    sum = _mm256_add_epi8(sum, _mm256_add_epi8(a, b));
+                }
+                both = _mm256_add_epi16(both, sum);
+                high = _mm256_add_epi16(high, _mm256_srli_epi16::<8>(sum));
+            }
+            both_and_high_avx2(both, high, out);
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+fastscan_4bit_small_lut_32!(fastscan_4bit_small_lut_32_avx2, "avx2", |codes| {
+    _mm256_and_si256(_mm256_srli_epi16::<4>(codes), _mm256_set1_epi8(0x0F))
+});
+#[cfg(target_arch = "x86_64")]
+fastscan_4bit_small_lut_32!(fastscan_4bit_small_lut_32_gfni, "avx2,gfni", |codes| {
+    // A matrix that moves the upper 4 bits down and has nothing for the others.
+    _mm256_gf2p8affine_epi64_epi8::<0>(codes, _mm256_set1_epi64x(0x1020_4080_0000_0000))
+});
+
+/// [`fastscan_4bit_lut_32`] for tables with so small entries that those for one vector from eight
+/// tables in a row, starting at a multiple of eight, never add up to more than 255. Most of the
+/// adding is done with bytes then. It also has the CPU fetch the codes it will be called with
+/// `next`.
+#[inline]
+pub(crate) fn fastscan_4bit_small_lut_32(
     packed_codes: &[u8],
+    next: &[u8],
     luts: &[[u8; 16]],
     out: &mut [u16; 32],
 ) {
-    use std::arch::x86_64::{
-        __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi16, _mm256_and_si256,
-        _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cvtepu8_epi16,
-        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256,
-        _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
-    };
-
-    let num_groups = luts.len() / 2;
-
-    let low_mask = _mm256_set1_epi8(0x0F);
-    let mut acc_lo = _mm256_setzero_si256(); // vectors 0..16 as u16
-    let mut acc_hi = _mm256_setzero_si256(); // vectors 16..32 as u16
-
-    let cp = packed_codes.as_ptr();
-    for g in 0..num_groups {
-        let codes = unsafe { _mm256_loadu_si256(cp.add(g * 32) as *const __m256i) };
-        let lo_nib = _mm256_and_si256(codes, low_mask);
-        let hi_nib = _mm256_and_si256(_mm256_srli_epi16::<4>(codes), low_mask);
-
-        let lut0_128 = unsafe { _mm_loadu_si128(luts[2 * g].as_ptr() as *const __m128i) };
-        let lut1_128 = unsafe { _mm_loadu_si128(luts[2 * g + 1].as_ptr() as *const __m128i) };
-        let lut0 = _mm256_broadcastsi128_si256(lut0_128);
-        let lut1 = _mm256_broadcastsi128_si256(lut1_128);
-
-        let res0 = _mm256_shuffle_epi8(lut0, lo_nib);
-        let res1 = _mm256_shuffle_epi8(lut1, hi_nib);
-
-        // Zero-extend low 16 bytes (vectors 0..16) and high 16 bytes (vectors 16..32) to u16
-        let r0_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(res0));
-        let r0_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(res0));
-        let r1_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(res1));
-        let r1_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(res1));
-
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_add_epi16(r0_lo, r1_lo));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_add_epi16(r0_hi, r1_hi));
+    assert_eq!(packed_codes.len(), luts.len() * 16, "fastscan_4bit_small_lut_32: 32 codes of two halves");
+    assert!(luts.len().is_multiple_of(2), "fastscan_4bit_small_lut_32: 32 codes of two halves");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("gfni") {
+            // SAFETY: AVX2 and GFNI verified at runtime.
+            return unsafe { fastscan_4bit_small_lut_32_gfni(packed_codes, next, luts, out) };
+        }
+        // SAFETY: AVX2 verified at runtime.
+        return unsafe { fastscan_4bit_small_lut_32_avx2(packed_codes, next, luts, out) };
     }
+    fastscan_4bit_lut_32_scalar(packed_codes, luts, out);
+}
 
-    unsafe {
-        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, acc_lo);
-        _mm256_storeu_si256(out.as_mut_ptr().add(16) as *mut __m256i, acc_hi);
+/// Portable reference of [`fastscan_scores_32`].
+pub fn fastscan_scores_32_scalar(
+    sums: &[u16; 32],
+    [offset, scale]: [f32; 2],
+    [times, plus]: [&[f32; 32]; 2],
+    min: f32,
+    scores: &mut [f32; 32],
+) -> u32 {
+    let mut above = 0;
+    for i in 0..32 {
+        scores[i] = (offset + sums[i] as f32 * scale) * times[i] + plus[i];
+        above |= u32::from(scores[i] > min) << i;
     }
+    above
+}
+
+/// # Safety
+/// Caller must ensure AVX2 is available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fastscan_scores_32_avx2(
+    sums: &[u16; 32],
+    [offset, scale]: [f32; 2],
+    [times, plus]: [&[f32; 32]; 2],
+    min: f32,
+    scores: &mut [f32; 32],
+) -> u32 {
+    use std::arch::x86_64::*;
+    let mut above = 0;
+    for i in 0..4 {
+        // SAFETY: all of the arrays have 32 elements.
+        unsafe {
+            let sums = _mm256_cvtepu16_epi32(_mm_loadu_si128(sums.as_ptr().add(i * 8).cast()));
+            let scaled = _mm256_mul_ps(_mm256_cvtepi32_ps(sums), _mm256_set1_ps(scale));
+            let unit = _mm256_add_ps(_mm256_set1_ps(offset), scaled);
+            let product = _mm256_mul_ps(unit, _mm256_loadu_ps(times.as_ptr().add(i * 8)));
+            let score = _mm256_add_ps(product, _mm256_loadu_ps(plus.as_ptr().add(i * 8)));
+            _mm256_storeu_ps(scores.as_mut_ptr().add(i * 8), score);
+            let over = _mm256_cmp_ps::<_CMP_GT_OQ>(score, _mm256_set1_ps(min));
+            above |= (_mm256_movemask_ps(over) as u32) << (i * 8);
+        }
+    }
+    above
+}
+
+/// Turns the sums from [`fastscan_4bit_lut_32`] into scores, `(offset + sum * scale) * times + plus`,
+/// and returns which of them are above `min`: bit `i` is for vector `i`.
+#[inline]
+pub fn fastscan_scores_32(
+    sums: &[u16; 32],
+    offset_and_scale: [f32; 2],
+    times_and_plus: [&[f32; 32]; 2],
+    min: f32,
+    scores: &mut [f32; 32],
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 verified at runtime.
+        return unsafe { fastscan_scores_32_avx2(sums, offset_and_scale, times_and_plus, min, scores) };
+    }
+    fastscan_scores_32_scalar(sums, offset_and_scale, times_and_plus, min, scores)
+}
+
+/// Portable reference of [`sum_2bit_codes_32`].
+pub fn sum_2bit_codes_32_scalar(codes: &[u8], lanes: u32, [small, large]: [f32; 2], sums: &mut [f32]) {
+    for (row, sums) in codes.as_chunks::<32>().0.iter().zip(sums.as_chunks_mut::<4>().0) {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let set = |bit: usize| {
+                let is_set = |lane: &usize| lanes >> lane & 1 == 1 && row[*lane] >> bit & 1 == 1;
+                (0..32).filter(is_set).count() as i32
+            };
+            let (low, high) = (set(i * 2), set(i * 2 + 1));
+            let all = lanes.count_ones() as i32;
+            *sum = (high + low - all) as f32 * large + (high - low) as f32 * small;
+        }
+    }
+}
+
+/// # Safety
+/// Caller must ensure AVX2 and POPCNT are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn sum_2bit_codes_32_avx2(codes: &[u8], lanes: u32, [small, large]: [f32; 2], sums: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let all = lanes.count_ones() as i32;
+    for (row, sums) in codes.as_chunks::<32>().0.iter().zip(sums.as_chunks_mut::<4>().0) {
+        // SAFETY: 32 bytes are there to read.
+        let row = unsafe { _mm256_loadu_si256(row.as_ptr().cast()) };
+        // How many of the lanes have a bit, which has to be the highest of every byte.
+        let count = |row: __m256i| (_mm256_movemask_epi8(row) as u32 & lanes).count_ones() as i32;
+        let set = [
+            count(_mm256_slli_epi16::<7>(row)),
+            count(_mm256_slli_epi16::<6>(row)),
+            count(_mm256_slli_epi16::<5>(row)),
+            count(_mm256_slli_epi16::<4>(row)),
+            count(_mm256_slli_epi16::<3>(row)),
+            count(_mm256_slli_epi16::<2>(row)),
+            count(_mm256_slli_epi16::<1>(row)),
+            count(row),
+        ];
+        for (sum, &[low, high]) in sums.iter_mut().zip(set.as_chunks::<2>().0) {
+            *sum = (high + low - all) as f32 * large + (high - low) as f32 * small;
+        }
+    }
+}
+
+/// Adds up the 2-bit codes of some of 32 vectors, coordinate by coordinate. The codes 0 to 3 are
+/// `-large`, `-small`, `small` and `large`. They are packed like those of [`fastscan_4bit_lut_32`],
+/// and bit `i` of `lanes` says whether vector `i` counts.
+pub fn sum_2bit_codes_32(codes: &[u8], lanes: u32, small_and_large: [f32; 2], sums: &mut [f32]) {
+    assert_eq!(codes.len(), sums.len() * 8, "sum_2bit_codes_32: a byte per vector and 4 sums");
+    assert!(codes.len().is_multiple_of(32), "sum_2bit_codes_32: 32 vectors");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("popcnt") {
+        // SAFETY: AVX2 and POPCNT verified at runtime.
+        return unsafe { sum_2bit_codes_32_avx2(codes, lanes, small_and_large, sums) };
+    }
+    sum_2bit_codes_32_scalar(codes, lanes, small_and_large, sums);
 }
 
 /// Hardware-dispatched 4-bit LUT FastScan over 32 vectors (`AVX2 VPSHUFB` + scalar fallback).
@@ -1067,13 +1279,13 @@ mod tests {
             );
         }
 
-        // 3. fastscan_4bit_lut_32 bit-exact differential
-        for &groups in &[1usize, 4, 16, 64, 256] {
+        // 3. fastscan_4bit_lut_32 bit-exact differential, also where the sums overflow
+        for (groups, max) in [(1usize, 120), (4, 120), (16, 256), (64, 256), (256, 120), (600, 256)] {
             let codes: Vec<u8> = (0..groups * 32)
                 .map(|_| (rng.next_u64() & 0xFF) as u8)
                 .collect();
             let luts: Vec<[u8; 16]> = (0..groups * 2)
-                .map(|_| std::array::from_fn(|_| (rng.next_u64() % 120) as u8))
+                .map(|_| std::array::from_fn(|_| (rng.next_u64() % max) as u8))
                 .collect();
             let mut out_scalar = [0u16; 32];
             let mut out_simd = [0u16; 32];
@@ -1083,6 +1295,61 @@ mod tests {
                 out_scalar, out_simd,
                 "fastscan_4bit_lut_32 bit mismatch at groups={groups}"
             );
+            // The same with small tables, whichever way the CPU could do it. The largest sums that
+            // still fit into a byte have to come out right too.
+            let small = |rng: &mut Rng, most: u8| -> Vec<[u8; 16]> {
+                (0..groups * 2).map(|_| std::array::from_fn(|_| (rng.next_u64() % (most as u64 + 1)) as u8)).collect()
+            };
+            let mut full = small(&mut rng, 31);
+            for (i, lut) in full.iter_mut().enumerate() {
+                *lut = [if i % 8 == 0 { 255 - 7 * 31 } else { 31 }; 16];
+            }
+            for luts in [small(&mut rng, 31), small(&mut rng, 3), full] {
+                fastscan_4bit_lut_32_scalar(&codes, &luts, &mut out_scalar);
+                for next in [&codes[..], &[]] {
+                    fastscan_4bit_small_lut_32(&codes, next, &luts, &mut out_simd);
+                    assert_eq!(out_scalar, out_simd);
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        out_simd = [0; 32];
+                        // SAFETY: AVX2 is there.
+                        unsafe { fastscan_4bit_small_lut_32_avx2(&codes, next, &luts, &mut out_simd) };
+                        assert_eq!(out_scalar, out_simd);
+                    }
+                }
+            }
+
+            // 4. fastscan_scores_32 bit-exact differential
+            let times = std::array::from_fn(|i| if i == 7 { f32::NAN } else { rng.next_f32() });
+            let plus = std::array::from_fn(|_| rng.next_f32());
+            let line = [rng.next_f32(), rng.next_f32() * 1e-3];
+            for min in [f32::NEG_INFINITY, 0.0, rng.next_f32(), f32::INFINITY] {
+                let (mut a, mut b) = ([0.0; 32], [0.0; 32]);
+                let above = fastscan_scores_32_scalar(&out_scalar, line, [&times, &plus], min, &mut a);
+                assert_eq!(fastscan_scores_32(&out_simd, line, [&times, &plus], min, &mut b), above);
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn differential_sum_2bit_codes_vs_scalar() {
+        let mut rng = Rng(0x5C0D_E55C_0DE5_0001);
+        for groups in [1, 2, 48, 192] {
+            let codes: Vec<u8> = (0..groups * 32).map(|_| rng.next_u64() as u8).collect();
+            for lanes in [0, 1, 1 << 31, 0xFFFF, rng.next_u64() as u32, u32::MAX] {
+                let (mut a, mut b) = (vec![1.0; groups * 4], vec![2.0; groups * 4]);
+                sum_2bit_codes_32_scalar(&codes, lanes, [0.45, 1.51], &mut a);
+                sum_2bit_codes_32(&codes, lanes, [0.45, 1.51], &mut b);
+                assert_eq!(a, b);
+                for (i, sum) in a.iter().enumerate() {
+                    let of = |lane: usize| {
+                        [-1.51, -0.45, 0.45, 1.51][(codes[i / 4 * 32 + lane] >> (i % 4 * 2) & 3) as usize]
+                    };
+                    let slow: f32 = (0..32).filter(|lane| lanes >> lane & 1 == 1).map(of).sum();
+                    assert!((sum - slow).abs() < 1e-4, "{sum} {slow}");
+                }
+            }
         }
     }
 
