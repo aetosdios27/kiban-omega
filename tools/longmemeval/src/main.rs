@@ -898,7 +898,6 @@ fn main() {
             .unwrap();
         mid_to_doc.insert(mid, d.doc_id);
     }
-    db.seal_cognitive_index(1);
     db.sync_all().unwrap();
 
     // Calibrated abstention threshold: nomic-embed-text cosines sit higher (~0.58-0.85) than 384-dim hash projections

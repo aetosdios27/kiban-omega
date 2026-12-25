@@ -2178,9 +2178,6 @@ impl<B: StorageBackend> KibanOmega<B> {
                 );
                 idx.set_revision(rec.memory_id, revision);
             }
-            for idx in cog_map.values_mut() {
-                idx.seal();
-            }
         }
         Ok(())
     }
@@ -3786,7 +3783,7 @@ impl<B: StorageBackend> KibanOmega<B> {
 
     /// Phase V3 — Stores a cognitive agent memory through the Light-Cone WAL + `GF(2^8)` parity
     /// and indexes it online across:
-    /// - **V1 TurboQuant + QJL** (`3 b/dim` unbiased vector search)
+    /// - **V1 TurboQuant** (`2 b/dim` centered block-quantized vector search + `f16` exact rerank)
     /// - **V2.1 Seismic** (SIGIR '24 sparse BM25 over B5 Elias-Fano)
     /// - **V2.2 HippoRAG-2** (ICML '25 sparse Personalized PageRank entity graph)
     /// - **Tropical Multi-`λ` Decay** + **`fact_key` Knowledge-Update Superseding**
@@ -3902,7 +3899,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         Ok((mem_id, tok2))
     }
 
-    /// Phase V3 — Hybrid cognitive search fusing TurboQuant+QJL (semantic) + Seismic (lexical)
+    /// Phase V3 — Hybrid cognitive search fusing 2-bit TurboQuant + `f16` rerank (semantic) + Seismic (lexical)
     /// + HippoRAG-2 PPR (multi-hop) + heterogeneous exponential decay + `fact_key` superseding
     /// + calibrated score-floor abstention.
     pub fn search_cognitive(
@@ -3939,14 +3936,6 @@ impl<B: StorageBackend> KibanOmega<B> {
         match cog.get(&agent_id) {
             Some(idx) => idx.search_time_travel(query_text, query_embedding, now_t, k, weights, tt),
             None => Vec::new(),
-        }
-    }
-
-    /// Compresses Seismic posting lists into B5 Elias-Fano and tightens block-max upper bounds.
-    pub fn seal_cognitive_index(&self, agent_id: u32) {
-        let mut cog = self.cognitive.write().unwrap();
-        if let Some(idx) = cog.get_mut(&agent_id) {
-            idx.seal();
         }
     }
 
@@ -5205,15 +5194,13 @@ mod tests {
         );
     }
 
-    /// Regression test: `KibanOmega::open` must automatically `seal()` rebuilt cognitive
-    /// indexes so 2-hop HippoRAG-2 PPR and Elias-Fano Seismic work immediately after reopen
-    /// without requiring callers to invoke `seal_cognitive_index()` manually.
+    /// Right after a reopen, a search has to find memories two hops away.
     #[test]
-    fn reopen_auto_seals_cognitive_index_for_immediate_ppr_and_seismic() {
+    fn two_hop_memories_are_found_right_after_reopen() {
         use crate::cognitive::HybridWeights;
 
         let dir = std::env::temp_dir().join(format!(
-            "kiban_omega_cog_autoseal_{}",
+            "kiban_omega_cog_reopen_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5252,12 +5239,11 @@ mod tests {
             id2
         };
 
-        // Reopen from disk and search immediately WITHOUT calling seal_cognitive_index()
         let db2 = KibanOmega::open(&dir, opts).unwrap();
         let hits = db2.search_cognitive(9, "Elena", &emb_a, 120.0, 5, HybridWeights::default());
         assert!(
             hits.iter().any(|h| h.memory_id == id_hop2),
-            "2-hop memory must be immediately retrievable after reopen without manual seal: {hits:?}"
+            "2-hop memory must be immediately retrievable after reopen: {hits:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,7 @@
-//! Phase V2 Benchmark — Seismic (SIGIR '24) + HippoRAG-2 PPR (ICML '25) + MUVERA (NeurIPS '24).
+//! Phase V2 Benchmark — BM25 + HippoRAG-2 PPR (ICML '25) + MUVERA (NeurIPS '24).
 //!
 //! Measures:
-//! 1. Seismic sparse BM25 latency (us) & block skip-rate (%) at N = 100,000 records.
+//! 1. BM25 text search latency (us) at N = 100,000 records.
 //! 2. HippoRAG-2 sparse PPR latency (us) on 50,000 nodes / 200,000 edges (10 iterations).
 //! 3. MUVERA FDE vs mean-pooling Pearson correlation with exact MaxSim.
 
@@ -37,7 +37,7 @@ fn percentiles_us(mut s: Vec<u64>) -> (f64, f64) {
 }
 
 fn bench_seismic_100k() {
-    println!("\n=== V2.1: Seismic Block-Summary Sparse Index (N = 100,000 docs, B5 Elias-Fano) ===");
+    println!("\n=== V2.1: BM25 text search (N = 100,000 docs) ===");
     let topics = [
         "storage engine wal parity recovery frame lsn",
         "rust allocator cache prefetch latency p99",
@@ -60,9 +60,6 @@ fn bench_seismic_100k() {
         let doc = format!("doc_{i} {t1}{rare}");
         idx.insert(i, &doc);
     }
-    let t_seal = Instant::now();
-    idx.seal();
-    println!("  Sealed 100k docs (Elias-Fano + block summaries) in {:.1} ms", t_seal.elapsed().as_secs_f64() * 1000.0);
 
     let queries = [
         "storage engine wal parity raretoken_0",
@@ -72,34 +69,19 @@ fn bench_seismic_100k() {
         "rateless iblt xor peeling",
     ];
 
-    let mut exact_lat = Vec::new();
-    let mut fast_lat = Vec::new();
-    let mut skip_sum = 0.0f64;
+    let mut lat = Vec::new();
     let mut acc = 0u64;
 
     for i in 0..100usize {
         let q = queries[i % queries.len()];
         let t0 = Instant::now();
-        let ex = idx.search_exact_bm25(q, 10);
-        exact_lat.push(t0.elapsed().as_nanos() as u64);
-
-        let t0 = Instant::now();
-        let (fs, stats) = idx.search(q, 10, false);
-        fast_lat.push(t0.elapsed().as_nanos() as u64);
-        skip_sum += stats.skip_rate();
-        acc = acc.wrapping_add(ex.len() as u64 + fs.len() as u64);
+        let hits = idx.search(q, 10);
+        lat.push(t0.elapsed().as_nanos() as u64);
+        acc = acc.wrapping_add(hits.len() as u64);
     }
     black_box(acc);
-    let (e50, e99) = percentiles_us(exact_lat);
-    let (f50, f99) = percentiles_us(fast_lat);
-    println!(
-        "  Full BM25 scan:      p50={e50:7.1}us  p99={e99:7.1}us"
-    );
-    println!(
-        "  Seismic block-skip:  p50={f50:7.1}us  p99={f99:7.1}us  (avg block skip-rate={:.1}%, speedup={:.2}x)",
-        skip_sum / 100.0 * 100.0,
-        e50 / f50
-    );
+    let (p50, p99) = percentiles_us(lat);
+    println!("  Search:              p50={p50:7.1}us  p99={p99:7.1}us");
 }
 
 fn bench_hipporag_ppr_50k() {

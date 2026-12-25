@@ -157,9 +157,6 @@ fn bench_cognitive_scale(dim: usize, n: usize, n_queries: usize, with_hybrid: bo
             );
         }
     }
-    if with_hybrid {
-        idx.seal();
-    }
     let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
     let sem_weights = HybridWeights {

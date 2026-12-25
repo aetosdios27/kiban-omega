@@ -70,17 +70,21 @@ impl PkIoScheduler {
     /// foreground requests remain.
     #[inline]
     pub fn run_foreground<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.fg_waiting.fetch_add(1, Ordering::AcqRel);
-        let res = {
-            let _gate = self.io_gate.lock().unwrap();
-            f()
-        };
-        if self.fg_waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Wake any background workers parked waiting for foreground traffic to clear.
-            let _g = self.io_gate.lock().unwrap();
-            self.bg_cv.notify_all();
+        struct FgGuard<'a>(&'a PkIoScheduler);
+        impl Drop for FgGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.fg_waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    // Wake any background workers parked waiting for foreground traffic to clear
+                    // while `io_gate` is still held by the caller, so a background slice cannot
+                    // slip in and delay `run_foreground`'s return.
+                    self.0.bg_cv.notify_all();
+                }
+            }
         }
-        res
+        self.fg_waiting.fetch_add(1, Ordering::AcqRel);
+        let _gate = self.io_gate.lock().unwrap();
+        let _guard = FgGuard(self);
+        f()
     }
 
     /// Executes a single background slice, parking first if any foreground I/O is queued.
@@ -146,5 +150,94 @@ impl PkIoScheduler {
             slices_executed: slices,
             yields_to_foreground: yields,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn foreground_return_is_not_blocked_by_background_slice() {
+        // Each round runs a background slice that holds `io_gate` until `fg_waiting > 0`,
+        // then releases it so `run_foreground` runs. Subsequent background slices wait until
+        // `fg_returned` is set right after `run_foreground` returns.
+        //
+        // With the fix, `run_foreground` decrements `fg_waiting` and notifies `bg_cv` while
+        // still holding `io_gate` and never re-acquires `io_gate`, so `run_foreground` always
+        // returns and unblocks the background workers immediately without sleeping.
+        //
+        // Before the fix, dropping `io_gate` before re-acquiring it to notify `bg_cv` allowed a
+        // background slice to grab `io_gate` first and deadlock against `fg_returned` until the
+        // safety timeout fires.
+        const ROUNDS: usize = 40;
+        for round in 0..ROUNDS {
+            let sched = Arc::new(PkIoScheduler::new(16 * 1024));
+            let (first_running_tx, first_running_rx) = mpsc::channel();
+            let fg_returned = Arc::new((Mutex::new(false), Condvar::new()));
+            let bg_stalled = Arc::new(AtomicBool::new(false));
+            let slice_num = Arc::new(AtomicUsize::new(0));
+
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let sched = Arc::clone(&sched);
+                    let first_running_tx = first_running_tx.clone();
+                    let fg_returned = Arc::clone(&fg_returned);
+                    let bg_stalled = Arc::clone(&bg_stalled);
+                    let slice_num = Arc::clone(&slice_num);
+                    thread::spawn(move || {
+                        for _ in 0..4 {
+                            sched.run_background_slice(|| {
+                                let n = slice_num.fetch_add(1, Ordering::SeqCst);
+                                if n == 0 {
+                                    let _ = first_running_tx.send(());
+                                    let deadline = Instant::now() + Duration::from_secs(60);
+                                    while sched.foreground_waiting() == 0 {
+                                        assert!(
+                                            Instant::now() < deadline,
+                                            "no foreground op queued"
+                                        );
+                                        thread::yield_now();
+                                    }
+                                } else {
+                                    let (lock, cv) = &*fg_returned;
+                                    let guard = lock.lock().unwrap();
+                                    let (guard, timeout) = cv
+                                        .wait_timeout_while(
+                                            guard,
+                                            Duration::from_secs(1),
+                                            |returned| !*returned,
+                                        )
+                                        .unwrap();
+                                    if !*guard && timeout.timed_out() {
+                                        bg_stalled.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            });
+                        }
+                    })
+                })
+                .collect();
+
+            first_running_rx.recv().unwrap();
+            sched.run_foreground(|| {});
+            {
+                let (lock, cv) = &*fg_returned;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            for w in workers {
+                w.join().unwrap();
+            }
+            assert!(
+                !bg_stalled.load(Ordering::SeqCst),
+                "round {round}: a background slice grabbed io_gate before run_foreground returned"
+            );
+        }
     }
 }

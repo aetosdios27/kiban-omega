@@ -1,28 +1,24 @@
-//! Seismic (SIGIR '24 Best Paper) Block-Summary Sparse Lexical Index over B5 Elias-Fano.
+//! Text search over the memories: BM25, always over all postings of the question's terms.
 //!
-//! Stores BM25/TF-IDF term posting lists partitioned into fixed-size blocks (`BLOCK_SIZE = 64`)
-//! with:
-//! - B5 [`EliasFano`] monotone compression for each posting list's sorted internal doc-IDs,
-//! - Per-block maximum impact upper bound (`block_max_score`) for exact Block-Max WAND /
-//!   Seismic early block skipping,
-//! - Exact skip-rate telemetry (`blocks_evaluated`, `blocks_skipped`) on every query.
+//! A posting carries all a score needs, so scores are worked out eight at a time and added up in
+//! one array over the memories. The best are then picked from that array.
 
-use std::cell::RefCell;
-use std::cmp::Ordering;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
 use super::stem::{stem, stem_ascii_in_place};
-use crate::index::EliasFano;
+use crate::simd::select::{find_at_least, guess_least};
 
-/// Number of postings per Seismic block.
-pub const SEISMIC_BLOCK_SIZE: usize = 64;
 
 const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
 const BM25_K1_PLUS_1: f32 = BM25_K1 + 1.0;
 const BM25_K1_ONE_MINUS_B: f32 = BM25_K1 * (1.0 - BM25_B);
 const BM25_K1_B: f32 = BM25_K1 * BM25_B;
+
+/// How many memories are scored at a time: few enough for their scores to stay in the L2 cache.
+const STRETCH: usize = 1 << 15;
 
 /// Fast non-cryptographic hasher for internal vocabulary / slot maps.
 #[derive(Clone, Copy, Debug, Default)]
@@ -258,115 +254,19 @@ fn is_stopword(s: &str) -> bool {
     )
 }
 
+/// That a memory uses a term, and all else that its score depends on.
 #[derive(Clone, Copy, Debug)]
-struct PostingBlock {
-    /// Start index into the posting list's `doc_ids` / `tfs` arrays.
-    start: u32,
+#[repr(C)]
+struct Posting {
+    slot: u32,
+    /// How often it uses the term.
+    tf: u16,
+    /// How long the memory is, or [`LONG`].
     len: u16,
-    /// Maximum `tf` inside this block (for unconditionally valid dynamic BM25 upper bounds).
-    max_tf: u16,
-    /// Minimum `doc_len` inside this block (for unconditionally valid dynamic BM25 upper bounds).
-    min_dl: u32,
-    /// Maximum internal doc slot inside this block (monotone, enables O(1) BMW block skipping).
-    max_doc: u32,
-    /// Tightened maximum `tf_norm` inside this block (exact after `seal()`).
-    max_tf_norm: f32,
 }
 
-#[derive(Clone, Debug)]
-struct PostingList {
-    /// Monotonically increasing internal doc slots (compact `u32`).
-    doc_ids: Vec<u32>,
-    /// Raw term frequencies aligned with `doc_ids`.
-    tfs: Vec<u16>,
-    /// Compressed Elias-Fano representation built on `seal()`.
-    ef_doc_ids: Option<EliasFano>,
-    /// Partitioned Seismic blocks with per-block max impact summary.
-    blocks: Vec<PostingBlock>,
-    /// Block indices pre-sorted by descending `max_tf_norm` (populated on `seal()`).
-    block_order: Vec<u32>,
-    /// Cached maximum `max_tf_norm` across all blocks.
-    list_max_tf_norm: f32,
-    /// Cached maximum `tf` across the list (for unsealed exact upper bound).
-    list_max_tf: u16,
-    /// Cached minimum `dl` across the list (for unsealed exact upper bound).
-    list_min_dl: u32,
-}
-
-impl PostingList {
-    fn new() -> Self {
-        Self {
-            doc_ids: Vec::new(),
-            tfs: Vec::new(),
-            ef_doc_ids: None,
-            blocks: Vec::new(),
-            block_order: Vec::new(),
-            list_max_tf_norm: 0.0,
-            list_max_tf: 0,
-            list_min_dl: u32::MAX,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, internal_doc: u32, tf: u16, doc_len: u32, tf_norm_ub: f32) {
-        let idx = self.doc_ids.len();
-        self.doc_ids.push(internal_doc);
-        self.tfs.push(tf);
-        self.ef_doc_ids = None;
-        self.block_order.clear();
-
-        if tf > self.list_max_tf {
-            self.list_max_tf = tf;
-        }
-        if doc_len < self.list_min_dl {
-            self.list_min_dl = doc_len;
-        }
-        if tf_norm_ub > self.list_max_tf_norm {
-            self.list_max_tf_norm = tf_norm_ub;
-        }
-
-        if idx.is_multiple_of(SEISMIC_BLOCK_SIZE) {
-            self.blocks.push(PostingBlock {
-                start: idx as u32,
-                len: 1,
-                max_tf: tf,
-                min_dl: doc_len,
-                max_doc: internal_doc,
-                max_tf_norm: tf_norm_ub,
-            });
-        } else if let Some(last) = self.blocks.last_mut() {
-            last.len += 1;
-            last.max_doc = internal_doc;
-            if tf > last.max_tf {
-                last.max_tf = tf;
-            }
-            if doc_len < last.min_dl {
-                last.min_dl = doc_len;
-            }
-            if tf_norm_ub > last.max_tf_norm {
-                last.max_tf_norm = tf_norm_ub;
-            }
-        }
-    }
-}
-
-/// Telemetry returned alongside Seismic sparse search results.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SeismicStats {
-    pub blocks_evaluated: usize,
-    pub blocks_skipped: usize,
-}
-
-impl SeismicStats {
-    pub fn skip_rate(&self) -> f64 {
-        let tot = self.blocks_evaluated + self.blocks_skipped;
-        if tot == 0 {
-            0.0
-        } else {
-            self.blocks_skipped as f64 / tot as f64
-        }
-    }
-}
+/// Stands for all lengths that do not fit. Those are in `doc_lens`.
+const LONG: u16 = u16::MAX;
 
 /// Search hit returned by [`SeismicIndex`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -375,120 +275,103 @@ pub struct SparseHit {
     pub score: f32,
 }
 
-/// Reusable thread-local scratch buffers to eliminate per-query heap allocations and HashMaps.
-struct SeismicScratch {
+/// Reused between searches, so that they allocate next to nothing.
+#[derive(Default)]
+struct Scratch {
+    /// The scores of the memories in one stretch. All zero between searches.
     scores: Vec<f32>,
-    stamps: Vec<u32>,
+    /// The places with a score, if there are too few of them to look at all, and their scores.
     touched: Vec<u32>,
-    epoch: u32,
+    packed: Vec<f32>,
+    found: Vec<u32>,
     q_terms: Vec<(u32, f32)>,
 }
 
-impl SeismicScratch {
-    fn new() -> Self {
-        Self {
-            scores: Vec::new(),
-            stamps: Vec::new(),
-            touched: Vec::new(),
-            epoch: 0,
-            q_terms: Vec::with_capacity(32),
-        }
-    }
-
-    #[inline]
-    fn prepare(&mut self, num_slots: usize) -> u32 {
-        if self.scores.len() < num_slots {
-            self.scores.resize(num_slots, 0.0);
-            self.stamps.resize(num_slots, 0);
-        }
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.stamps.fill(0);
-            self.epoch = 1;
-        }
-        self.touched.clear();
-        self.epoch
-    }
-}
-
 thread_local! {
-    static SEISMIC_SCRATCH: RefCell<SeismicScratch> = RefCell::new(SeismicScratch::new());
+    /// Taken by a search and put back by it, so that one that panics leaves no scores behind.
+    static SCRATCH: Cell<Scratch> = Cell::default();
 }
 
-/// Binary min-heap of top-`k` hits ordered so `heap[0]` is the WORST kept hit
-/// (smallest score, or largest `id` on tie).
+/// A hit as a number: the higher its score and then the lower its id, the lower the number. That
+/// way the best of many are found without a branch per comparison.
 #[inline]
-fn hit_is_worse(a: SparseHit, b: SparseHit) -> bool {
-    match a.score.total_cmp(&b.score) {
-        Ordering::Less => true,
-        Ordering::Greater => false,
-        Ordering::Equal => a.id > b.id,
-    }
+fn rank(id: u64, score: f32) -> u128 {
+    u128::from(!score.to_bits()) << 64 | u128::from(id)
 }
 
 #[inline]
-fn heap_push_topk(heap: &mut Vec<SparseHit>, k: usize, cand: SparseHit) {
-    if heap.len() < k {
-        let mut idx = heap.len();
-        heap.push(cand);
-        while idx > 0 {
-            let parent = (idx - 1) >> 1;
-            if hit_is_worse(heap[idx], heap[parent]) {
-                heap.swap(idx, parent);
-                idx = parent;
-            } else {
-                break;
+fn ranked_score(rank: u128) -> f32 {
+    f32::from_bits(!((rank >> 64) as u32))
+}
+
+/// One term of a question, and how far the search is through its postings.
+struct Term<'a> {
+    postings: &'a [Posting],
+    weight: f32,
+    done: usize,
+}
+
+/// The first postings of `term` up to the one for slot `end`, eight at a time: see
+/// [`SeismicIndex::add_term`].
+///
+/// # Safety
+/// The slots are rising, those still to do are at least `start`, there are `end - start` scores,
+/// no length is [`LONG`], and `touched` has room for all postings if `TOUCH`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_term_avx2<const TOUCH: bool>(
+    term: &mut Term,
+    (start, end): (usize, usize),
+    per_len: f32,
+    scores: &mut [f32],
+    touched: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::*;
+    let (weights, per_lens) = (_mm256_set1_ps(term.weight), _mm256_set1_ps(per_len));
+    let (base, low) = (_mm256_set1_ps(BM25_K1_ONE_MINUS_B), _mm256_set1_epi32(0xFFFF));
+    let mut touched_end = touched.len();
+    let (eights, _) = term.postings[term.done..].as_chunks::<8>();
+    for eight in eights {
+        if eight[7].slot as usize >= end {
+            break;
+        }
+        let mut adds = [0.0f32; 8];
+        // SAFETY: eight are there, and for the rest see the caller's promise.
+        unsafe {
+            let (a, b) = (eight.as_ptr().cast(), eight.as_ptr().add(4).cast());
+            // The upper halves of the postings. This swaps their middle pairs, the next line
+            // swaps them back.
+            let uses = _mm256_shuffle_ps::<0b11_01_11_01>(_mm256_loadu_ps(a), _mm256_loadu_ps(b));
+            let uses = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_castps_si256(uses));
+            let tf = _mm256_cvtepi32_ps(_mm256_and_si256(uses, low));
+            let len = _mm256_cvtepi32_ps(_mm256_srli_epi32::<16>(uses));
+            let below = _mm256_add_ps(_mm256_add_ps(tf, base), _mm256_mul_ps(len, per_lens));
+            let add = _mm256_div_ps(_mm256_mul_ps(weights, tf), below);
+            _mm256_storeu_ps(adds.as_mut_ptr(), add);
+            for (posting, add) in eight.iter().zip(adds) {
+                let place = posting.slot as usize - start;
+                let score = scores.get_unchecked_mut(place);
+                if TOUCH {
+                    touched.as_mut_ptr().add(touched_end).write(place as u32);
+                    touched_end += usize::from(*score == 0.0);
+                }
+                *score += add;
             }
         }
-    } else if hit_is_worse(heap[0], cand) {
-        heap[0] = cand;
-        let len = heap.len();
-        let mut idx = 0usize;
-        loop {
-            let left = (idx << 1) + 1;
-            if left >= len {
-                break;
-            }
-            let right = left + 1;
-            let smallest = if right < len && hit_is_worse(heap[right], heap[left]) {
-                right
-            } else {
-                left
-            };
-            if hit_is_worse(heap[smallest], heap[idx]) {
-                heap.swap(idx, smallest);
-                idx = smallest;
-            } else {
-                break;
-            }
-        }
+        term.done += 8;
+    }
+    if TOUCH {
+        // SAFETY: everything before `touched_end` was written.
+        unsafe { touched.set_len(touched_end) };
     }
 }
 
-#[inline]
-fn dynamic_tf_norm_ub(max_tf: u16, min_dl: u32, k1_b_inv_avgdl: f32) -> f32 {
-    if max_tf == 0 || min_dl == u32::MAX {
-        return 0.0;
-    }
-    let tf = max_tf as f32;
-    let dl = min_dl as f32;
-    (tf * BM25_K1_PLUS_1) / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl)
-}
-
-#[inline]
-fn block_ub(blk: &PostingBlock, w_idf: f32, k1_b_inv_avgdl: f32, use_sealed_bounds: bool) -> f32 {
-    if use_sealed_bounds {
-        w_idf * blk.max_tf_norm
-    } else {
-        w_idf * dynamic_tf_norm_ub(blk.max_tf, blk.min_dl, k1_b_inv_avgdl)
-    }
-}
-
-/// Seismic block-summary sparse index backed by B5 Elias-Fano monotone posting lists.
+/// An index of all words in the memories' texts.
 #[derive(Clone, Debug)]
 pub struct SeismicIndex {
     term_to_id: HashMap<String, u32, FxBuildHasher>,
-    postings: Vec<PostingList>,
+    /// For every term its postings, by rising slot.
+    postings: Vec<Vec<Posting>>,
     ext_ids: Vec<u64>,
     /// `doc_len as f32` for live docs (`>= 1.0`), `0.0` for deleted docs.
     doc_lens: Vec<f32>,
@@ -497,8 +380,8 @@ pub struct SeismicIndex {
     sequential_ids: bool,
     total_tokens: u64,
     live_count: usize,
-    /// `avgdl` when `seal()` was last executed (0.0 if unsealed or dirtied).
-    sealed_avgdl: f32,
+    /// Whether some memory is too long for a [`Posting`].
+    any_long: bool,
     /// Reusable scratch buffer for `insert()` to avoid allocating a `HashMap` per document.
     insert_scratch: Vec<u32>,
 }
@@ -520,7 +403,7 @@ impl SeismicIndex {
             sequential_ids: true,
             total_tokens: 0,
             live_count: 0,
-            sealed_avgdl: 0.0,
+            any_long: false,
             insert_scratch: Vec::new(),
         }
     }
@@ -580,37 +463,26 @@ impl SeismicIndex {
             } else {
                 let new_id = postings.len() as u32;
                 term_to_id.insert(tok.to_string(), new_id);
-                postings.push(PostingList::new());
+                postings.push(Vec::new());
                 new_id
             };
             scratch.push(tid);
         });
 
-        let doc_len = scratch.len().max(1) as u32;
+        let doc_len = scratch.len().max(1);
         self.ext_ids.push(id);
         self.doc_lens.push(doc_len as f32);
         self.total_tokens += doc_len as u64;
         self.live_count += 1;
-        // Any post-seal insert invalidates precomputed sealed block_order / exact max_tf_norm.
-        self.sealed_avgdl = 0.0;
+        self.any_long |= doc_len >= LONG as usize;
 
-        if !scratch.is_empty() {
-            scratch.sort_unstable();
-            let mut i = 0usize;
-            let n = scratch.len();
-            while i < n {
-                let tid = scratch[i];
-                let mut j = i + 1;
-                while j < n && scratch[j] == tid {
-                    j += 1;
-                }
-                let tf = (j - i).min(u16::MAX as usize) as u16;
-                let tf_f = tf as f32;
-                // Unconditionally valid upper bound (dl_ratio >= 0.0).
-                let tf_norm_ub = (tf_f * BM25_K1_PLUS_1) / (tf_f + BM25_K1_ONE_MINUS_B);
-                self.postings[tid as usize].push(slot as u32, tf, doc_len, tf_norm_ub);
-                i = j;
-            }
+        scratch.sort_unstable();
+        for uses in scratch.chunk_by(|a, b| a == b) {
+            self.postings[uses[0] as usize].push(Posting {
+                slot: slot as u32,
+                tf: uses.len().min(u16::MAX as usize) as u16,
+                len: doc_len.min(LONG as usize) as u16,
+            });
         }
         self.insert_scratch = scratch;
     }
@@ -633,66 +505,6 @@ impl SeismicIndex {
         false
     }
 
-    /// Compresses all posting list doc-IDs into B5 [`EliasFano`] and tightens exact
-    /// block-max upper bounds using the current corpus `avgdl`.
-    pub fn seal(&mut self) {
-        let avgdl = (self.total_tokens as f32 / self.ext_ids.len().max(1) as f32).max(1.0);
-        let k1_b_inv_avgdl = BM25_K1_B / avgdl;
-        let mut ef_buf: Vec<u64> = Vec::new();
-
-        for plist in &mut self.postings {
-            let mut list_mx = 0.0f32;
-            for blk in &mut plist.blocks {
-                let start = blk.start as usize;
-                let end = start + blk.len as usize;
-                let mut mx = 0.0f32;
-                for i in start..end {
-                    let slot = plist.doc_ids[i] as usize;
-                    let dl = self.doc_lens[slot];
-                    if dl == 0.0 {
-                        continue;
-                    }
-                    let tf = plist.tfs[i] as f32;
-                    let tf_norm =
-                        (tf * BM25_K1_PLUS_1) / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-                    if tf_norm > mx {
-                        mx = tf_norm;
-                    }
-                }
-                blk.max_tf_norm = mx;
-                if mx > list_mx {
-                    list_mx = mx;
-                }
-            }
-            plist.list_max_tf_norm = list_mx;
-
-            // Pre-sort block indices by descending `max_tf_norm` for zero-sort Seismic queries.
-            let nb = plist.blocks.len();
-            if nb > 1 {
-                plist.block_order.clear();
-                plist.block_order.extend(0..nb as u32);
-                let blocks = &plist.blocks;
-                plist.block_order.sort_unstable_by(|&a, &b| {
-                    blocks[b as usize]
-                        .max_tf_norm
-                        .total_cmp(&blocks[a as usize].max_tf_norm)
-                });
-            } else {
-                plist.block_order.clear();
-                if nb == 1 {
-                    plist.block_order.push(0);
-                }
-            }
-
-            if plist.ef_doc_ids.is_none() && !plist.doc_ids.is_empty() {
-                ef_buf.clear();
-                ef_buf.extend(plist.doc_ids.iter().map(|&d| d as u64));
-                plist.ef_doc_ids = Some(EliasFano::build(&ef_buf));
-            }
-        }
-        self.sealed_avgdl = avgdl;
-    }
-
     /// Collects deduplicated `(term_id, query_tf)` pairs directly into `out` with zero allocations.
     #[inline]
     fn collect_query_terms(&self, query: &str, out: &mut Vec<(u32, f32)>) {
@@ -708,632 +520,144 @@ impl SeismicIndex {
         });
     }
 
-    /// Exact full-scan BM25 baseline (for property-test equivalence verification).
-    pub fn search_exact_bm25(&self, query: &str, k: usize) -> Vec<SparseHit> {
-        if k == 0 || self.live_count == 0 || query.is_empty() {
-            return Vec::new();
-        }
-        let num_slots = self.ext_ids.len();
-        let n_docs = num_slots.max(1) as f32;
-        let avgdl = (self.total_tokens as f32 / n_docs).max(1.0);
-        let k1_b_inv_avgdl = BM25_K1_B / avgdl;
-
-        SEISMIC_SCRATCH.with(|cell| {
-            let mut scratch_guard = cell.borrow_mut();
-            let scratch = &mut *scratch_guard;
-            let mut q_terms = std::mem::take(&mut scratch.q_terms);
-            self.collect_query_terms(query, &mut q_terms);
-            if q_terms.is_empty() {
-                scratch.q_terms = q_terms;
-                return Vec::new();
-            }
-
-            let epoch = scratch.prepare(num_slots);
-            let scores = &mut scratch.scores;
-            let stamps = &mut scratch.stamps;
-            let touched = &mut scratch.touched;
-            let doc_lens = &self.doc_lens;
-
-            for &(tid, q_weight) in &q_terms {
-                let plist = &self.postings[tid as usize];
-                let df = plist.doc_ids.len() as f32;
-                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
-                let w_idf_k1_1 = q_weight * idf * BM25_K1_PLUS_1;
-
-                for (&slot_u32, &tf_u16) in plist.doc_ids.iter().zip(&plist.tfs) {
-                    let slot = slot_u32 as usize;
-                    let dl = doc_lens[slot];
-                    if dl == 0.0 {
-                        continue;
-                    }
-                    let tf = tf_u16 as f32;
-                    let s = (w_idf_k1_1 * tf) / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-                    let st = stamps.get_mut(slot).unwrap();
-                    if *st != epoch {
-                        *st = epoch;
-                        scores[slot] = s;
-                        touched.push(slot_u32);
-                    } else {
-                        scores[slot] += s;
-                    }
-                }
-            }
-
-            let mut heap: Vec<SparseHit> = Vec::with_capacity(k);
-            for &slot_u32 in touched.iter() {
-                let slot = slot_u32 as usize;
-                let score = scores[slot];
-                if heap.len() == k && score < heap[0].score {
-                    continue;
-                }
-                let cand = SparseHit {
-                    id: self.ext_ids[slot],
-                    score,
-                };
-                heap_push_topk(&mut heap, k, cand);
-            }
-            heap.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-            scratch.q_terms = q_terms;
-            heap
-        })
+    /// Finds the `k` memories with the highest BM25 score for `query`, the best one first.
+    pub fn search(&self, query: &str, k: usize) -> Vec<SparseHit> {
+        self.search_among(query, k, None)
     }
 
-    /// Seismic Block-Max pruning search:
-    /// - With `exact = true`, executes **100% score-exact** Block-Max WAND (DAAT) over monotone
-    ///   block-max posting lists (or flat stamped TAAT for tiny posting sets), guaranteed to match
-    ///   [`Self::search_exact_bm25`].
-    /// - With `exact = false`, executes Seismic block-max early-exit pruning in pre-sorted
-    ///   descending block-impact order.
-    pub fn search(&self, query: &str, k: usize, exact: bool) -> (Vec<SparseHit>, SeismicStats) {
-        let mut stats = SeismicStats::default();
-        if k == 0 || self.live_count == 0 || query.is_empty() {
-            return (Vec::new(), stats);
-        }
-
-        let num_slots = self.ext_ids.len();
-        let n_docs = num_slots.max(1) as f32;
-        let avgdl = (self.total_tokens as f32 / n_docs).max(1.0);
-        let k1_b_inv_avgdl = BM25_K1_B / avgdl;
-        let use_sealed_bounds =
-            self.sealed_avgdl > 0.0 && avgdl <= self.sealed_avgdl * (1.0 + 1e-6);
-
-        SEISMIC_SCRATCH.with(|cell| {
-            let mut scratch_guard = cell.borrow_mut();
-            let scratch = &mut *scratch_guard;
-            let mut q_terms = std::mem::take(&mut scratch.q_terms);
-            self.collect_query_terms(query, &mut q_terms);
-            if q_terms.is_empty() {
-                scratch.q_terms = q_terms;
-                return (Vec::new(), stats);
-            }
-
-            if exact {
-                let res = self.search_exact_bmw(
-                    &q_terms,
-                    k,
-                    n_docs,
-                    k1_b_inv_avgdl,
-                    use_sealed_bounds,
-                    scratch,
-                    &mut stats,
-                );
-                scratch.q_terms = q_terms;
-                (res, stats)
-            } else {
-                let res = self.search_approx_seismic(
-                    &q_terms,
-                    k,
-                    n_docs,
-                    k1_b_inv_avgdl,
-                    use_sealed_bounds,
-                    scratch,
-                    &mut stats,
-                );
-                scratch.q_terms = q_terms;
-                (res, stats)
-            }
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn search_exact_bmw(
+    /// Like [`Self::search`], but only among the memories whose id is in `among`, if it is given.
+    pub fn search_among(
         &self,
-        q_terms: &[(u32, f32)],
+        query: &str,
         k: usize,
-        n_docs: f32,
-        k1_b_inv_avgdl: f32,
-        use_sealed_bounds: bool,
-        scratch: &mut SeismicScratch,
-        stats: &mut SeismicStats,
+        among: Option<&dyn Fn(u64) -> bool>,
     ) -> Vec<SparseHit> {
-        // Single-term exact fast path: iterate blocks in descending max_tf_norm order and stop early!
-        if q_terms.len() == 1 {
-            let (tid, q_w) = q_terms[0];
-            let plist = &self.postings[tid as usize];
-            if plist.doc_ids.is_empty() {
-                return Vec::new();
-            }
-            let df = plist.doc_ids.len() as f32;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
-            let w_idf = q_w * idf;
-            let w_idf_k1_1 = w_idf * BM25_K1_PLUS_1;
-
-            let mut heap: Vec<SparseHit> = Vec::with_capacity(k);
-            let doc_lens = &self.doc_lens;
-            let ext_ids = &self.ext_ids;
-
-            if use_sealed_bounds && !plist.block_order.is_empty() {
-                let nb = plist.block_order.len();
-                for (pos, &bi) in plist.block_order.iter().enumerate() {
-                    let blk = &plist.blocks[bi as usize];
-                    let b_ub = w_idf * blk.max_tf_norm;
-                    if heap.len() == k && b_ub * (1.0 + 1e-5) < heap[0].score {
-                        stats.blocks_skipped += nb - pos;
-                        break;
-                    }
-                    stats.blocks_evaluated += 1;
-                    let start = blk.start as usize;
-                    let end = start + blk.len as usize;
-                    for i in start..end {
-                        let slot = plist.doc_ids[i] as usize;
-                        let dl = doc_lens[slot];
-                        if dl == 0.0 {
-                            continue;
-                        }
-                        let tf = plist.tfs[i] as f32;
-                        let s =
-                            (w_idf_k1_1 * tf) / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-                        heap_push_topk(
-                            &mut heap,
-                            k,
-                            SparseHit {
-                                id: ext_ids[slot],
-                                score: s,
-                            },
-                        );
-                    }
-                }
-            } else {
-                for blk in &plist.blocks {
-                    let b_ub = block_ub(blk, w_idf, k1_b_inv_avgdl, use_sealed_bounds);
-                    if heap.len() == k && b_ub * (1.0 + 1e-5) < heap[0].score {
-                        stats.blocks_skipped += 1;
-                        continue;
-                    }
-                    stats.blocks_evaluated += 1;
-                    let start = blk.start as usize;
-                    let end = start + blk.len as usize;
-                    for i in start..end {
-                        let slot = plist.doc_ids[i] as usize;
-                        let dl = doc_lens[slot];
-                        if dl == 0.0 {
-                            continue;
-                        }
-                        let tf = plist.tfs[i] as f32;
-                        let s =
-                            (w_idf_k1_1 * tf) / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-                        heap_push_topk(
-                            &mut heap,
-                            k,
-                            SparseHit {
-                                id: ext_ids[slot],
-                                score: s,
-                            },
-                        );
-                    }
-                }
-            }
-            heap.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-            return heap;
-        }
-
-        // Multi-term exact MaxScore / Block-Max TAAT:
-        // 1. Order terms by descending `list_ub` (rarest / highest-impact first).
-        // 2. Accumulate essential terms with flat stamped TAAT (cache-linear, zero hashing).
-        // 3. As soon as the k-th accumulated score exceeds `suffix_ub[ti + 1]`, prune `touched`
-        //    to provably viable candidates and gallop-probe remaining huge posting lists by
-        //    block `max_doc` (or skip unseen slots without touching `doc_lens`/division).
-        let mut active: Vec<(&PostingList, f32, f32)> = Vec::with_capacity(q_terms.len());
-        for &(tid, q_w) in q_terms {
-            let plist = &self.postings[tid as usize];
-            if plist.doc_ids.is_empty() {
-                continue;
-            }
-            let df = plist.doc_ids.len() as f32;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
-            let w_idf = q_w * idf;
-            let list_ub = if use_sealed_bounds {
-                w_idf * plist.list_max_tf_norm
-            } else {
-                w_idf * dynamic_tf_norm_ub(plist.list_max_tf, plist.list_min_dl, k1_b_inv_avgdl)
-            };
-            if list_ub > 0.0 {
-                active.push((plist, w_idf, list_ub));
-            }
-        }
-        if active.is_empty() {
+        if k == 0 || self.live_count == 0 || query.is_empty() {
             return Vec::new();
         }
-        active.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
+        let mut scratch = SCRATCH.take();
+        self.collect_query_terms(query, &mut scratch.q_terms);
+        let n_docs = self.ext_ids.len() as f32;
+        let term = |&(tid, q_weight): &(u32, f32)| {
+            let postings = &self.postings[tid as usize][..];
+            let df = postings.len() as f32;
+            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
+            Term { postings, weight: q_weight * idf * BM25_K1_PLUS_1, done: 0 }
+        };
+        let mut terms: Vec<Term> = scratch.q_terms.iter().map(term).collect();
+        let hits = self.best(&mut terms, k, among, &mut scratch);
+        SCRATCH.set(scratch);
+        hits
+    }
 
-        let m = active.len();
-        let mut suffix_stack = [0.0f32; 65];
-        let mut suffix_vec = if m <= 64 {
-            Vec::new()
-        } else {
-            vec![0.0f32; m + 1]
+    fn best(
+        &self,
+        terms: &mut [Term],
+        k: usize,
+        among: Option<&dyn Fn(u64) -> bool>,
+        scratch: &mut Scratch,
+    ) -> Vec<SparseHit> {
+        let slots = self.ext_ids.len();
+        let per_len = BM25_K1_B / (self.total_tokens as f32 / slots as f32).max(1.0);
+        let postings: usize = terms.iter().map(|t| t.postings.len()).sum();
+        let few = postings * 8 < slots;
+        let all_count = self.live_count == slots && among.is_none();
+        let counts = |slot: usize| {
+            self.doc_lens[slot] > 0.0 && among.is_none_or(|among| among(self.ext_ids[slot]))
         };
-        let suffix_ub: &mut [f32] = if m <= 64 {
-            &mut suffix_stack[..=m]
-        } else {
-            &mut suffix_vec[..]
-        };
-        for ti in (0..m).rev() {
-            suffix_ub[ti] = suffix_ub[ti + 1] + active[ti].2;
+
+        let Scratch { scores, touched, packed, found, .. } = scratch;
+        if scores.len() < slots.min(STRETCH) {
+            scores.resize(slots.min(STRETCH), 0.0);
         }
-
-        let num_slots = self.ext_ids.len();
-        let epoch = scratch.prepare(num_slots);
-        let scores = &mut scratch.scores;
-        let stamps = &mut scratch.stamps;
-        let touched = &mut scratch.touched;
-        let doc_lens = &self.doc_lens;
-        const EPS: f32 = 1.0 + 1e-5;
-
-        let mut prefix_ub = 0.0f32;
-        let mut top_thresh_heap: Vec<f32> = Vec::new();
-
-        for (ti, &(plist, w_idf, list_ub)) in active.iter().enumerate() {
-            prefix_ub += list_ub;
-            let w_idf_k1_1 = w_idf * BM25_K1_PLUS_1;
-            stats.blocks_evaluated += plist.blocks.len();
-
-            for (&slot_u32, &tf_u16) in plist.doc_ids.iter().zip(&plist.tfs) {
-                let slot = slot_u32 as usize;
-                let dl = doc_lens[slot];
-                if dl == 0.0 {
-                    continue;
-                }
-                let tf = tf_u16 as f32;
-                let s = (w_idf_k1_1 * tf) / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-                let st = stamps.get_mut(slot).unwrap();
-                if *st != epoch {
-                    *st = epoch;
-                    scores[slot] = s;
-                    touched.push(slot_u32);
+        let mut best: Vec<u128> = Vec::new();
+        for start in (0..slots).step_by(STRETCH) {
+            let end = slots.min(start + STRETCH);
+            let scores = &mut scores[..end - start];
+            touched.clear();
+            for term in &mut *terms {
+                if few {
+                    self.add_term::<true>(term, (start, end), per_len, scores, touched);
                 } else {
-                    scores[slot] += s;
+                    self.add_term::<false>(term, (start, end), per_len, scores, touched);
                 }
             }
+            if few {
+                // Their scores move next to each other.
+                packed.clear();
+                packed.extend(touched.iter().map(|&at| std::mem::take(&mut scores[at as usize])));
+            }
+            let seen: &[f32] = if few { packed } else { scores };
+            let slot = |i: u32| start + if few { touched[i as usize] } else { i } as usize;
 
-            // Check if remaining terms are now strictly non-essential (cannot promote any unseen doc).
-            let rem_ub = suffix_ub[ti + 1];
-            if ti + 1 < m && touched.len() >= k && prefix_ub > rem_ub * EPS {
-                top_thresh_heap.clear();
-                top_thresh_heap.reserve(k);
-                for &slot_u32 in touched.iter() {
-                    let sc = scores[slot_u32 as usize];
-                    if top_thresh_heap.len() < k {
-                        let mut idx = top_thresh_heap.len();
-                        top_thresh_heap.push(sc);
-                        while idx > 0 {
-                            let parent = (idx - 1) >> 1;
-                            if top_thresh_heap[idx] < top_thresh_heap[parent] {
-                                top_thresh_heap.swap(idx, parent);
-                                idx = parent;
-                            } else {
-                                break;
-                            }
-                        }
-                    } else if sc > top_thresh_heap[0] {
-                        top_thresh_heap[0] = sc;
-                        let mut idx = 0usize;
-                        let len = top_thresh_heap.len();
-                        loop {
-                            let left = (idx << 1) + 1;
-                            if left >= len {
-                                break;
-                            }
-                            let right = left + 1;
-                            let smallest =
-                                if right < len && top_thresh_heap[right] < top_thresh_heap[left] {
-                                    right
-                                } else {
-                                    left
-                                };
-                            if top_thresh_heap[smallest] < top_thresh_heap[idx] {
-                                top_thresh_heap.swap(idx, smallest);
-                                idx = smallest;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
+            // With `k` already found, only what is as good as the last of them can be among the
+            // best. Without, how good that has to be is a guess until `k` are found.
+            let enough = best.len() >= k;
+            let mut want = k;
+            loop {
+                let least = if enough {
+                    ranked_score(best[k - 1])
+                } else {
+                    guess_least(seen, want).max(f32::MIN_POSITIVE)
+                };
+                found.clear();
+                find_at_least(seen, least, None, found);
+                if !all_count {
+                    found.retain(|&i| counts(slot(i)));
                 }
-                let kth_score = top_thresh_heap[0];
-                if kth_score > rem_ub * EPS {
-                    // Prune `touched` to strictly viable candidates (`score + rem_ub * EPS >= kth_score`).
-                    let min_keep = kth_score - rem_ub * EPS;
-                    let mut write = 0usize;
-                    for read in 0..touched.len() {
-                        let slot_u32 = touched[read];
-                        let sc = scores[slot_u32 as usize];
-                        if sc >= min_keep {
-                            touched[write] = slot_u32;
-                            write += 1;
-                        } else {
-                            stamps[slot_u32 as usize] = 0;
-                        }
-                    }
-                    touched.truncate(write);
-                    touched.sort_unstable();
-
-                    // Score all remaining non-essential terms ONLY on surviving candidates!
-                    for &(rem_plist, rem_w_idf, _) in &active[ti + 1..] {
-                        let rem_w_k1_1 = rem_w_idf * BM25_K1_PLUS_1;
-                        let nblk = rem_plist.blocks.len();
-                        if touched.len() * 8 < rem_plist.doc_ids.len() {
-                            // Sequential block-gallop probe over sorted `touched` slots.
-                            let mut b = 0usize;
-                            let mut prev_blk = usize::MAX;
-                            for &slot_u32 in touched.iter() {
-                                while b < nblk
-                                    && rem_plist.blocks.get(b).unwrap().max_doc < slot_u32
-                                {
-                                    if b != prev_blk {
-                                        stats.blocks_skipped += 1;
-                                    }
-                                    b += 1;
-                                }
-                                if b >= nblk {
-                                    break;
-                                }
-                                let blk = rem_plist.blocks.get(b).unwrap();
-                                let start = blk.start as usize;
-                                let end = start + blk.len as usize;
-                                let slice = &rem_plist.doc_ids[start..end];
-                                if slot_u32 >= slice[0] {
-                                    let off = slice.partition_point(|&d| d < slot_u32);
-                                    if off < slice.len() && slice[off] == slot_u32 {
-                                        if b != prev_blk {
-                                            prev_blk = b;
-                                            stats.blocks_evaluated += 1;
-                                        }
-                                        let slot = slot_u32 as usize;
-                                        let dl = doc_lens[slot];
-                                        let tf = rem_plist.tfs[start + off] as f32;
-                                        let s = (rem_w_k1_1 * tf)
-                                            / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-                                        scores[slot] += s;
-                                    }
-                                }
-                            }
-                            if b < nblk {
-                                stats.blocks_skipped +=
-                                    (nblk - b).saturating_sub(usize::from(b == prev_blk));
-                            }
-                        } else {
-                            // Linear scan checking `stamps[slot] == epoch` before touching `doc_lens`/div.
-                            stats.blocks_evaluated += nblk;
-                            for (&slot_u32, &tf_u16) in rem_plist.doc_ids.iter().zip(&rem_plist.tfs)
-                            {
-                                let slot = slot_u32 as usize;
-                                if stamps[slot] != epoch {
-                                    continue;
-                                }
-                                let dl = doc_lens[slot];
-                                let tf = tf_u16 as f32;
-                                let s = (rem_w_k1_1 * tf)
-                                    / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-                                scores[slot] += s;
-                            }
-                        }
-                    }
+                if enough || found.len() >= k || least == f32::MIN_POSITIVE {
                     break;
                 }
+                want = want.saturating_mul(8);
+            }
+            best.extend(found.iter().map(|&i| rank(self.ext_ids[slot(i)], seen[i as usize])));
+            if best.len() >= k {
+                best.select_nth_unstable(k - 1);
+                best.truncate(k);
+            }
+            if !few {
+                scores.fill(0.0);
             }
         }
-
-        let mut heap: Vec<SparseHit> = Vec::with_capacity(k);
-        for &slot_u32 in touched.iter() {
-            let slot = slot_u32 as usize;
-            let score = scores[slot];
-            if heap.len() == k && score < heap[0].score {
-                continue;
-            }
-            heap_push_topk(
-                &mut heap,
-                k,
-                SparseHit {
-                    id: self.ext_ids[slot],
-                    score,
-                },
-            );
-        }
-        heap.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-        heap
+        best.sort_unstable();
+        best.into_iter().map(|r| SparseHit { id: r as u64, score: ranked_score(r) }).collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn search_approx_seismic(
+    /// Adds what a term gives to the scores of the memories from `start` to `end` that use it.
+    /// `scores` begins with the one at `start`. With `TOUCH`, the places that had no score before
+    /// go into `touched`.
+    fn add_term<const TOUCH: bool>(
         &self,
-        q_terms: &[(u32, f32)],
-        k: usize,
-        n_docs: f32,
-        k1_b_inv_avgdl: f32,
-        use_sealed_bounds: bool,
-        scratch: &mut SeismicScratch,
-        stats: &mut SeismicStats,
-    ) -> Vec<SparseHit> {
-        let mut active: Vec<(&PostingList, f32, f32)> = Vec::with_capacity(q_terms.len());
-        for &(tid, q_w) in q_terms {
-            let plist = &self.postings[tid as usize];
-            if plist.doc_ids.is_empty() {
-                continue;
+        term: &mut Term,
+        (start, end): (usize, usize),
+        per_len: f32,
+        scores: &mut [f32],
+        touched: &mut Vec<u32>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if !self.any_long && std::arch::is_x86_feature_detected!("avx2") {
+            assert_eq!(scores.len(), end - start);
+            if TOUCH {
+                touched.reserve(term.postings.len());
             }
-            let df = plist.doc_ids.len() as f32;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
-            let w_idf = q_w * idf;
-            let list_ub = if use_sealed_bounds {
-                w_idf * plist.list_max_tf_norm
-            } else {
-                w_idf * dynamic_tf_norm_ub(plist.list_max_tf, plist.list_min_dl, k1_b_inv_avgdl)
-            };
-            active.push((plist, w_idf, list_ub));
+            // SAFETY: AVX2 is there. Slots are added in rising order, and those before `start`
+            // are done. The rest was just made sure of.
+            unsafe { add_term_avx2::<TOUCH>(term, (start, end), per_len, scores, touched) };
         }
-        if active.is_empty() {
-            return Vec::new();
-        }
-        active.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
-
-        let mut suffix_ub = [0.0f32; 65];
-        let use_stack = active.len() <= 64;
-        let mut suffix_vec = if use_stack {
-            Vec::new()
-        } else {
-            vec![0.0f32; active.len() + 1]
-        };
-        let suffix: &mut [f32] = if use_stack {
-            &mut suffix_ub[..=active.len()]
-        } else {
-            &mut suffix_vec[..]
-        };
-        for ti in (0..active.len()).rev() {
-            suffix[ti] = suffix[ti + 1] + active[ti].2;
-        }
-
-        let num_slots = self.ext_ids.len();
-        let epoch = scratch.prepare(num_slots);
-        let scores = &mut scratch.scores;
-        let stamps = &mut scratch.stamps;
-        let touched = &mut scratch.touched;
-        let doc_lens = &self.doc_lens;
-
-        // Track top-k threshold with an O(log k) binary min-heap of scores (approx bound).
-        let mut kth_thresh = 0.0f32;
-        let mut top_heap: Vec<f32> = Vec::with_capacity(k);
-        let mut temp_order: Vec<u32> = Vec::new();
-
-        for (ti, &(plist, w_idf, _)) in active.iter().enumerate() {
-            let rem_ub_half = suffix[ti + 1] * 0.5;
-            let w_idf_k1_1 = w_idf * BM25_K1_PLUS_1;
-
-            let order: &[u32] = if use_sealed_bounds && !plist.block_order.is_empty() {
-                &plist.block_order
-            } else {
-                temp_order.clear();
-                temp_order.extend(0..plist.blocks.len() as u32);
-                let blocks = &plist.blocks;
-                temp_order.sort_unstable_by(|&a, &b| {
-                    blocks[b as usize]
-                        .max_tf_norm
-                        .total_cmp(&blocks[a as usize].max_tf_norm)
-                });
-                &temp_order
-            };
-
-            let nb = order.len();
-            for (pos, &bi) in order.iter().enumerate() {
-                let blk = &plist.blocks[bi as usize];
-                let b_ub = block_ub(blk, w_idf, k1_b_inv_avgdl, use_sealed_bounds);
-
-                if touched.len() >= k && b_ub + rem_ub_half < kth_thresh {
-                    // Since blocks are ordered by descending `max_tf_norm`, all remaining blocks
-                    // in this list also satisfy the skip condition!
-                    if use_sealed_bounds {
-                        stats.blocks_skipped += nb - pos;
-                        break;
-                    }
-                    stats.blocks_skipped += 1;
-                    continue;
-                }
-
-                stats.blocks_evaluated += 1;
-                let start = blk.start as usize;
-                let end = start + blk.len as usize;
-                for i in start..end {
-                    let slot_u32 = plist.doc_ids[i];
-                    let slot = slot_u32 as usize;
-                    let dl = doc_lens[slot];
-                    if dl == 0.0 {
-                        continue;
-                    }
-                    let tf = plist.tfs[i] as f32;
-                    let s = (w_idf_k1_1 * tf) / (tf + BM25_K1_ONE_MINUS_B + dl * k1_b_inv_avgdl);
-
-                    let st = stamps.get_mut(slot).unwrap();
-                    let new_s = if *st != epoch {
-                        *st = epoch;
-                        scores[slot] = s;
-                        touched.push(slot_u32);
-                        s
-                    } else {
-                        let sc = scores.get_mut(slot).unwrap();
-                        *sc += s;
-                        *sc
-                    };
-
-                    if top_heap.len() < k {
-                        let mut idx = top_heap.len();
-                        top_heap.push(new_s);
-                        while idx > 0 {
-                            let parent = (idx - 1) >> 1;
-                            if top_heap[idx] < top_heap[parent] {
-                                top_heap.swap(idx, parent);
-                                idx = parent;
-                            } else {
-                                break;
-                            }
-                        }
-                        if top_heap.len() == k {
-                            kth_thresh = top_heap[0];
-                        }
-                    } else if new_s > kth_thresh {
-                        top_heap[0] = new_s;
-                        let mut idx = 0usize;
-                        let len = top_heap.len();
-                        loop {
-                            let left = (idx << 1) + 1;
-                            if left >= len {
-                                break;
-                            }
-                            let right = left + 1;
-                            let smallest = if right < len && top_heap[right] < top_heap[left] {
-                                right
-                            } else {
-                                left
-                            };
-                            if top_heap[smallest] < top_heap[idx] {
-                                top_heap.swap(idx, smallest);
-                                idx = smallest;
-                            } else {
-                                break;
-                            }
-                        }
-                        kth_thresh = top_heap[0];
-                    }
-                }
+        for posting in &term.postings[term.done..] {
+            let slot = posting.slot as usize;
+            if slot >= end {
+                break;
             }
-        }
-
-        let mut heap: Vec<SparseHit> = Vec::with_capacity(k);
-        for &slot_u32 in touched.iter() {
-            let slot = slot_u32 as usize;
-            let score = scores[slot];
-            if heap.len() == k && score < heap[0].score {
-                continue;
+            let len = if posting.len < LONG { f32::from(posting.len) } else { self.doc_lens[slot] };
+            let tf = f32::from(posting.tf);
+            let score = &mut scores[slot - start];
+            if TOUCH && *score == 0.0 {
+                touched.push((slot - start) as u32);
             }
-            heap_push_topk(
-                &mut heap,
-                k,
-                SparseHit {
-                    id: self.ext_ids[slot],
-                    score,
-                },
-            );
+            *score += (term.weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
+            term.done += 1;
         }
-        heap.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-        heap
     }
 }
 
@@ -1370,93 +694,70 @@ mod tests {
             ("forced pushes", 1),
             ("deployment", 2),
         ] {
-            let hits = idx.search(query, 3, true).0;
+            let hits = idx.search(query, 3);
             assert_eq!(hits.first().map(|h| h.id), Some(want), "{query}");
         }
     }
 
-    #[test]
-    fn property_seismic_exact_matches_full_bm25_and_skips_blocks() {
-        let mut idx = SeismicIndex::new();
-        for i in 0..2_000u64 {
-            let text = if i % 50 == 0 {
-                format!("agent memory rust storage engine wal parity recovery frame {i}")
-            } else if i % 7 == 0 {
-                format!("rust memory allocator cache line prefetch latency {i}")
-            } else {
-                format!("general session note planning summary task {i}")
-            };
-            idx.insert(i, &text);
-        }
-        idx.seal();
-
-        for q in &[
-            "rust storage wal parity",
-            "cache line prefetch",
-            "agent memory recovery",
-            "planning summary",
-        ] {
-            let exact = idx.search_exact_bm25(q, 10);
-            let (seis_exact, _) = idx.search(q, 10, true);
-            assert_eq!(exact.len(), seis_exact.len());
-            for (e, s) in exact.iter().zip(seis_exact.iter()) {
-                assert_eq!(e.id, s.id, "exact Seismic mismatch on query={q}");
-                assert!((e.score - s.score).abs() < 1e-4);
+    /// The same search, written as plainly as possible.
+    fn plain_search(idx: &SeismicIndex, query: &str, k: usize) -> Vec<SparseHit> {
+        let n = idx.ext_ids.len();
+        let per_len = BM25_K1_B / (idx.total_tokens as f32 / n as f32).max(1.0);
+        let mut scores = vec![0.0f32; n];
+        let mut q_terms = Vec::new();
+        idx.collect_query_terms(query, &mut q_terms);
+        for (tid, q_weight) in q_terms {
+            let postings = &idx.postings[tid as usize];
+            let (n, df) = (n as f32, postings.len() as f32);
+            let weight = q_weight * ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01) * 2.2;
+            for p in postings {
+                let len = idx.doc_lens[p.slot as usize];
+                if len > 0.0 {
+                    let below = f32::from(p.tf) + BM25_K1_ONE_MINUS_B + len * per_len;
+                    scores[p.slot as usize] += weight * f32::from(p.tf) / below;
+                }
             }
-
-            let (seis_fast, stats) = idx.search(q, 10, false);
-            assert!(!seis_fast.is_empty());
-            // Verify high overlap with exact top-10
-            let exact_ids: Vec<u64> = exact.iter().map(|h| h.id).collect();
-            let overlap = seis_fast
-                .iter()
-                .filter(|h| exact_ids.contains(&h.id))
-                .count();
-            assert!(
-                overlap >= 8,
-                "Seismic fast overlap too low on query={q}: {overlap}/10 (skip_rate={:.1}%)",
-                stats.skip_rate() * 100.0
-            );
         }
+        let mut hits: Vec<SparseHit> = (0..n)
+            .filter(|&slot| scores[slot] > 0.0)
+            .map(|slot| SparseHit { id: idx.ext_ids[slot], score: scores[slot] })
+            .collect();
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+        hits.truncate(k);
+        hits
     }
 
     #[test]
-    fn exact_ranking_survives_updates_after_seal() {
-        let mut idx = SeismicIndex::new();
-        let terms = ["lake", "forest", "river", "cloud", "stone", "tide"];
+    fn finds_what_a_plain_search_finds() {
         let mut seed = 17u64;
-        for phase in 0..4 {
-            for i in 0..700 {
-                let mut doc = String::new();
-                for _ in 0..(i % 19 + 1) {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    doc.push_str(terms[(seed >> 32) as usize % terms.len()]);
-                    doc.push(' ');
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        // Words from very common to very rare ones, so that both few and most memories get a
+        // score, over more memories than one stretch has.
+        let words: Vec<String> = (0..200).map(|w| format!("w{w}")).collect();
+        for (memories, sequential, longest) in
+            [(1, true, 9), (40, true, 40), (900, false, 40), (3000, true, 70_000), (STRETCH + 9000, true, 9)]
+        {
+            let mut idx = SeismicIndex::new();
+            for i in 0..memories {
+                let len = if longest > 100 && i % 700 == 3 { longest } else { 1 + random(longest.min(40)) };
+                let mut text = String::new();
+                for _ in 0..len {
+                    let below = 1 + random(200);
+                    text.push_str(&words[random(below)]);
+                    text.push(' ');
                 }
-                idx.insert(i + phase * 500, &doc);
-                if i % 13 == 0 {
-                    idx.delete(i + phase * 500);
+                idx.insert(if sequential { i as u64 } else { random(2000) as u64 }, &text);
+                if i % 13 == 5 {
+                    idx.delete(random(i) as u64);
                 }
             }
-            for sealed in [false, true] {
-                if sealed {
-                    idx.seal();
-                }
-                for q in [
-                    "lake",
-                    "lake forest",
-                    "river tide cloud stone",
-                    "lake lake stone tide forest",
-                ] {
-                    for k in [1, 7, 53] {
-                        let baseline = idx.search_exact_bm25(q, k);
-                        let (hits, _) = idx.search(q, k, true);
-                        assert_eq!(
-                            hits.iter().map(|h| h.id).collect::<Vec<_>>(),
-                            baseline.iter().map(|h| h.id).collect::<Vec<_>>(),
-                            "phase={phase} sealed={sealed} q={q} k={k}"
-                        );
-                    }
+            for q in ["w0", "w199", "w3 w7 w3", "w0 w1 w2 w40 w90 w150", "w180 w190 w195", "nothing"] {
+                for k in [1, 7, 60, 600] {
+                    let (hits, plain) = (idx.search(q, k), plain_search(&idx, q, k));
+                    assert_eq!(hits, plain, "{memories} memories, {q}, k = {k}");
                 }
             }
         }

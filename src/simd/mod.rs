@@ -10,6 +10,7 @@ pub mod bitweaving;
 pub mod gf256;
 pub mod lthash;
 pub mod pocket;
+pub(crate) mod select;
 pub mod vector;
 
 #[cfg(test)]

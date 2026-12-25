@@ -1,5 +1,5 @@
 //! Phase V2 — Frontier Sparse, Associative Graph & Multi-Vector Retrieval Primitives:
-//! - [`seismic`]: Seismic (SIGIR '24) Block-Summary Sparse Index over B5 Elias-Fano
+//! - [`seismic`]: BM25 text search, scored eight postings at a time
 //! - [`hipporag_ppr`]: HippoRAG-2 (ICML '25) Sparse Personalized PageRank for multi-hop recall
 //! - [`muvera`]: MUVERA (NeurIPS '24) Fixed-Dimensional Encoding collapsing multi-vector MaxSim
 
@@ -32,7 +32,7 @@ pub use kernel_feedback::{
     FeedbackReceipt, KernelFeedbackConfig, KernelFeedbackMemory, ReceiptCodecError,
 };
 pub use muvera::{MuveraConfig, MuveraEncoder, exact_maxsim};
-pub use seismic::{SEISMIC_BLOCK_SIZE, SeismicIndex, SeismicStats, SparseHit, tokenize};
+pub use seismic::{SeismicIndex, SparseHit, tokenize};
 pub use session_burst::{
     ArtifactMeta, ScoredSession, SessionSegmenter, SessionUnit, TypedCoverageConfig,
     adaptive_prefix_k, compose_hybrid_result, effective_rank_k_eff, expand_sessions,

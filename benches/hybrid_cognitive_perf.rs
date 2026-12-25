@@ -1,5 +1,5 @@
 //! Reproducible benchmark for non-vector Agent Memory hot paths:
-//! - Seismic BM25 (exact=true, exact=false, search_exact_bm25) at N=2,640 and N=38,600
+//! - BM25 text search (k=10, k=60, k=600) at N=2,640 and N=38,600
 //! - HippoRAG-2 PPR + extract_entities at N=2,640 and N=38,600
 //! - Full 4-signal hybrid AgentCognitiveIndex::search (and non-vector breakdown) at 2,640x768 & 38,600x128
 //! - AgentCognitiveIndex::insert_bitemporal throughput
@@ -198,71 +198,29 @@ fn bench_seismic(label: &str, corpus: &Corpus) {
         idx.insert(i as u64, d);
     }
     let ins_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
-    let t_seal = Instant::now();
-    idx.seal();
-    let seal_ms = t_seal.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "  insert: {ins_ms:7.2} ms ({:.0} docs/s) | seal: {seal_ms:6.2} ms",
+        "  insert: {ins_ms:7.2} ms ({:.0} docs/s)",
         corpus.docs.len() as f64 / (ins_ms / 1000.0)
     );
 
     // Warmup
     for q in corpus.queries.iter().take(10) {
-        black_box(idx.search(q, 60, true));
+        black_box(idx.search(q, 60));
     }
 
-    let n_iter = 200usize;
-    let mut lat_exact_bm25 = Vec::with_capacity(n_iter);
-    let mut lat_exact_k10 = Vec::with_capacity(n_iter);
-    let mut lat_exact_k60 = Vec::with_capacity(n_iter);
-    let mut lat_fast_k10 = Vec::with_capacity(n_iter);
-    let mut skip_exact_sum = 0.0f64;
-    let mut skip_fast_sum = 0.0f64;
     let mut checksum = 0u64;
-
-    for i in 0..n_iter {
-        let q = &corpus.queries[i % corpus.queries.len()];
-
-        let t0 = Instant::now();
-        let h0 = idx.search_exact_bm25(q, 10);
-        lat_exact_bm25.push(t0.elapsed().as_nanos() as u64);
-
-        let t0 = Instant::now();
-        let (h1, s1) = idx.search(q, 10, true);
-        lat_exact_k10.push(t0.elapsed().as_nanos() as u64);
-        skip_exact_sum += s1.skip_rate();
-
-        let t0 = Instant::now();
-        let (h2, _) = idx.search(q, 60, true);
-        lat_exact_k60.push(t0.elapsed().as_nanos() as u64);
-
-        let t0 = Instant::now();
-        let (h3, s3) = idx.search(q, 10, false);
-        lat_fast_k10.push(t0.elapsed().as_nanos() as u64);
-        skip_fast_sum += s3.skip_rate();
-
-        checksum = checksum
-            .wrapping_add(h0.first().map(|h| h.id).unwrap_or(0))
-            .wrapping_add(h1.first().map(|h| h.id).unwrap_or(0))
-            .wrapping_add(h2.len() as u64)
-            .wrapping_add(h3.len() as u64);
+    for k in [10, 60, 600] {
+        let mut lat = Vec::new();
+        for q in corpus.queries.iter().cycle().take(200) {
+            let t0 = Instant::now();
+            let hits = idx.search(q, k);
+            lat.push(t0.elapsed().as_nanos() as u64);
+            checksum = checksum.wrapping_add(hits.len() as u64 + hits.first().map_or(0, |h| h.id));
+        }
+        let (p50, p99, avg) = percentiles_us(lat);
+        println!("  search(k={k}): p50={p50:7.2}us  p99={p99:7.2}us  avg={avg:7.2}us");
     }
     black_box(checksum);
-
-    let (p50, p99, avg) = percentiles_us(lat_exact_bm25);
-    println!("  search_exact_bm25(k=10):  p50={p50:7.2}us  p99={p99:7.2}us  avg={avg:7.2}us");
-    let (p50, p99, avg) = percentiles_us(lat_exact_k10);
-    println!(
-        "  search(k=10, exact=true): p50={p50:7.2}us  p99={p99:7.2}us  avg={avg:7.2}us  (skip={:.1}%)",
-        skip_exact_sum / n_iter as f64 * 100.0
-    );
-    let (p50, p99, avg) = percentiles_us(lat_exact_k60);
-    println!("  search(k=60, exact=true): p50={p50:7.2}us  p99={p99:7.2}us  avg={avg:7.2}us");
-    let (p50, p99, avg) = percentiles_us(lat_fast_k10);
-    println!(
-        "  search(k=10, exact=false):p50={p50:7.2}us  p99={p99:7.2}us  avg={avg:7.2}us  (skip={:.1}%)",
-        skip_fast_sum / n_iter as f64 * 100.0
-    );
 }
 
 fn bench_ppr(label: &str, corpus: &Corpus) {
@@ -376,11 +334,8 @@ fn bench_cognitive_hybrid(label: &str, corpus: &Corpus, dim: usize) {
         );
     }
     let ins_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
-    let t_seal = Instant::now();
-    idx.seal();
-    let seal_ms = t_seal.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "  insert_bitemporal: {ins_ms:7.2} ms ({:.0} docs/s) | seal: {seal_ms:6.2} ms",
+        "  insert_bitemporal: {ins_ms:7.2} ms ({:.0} docs/s)",
         corpus.docs.len() as f64 / (ins_ms / 1000.0)
     );
 

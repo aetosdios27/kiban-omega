@@ -19,11 +19,11 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 
 | Area | Passed invariants | Documented gaps (`gap_` tests) |
 | --- | --- | --- |
-| Supersession & bitemporal | `fact_key` case/whitespace normalization; blank key -> `None`; distinct punctuation stays separate; out-of-order & retroactive chains across default, `as_of_valid`, `as_of_tx`, and `valid_between` survive reopen; `NaN` and `valid_from > valid_to` rejected; PPR blocks future and superseded bridges before and after reopen. | Empty/expired intervals supersede open-ended facts in default view; `valid_between` includes exclusive `valid_to` boundary; lexical time-travel filters after `cand_k`; supersession flood evicts active version from lexical `cand_k`. |
+| Supersession & bitemporal | `fact_key` case/whitespace normalization; blank key -> `None`; distinct punctuation stays separate; out-of-order & retroactive chains across default, `as_of_valid`, `as_of_tx`, and `valid_between` survive reopen; `NaN` and `valid_from > valid_to` rejected; lexical time-travel filters before `cand_k`; PPR blocks future and superseded bridges before and after reopen. | Empty/expired intervals supersede open-ended facts in default view; `valid_between` includes exclusive `valid_to` boundary; supersession flood evicts active version from lexical `cand_k`. |
 | Namespace isolation | Distinct `agent_id`s stay isolated across `search_cognitive` (semantic, lexical, PPR), `fact_key` supersession, feedback receipts, static offsets, constraint schemas, hyperbolic search, and unknown-agent abstention. | `format_agent_prefix` wraps `agent_id % 1_000_000`, colliding decay recovery on reopen; `put_key` accepts reserved `\x00cog:` prefix and `open_with_backend` skips `MemoryId` ownership checks, allowing cross-agent injection. |
-| Persistence after reopen | Core cognitive records (1,536-dim embeddings, zero-dim embeddings, empty text, entities, decay params, `fact_key`, bitemporal coordinates) survive `compact()` (`LtHash` + CRC32C-combine verified), crash/reboot, and reopen with auto-seal. | Five in-memory-only APIs are lost on reopen: feedback receipts, static query offset, session/context metadata (`is_external`, `channel`, `kind`, `typed_entities`, `speakers`), `ConstraintSchema`, and `HyperbolicIndex`. Malformed `\x00cog:` records are silently skipped. |
+| Persistence after reopen | Core cognitive records (1,536-dim embeddings, zero-dim embeddings, empty text, entities, decay params, `fact_key`, bitemporal coordinates) survive `compact()` (`LtHash` + CRC32C-combine verified), crash/reboot, and reopen. | Five in-memory-only APIs are lost on reopen: feedback receipts, static query offset, session/context metadata (`is_external`, `channel`, `kind`, `typed_entities`, `speakers`), `ConstraintSchema`, and `HyperbolicIndex`. Malformed `\x00cog:` records are silently skipped. |
 | Near duplicates | Exact duplicates without `fact_key` are preserved and tie-broken by ascending `MemoryId`; `RECENTER_FIRST = 64` boundary preserves `Rec@5 >= 0.90` before and after reopen; identical cited/ignored feedback stays finite. | `f16` exact rerank collapses sub-ULP `f32` near-duplicate ordering; no diversity/MMR deduplication allows near-duplicate spam to crowd out distinct relevant hits. |
-| Deletion (where supported) | `TurboQuantIndex::delete`, `HyperbolicIndex::delete`, `SeismicIndex::delete`, and `HippoRagGraph::delete_memory` all exclude tombstones, return `false` on double/unknown delete, and support re-upsert revival. `SeismicIndex::search(..., exact=true)` stays exact vs `search_exact_bm25` after deletion + `seal()`. `HippoRagGraph::delete_memory` blocks PPR bridging through deleted nodes. | Raw `db.wal().delete(...)` of a `\x00cog:` key bypasses `KibanOmega::delete_memory` and leaves the live in-memory index stale until reopen. |
+| Deletion (where supported) | `TurboQuantIndex::delete`, `HyperbolicIndex::delete`, `SeismicIndex::delete`, and `HippoRagGraph::delete_memory` all exclude tombstones, return `false` on double/unknown delete, and support re-upsert revival. `SeismicIndex::search` returns what a plain BM25 search over the remaining memories does. `HippoRagGraph::delete_memory` blocks PPR bridging through deleted nodes. | Raw `db.wal().delete(...)` of a `\x00cog:` key bypasses `KibanOmega::delete_memory` and leaves the live in-memory index stale until reopen. |
 
 ## Detailed Gap Findings
 
@@ -36,9 +36,8 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 
 2. Range search now respects exclusive validity end times and excludes empty intervals.
 
-3. **Time-travel lexical filtering occurs after `SeismicIndex::search` truncation** (`gap_time_travel_lexical_filter_happens_after_top_cand_k`)
-   - `src/cognitive.rs:1015` caps lexical candidates at `cand_k` (`max(k * 6, 32) * 4 = 128` for `k = 1`) before calling `self.visible(slot, &tt)`.
-   - Impact: 150 invisible newer documents with higher BM25 scores completely drop a visible historical match from lexical results. (Semantic retrieval similarly filters after a bounded `pool = max(cand_k * 4, 256)`.)
+3. **Fixed: time-travel lexical filtering runs inside `SeismicIndex::search_among` before `cand_k` truncation** (`time_travel_lexical_filter_runs_before_top_cand_k`)
+   - Visibility filtering now happens inside both `SeismicIndex::search_among` and `TurboQuantIndex::candidates`, so invisible newer documents cannot crowd out visible historical matches.
 
 4. **Superseded versions fill lexical `cand_k` before `supersede_penalty` applies** (`gap_supersession_flood_crowds_active_version_out_of_lexical_pool`)
    - Under default view, `superseded_under` is enforced inside `graph_visible` (`src/cognitive.rs:1034`), not inside semantic or lexical candidate generation.
@@ -90,7 +89,7 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 
 ## Not Tested Here
 
-- `SeismicIndex` IDF/avgdl drift after large deletion ratios (exact vs approximate equivalence was verified, not score invariance against a freshly rebuilt index).
+- `SeismicIndex` IDF/avgdl drift after large deletion ratios (scores were not compared with those of a freshly rebuilt index).
 - Semantic-only time-travel pool exhaustion (>512 invisible higher-dot-product vectors).
 - Full `dm-flakey` / `log-writes` kernel crash tests for `\x00cog:` records (covered only via `SimBackend::crash_and_reboot`; see [crash-testing.md](crash-testing.md)).
 - `KernelFeedbackMemory::merge` CRDT commutativity and `HyperbolicConeIndex` queries.
