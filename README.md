@@ -5,7 +5,7 @@
 <h1 align="center">kiban-omega</h1>
 
 <p align="center">
-  <b>500 writes to the same key in one epoch. One log entry.</b>
+  <b>259 million operations a second, synced to disk every 5 ms.</b>
   <br>
   An embedded database in Rust: a key-value store, and a long-term memory for AI agents.
   <br><br>
