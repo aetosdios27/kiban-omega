@@ -284,9 +284,10 @@ run_packaging() {
         echo "OK: license file present."
     fi
 
-    section "Cargo package validation: kiban-omega (no publish)"
-    # With kiban-pocket, which is not on crates.io: packaged together, cargo finds it.
-    cargo package "${CARGO_PKG_ARGS[@]}" -p kiban-pocket -p kiban-omega --target-dir "$pkg_target"
+    section "Cargo package validation: workspace (kiban-pocket, kiban-omega, kiban-omega-ffi)"
+    # Package all workspace crates in a single pass so kiban-pocket and kiban-omega are not
+    # archived and verified twice from a cold target directory.
+    cargo package "${CARGO_PKG_ARGS[@]}" --workspace --target-dir "$pkg_target"
     local crate_file
     crate_file="$(find "$pkg_target/package" -maxdepth 1 -name 'kiban-omega-*.crate' | head -n 1)"
     if [[ -z "$crate_file" ]]; then
@@ -296,16 +297,7 @@ run_packaging() {
     ls -lh "$crate_file"
     local file_count
     file_count="$(tar -tzf "$crate_file" | wc -l)"
-    echo "OK: verified kiban-omega crate archive ($file_count entries)."
-
-    section "Cargo package check: kiban-omega-ffi"
-    if cargo package "${CARGO_PKG_ARGS[@]}" --workspace --target-dir "$pkg_target" \
-        > "$TMPD/ffi_pkg.log" 2>&1; then
-        echo "OK: kiban-omega-ffi packaged without error."
-    else
-        cat "$TMPD/ffi_pkg.log" >&2
-        blocker "kiban-omega-ffi cannot be packaged yet."
-    fi
+    echo "OK: verified workspace crate archives (kiban-omega: $file_count entries)."
 
     section "Python pyproject.toml validation"
     python3 - <<'PY'

@@ -3,7 +3,21 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
+      - "**.png"
+      - "**.excalidraw"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
+      - "**.png"
+      - "**.excalidraw"
+      - "LICENSE"
   workflow_dispatch:
 
 permissions:
@@ -15,6 +29,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
 
 jobs:
