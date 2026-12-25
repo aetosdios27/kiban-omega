@@ -965,7 +965,6 @@ impl OrderedShard {
     /// already present in `active`, `sealed`, or `base`, returning the shadowed
     /// previous value (if any) so `live_ordered_lthash` stays exact.
     /// Uses `active_gate` / `sealed_gate` to skip unnecessary `HashMap` searches.
-    #[allow(dead_code)]
     fn upsert_active_hashed(
         &mut self,
         key: &[u8],

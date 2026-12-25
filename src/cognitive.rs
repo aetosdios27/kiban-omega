@@ -15,8 +15,8 @@ use std::sync::{Arc, RwLock};
 
 use crate::manifold::MemoryId;
 use crate::simd::vector::{
-    batch_dot_f16_f32_contiguous, batch_dot_f16_f32_indexed, dot_and_norm_sq_f16_f32, dot_f16_f32,
-    dot_f32, f16_to_f32_slice, f32_to_f16_slice,
+    batch_dot_f16_f32_contiguous, batch_dot_f16_f32_indexed, dot_and_norm_sq_f16_f32, dot_f32,
+    f16_to_f32_slice, f32_to_f16_slice,
 };
 use crate::retrieval::{
     AbstentionDecision, AnchorSession, AnchorVerifier, ArtifactMeta, ConstraintSchema,
@@ -384,6 +384,19 @@ struct MemMeta {
     revision: u32,
 }
 
+impl MemMeta {
+    /// A session with only this memory in it.
+    fn anchor_session(&self, id: String) -> AnchorSession {
+        AnchorSession {
+            id,
+            kind: self.kind.clone(),
+            text: self.text_raw.clone(),
+            speakers: self.speakers.clone(),
+            doc_author: None,
+        }
+    }
+}
+
 /// When a memory holds and which versions of the same fact are next to it. Kept apart from the rest
 /// of the memory, because a search may have to look at this for all of them.
 #[derive(Clone, Copy, Debug)]
@@ -480,13 +493,7 @@ impl AnchorCache {
     /// out of timestamp order for an existing `(channel, kind)`, signalling a lazy rebuild.
     fn try_insert(&mut self, meta: &MemMeta) -> bool {
         if meta.channel.is_empty() {
-            self.verifier.push_session(AnchorSession {
-                id: format!("mem:{}", meta.memory_id.0),
-                kind: meta.kind.clone(),
-                text: meta.text_raw.clone(),
-                speakers: meta.speakers.clone(),
-                doc_author: None,
-            });
+            self.verifier.push_session(meta.anchor_session(format!("mem:{}", meta.memory_id.0)));
             return true;
         }
         let key = (meta.channel.clone(), meta.kind.clone());
@@ -501,25 +508,13 @@ impl AnchorCache {
                 *last_t0 = meta.t0;
             } else {
                 let burst_idx = *next_burst;
-                let new_idx = self.verifier.push_session(AnchorSession {
-                    id: format!("{}:{}:{burst_idx}", meta.channel, meta.kind),
-                    kind: meta.kind.clone(),
-                    text: meta.text_raw.clone(),
-                    speakers: meta.speakers.clone(),
-                    doc_author: None,
-                });
+                let new_idx = self.verifier.push_session(meta.anchor_session(format!("{}:{}:{burst_idx}", meta.channel, meta.kind)));
                 *sess_idx = new_idx;
                 *last_t0 = meta.t0;
                 *next_burst = burst_idx + 1;
             }
         } else {
-            let new_idx = self.verifier.push_session(AnchorSession {
-                id: format!("{}:{}:0", meta.channel, meta.kind),
-                kind: meta.kind.clone(),
-                text: meta.text_raw.clone(),
-                speakers: meta.speakers.clone(),
-                doc_author: None,
-            });
+            let new_idx = self.verifier.push_session(meta.anchor_session(format!("{}:{}:0", meta.channel, meta.kind)));
             self.last_by_channel_kind.insert(key, (new_idx, meta.t0, 1));
         }
         true
@@ -549,13 +544,33 @@ struct SessionCache {
     entity_df_all: HashMap<String, usize>,
 }
 
+/// Counts a memory once for each of its entities, per entity type and over all types.
+fn count_entities(
+    typed_entities: &HashMap<String, Vec<String>>,
+    by_type: &mut HashMap<String, HashMap<String, usize>>,
+    all: &mut HashMap<String, usize>,
+) {
+    let mut seen_all: HashSet<&str> = HashSet::new();
+    let mut seen_ty: HashSet<&str> = HashSet::new();
+    for (ty, vals) in typed_entities {
+        seen_ty.clear();
+        let df_map = by_type.entry(ty.clone()).or_default();
+        for v in vals {
+            if seen_ty.insert(v.as_str()) {
+                *df_map.entry(v.clone()).or_insert(0) += 1;
+            }
+            if seen_all.insert(v.as_str()) {
+                *all.entry(v.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
 impl SessionCache {
     fn build(slots: &[MemMeta], effective_gap: f64) -> Self {
         let mut artifacts: Vec<ArtifactMeta> = Vec::with_capacity(slots.len());
         let mut entity_df_by_type: HashMap<String, HashMap<String, usize>> = HashMap::new();
         let mut entity_df_all: HashMap<String, usize> = HashMap::new();
-        let mut seen_all: HashSet<&str> = HashSet::new();
-        let mut seen_ty: HashSet<&str> = HashSet::new();
 
         for (slot, meta) in slots.iter().enumerate().filter(|(_, m)| !m.deleted) {
             artifacts.push(ArtifactMeta {
@@ -566,21 +581,7 @@ impl SessionCache {
                 is_external: meta.is_external,
                 typed_entities: HashMap::new(),
             });
-            if !meta.typed_entities.is_empty() {
-                seen_all.clear();
-                for (ty, vals) in &meta.typed_entities {
-                    seen_ty.clear();
-                    let df_map = entity_df_by_type.entry(ty.clone()).or_default();
-                    for v in vals {
-                        if seen_ty.insert(v.as_str()) {
-                            *df_map.entry(v.clone()).or_insert(0) += 1;
-                        }
-                        if seen_all.insert(v.as_str()) {
-                            *entity_df_all.entry(v.clone()).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
+            count_entities(&meta.typed_entities, &mut entity_df_by_type, &mut entity_df_all);
         }
 
         let live_count = artifacts.len();
@@ -646,54 +647,22 @@ impl SessionCache {
     /// the timestamp is older than the last burst in the same channel, signalling a lazy rebuild.
     fn try_insert(&mut self, slot: usize, meta: &MemMeta) -> bool {
         let is_burst = DEFAULT_BURST_KINDS.contains(&meta.kind.as_str());
-        let (unit_idx, is_new_unit) = if is_burst {
-            if let Some(&uid) = self.last_burst_by_channel.get(&meta.channel) {
-                if meta.t0.total_cmp(&self.units[uid].end_ts).is_lt() {
-                    return false;
-                }
-                let delta = meta.t0 - self.units[uid].end_ts;
-                if delta.is_finite() && delta <= self.effective_gap {
-                    self.units[uid].artifact_ids.push(slot as u64);
-                    self.units[uid].end_ts = meta.t0;
-                    if meta.is_external {
-                        self.unit_ext_count[uid] += 1;
-                    }
-                    self.units[uid].external_ratio = (self.unit_ext_count[uid] as f64
-                        / self.units[uid].artifact_ids.len() as f64)
-                        as f32;
-                    (uid, false)
-                } else {
-                    let uid = self.units.len();
-                    self.units.push(SessionUnit {
-                        unit_id: uid,
-                        channel: meta.channel.clone(),
-                        kind: meta.kind.clone(),
-                        artifact_ids: vec![slot as u64],
-                        start_ts: meta.t0,
-                        end_ts: meta.t0,
-                        external_ratio: if meta.is_external { 1.0 } else { 0.0 },
-                        is_burst: true,
-                    });
-                    self.unit_ext_count.push(usize::from(meta.is_external));
-                    self.last_burst_by_channel.insert(meta.channel.clone(), uid);
-                    (uid, true)
-                }
-            } else {
-                let uid = self.units.len();
-                self.units.push(SessionUnit {
-                    unit_id: uid,
-                    channel: meta.channel.clone(),
-                    kind: meta.kind.clone(),
-                    artifact_ids: vec![slot as u64],
-                    start_ts: meta.t0,
-                    end_ts: meta.t0,
-                    external_ratio: if meta.is_external { 1.0 } else { 0.0 },
-                    is_burst: true,
-                });
-                self.unit_ext_count.push(usize::from(meta.is_external));
-                self.last_burst_by_channel.insert(meta.channel.clone(), uid);
-                (uid, true)
-            }
+        let last = self.last_burst_by_channel.get(&meta.channel).copied().filter(|_| is_burst);
+        if last.is_some_and(|uid| meta.t0.total_cmp(&self.units[uid].end_ts).is_lt()) {
+            return false;
+        }
+        let joined = last.filter(|&uid| {
+            let delta = meta.t0 - self.units[uid].end_ts;
+            delta.is_finite() && delta <= self.effective_gap
+        });
+        let unit_idx = if let Some(uid) = joined {
+            let unit = &mut self.units[uid];
+            unit.artifact_ids.push(slot as u64);
+            unit.end_ts = meta.t0;
+            self.unit_ext_count[uid] += usize::from(meta.is_external);
+            unit.external_ratio =
+                (self.unit_ext_count[uid] as f64 / unit.artifact_ids.len() as f64) as f32;
+            uid
         } else {
             let uid = self.units.len();
             self.units.push(SessionUnit {
@@ -704,10 +673,13 @@ impl SessionCache {
                 start_ts: meta.t0,
                 end_ts: meta.t0,
                 external_ratio: if meta.is_external { 1.0 } else { 0.0 },
-                is_burst: false,
+                is_burst,
             });
             self.unit_ext_count.push(usize::from(meta.is_external));
-            (uid, true)
+            if is_burst {
+                self.last_burst_by_channel.insert(meta.channel.clone(), uid);
+            }
+            uid
         };
 
         self.live_count += 1;
@@ -720,7 +692,7 @@ impl SessionCache {
             *unit_tf.entry(tok).or_insert(0) += 1;
         }
         self.total_len += dl;
-        if is_new_unit {
+        if joined.is_none() {
             self.unit_dl.push(dl);
             for (term, freq) in unit_tf {
                 self.postings.entry(term).or_default().push((unit_idx, freq));
@@ -737,22 +709,7 @@ impl SessionCache {
         }
         self.avgdl = (self.total_len as f64 / self.units.len() as f64).max(1.0);
 
-        if !meta.typed_entities.is_empty() {
-            let mut seen_all: HashSet<&str> = HashSet::new();
-            let mut seen_ty: HashSet<&str> = HashSet::new();
-            for (ty, vals) in &meta.typed_entities {
-                seen_ty.clear();
-                let df_map = self.entity_df_by_type.entry(ty.clone()).or_default();
-                for v in vals {
-                    if seen_ty.insert(v.as_str()) {
-                        *df_map.entry(v.clone()).or_insert(0) += 1;
-                    }
-                    if seen_all.insert(v.as_str()) {
-                        *self.entity_df_all.entry(v.clone()).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
+        count_entities(&meta.typed_entities, &mut self.entity_df_by_type, &mut self.entity_df_all);
         true
     }
 
@@ -1459,17 +1416,6 @@ impl AgentCognitiveIndex {
             index.upsert(slot as u64, &buf);
         }
         self.vector = Some(index);
-    }
-
-    #[allow(dead_code)]
-    fn exact_dot(&self, slot: usize, q: &[f32]) -> Option<f32> {
-        let off = *self.exact_off.get(slot)?;
-        if off == u32::MAX || q.len() != self.exact_dim {
-            return None;
-        }
-        let base = off as usize * self.exact_dim;
-        let v = &self.exact[base..base + self.exact_dim];
-        Some(dot_f16_f32(v, q))
     }
 
     fn exact_vec_f32(&self, slot: usize) -> Option<Vec<f32>> {
@@ -2249,13 +2195,7 @@ fn build_anchor_sessions(
     }
 
     for (_slot, meta) in singletons {
-        sessions.push(AnchorSession {
-            id: format!("mem:{}", meta.memory_id.0),
-            kind: meta.kind.clone(),
-            text: meta.text_raw.clone(),
-            speakers: meta.speakers.clone(),
-            doc_author: None,
-        });
+        sessions.push(meta.anchor_session(format!("mem:{}", meta.memory_id.0)));
     }
 
     (sessions, last_by_channel_kind)

@@ -268,23 +268,6 @@ pub struct AnchorVerifier {
 impl AnchorVerifier {
     /// Builds an [`AnchorVerifier`] over the provided `schema` and workspace `sessions`.
     pub fn new(schema: ConstraintSchema, sessions: Vec<AnchorSession>) -> Self {
-        let mut postings: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut indexed = Vec::with_capacity(sessions.len());
-
-        for (idx, session) in sessions.into_iter().enumerate() {
-            let text_lower = session.text.to_lowercase();
-            let kind_lower = session.kind.to_lowercase();
-            let terms: HashSet<String> = tokenize(&text_lower).into_iter().collect();
-            for term in terms {
-                postings.entry(term).or_default().push(idx);
-            }
-            indexed.push(IndexedSession {
-                session,
-                text_lower,
-                kind_lower,
-            });
-        }
-
         let predicates: Vec<CompiledPredicate> = schema
             .predicates
             .iter()
@@ -327,15 +310,19 @@ impl AnchorVerifier {
             .collect();
         distinct_roles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
-        Self {
+        let mut verifier = Self {
             predicates,
-            sessions: indexed,
-            postings,
+            sessions: Vec::with_capacity(sessions.len()),
+            postings: HashMap::new(),
             stopwords_lower,
             excluded_role_kinds_lower,
             role_directory_lower,
             distinct_roles,
+        };
+        for session in sessions {
+            verifier.push_session(session);
         }
+        verifier
     }
 
     /// Returns the number of indexed workspace sessions.
@@ -343,7 +330,7 @@ impl AnchorVerifier {
         self.sessions.len()
     }
 
-    /// Incrementally adds a new [`AnchorSession`] to the verifier and returns its index.
+    /// Adds an [`AnchorSession`] to the verifier and returns its index.
     pub(crate) fn push_session(&mut self, session: AnchorSession) -> usize {
         let idx = self.sessions.len();
         let text_lower = session.text.to_lowercase();

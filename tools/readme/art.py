@@ -6,7 +6,6 @@ fonts (SIL OFL): archivo.ttf from github.com/google/fonts, and Noto Sans CJK
 import math
 import subprocess
 import sys
-import zlib
 
 import numpy as np
 from fontTools.pens.boundsPen import BoundsPen

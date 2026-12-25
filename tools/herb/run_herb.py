@@ -52,7 +52,6 @@ DEV_PRODUCTS = 6  # first 6 products alphabetically are the only ones any tuning
 
 EID = re.compile(r"eid_[0-9a-f]{8}")
 CUST = re.compile(r"CUST-\d{4}")
-EMP = re.compile(r"EMP_\d+")
 URL = re.compile(r"https?://[^\s'\"<>)\]]+")
 
 
@@ -140,18 +139,6 @@ def load():
             "unanswerable": d.get("unanswerable_questions") or [], "customers": d.get("customers") or [],
         }
     return products, employees, companies
-
-
-def entities_of(text: str, employees: dict, companies: list[str]) -> list[str]:
-    ents = set(EID.findall(text)) | set(CUST.findall(text)) | set(EMP.findall(text))
-    for e in list(ents):
-        if e in employees:
-            ents.add(employees[e]["name"])
-    low = text.lower()
-    for c in companies:
-        if c.lower() in low:
-            ents.add(c)
-    return sorted(ents)[:48]
 
 
 # ----------------------------------------------------------------------------- embeddings
