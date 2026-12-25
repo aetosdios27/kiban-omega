@@ -824,7 +824,6 @@ unsafe fn parse_packed_utf8<'a>(
 }
 
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_put_memory_cognitive(
     db: *mut KoDb,
     agent_id: u32,
@@ -897,7 +896,6 @@ pub unsafe extern "C" fn ko_put_memory_cognitive(
 /// Batch variant of `ko_put_memory_cognitive` taking packed UTF-8 byte slices with
 /// `(count + 1)` offset arrays and a single contiguous `count * emb_dim` float buffer.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_put_memories_cognitive_batch(
     db: *mut KoDb,
     agent_id: u32,
@@ -1014,7 +1012,6 @@ pub unsafe extern "C" fn ko_put_memories_cognitive_batch(
 }
 
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_search_cognitive(
     db: *mut KoDb,
     agent_id: u32,
@@ -1065,7 +1062,6 @@ pub unsafe extern "C" fn ko_search_cognitive(
 
 /// Caller-buffer variant of `ko_search_cognitive` (zero FFI heap allocation, no free call).
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_search_cognitive_into(
     db: *mut KoDb,
     agent_id: u32,
@@ -1117,7 +1113,6 @@ pub unsafe extern "C" fn ko_search_cognitive_into(
 
 /// Bitemporal variant of `ko_put_memory_cognitive` (valid time `[valid_from, valid_to)`, transaction time `tx_time`).
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_put_memory_bitemporal(
     db: *mut KoDb,
     agent_id: u32,
@@ -1197,7 +1192,6 @@ pub unsafe extern "C" fn ko_put_memory_bitemporal(
 
 /// Weighted, bitemporal variant of `ko_search_cognitive`.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_search_cognitive_tt(
     db: *mut KoDb,
     agent_id: u32,
@@ -1263,7 +1257,6 @@ pub unsafe extern "C" fn ko_search_cognitive_tt(
 
 /// Caller-buffer variant of `ko_search_cognitive_tt` (zero FFI heap allocation, no free call).
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_search_cognitive_tt_into(
     db: *mut KoDb,
     agent_id: u32,
@@ -1424,7 +1417,6 @@ fn parse_typed_entities_lines(s: &str) -> HashMap<String, Vec<String>> {
 /// Returns `1` if the feedback was recorded, `0` if skipped (duplicate/empty),
 /// or a negative `KoStatus` error code on failure.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_record_cognitive_feedback(
     db: *mut KoDb,
     agent_id: u32,
@@ -1505,7 +1497,6 @@ pub unsafe extern "C" fn ko_set_cognitive_static_offset(
 /// `typed_entities_lines` is an optional UTF-8 string of newline-separated `type=val1,val2` lines.
 /// `speakers_csv` is an optional UTF-8 comma-separated list of speaker identifiers.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_put_memory_cognitive_with_context(
     db: *mut KoDb,
     agent_id: u32,
@@ -1612,7 +1603,6 @@ pub unsafe extern "C" fn ko_put_memory_cognitive_with_context(
 /// Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
 /// timestamp-gap session bursts, external-boundary partitioning, and typed budgeted max-coverage.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_search_cognitive_sessions(
     db: *mut KoDb,
     agent_id: u32,
@@ -1776,7 +1766,6 @@ pub unsafe extern "C" fn ko_set_cognitive_constraint_schema(
 /// - `1`: `Abstain(LowSemanticSimilarity)`
 /// - `2`: `Abstain(UnsatisfiedConstraint)`
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_search_cognitive_with_abstention(
     db: *mut KoDb,
     agent_id: u32,
@@ -1900,7 +1889,6 @@ pub unsafe extern "C" fn ko_free_hyperbolic_hits(ptr: *mut KoHyperbolicHit, len:
 ///
 /// Pass `abstraction_radius < 0.0` (or NaN) to use the natural tangent vector norm (`None`).
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_put_memory_cognitive_hyperbolic(
     db: *mut KoDb,
     agent_id: u32,
@@ -1981,7 +1969,6 @@ pub unsafe extern "C" fn ko_put_memory_cognitive_hyperbolic(
 ///
 /// Pass `< 0.0` (or NaN) for `query_radius`, `min_radius`, or `max_radius` to leave unset (`None`).
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ko_search_cognitive_hyperbolic(
     db: *mut KoDb,
     agent_id: u32,

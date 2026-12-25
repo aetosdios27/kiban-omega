@@ -844,8 +844,8 @@ impl HippoRagGraph {
         self.walk(seed_entities, &[], top_k, 10, 0.20, Some(is_visible))
     }
 
-    /// Runs `iterations` (default 10) of active-frontier sparse Personalized PageRank
-    /// (`alpha = 0.25` teleport probability) over the bipartite `Entity <-> Memory` graph.
+    /// Runs `iterations` steps of sparse Personalized PageRank with teleport probability `alpha`
+    /// over the bipartite `Entity <-> Memory` graph.
     ///
     /// - `seed_entities`: normalized entity strings (e.g. extracted from query text)
     /// - `seed_memories`: `(memory_id, weight)` pairs from top-k dense/lexical retrieval
@@ -1402,7 +1402,6 @@ mod tests {
     }
 
     /// The walk spelled out: both sides at every step, nothing left out.
-    #[allow(clippy::too_many_arguments)]
     fn plain_walk(
         links: &[Vec<usize>],
         entities: usize,

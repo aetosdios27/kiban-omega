@@ -605,7 +605,6 @@ def audit_3_adaptive_group_commit(m: dict[str, Any]) -> dict[str, Any]:
         avg_batch = total_batch / fsyncs
         # WAL 4 KiB frame + 25% parity write amplification (5120 B per frame min)
         wal_wa = (5120.0 * math.ceil((avg_batch * rec_bytes) / 4048.0)) / (avg_batch * rec_bytes)
-        obj_us = mean_lat + gamma_us * (fsync_rate / lam_ops_s) * lam_ops_s * 1e-6 * 1e6
         # Keep obj directly comparable per op: mean_lat + gamma_us / avg_batch
         obj_per_op_us = mean_lat + gamma_us / avg_batch
         return {
@@ -714,7 +713,6 @@ def audit_4_compression_budgets(m: dict[str, Any]) -> dict[str, Any]:
     rng = random.Random(404)
     rand_bytes = bytes(rng.getrandbits(8) for _ in range(65536))
     h1_cross_random = cross_entropy_bpc(rand_bytes)
-    d_kl_random_mismatch = h1_cross_random - 8.0
     assert h1_cross_eval < 4.5, f"Expected real repo cross-entropy < 4.5 bpc, got {h1_cross_eval}"
     assert h1_cross_random > 10.0, f"Expected D_KL blowup > 10.0 bpc, got {h1_cross_random}"
 
@@ -1020,7 +1018,6 @@ def audit_7_lsh_vector_candidates(m: dict[str, Any]) -> dict[str, Any]:
     t_scan_768_ns = (b["tq_768_2b_p50_us"] * 1000.0) / 100_000.0  # 23.47 ns/vec
     t_rand_tq_ns = 95.0  # non-packed random-slot TurboQuant + DRAM miss (~4x slower than FastScan)
     t_probe_ns = 80.0  # bucket hash table DRAM miss
-    d = 768
     target_recall = 0.95
 
     # Max candidate fraction that can EVER beat linear FastScan: f_cand < t_scan / t_rand_tq

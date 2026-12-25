@@ -456,29 +456,15 @@ impl Default for TypedCoverageConfig {
     }
 }
 
-/// Extracts the deduplicated entity set `E_type(a)` for a single artifact.
-fn extract_artifact_entities<'a>(
-    meta: &'a ArtifactMeta,
+/// The deduplicated entity set `E_type(a)` of one artifact.
+fn entity_set<'a>(
+    typed_entities: &'a HashMap<String, Vec<String>>,
     target_type: Option<&str>,
 ) -> HashSet<&'a str> {
-    let mut set = HashSet::new();
     match target_type {
-        Some(ty) => {
-            if let Some(vals) = meta.typed_entities.get(ty) {
-                for v in vals {
-                    set.insert(v.as_str());
-                }
-            }
-        }
-        None => {
-            for vals in meta.typed_entities.values() {
-                for v in vals {
-                    set.insert(v.as_str());
-                }
-            }
-        }
+        Some(ty) => typed_entities.get(ty).into_iter().flatten().map(String::as_str).collect(),
+        None => typed_entities.values().flatten().map(String::as_str).collect(),
     }
-    set
 }
 
 /// Selects up to `config.prefix_k` artifacts from the top-`config.pool_size` ranked
@@ -494,6 +480,38 @@ pub fn select_typed_coverage_prefix(
     config: &TypedCoverageConfig,
 ) -> Vec<u64> {
     if config.prefix_k == 0 || config.pool_size == 0 || ranked_candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // Compute corpus-level document frequency df(e) for the requested entity type.
+    let target_type = config.target_entity_type.as_deref();
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for meta in artifacts.values() {
+        for ent in entity_set(&meta.typed_entities, target_type) {
+            *df.entry(ent).or_insert(0) += 1;
+        }
+    }
+    select_coverage(
+        ranked_candidates,
+        artifacts.len(),
+        |ent| df.get(ent).copied().unwrap_or(0),
+        |aid| artifacts.get(&aid).map(|m| &m.typed_entities),
+        config,
+        config.prefix_k,
+    )
+}
+
+/// The greedy selection behind [`select_typed_coverage_prefix`], for any source of document
+/// frequencies and typed entities. `prefix_k` takes the place of `config.prefix_k`.
+fn select_coverage<'a>(
+    ranked_candidates: &[u64],
+    corpus_len: usize,
+    df_of: impl Fn(&str) -> usize,
+    typed_entities_of: impl Fn(u64) -> Option<&'a HashMap<String, Vec<String>>>,
+    config: &TypedCoverageConfig,
+    prefix_k: usize,
+) -> Vec<u64> {
+    if prefix_k == 0 || config.pool_size == 0 || ranked_candidates.is_empty() {
         return Vec::new();
     }
 
@@ -521,24 +539,16 @@ pub fn select_typed_coverage_prefix(
         }
     }
 
-    let select_count = config.prefix_k.min(pool_ids.len());
+    let select_count = prefix_k.min(pool_ids.len());
 
-    // Compute corpus-level document frequency df(e) for the requested entity type.
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for meta in artifacts.values() {
-        for ent in extract_artifact_entities(meta, target_type) {
-            *df.entry(ent).or_insert(0) += 1;
-        }
-    }
-    let corpus_n = artifacts.len().max(pool_ids.len()).max(1) as f64;
+    let corpus_n = corpus_len.max(pool_ids.len()).max(1) as f64;
 
     // Precompute deduplicated entity lists and rank denominators for each pool candidate.
     let mut pool_entities: Vec<Vec<&str>> = Vec::with_capacity(pool_ids.len());
     let mut pool_denoms: Vec<f64> = Vec::with_capacity(pool_ids.len());
     for &(aid, rank) in &pool_ids {
-        let ents: Vec<&str> = artifacts
-            .get(&aid)
-            .map(|m| extract_artifact_entities(m, target_type).into_iter().collect())
+        let ents: Vec<&str> = typed_entities_of(aid)
+            .map(|typed| entity_set(typed, target_type).into_iter().collect())
             .unwrap_or_default();
         pool_entities.push(ents);
         pool_denoms.push((1.0 + rank as f64).powf(rank_exp));
@@ -559,7 +569,7 @@ pub fn select_typed_coverage_prefix(
             let mut idf_sum = 0.0_f64;
             for &ent in &pool_entities[i] {
                 if !covered.contains(ent) {
-                    let doc_freq = df.get(ent).copied().unwrap_or(0) as f64;
+                    let doc_freq = df_of(ent) as f64;
                     let idf = (corpus_n / (1.0 + doc_freq)).ln().max(0.0);
                     idf_sum += idf;
                 }
@@ -620,30 +630,29 @@ pub fn compose_hybrid_result(
 
     let prefix = select_typed_coverage_prefix(ranked_candidates, artifacts, &effective_cfg);
 
-    let mut result = Vec::with_capacity(limit);
-    let mut seen: HashSet<u64> = HashSet::with_capacity(limit);
-    for aid in prefix {
-        if seen.insert(aid) {
-            result.push(aid);
-            if result.len() >= limit {
-                return result;
-            }
-        }
-    }
+    append_sessions(prefix, ranked_unit_indices, units, external_threshold, allow_external, limit)
+}
 
+/// Fills `prefix`, which has no duplicates and at most `limit` artifacts, up to `limit` from the
+/// boundary-partitioned session expansion.
+fn append_sessions(
+    prefix: Vec<u64>,
+    ranked_unit_indices: &[usize],
+    units: &[SessionUnit],
+    external_threshold: f32,
+    allow_external: bool,
+    limit: usize,
+) -> Vec<u64> {
+    let mut result = prefix;
+    let missing = limit.saturating_sub(result.len());
+    if missing == 0 {
+        return result;
+    }
+    let mut seen: HashSet<u64> = result.iter().copied().collect();
     let partitioned =
         partition_by_boundary(ranked_unit_indices, units, external_threshold, allow_external);
     let expanded = expand_sessions(&partitioned, units, limit.saturating_add(result.len()));
-
-    for aid in expanded {
-        if seen.insert(aid) {
-            result.push(aid);
-            if result.len() >= limit {
-                break;
-            }
-        }
-    }
-
+    result.extend(expanded.into_iter().filter(|&aid| seen.insert(aid)).take(missing));
     result
 }
 
@@ -666,144 +675,15 @@ pub(crate) fn compose_hybrid_result_cached<'a>(
         return Vec::new();
     }
 
-    let prefix_k = coverage_config.prefix_k.min(limit);
-    let prefix = if prefix_k == 0 || coverage_config.pool_size == 0 || ranked_candidates.is_empty()
-    {
-        Vec::new()
-    } else {
-        let target_type = coverage_config.target_entity_type.as_deref();
-        let rank_exp = if coverage_config.rank_exponent.is_finite()
-            && coverage_config.rank_exponent >= 0.0
-        {
-            coverage_config.rank_exponent
-        } else {
-            0.5
-        };
-        let eps = if coverage_config.gain_epsilon.is_finite() && coverage_config.gain_epsilon > 0.0
-        {
-            coverage_config.gain_epsilon
-        } else {
-            1e-6
-        };
-
-        let mut pool_ids: Vec<(u64, usize)> =
-            Vec::with_capacity(coverage_config.pool_size.min(ranked_candidates.len()));
-        let mut seen_pool: HashSet<u64> =
-            HashSet::with_capacity(coverage_config.pool_size.min(ranked_candidates.len()));
-        for (rank, &aid) in ranked_candidates.iter().enumerate() {
-            if pool_ids.len() >= coverage_config.pool_size {
-                break;
-            }
-            if seen_pool.insert(aid) {
-                pool_ids.push((aid, rank));
-            }
-        }
-
-        let select_count = prefix_k.min(pool_ids.len());
-        let corpus_n = corpus_len.max(pool_ids.len()).max(1) as f64;
-
-        let mut pool_entities: Vec<Vec<&'a str>> = Vec::with_capacity(pool_ids.len());
-        let mut pool_denoms: Vec<f64> = Vec::with_capacity(pool_ids.len());
-        for &(aid, rank) in &pool_ids {
-            let mut set: HashSet<&'a str> = HashSet::new();
-            if let Some(te) = typed_entities_of(aid) {
-                match target_type {
-                    Some(ty) => {
-                        if let Some(vals) = te.get(ty) {
-                            for v in vals {
-                                set.insert(v.as_str());
-                            }
-                        }
-                    }
-                    None => {
-                        for vals in te.values() {
-                            for v in vals {
-                                set.insert(v.as_str());
-                            }
-                        }
-                    }
-                }
-            }
-            pool_entities.push(set.into_iter().collect());
-            pool_denoms.push((1.0 + rank as f64).powf(rank_exp));
-        }
-
-        let mut chosen_mask = vec![false; pool_ids.len()];
-        let mut covered: HashSet<&'a str> = HashSet::new();
-        let mut selected = Vec::with_capacity(select_count);
-
-        for _ in 0..select_count {
-            let mut best_idx: Option<usize> = None;
-            let mut best_gain = f64::NEG_INFINITY;
-
-            for i in 0..pool_ids.len() {
-                if chosen_mask[i] {
-                    continue;
-                }
-                let mut idf_sum = 0.0_f64;
-                for &ent in &pool_entities[i] {
-                    if !covered.contains(ent) {
-                        let doc_freq = df.and_then(|m| m.get(ent)).copied().unwrap_or(0) as f64;
-                        let idf = (corpus_n / (1.0 + doc_freq)).ln().max(0.0);
-                        idf_sum += idf;
-                    }
-                }
-                let gain = (idf_sum + eps) / pool_denoms[i];
-
-                let is_better = match best_idx {
-                    None => true,
-                    Some(prev) => {
-                        gain > best_gain
-                            || (gain == best_gain && pool_ids[i].1 < pool_ids[prev].1)
-                            || (gain == best_gain
-                                && pool_ids[i].1 == pool_ids[prev].1
-                                && pool_ids[i].0 < pool_ids[prev].0)
-                    }
-                };
-                if is_better {
-                    best_gain = gain;
-                    best_idx = Some(i);
-                }
-            }
-
-            let Some(winner) = best_idx else {
-                break;
-            };
-            chosen_mask[winner] = true;
-            selected.push(pool_ids[winner].0);
-            for &ent in &pool_entities[winner] {
-                covered.insert(ent);
-            }
-        }
-
-        selected
-    };
-
-    let mut result = Vec::with_capacity(limit);
-    let mut seen: HashSet<u64> = HashSet::with_capacity(limit);
-    for aid in prefix {
-        if seen.insert(aid) {
-            result.push(aid);
-            if result.len() >= limit {
-                return result;
-            }
-        }
-    }
-
-    let partitioned =
-        partition_by_boundary(ranked_unit_indices, units, external_threshold, allow_external);
-    let expanded = expand_sessions(&partitioned, units, limit.saturating_add(result.len()));
-
-    for aid in expanded {
-        if seen.insert(aid) {
-            result.push(aid);
-            if result.len() >= limit {
-                break;
-            }
-        }
-    }
-
-    result
+    let prefix = select_coverage(
+        ranked_candidates,
+        corpus_len,
+        |ent| df.and_then(|df| df.get(ent)).copied().unwrap_or(0),
+        typed_entities_of,
+        coverage_config,
+        coverage_config.prefix_k.min(limit),
+    );
+    append_sessions(prefix, ranked_unit_indices, units, external_threshold, allow_external, limit)
 }
 
 // ---------------------------------------------------------------------------

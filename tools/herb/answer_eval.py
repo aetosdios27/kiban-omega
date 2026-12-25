@@ -37,8 +37,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-import numpy as np
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_herb as H  # noqa: E402
 

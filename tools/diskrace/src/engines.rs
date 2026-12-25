@@ -11,7 +11,6 @@ use rocksdb::{
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -698,7 +697,3 @@ impl Drop for RocksStore {
         }
     }
 }
-
-/// Prevent dead_code warning if tests don't touch everything.
-#[allow(dead_code)]
-pub static _KEEP_ALIVE: AtomicBool = AtomicBool::new(false);
