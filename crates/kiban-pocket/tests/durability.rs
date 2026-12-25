@@ -455,13 +455,16 @@ fn drop_during_automatic_checkpoint() {
             }
             drop(s);
             drop(eng);
+            let _ = tx.send(());
         }
-        let _ = tx.send(());
     });
-    assert!(
-        rx.recv_timeout(Duration::from_secs(20)).is_ok(),
-        "Engine::drop hung during automatic checkpoint"
-    );
+    // The limit is for one round, not for all of them, so a slow machine is not taken for a hang.
+    for round in 0..300 {
+        assert!(
+            rx.recv_timeout(Duration::from_secs(20)).is_ok(),
+            "Engine::drop hung during automatic checkpoint, round {round}"
+        );
+    }
     h.join().unwrap();
 }
 

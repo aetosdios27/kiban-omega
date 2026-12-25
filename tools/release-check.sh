@@ -6,6 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+RUN_GUARDS=0
 RUN_CLIPPY=0
 RUN_TEST=0
 RUN_BINDINGS=0
@@ -20,7 +21,8 @@ usage() {
 Usage: tools/release-check.sh [options]
 
 Stages (default: run all stages):
-  --all           Run clippy, test, bindings, and packaging stages
+  --all           Run guards, clippy, test, bindings, and packaging stages
+  --guards        Check for mistakes agents have made here before (seconds, builds nothing)
   --clippy        Run clippy on the workspace and standalone tools/longmemeval
   --test          Run sequential cargo test --release --workspace
   --bindings      Build libkiban_omega_ffi.so and run C, Python, and MCP smoke checks
@@ -37,12 +39,14 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --all)
+            RUN_GUARDS=1
             RUN_CLIPPY=1
             RUN_TEST=1
             RUN_BINDINGS=1
             RUN_PACKAGING=1
             SELECTED=1
             ;;
+        --guards) RUN_GUARDS=1; SELECTED=1 ;;
         --clippy) RUN_CLIPPY=1; SELECTED=1 ;;
         --test) RUN_TEST=1; SELECTED=1 ;;
         --bindings) RUN_BINDINGS=1; SELECTED=1 ;;
@@ -61,6 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $SELECTED -eq 0 ]]; then
+    RUN_GUARDS=1
     RUN_CLIPPY=1
     RUN_TEST=1
     RUN_BINDINGS=1
@@ -101,7 +106,19 @@ section() {
     echo "=== $* ==="
 }
 
+run_guards() {
+    section "Agent guards"
+    python3 tools/agent-guards.py --self-test
+    python3 tools/agent-guards.py
+}
+
 run_clippy() {
+    # CI installs the newest stable Rust, whose Clippy may know lints that yours does not.
+    if [[ $OFFLINE -eq 0 ]] && command -v rustup >/dev/null 2>&1 \
+        && timeout 20 rustup check 2>/dev/null | grep -i '^stable.*update available'; then
+        warn "CI runs Clippy from a newer stable Rust than yours. Run 'rustup update stable' before you trust a pass."
+    fi
+
     section "Clippy (workspace)"
     cargo clippy "${CARGO_NET_ARGS[@]}" --workspace --all-targets -- -D warnings
 
@@ -391,6 +408,10 @@ PY
     fi
 }
 
+[[ $RUN_GUARDS -eq 1 ]] && run_guards
+if [[ $((RUN_CLIPPY + RUN_TEST + RUN_BINDINGS + RUN_PACKAGING)) -gt 0 ]] && command -v python3 >/dev/null 2>&1; then
+    python3 tools/agent-guards.py --not-live
+fi
 [[ $RUN_CLIPPY -eq 1 ]] && run_clippy
 [[ $RUN_TEST -eq 1 ]] && run_tests
 [[ $RUN_BINDINGS -eq 1 ]] && run_bindings

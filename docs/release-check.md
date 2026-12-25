@@ -12,6 +12,7 @@ bash tools/release-check.sh
 bash tools/release-check.sh --allow-dirty --offline
 
 # Run individual stages (flags are combinable)
+bash tools/release-check.sh --guards
 bash tools/release-check.sh --clippy
 bash tools/release-check.sh --test
 bash tools/release-check.sh --bindings
@@ -28,7 +29,7 @@ bash tools/release-check.sh --strict
 
 | Job | Command | What it verifies |
 | --- | --- | --- |
-| `clippy` | `bash tools/release-check.sh --clippy` | `cargo clippy --workspace --all-targets -- -D warnings` and standalone `tools/longmemeval` clippy. |
+| `clippy` | `bash tools/release-check.sh --guards --clippy` | `tools/agent-guards.py` (short time limits in tests, `ci.yml` and `release.yml` out of step; see [`AGENTS.md`](../AGENTS.md)), then `cargo clippy --workspace --all-targets -- -D warnings` and standalone `tools/longmemeval` clippy. |
 | `release-test` | `bash tools/release-check.sh --test` | Sequential `cargo test --release --workspace` (unit tests, `tests/bosses.rs`, doc-tests). Run separately from debug builds to avoid scheduler timing contention noted in [`docs/crash-testing.md`](crash-testing.md). |
 | `bindings-smoke` | `bash tools/release-check.sh --bindings` | Release build of `libkiban_omega_ffi.so`, `ko_*` symbol parity (`lib.rs` vs `.so` vs Python vs `kiban_omega.h`), Python byte-compile and `unittest` suite, stdio MCP `initialize`/`tools/list` smoke check, C11/C++17 header syntax checks, and C ABI compile/link/run smoke binary (`ko_open`/`ko_stats`/`ko_close`). |
 | `packaging` | `bash tools/release-check.sh --packaging` | Root `LICENSE` check, local `cargo package` verification of `kiban-pocket` and `kiban-omega` together into a temp target dir (no publish), `kiban-omega-ffi` packageability probe, `bindings/python/pyproject.toml` parse check, and local Python sdist/wheel build (with `python3 -m build` in CI). |
