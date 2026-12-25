@@ -121,7 +121,7 @@ impl StemSlice<'_> {
     #[inline]
     fn short_syllable(&self, len: usize) -> bool {
         len >= 3
-            && !matches!(self.buf[len - 1], b'w' | b'x' | b'y')
+            && !matches!(self.buf[len - 1], b'w'..=b'y')
             && self.is_consonant(len - 1)
             && !self.is_consonant(len - 2)
             && self.is_consonant(len - 3)
