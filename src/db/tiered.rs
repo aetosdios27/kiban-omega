@@ -27,6 +27,7 @@
 use super::hot::{Batch, Entries, Found, Hot};
 use super::*;
 use crate::wal::L0_LANE;
+use std::collections::{BinaryHeap, binary_heap::PeekMut};
 use std::fs;
 
 const DIR: &str = "pocket-l0";
@@ -270,14 +271,78 @@ impl<B: StorageBackend> Cold<B> {
         if let Some(disk) = &self.disk {
             return disk.range(start, end, most);
         }
-        let mut all = Vec::new();
-        for slot in self.ordered.iter() {
-            slot.state.read().unwrap().range(start, end, most, &mut all);
+        // Keys are spread evenly over the shards, so each has about its share of the result.
+        // Merge them, and go back only to a shard that turns out to have more. That also
+        // keeps the time short for which writers have to wait for a shard.
+        let read = |shard: usize, from: &[u8], need: usize| {
+            let share = need / self.ordered.len();
+            let ask = (share + 2 * share.isqrt() + 4).min(need).min(MAX_CHUNK);
+            let mut rows = Vec::with_capacity(ask);
+            self.ordered[shard].state.read().unwrap().range(from, end, ask, &mut rows);
+            Chunk { shard, more: rows.len() == ask, rows: rows.into_iter() }
+        };
+        let mut out = Vec::new();
+        if most == 0 {
+            return out;
         }
-        all.sort_unstable();
-        all.into_iter().take(most).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()
+        let mut heads = BinaryHeap::with_capacity(self.ordered.len());
+        for shard in 0..self.ordered.len() {
+            let mut chunk = read(shard, start, most);
+            heads.extend(chunk.rows.next().map(|row| Head { row, chunk }));
+        }
+        while let Some(mut head) = heads.peek_mut() {
+            let (k, v) = &head.row;
+            out.push((k.to_vec(), v.to_vec()));
+            if out.len() == most {
+                break;
+            }
+            let mut next = head.chunk.rows.next();
+            if next.is_none() && head.chunk.more {
+                let after = [&head.row.0[..], &[0]].concat();
+                head.chunk = read(head.chunk.shard, &after, most - out.len());
+                next = head.chunk.rows.next();
+            }
+            match next {
+                Some(row) => head.row = row,
+                None => drop(PeekMut::pop(head)),
+            }
+        }
+        out
     }
 }
+
+/// The most rows to copy out of a shard under its lock at a time.
+const MAX_CHUNK: usize = 256;
+
+/// Consecutive rows of a shard.
+struct Chunk {
+    shard: usize,
+    /// Whether the shard may have more in the range.
+    more: bool,
+    rows: std::vec::IntoIter<(SharedBytes, SharedBytes)>,
+}
+
+/// The next row of a shard, and what follows it. The greatest is the one with the first key.
+struct Head {
+    row: (SharedBytes, SharedBytes),
+    chunk: Chunk,
+}
+impl Ord for Head {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.row.0.cmp(&self.row.0)
+    }
+}
+impl PartialOrd for Head {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Head {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Head {}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod drain {

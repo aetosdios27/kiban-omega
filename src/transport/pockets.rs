@@ -545,14 +545,40 @@ impl TransportIndex {
     /// Completes a point lookup given a prefetched `(pred_pocket, coord, fp)`,
     /// using `verify_key(locator)` to confirm exact key equality on fingerprint match.
     #[inline]
-    pub fn probe_prefetched<F>(&self, pred: usize, coord: u64, fp: u8, mut verify_key: F) -> Option<u32>
+    pub fn probe_prefetched<F>(&self, pred: usize, coord: u64, fp: u8, verify_key: F) -> Option<u32>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.probe_within(usize::MAX, pred, coord, fp, verify_key).flatten()
+    }
+
+    /// Like [`Self::probe_prefetched`], but gives up (`None`) after moving `steps` times to a
+    /// neighbouring pocket.
+    ///
+    /// Only the 8 bytes after the common prefix tell pockets apart, so all keys that agree in
+    /// them (`sessions/...`) share a coordinate. Among those there is nothing to steer by, and
+    /// a lookup would walk past every one of their pockets.
+    #[inline]
+    pub(crate) fn probe_within<F>(
+        &self,
+        mut steps: usize,
+        pred: usize,
+        coord: u64,
+        fp: u8,
+        mut verify_key: F,
+    ) -> Option<Option<u32>>
     where
         F: FnMut(u32) -> bool,
     {
         let num_p = self.pockets.len();
         if num_p == 0 {
-            return None;
+            return Some(None);
         }
+        let mut step = || {
+            let left = steps > 0;
+            steps = steps.wrapping_sub(1);
+            left.then_some(())
+        };
         let pred = pred.min(num_p - 1);
         let mut p = pred;
 
@@ -560,61 +586,43 @@ impl TransportIndex {
             // Fast path: probe the predicted (prefetched) pocket first so exact hits
             // never touch `pockets[p + 1]` (avoids a second cache-line read on cold DRAM!).
             if let Some(loc) = probe_pocket_slot(&self.pockets[p], fp, &mut verify_key) {
-                return Some(loc);
+                return Some(Some(loc));
             }
             while p + 1 < num_p && self.pockets[p + 1].min_coord <= coord {
+                step()?;
                 p += 1;
             }
-            if p != pred {
-                let mut cur = p;
-                loop {
-                    if cur != pred
-                        && let Some(loc) =
-                            probe_pocket_slot(&self.pockets[cur], fp, &mut verify_key)
-                    {
-                        return Some(loc);
-                    }
-                    if cur > 0 && self.pockets[cur].min_coord == coord {
-                        cur -= 1;
-                    } else {
-                        break;
-                    }
-                }
-            } else if p > 0 && self.pockets[p].min_coord == coord {
-                let mut cur = p - 1;
-                loop {
-                    if let Some(loc) = probe_pocket_slot(&self.pockets[cur], fp, &mut verify_key) {
-                        return Some(loc);
-                    }
-                    if cur > 0 && self.pockets[cur].min_coord == coord {
-                        cur -= 1;
-                    } else {
-                        break;
-                    }
-                }
+        } else {
+            // Over-predicted: step left to the rightmost pocket with `min_coord <= coord`.
+            while p > 0 && self.pockets[p].min_coord > coord {
+                step()?;
+                p -= 1;
             }
-            return None;
+            if self.pockets[p].min_coord > coord {
+                return Some(None);
+            }
+            if let Some(loc) = probe_pocket_slot(&self.pockets[p], fp, &mut verify_key) {
+                return Some(Some(loc));
+            }
         }
-
-        // Over-predicted: step left to the rightmost pocket with `min_coord <= coord`.
-        while p > 0 && self.pockets[p].min_coord > coord {
+        // `p` is the last pocket that can hold the key. Go left through those that share
+        // its coordinate; `pred` has been probed.
+        if p != pred
+            && self.pockets[pred].min_coord <= coord
+            && let Some(loc) = probe_pocket_slot(&self.pockets[p], fp, &mut verify_key)
+        {
+            return Some(Some(loc));
+        }
+        while p > 0 && self.pockets[p].min_coord == coord {
+            step()?;
             p -= 1;
-        }
-        if self.pockets[p].min_coord > coord {
-            return None;
-        }
-        let mut cur = p;
-        loop {
-            if let Some(loc) = probe_pocket_slot(&self.pockets[cur], fp, &mut verify_key) {
-                return Some(loc);
-            }
-            if cur > 0 && self.pockets[cur].min_coord == coord {
-                cur -= 1;
-            } else {
-                break;
+            if p != pred
+                && let Some(loc) = probe_pocket_slot(&self.pockets[p], fp, &mut verify_key)
+            {
+                return Some(Some(loc));
             }
         }
-        None
+        Some(None)
     }
 
     /// Direct point lookup `get(key)` verifying exact key match via `verify_key(locator)`.

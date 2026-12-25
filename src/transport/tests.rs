@@ -172,6 +172,10 @@ fn assert_matches_oracle(label: &str, mut keys: Vec<Vec<u8>>, queries: &[Vec<u8>
                 keys[loc as usize].as_slice() == ks
             });
             assert_eq!(got_pf, Some(rank as u32), "{label} pf rank={rank}");
+            for steps in [0, 1, 8] {
+                let got = idx.probe_within(steps, pred, coord, fp, |loc| keys[loc as usize].as_slice() == ks);
+                assert!(got.is_none_or(|g| g == Some(rank as u32)), "{label} steps={steps} rank={rank}");
+            }
 
             if idx.num_pockets() > 0 && (rank % 7 == 0 || keys.len() <= 64) {
                 let actual_p = rank / crate::transport::POCKET_SLOTS;
@@ -217,6 +221,12 @@ fn assert_matches_oracle(label: &str, mut keys: Vec<Vec<u8>>, queries: &[Vec<u8>
                     })
                 });
             assert_eq!(got_pf, expected, "{label} pf query={qs:?}");
+            if let Some((pred, coord, fp)) = idx.prefetch_key(qs) {
+                for steps in [0, 1, 8] {
+                    let got = idx.probe_within(steps, pred, coord, fp, |loc| keys[loc as usize].as_slice() == qs);
+                    assert!(got.is_none_or(|g| g == expected), "{label} steps={steps} query={qs:?}");
+                }
+            }
 
             let sp = idx.seek_pocket(qs);
             if let Some(rank) = expected {
