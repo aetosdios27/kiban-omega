@@ -578,7 +578,9 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     here = Path(__file__).resolve()
     candidates.append(here.parent / name)  # An installed wheel brings its own.
     if len(here.parents) > 3:
-        candidates.extend(here.parents[3] / "target" / d / name for d in ("release", "debug"))
+        candidates.extend(
+            here.parents[3] / "target" / d / name for d in ("release", "ci-release", "debug")
+        )
     for c in candidates:
         if c.exists():
             resolved = c.resolve()
