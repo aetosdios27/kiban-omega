@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kiban-omega"
-version = "0.1.0"
+version = "0.2.0"
 description = "Long-term memory for AI agents, on your own machine: an MCP server and Python bindings for kiban-omega"
 readme = "README.md"
 requires-python = ">=3.10"

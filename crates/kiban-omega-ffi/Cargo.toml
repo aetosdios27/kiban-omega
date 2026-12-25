@@ -1,6 +1,6 @@
 [package]
 name = "kiban-omega-ffi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "C ABI shared library for Kiban-Omega"
 license = "MIT"
@@ -13,4 +13,4 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-kiban-omega = { path = "../..", version = "0.1.0" }
+kiban-omega = { path = "../..", version = "0.2.0" }
