@@ -575,6 +575,21 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.cold().remove(no_merge, at, vec![(key, hash)], true).map(drop)
     }
 
+    /// [`Self::erase_sidecar`] for many keys (no duplicates). Each removal rebuilds a shard and
+    /// may sync a lane, however many keys it takes out, so there is one per shard.
+    pub(super) fn erase_sidecars(&self, no_merge: &ColdAuxiliaryState, keys: &[Vec<u8>]) -> io::Result<()> {
+        let mut shards: Vec<Vec<(&[u8], u64)>> = vec![Vec::new(); self.ordered.len()];
+        for key in keys {
+            let hash = hash_of(key);
+            shards[shard_of(self.ordered.len(), hash)].push((key, hash));
+        }
+        let cold = self.cold();
+        for (at, keys) in shards.into_iter().enumerate().filter(|(_, keys)| !keys.is_empty()) {
+            cold.remove(no_merge, at, keys, true)?;
+        }
+        Ok(())
+    }
+
     /// Remove `key`. Without the pocket L0 tier this rebuilds one of the index's shards,
     /// and waits for a running compaction.
     #[inline]

@@ -812,6 +812,14 @@ impl AgentCognitiveIndex {
         self.session_cache.get_mut().unwrap().dirty = true;
     }
 
+    /// Whether the session and the anchor cache are there and need no rebuild.
+    #[cfg(test)]
+    pub(crate) fn caches_are_warm(&self) -> [bool; 2] {
+        let session = self.session_cache.read().unwrap();
+        let anchor = self.anchor_cache.read().unwrap();
+        [session.cache.is_some() && !session.dirty, anchor.cache.is_some() && !anchor.dirty]
+    }
+
     #[inline]
     fn update_caches_on_insert(&mut self, slot: usize) {
         let meta = &self.slots[slot];

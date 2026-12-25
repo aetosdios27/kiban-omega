@@ -276,7 +276,20 @@ pub struct HyperbolicIndex {
     exact_xs: Vec<Vec<f32>>,
     id_to_slot: HashMap<u64, usize>,
     live_count: usize,
+    /// The live slots by radius, for searches in a narrow band of radii: bucket after bucket
+    /// covers the next part of the radii, in no order within. So a band can be counted without
+    /// reading it, and a slot comes and goes in constant time.
+    by_radius: Vec<Vec<u32>>,
+    /// Where in its bucket each live slot is.
+    bucket_pos: Vec<u32>,
 }
+
+const RADIUS_BUCKETS: usize = 256;
+
+/// A band with up to one in so many of the vectors is searched by comparing all of them exactly,
+/// without a look at the quantized ones, which cannot be limited to a band. Each exact comparison
+/// costs more: with 768 dimensions the two are even at about one in 12.
+const NARROW_BAND: usize = 14;
 
 impl HyperbolicIndex {
     pub fn new(cfg: HyperbolicConfig) -> Self {
@@ -293,6 +306,8 @@ impl HyperbolicIndex {
             exact_xs: Vec::new(),
             id_to_slot: HashMap::new(),
             live_count: 0,
+            by_radius: vec![Vec::new(); RADIUS_BUCKETS],
+            bucket_pos: Vec::new(),
         }
     }
 
@@ -331,8 +346,11 @@ impl HyperbolicIndex {
         let radius = hyperbolic_radius(x0, self.cfg.curvature);
         self.tq.upsert(id, xs);
 
-        if let Some(&slot) = self.id_to_slot.get(&id) {
-            if !self.live[slot] {
+        let slot = self.id_to_slot.get(&id).copied().unwrap_or(self.slot_ids.len());
+        if slot < self.slot_ids.len() {
+            if self.live[slot] {
+                self.leave_bucket(slot);
+            } else {
                 self.live[slot] = true;
                 self.live_count += 1;
             }
@@ -343,16 +361,35 @@ impl HyperbolicIndex {
                 self.exact_xs[slot].extend_from_slice(xs);
             }
         } else {
-            let slot = self.slot_ids.len();
             self.slot_ids.push(id);
             self.live.push(true);
             self.x0.push(x0);
             self.radii.push(radius);
+            self.bucket_pos.push(0);
             if self.cfg.store_exact {
                 self.exact_xs.push(xs.to_vec());
             }
             self.id_to_slot.insert(id, slot);
             self.live_count += 1;
+        }
+        let bucket = self.bucket_of(radius);
+        self.bucket_pos[slot] = self.by_radius[bucket].len() as u32;
+        self.by_radius[bucket].push(slot as u32);
+    }
+
+    /// Never less for a larger radius.
+    #[inline]
+    fn bucket_of(&self, radius: f32) -> usize {
+        let part = radius * self.cfg.curvature.sqrt() / self.cfg.max_scaled_radius;
+        ((part * RADIUS_BUCKETS as f32) as usize).min(RADIUS_BUCKETS - 1)
+    }
+
+    fn leave_bucket(&mut self, slot: usize) {
+        let bucket = self.bucket_of(self.radii[slot]);
+        let pos = self.bucket_pos[slot];
+        self.by_radius[bucket].swap_remove(pos as usize);
+        if let Some(&moved) = self.by_radius[bucket].get(pos as usize) {
+            self.bucket_pos[moved as usize] = pos;
         }
     }
 
@@ -397,6 +434,7 @@ impl HyperbolicIndex {
         {
             self.live[slot] = false;
             self.live_count -= 1;
+            self.leave_bucket(slot);
             self.tq.delete(id);
             return true;
         }
@@ -429,6 +467,9 @@ impl HyperbolicIndex {
 
     /// Abstraction-zoom search: returns top-`k` nearest Lorentz neighbors whose hyperbolic radius
     /// lies within `[min_radius, max_radius]`.
+    ///
+    /// Exact if the index stores exact vectors and at most a fourteenth of them, or `4 * k`, are
+    /// in the band. The time is then that of the band and not of the whole index.
     pub fn search_by_abstraction(
         &self,
         q0: f32,
@@ -440,12 +481,49 @@ impl HyperbolicIndex {
         if min_radius > max_radius {
             return Vec::new();
         }
-        let rerank_k = if self.cfg.store_exact {
-            (k.saturating_mul(4)).max(k)
-        } else {
-            0
-        };
+        let rerank_k = if self.cfg.store_exact { k.saturating_mul(4) } else { 0 };
+        if self.cfg.store_exact
+            && let Some(slots) =
+                self.slots_in_band(min_radius, max_radius, rerank_k.max(self.live_count / NARROW_BAND))
+        {
+            assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
+            return nearest(slots.into_iter().map(|slot| self.exact_hit(q0, qs, slot)).collect(), k);
+        }
         self.search_filtered(q0, qs, k, rerank_k, Some((min_radius, max_radius)))
+    }
+
+    /// The live slots with a radius in the band, or `None` if there are more than `most`.
+    fn slots_in_band(&self, min_radius: f32, max_radius: f32, most: usize) -> Option<Vec<usize>> {
+        // Like the comparisons below, take a limit that is NaN for none.
+        let first = self.bucket_of(min_radius);
+        let last = if max_radius.is_nan() { RADIUS_BUCKETS - 1 } else { self.bucket_of(max_radius) };
+        // Only the outer two buckets can have slots outside of the band.
+        let inner = self.by_radius.get(first + 1..last).unwrap_or_default();
+        if inner.iter().map(Vec::len).sum::<usize>() > most {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for &slot in self.by_radius[first..=last].iter().flatten() {
+            let r = self.radii[slot as usize];
+            if r < min_radius || r > max_radius {
+                continue;
+            }
+            if slots.len() == most {
+                return None;
+            }
+            slots.push(slot as usize);
+        }
+        Some(slots)
+    }
+
+    fn exact_hit(&self, q0: f32, qs: &[f32], slot: usize) -> HyperbolicHit {
+        let score = -lorentz_inner(q0, qs, self.x0[slot], &self.exact_xs[slot]);
+        HyperbolicHit {
+            id: self.slot_ids[slot],
+            distance: distance_from_positive_score(score, self.cfg.curvature),
+            score,
+            radius: self.radii[slot],
+        }
     }
 
     fn search_filtered(
@@ -541,21 +619,8 @@ impl HyperbolicIndex {
         }
 
         let curvature = self.cfg.curvature;
-        let mut hits: Vec<HyperbolicHit> = if do_exact_rerank {
-            cands
-                .into_iter()
-                .map(|(slot_u32, _)| {
-                    let slot = slot_u32 as usize;
-                    let exact_score = -lorentz_inner(q0, qs, self.x0[slot], &self.exact_xs[slot]);
-                    let distance = distance_from_positive_score(exact_score, curvature);
-                    HyperbolicHit {
-                        id: self.slot_ids[slot],
-                        distance,
-                        score: exact_score,
-                        radius: self.radii[slot],
-                    }
-                })
-                .collect()
+        let hits: Vec<HyperbolicHit> = if do_exact_rerank {
+            cands.into_iter().map(|(slot, _)| self.exact_hit(q0, qs, slot as usize)).collect()
         } else {
             cands
                 .into_iter()
@@ -571,15 +636,24 @@ impl HyperbolicIndex {
                 .collect()
         };
 
-        hits.sort_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then_with(|| a.score.total_cmp(&b.score))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        hits.truncate(k);
-        hits
+        nearest(hits, k)
     }
+}
+
+/// The `k` nearest of `hits`, nearest first.
+fn nearest(mut hits: Vec<HyperbolicHit>, k: usize) -> Vec<HyperbolicHit> {
+    let order = |a: &HyperbolicHit, b: &HyperbolicHit| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then_with(|| a.score.total_cmp(&b.score))
+            .then_with(|| a.id.cmp(&b.id))
+    };
+    if k < hits.len() {
+        hits.select_nth_unstable_by(k, order);
+        hits.truncate(k);
+    }
+    hits.sort_unstable_by(order);
+    hits
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,6 +1268,63 @@ mod tests {
         assert!(tangent_hits.iter().any(|h| h.id == 999_999));
         assert!(index.delete(999_999));
         assert_eq!(index.len(), nodes.len());
+    }
+
+    #[test]
+    fn a_narrow_band_gives_the_exact_neighbours_after_moves_and_deletes() {
+        let (dim, n) = (24usize, 3000u64);
+        let mut rng = Rng(0x5EED_0BAD_F00D);
+        let mut index = HyperbolicIndex::new(HyperbolicConfig::new(dim));
+        let mut live: std::collections::BTreeMap<u64, (f32, Vec<f32>)> = Default::default();
+        // Radii in steps, so that many are equal and band limits hit them exactly.
+        for step in 0..3 * n {
+            let id = (step * 7919) % n;
+            if step >= n && step % 3 == 0 {
+                assert_eq!(index.delete(id), live.remove(&id).is_some());
+                continue;
+            }
+            let r = 0.05 * ((step * 31) % 80) as f32;
+            let v: Vec<f32> = rng.unit_vec(dim).iter().map(|x| x * r).collect();
+            let (x0, xs) = exp_map_origin(&v, 1.0);
+            index.insert_lorentz(id, x0, &xs);
+            live.insert(id, (x0, xs));
+        }
+        assert_eq!(index.len(), live.len());
+        let radius = |step: u32| hyperbolic_radius(exp_map_origin(&[0.05 * step as f32], 1.0).0, 1.0);
+        // Too few for `k`, one radius, a few radii, all up to and all from some radius.
+        let bands = [
+            (radius(20) + 1e-3, radius(21) - 1e-3),
+            (-1.0, -0.5),
+            (-1.0, 0.0),
+            (radius(40) - 1e-3, radius(40) + 1e-3),
+            (radius(10) - 1e-3, radius(14) + 1e-3),
+            (-1.0, radius(4)),
+            (f32::NAN, radius(4)),
+            (radius(76), f32::INFINITY),
+            (radius(76), f32::NAN),
+        ];
+        for q in 0..20 {
+            let v: Vec<f32> = rng.unit_vec(dim).iter().map(|x| x * 0.2 * q as f32).collect();
+            let (q0, qs) = exp_map_origin(&v, 1.0);
+            for (low, high) in bands {
+                let mut want: Vec<(f32, f32, u64)> = live
+                    .iter()
+                    .map(|(&id, (x0, xs))| (hyperbolic_radius(*x0, 1.0), id, x0, xs))
+                    .filter(|p| (low.is_nan() || p.0 >= low) && (high.is_nan() || p.0 <= high))
+                    .map(|(_, id, x0, xs)| {
+                        (lorentz_distance(q0, &qs, *x0, xs, 1.0), -lorentz_inner(q0, &qs, *x0, xs), id)
+                    })
+                    .collect();
+                want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                want.truncate(10);
+                let got: Vec<_> = index
+                    .search_by_abstraction(q0, &qs, low, high, 10)
+                    .iter()
+                    .map(|h| (h.distance, h.score, h.id))
+                    .collect();
+                assert_eq!(got, want, "query {q}, band {low}..{high}");
+            }
+        }
     }
 
     #[test]
