@@ -6,7 +6,7 @@
 //! - Self-locating 128-bit `MemoryId` + `ValueManifold` (`GranuleRankRemap`)
 //! - A6 `DedupManifold` (BLAKE3 exact + MinHash/LSH depth <= 2 deltas)
 //! - A5 `LangCodec` (Order-1 rANS + surprise novelty signal)
-//! - A2 `CrystalRegistry` + A3 `DecayTopK<10>`
+//! - A2 `CrystalRegistry` + A3 decay ranking (the top 10 per agent)
 //! - 1D Optimal Transport + 64B Pockets + 16-way prefetch pipeline
 //! - B10 `PkIoScheduler` (256 KiB Pareto-knee slicing) + B9 Garsia-Wachs planner
 //! - B11 `CRC32C-combine` + `LtHash` compaction verification + `GF(2^64)` syndrome diff
@@ -15,7 +15,7 @@
 //! Logged negatives (B6 Fractional Cascading, B8 sparse Sort-then-Sweep) are
 //! intentionally excluded from the default hot path.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::Path;
@@ -28,7 +28,7 @@ use crate::cognitive::{
     CognitiveRecord, CognitiveSearchOutcome, HybridWeights, TimeTravel,
 };
 use crate::compress::{LangCodec, SieveCache};
-use crate::crystal::{DecayNamespace, DecayTopK, DecayTopKEntry, TopKItem};
+use crate::crystal::{DecayNamespace, DecayTopKEntry, TopKItem};
 use crate::exec::MarkovPrefetcher;
 use crate::filter::monkey::hash_key_64;
 use crate::governor::MirrorDescentGovernor;
@@ -188,7 +188,7 @@ pub struct CompactReport {
 /// or `recent_for_agent`.
 #[repr(C, align(64))]
 struct HotAgentShard {
-    decay_crystals: HashMap<u32, DecayTopK<10>>,
+    top_memories: HashMap<u32, TopMemories>,
     syndrome: SyndromeSketch<64>,
     hlc: CoreHlc,
     seq: u64,
@@ -1858,6 +1858,60 @@ impl Default for DecaySlot10 {
     }
 }
 
+/// An agent's most important memories: always the first ten, and some that follow, so that few
+/// deletes have to look through all of the agent's memories for the next one.
+#[derive(Debug, Default)]
+struct TopMemories {
+    /// The first memories of the agent in order of importance, with none left out in between.
+    ranked: VecDeque<DecayTopKEntry>,
+    /// There are memories below the last of `ranked`.
+    more: bool,
+}
+
+impl TopMemories {
+    const KEEP: usize = 32;
+
+    #[inline]
+    fn insert(&mut self, new: DecayTopKEntry) {
+        let at = self.ranked.partition_point(|e| e.order_key() > new.order_key());
+        if self.ranked.get(at).is_some_and(|e| e.order_key() == new.order_key()) {
+            return;
+        }
+        // Whether something not kept here comes before it is unknown.
+        if at == self.ranked.len() && (self.more || at == Self::KEEP) {
+            self.more = true;
+            return;
+        }
+        if self.ranked.len() == Self::KEEP {
+            self.ranked.pop_back();
+            self.more = true;
+        }
+        self.ranked.insert(at, new);
+    }
+
+    /// Takes a memory out. `None` if it is not here, else whether the first ten still are.
+    fn remove(&mut self, locator: ValueLocator) -> Option<bool> {
+        let at = self.ranked.iter().position(|e| e.locator == locator)?;
+        self.ranked.remove(at);
+        Some(self.ranked.len() >= 10 || !self.more)
+    }
+
+    fn first_ten(&self) -> DecaySlot10 {
+        let mut slot = DecaySlot10::default();
+        for (to, from) in slot.entries.iter_mut().zip(&self.ranked) {
+            *to = *from;
+            slot.len += 1;
+        }
+        slot
+    }
+
+    /// From the first ten, as [`Self::first_ten`] gives them.
+    fn from_ten(entries: [DecayTopKEntry; 10]) -> Self {
+        let ranked: VecDeque<_> = entries.into_iter().take_while(|e| !e.is_empty()).collect();
+        Self { more: ranked.len() == 10, ranked }
+    }
+}
+
 /// Unified `KibanOmega` embedded storage engine.
 pub struct KibanOmega<B: StorageBackend> {
     wal: Arc<WalEngine<B>>,
@@ -1942,7 +1996,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         let num_lanes = opts.num_lanes;
         let mut shard_states: Vec<HotAgentShard> = (0..num_lanes)
             .map(|i| HotAgentShard {
-                decay_crystals: HashMap::new(),
+                top_memories: HashMap::new(),
                 syndrome: SyndromeSketch::<64>::new(),
                 hlc: CoreHlc::new(i as u16),
                 seq: 0,
@@ -1995,17 +2049,13 @@ impl<B: StorageBackend> KibanOmega<B> {
                     .decay_meta
                     .map(|(sb, tb)| (f64::from_bits(sb), f64::from_bits(tb)))
                     .unwrap_or((1.0, 0.0));
-                let dt = shard
-                    .decay_crystals
-                    .entry(agent_id)
-                    .or_insert_with(|| DecayTopK::<10>::new(decay_ns));
-                dt.insert_ranked(
-                    crate::crystal::RankKey(rank_raw),
+                shard.top_memories.entry(agent_id).or_default().insert(DecayTopKEntry {
+                    rank: crate::crystal::RankKey(rank_raw),
                     s0,
                     t0,
-                    entry.stamp,
-                    loc,
-                );
+                    stamp: entry.stamp,
+                    locator: loc,
+                });
             } else {
                 let shard = &mut ordered[kh as usize % shard_count];
                 // Restore the exact value bytes from the recovered ValueManifold for `put_key` entries.
@@ -2043,14 +2093,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         for shard in &shard_states {
-            for (&agent_id, dt) in &shard.decay_crystals {
-                if (agent_id as usize) < FAST_AGENT_SLOTS {
-                    let mut snap = DecaySlot10::default();
-                    let top = dt.top_k();
-                    let n = top.len().min(10);
-                    snap.entries[..n].copy_from_slice(&top[..n]);
-                    snap.len = n as u64;
-                    decay_fast_slots[agent_id as usize].store(snap);
+            for (&agent_id, top) in &shard.top_memories {
+                if let Some(slot) = decay_fast_slots.get(agent_id as usize) {
+                    slot.store(top.first_ten());
                 }
             }
         }
@@ -2141,9 +2186,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             };
             orphans.extend(other.map(|old| CognitiveRecord::wal_key_of(agent_id, id, old)));
         }
-        for key in orphans {
-            db.erase_sidecar(&db.aux.lock().unwrap(), &key)?;
-        }
+        db.erase_sidecars(&db.aux.lock().unwrap(), &orphans)?;
         if !latest.is_empty() {
             // Replay in the order of insertion, which decides between versions of a fact with
             // the same times. Ids are positions in a log that only grows, one per agent.
@@ -2307,7 +2350,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                 let hot_handle = scope.spawn(|| {
                     hot_data
                         .iter()
-                        .map(|b| decode_hot_shard_snapshot(b, decay_ns))
+                        .map(|b| decode_hot_shard_snapshot(b))
                         .collect::<Option<Vec<_>>>()
                 });
                 let tail_handle = scope.spawn(|| {
@@ -2409,17 +2452,13 @@ impl<B: StorageBackend> KibanOmega<B> {
                             .decay_meta
                             .map(|(sb, tb)| (f64::from_bits(sb), f64::from_bits(tb)))
                             .unwrap_or((1.0, 0.0));
-                        let dt = shard
-                            .decay_crystals
-                            .entry(agent_id)
-                            .or_insert_with(|| DecayTopK::<10>::new(decay_ns));
-                        dt.insert_ranked(
-                            crate::crystal::RankKey(rank_raw),
+                        shard.top_memories.entry(agent_id).or_default().insert(DecayTopKEntry {
+                            rank: crate::crystal::RankKey(rank_raw),
                             s0,
                             t0,
-                            rec.stamp,
-                            ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset()),
-                        );
+                            stamp: rec.stamp,
+                            locator: ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset()),
+                        });
                     } else if is_last {
                         let shard = &mut ordered[kh as usize % shard_count];
                         let val_bytes = if rec.compressed {
@@ -2458,8 +2497,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         }
 
         for agent_id in lost_memories {
-            let top = Self::rebuild_top(&wal, decay_ns, agent_id);
-            shard_states[agent_id as usize % num_lanes].decay_crystals.insert(agent_id, top);
+            let top = Self::rebuild_top(&wal, agent_id);
+            shard_states[agent_id as usize % num_lanes].top_memories.insert(agent_id, top);
         }
 
         // Rebuild `decay_fast_slots` from `hot_shards`.
@@ -2468,14 +2507,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         for shard in &shard_states {
-            for (&agent_id, dt) in &shard.decay_crystals {
-                if (agent_id as usize) < FAST_AGENT_SLOTS {
-                    let mut snap = DecaySlot10::default();
-                    let top = dt.top_k();
-                    let n = top.len().min(10);
-                    snap.entries[..n].copy_from_slice(&top[..n]);
-                    snap.len = n as u64;
-                    decay_fast_slots[agent_id as usize].store(snap);
+            for (&agent_id, top) in &shard.top_memories {
+                if let Some(slot) = decay_fast_slots.get(agent_id as usize) {
+                    slot.store(top.first_ten());
                 }
             }
         }
@@ -2668,9 +2702,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                     seq: s.seq,
                     syndrome: s.syndrome.clone(),
                     crystals: s
-                        .decay_crystals
+                        .top_memories
                         .iter()
-                        .map(|(&aid, dt)| (aid, *dt.raw_entries()))
+                        .map(|(&aid, top)| (aid, top.first_ten().entries))
                         .collect(),
                 })
                 .collect();
@@ -2764,7 +2798,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// Mints a new self-locating `MemoryId` for `agent_id` via Light-Cone Commit:
     /// - Optionally boosts `importance_s0` with A5 model surprise and encodes payload.
     /// - Records in A6 `DedupManifold` (when enabled) + Light-Cone WAL (`ValueManifold` + `CrystalRegistry`).
-    /// - Updates A3 `DecayTopK<10>` crystal and `GF(2^64)` syndrome sketch.
+    /// - Updates the agent's A3 top list and `GF(2^64)` syndrome sketch.
     ///
     /// Returns `(MemoryId, DurabilityToken)` immediately with zero foreground `fdatasync`.
     pub fn put_new(
@@ -2824,33 +2858,24 @@ impl<B: StorageBackend> KibanOmega<B> {
             (boosted_s0.to_bits(), ts_secs.to_bits()),
         )?;
 
-        let ns = self.decay_ns;
-        let dt = shard
-            .decay_crystals
-            .entry(agent_id)
-            .or_insert_with(|| DecayTopK::<10>::new(ns));
-        dt.insert_ranked(
-            rank_key,
-            boosted_s0,
-            ts_secs,
+        let top = shard.top_memories.entry(agent_id).or_default();
+        top.insert(DecayTopKEntry {
+            rank: rank_key,
+            s0: boosted_s0,
+            t0: ts_secs,
             stamp,
-            ValueLocator::new(mem_id.arena_id(), mem_id.offset()),
-        );
-        self.publish_top(agent_id, dt);
+            locator: ValueLocator::new(mem_id.arena_id(), mem_id.offset()),
+        });
+        self.publish_top(agent_id, top);
 
         Ok((mem_id, tok))
     }
 
     /// Makes an agent's top memories visible to the lock-free readers.
     #[inline]
-    fn publish_top(&self, agent_id: u32, dt: &DecayTopK<10>) {
-        if (agent_id as usize) < FAST_AGENT_SLOTS {
-            let mut snap = DecaySlot10::default();
-            let top = dt.top_k();
-            let n = top.len().min(10);
-            snap.entries[..n].copy_from_slice(&top[..n]);
-            snap.len = n as u64;
-            self.decay_fast_slots[agent_id as usize].store(snap);
+    fn publish_top(&self, agent_id: u32, top: &TopMemories) {
+        if let Some(slot) = self.decay_fast_slots.get(agent_id as usize) {
+            slot.store(top.first_ten());
         }
     }
 
@@ -2883,11 +2908,13 @@ impl<B: StorageBackend> KibanOmega<B> {
             let tok = self.wal.erase(lane as u16, &prefix, &key, id, Some(b"mem"))?;
             shard.syndrome.toggle(hash_key_64(&key).max(1));
             let loc = ValueLocator::new(id.arena_id(), id.offset());
-            if let Some(dt) = shard.decay_crystals.get_mut(&agent_id)
-                && dt.top_k().iter().any(|e| e.locator == loc)
+            if let Some(top) = shard.top_memories.get_mut(&agent_id)
+                && let Some(enough) = top.remove(loc)
             {
-                *dt = Self::rebuild_top(&self.wal, self.decay_ns, agent_id);
-                self.publish_top(agent_id, dt);
+                if !enough {
+                    *top = Self::rebuild_top(&self.wal, agent_id);
+                }
+                self.publish_top(agent_id, top);
             }
             tok
         };
@@ -2941,9 +2968,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         if let Some(tok) = newest {
             self.wal.wait_durable(tok);
         }
-        for key in &changed {
-            self.erase_sidecar(&aux, key)?;
-        }
+        self.erase_sidecars(&aux, &changed)?;
         Ok(changed.len())
     }
 
@@ -2961,14 +2986,19 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.cognitive.read().unwrap().get(&agent_id).is_some_and(|i| i.is_superseded(id))
     }
 
-    fn rebuild_top(wal: &WalEngine<B>, ns: DecayNamespace, agent_id: u32) -> DecayTopK<10> {
-        let mut dt = DecayTopK::<10>::new(ns);
+    fn rebuild_top(wal: &WalEngine<B>, agent_id: u32) -> TopMemories {
+        let mut top = TopMemories::default();
         for e in wal.agent_memories(agent_id) {
             let (s0, t0) = e.decay_meta.unwrap_or((1f64.to_bits(), 0f64.to_bits()));
-            let rank = crate::crystal::RankKey(e.rank_metric.expect("a memory has a rank"));
-            dt.insert_ranked(rank, f64::from_bits(s0), f64::from_bits(t0), e.stamp, e.locator);
+            top.insert(DecayTopKEntry {
+                rank: crate::crystal::RankKey(e.rank_metric.expect("a memory has a rank")),
+                s0: f64::from_bits(s0),
+                t0: f64::from_bits(t0),
+                stamp: e.stamp,
+                locator: e.locator,
+            });
         }
-        dt
+        top
     }
 
     /// Removes the text of deleted memories from the store's files: compacts, which rewrites
@@ -3394,14 +3424,11 @@ impl<B: StorageBackend> KibanOmega<B> {
         let shard = self.hot_shards[agent_id as usize % self.opts.num_lanes]
             .read()
             .unwrap();
-        if let Some(c) = shard.decay_crystals.get(&agent_id) {
-            let top = c.top_k();
-            let n = top.len().min(10);
-            out[..n].copy_from_slice(&top[..n]);
-            n
-        } else {
-            0
-        }
+        let Some(top) = shard.top_memories.get(&agent_id) else { return 0 };
+        let snap = top.first_ten();
+        let n = snap.len as usize;
+        out[..n].copy_from_slice(&snap.entries[..n]);
+        n
     }
 
     /// A3: Returns the top-`k` most important decaying memories for `agent_id` in `O(1)`.
@@ -3819,6 +3846,29 @@ impl<B: StorageBackend> KibanOmega<B> {
         fact_key: Option<&str>,
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        self.put_memory_indexed(
+            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, bt,
+            |idx, id| {
+                idx.insert_bitemporal(id, text, embedding, entities, lambda, s0, t0, fact_key, bt);
+            },
+        )
+    }
+
+    /// Writes a memory and its search record, then has `index` add it to the agent's index.
+    #[allow(clippy::too_many_arguments)]
+    fn put_memory_indexed(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId),
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
         if bt.valid_from.is_nan()
             || bt.valid_to.is_nan()
             || bt.tx_time.is_nan()
@@ -3892,9 +3942,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             self.erase_sidecar(&self.aux.lock().unwrap(), &wal_key)?;
             return Ok((mem_id, tok2));
         }
-        cog.entry(agent_id).or_default().insert_bitemporal(
-            mem_id, text, embedding, entities, lambda, s0, t0, fact_key, bt,
-        );
+        index(cog.entry(agent_id).or_default(), mem_id);
         Ok((mem_id, tok2))
     }
 
@@ -3981,14 +4029,16 @@ impl<B: StorageBackend> KibanOmega<B> {
         typed_entities: HashMap<String, Vec<String>>,
         speakers: Vec<String>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        let (mem_id, tok) = self.put_memory_cognitive(
-            agent_id, text, embedding, entities, lambda, s0, t0, fact_key,
-        )?;
-        let mut cog = self.cognitive.write().unwrap();
-        if let Some(idx) = cog.get_mut(&agent_id) {
-            idx.attach_context(mem_id, channel, kind, is_external, typed_entities, speakers);
-        }
-        Ok((mem_id, tok))
+        // In one step: context attached later throws away the caches that searches rely on.
+        self.put_memory_indexed(
+            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, Bitemporal::point(t0),
+            |idx, id| {
+                idx.insert_with_context(
+                    id, text, embedding, entities, lambda, s0, t0, fact_key, channel, kind,
+                    is_external, typed_entities, speakers,
+                );
+            },
+        )
     }
 
     /// Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
@@ -4407,7 +4457,7 @@ fn encode_hot_shard_snapshot(snap: &HotShardSnapshot) -> Vec<u8> {
     out
 }
 
-fn decode_hot_shard_snapshot(buf: &[u8], decay_ns: DecayNamespace) -> Option<HotAgentShard> {
+fn decode_hot_shard_snapshot(buf: &[u8]) -> Option<HotAgentShard> {
     let mut c = 0usize;
     let read_u16 = |c: &mut usize| -> Option<u16> {
         let s = buf.get(*c..*c + 2)?;
@@ -4436,7 +4486,7 @@ fn decode_hot_shard_snapshot(buf: &[u8], decay_ns: DecayNamespace) -> Option<Hot
     let syndrome = SyndromeSketch::<64>::from_words(&syn_words)?;
     c += syn_bytes;
     let count = read_u32(&mut c)? as usize;
-    let mut decay_crystals = HashMap::with_capacity(count);
+    let mut top_memories = HashMap::with_capacity(count);
     for _ in 0..count {
         let agent_id = read_u32(&mut c)?;
         let mut entries = [DecayTopKEntry::EMPTY; 10];
@@ -4454,13 +4504,13 @@ fn decode_hot_shard_snapshot(buf: &[u8], decay_ns: DecayNamespace) -> Option<Hot
                 locator,
             };
         }
-        decay_crystals.insert(agent_id, DecayTopK::<10>::from_raw_entries(decay_ns, entries));
+        top_memories.insert(agent_id, TopMemories::from_ten(entries));
     }
     if c != buf.len() {
         return None;
     }
     Some(HotAgentShard {
-        decay_crystals,
+        top_memories,
         syndrome,
         hlc: CoreHlc::from_parts(core_id, last_ns),
         seq,
@@ -4485,6 +4535,60 @@ mod tests {
     use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
     use crate::sim::SimBackend;
     use crate::wal::{CausalTokenVec, WalEngine};
+
+    /// The results are right either way, but a rebuild reads all of the agent's memories. The
+    /// index has a test like this; here it is the path from the database to it.
+    #[test]
+    fn memories_with_context_keep_the_session_and_abstention_caches() {
+        use crate::retrieval::PredicateRule;
+
+        let db = KibanOmega::open_with_backend(Arc::new(SimBackend::new(2)), KibanOmegaOptions {
+            num_lanes: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        // Without a constraint in the question, no anchors are needed.
+        let mut schema = ConstraintSchema::with_default_stopwords();
+        schema.predicates.push(PredicateRule::new(
+            "reverted",
+            vec!["reverted".into()],
+            vec![vec!["reverted".into()]],
+        ));
+        db.set_cognitive_constraint_schema(1, schema);
+        let embedding = [1.0, 0.0, 0.0, 0.0];
+        let put = |i: usize, text: &str| {
+            let when = 100.0 * i as f64;
+            db.put_memory_cognitive_with_context(
+                1, text, &embedding, &[], 1e-9, 1.0, when, None, "#eng", "slack", false,
+                HashMap::new(), vec!["alice".into()],
+            )
+            .unwrap()
+            .0
+        };
+        let (w, cov) = (HybridWeights::default(), TypedCoverageConfig::default());
+        let sessions = |q: &str| {
+            db.search_cognitive_sessions(1, q, &embedding, 6000.0, 30, w, &cov, true, 1000.0)
+        };
+        let ask = || {
+            let q = "was alpha rollout reverted?";
+            db.search_cognitive_with_abstention(1, q, &embedding, 6000.0, 5, w, 0.1).decision
+        };
+        let warm = || db.cognitive.read().unwrap()[&1].caches_are_warm();
+        put(1, "alpha rollout went fine");
+        assert_eq!(warm(), [false; 2], "nothing has built them yet");
+        sessions("alpha");
+        assert_ne!(ask(), AbstentionDecision::Answer);
+        assert_eq!(warm(), [true; 2]);
+        for i in 2..20 {
+            put(i, "beta rollout went fine");
+            assert_eq!(warm(), [true; 2], "write {i} dropped a cache");
+        }
+        // And the caches know what was written since.
+        let last = put(20, "alpha rollout was reverted");
+        assert_eq!(warm(), [true; 2]);
+        assert!(sessions("reverted").iter().any(|h| h.memory_id == last));
+        assert_eq!(ask(), AbstentionDecision::Answer);
+    }
 
     /// End-to-end 1,000-seed crash-recovery proof across the unified `KibanOmega` engine:
     /// Light-Cone `put_new` + `CausalTokenVec` + `output_gate` + `CrystalRegistry` +

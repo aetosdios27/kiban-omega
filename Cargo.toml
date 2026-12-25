@@ -79,6 +79,10 @@ name = "compaction_planner"
 harness = false
 
 [[bench]]
+name = "memory_upkeep"
+harness = false
+
+[[bench]]
 name = "space_seek"
 harness = false
 

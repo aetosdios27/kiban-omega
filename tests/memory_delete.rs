@@ -518,3 +518,131 @@ fn embeddings_can_be_added_replaced_and_taken_away_later() {
         assert_eq!(nearest(&db, 2, &embedding(7)), [other]);
     }
 }
+
+/// The top list keeps more than the ten it shows. What it shows must not depend on that.
+#[test]
+fn the_top_list_is_right_whatever_was_deleted_or_added_before() {
+    let dir = TempDir::new("top");
+    let mut db = KibanOmega::open(&dir.0, opts()).unwrap();
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng as usize % n
+    };
+    // Importance and id, most important first.
+    let mut live: Vec<(usize, MemoryId)> = Vec::new();
+    let put = |db: &KibanOmega<_>, live: &mut Vec<_>, importance: usize| {
+        let id = db.put_new(1, importance as f64, 1.0, b"text").unwrap().0;
+        live.push((importance, id));
+        live.sort_by_key(|m: &(usize, MemoryId)| std::cmp::Reverse(m.0));
+    };
+    // Every importance is there once: the lowest digits count.
+    for n in 1..=100 {
+        put(&db, &mut live, (1 + next(1000)) * 10_000 + n);
+    }
+    for step in 101..1500 {
+        match next(10) {
+            // Mostly from the top, sometimes from what is kept below it or from the rest.
+            0..=5 if live.len() > 5 => {
+                let below = [10, 10, 10, 40, live.len()][next(5)].min(live.len());
+                let (_, id) = live.remove(next(below));
+                db.delete_memory(1, id).unwrap().unwrap();
+            }
+            // Less important than everything there is.
+            6 => put(&db, &mut live, step),
+            _ => put(&db, &mut live, (1 + next(1000)) * 10_000 + step),
+        }
+        if step % 200 == 0 {
+            drop(db);
+            if step % 400 == 0 {
+                std::fs::remove_file(dir.0.join("kiban_omega.ckpt")).unwrap();
+            }
+            db = KibanOmega::open(&dir.0, opts()).unwrap();
+            assert_eq!(db.loaded_from_checkpoint(), step % 400 != 0);
+        }
+        let want: Vec<_> = live.iter().take(10).map(|m| m.1).collect();
+        assert_eq!(listed(&db, 1).0, want, "step {step}, {} memories", live.len());
+    }
+    // Down to nothing.
+    while !live.is_empty() {
+        db.delete_memory(1, live.remove(0).1).unwrap().unwrap();
+        let want: Vec<_> = live.iter().take(10).map(|m| m.1).collect();
+        assert_eq!(listed(&db, 1).0, want, "{} memories", live.len());
+    }
+}
+
+/// The new records of a call are written first and the old ones erased after. The power may go
+/// in the middle of either.
+#[test]
+fn a_power_cut_while_embeddings_are_replaced_leaves_each_memory_one_of_the_two() {
+    const N: usize = 40;
+    let axis = |i: usize| -> Vec<f32> { (0..DIM).map(|d| f32::from(d == i)).collect() };
+    let (old, new) = (|i: usize| axis(i % 8), |i: usize| axis(8 + i % 8));
+    let new_ones: Vec<_> = (0..N).map(new).collect();
+    let too_long = vec![0.0; 1 << 16];
+    for seed in 0..60u64 {
+        let backend = Arc::new(SimBackend::new(2));
+        let db = KibanOmega::open_with_backend(backend.clone(), opts()).unwrap();
+        let ids: Vec<_> = (0..N)
+            .map(|i| db.put_memory_cognitive(1, &text(i), &old(i), &[], 0.0, 1.0, i as f64, None).unwrap().0)
+            .collect();
+        db.sync_all().unwrap();
+        let set: Vec<_> = ids.iter().zip(&new_ones).map(|(id, e)| (*id, &e[..])).collect();
+        // Which memories have the new embedding, after a power cut.
+        let crash = |backend: &SimBackend, seed: u64| {
+            let backend = Arc::new(backend.crash_and_reboot(seed));
+            let db = KibanOmega::open_with_backend(backend.clone(), opts()).unwrap();
+            assert_eq!(db.embedding_dims(), ids.iter().map(|id| (1, *id, DIM)).collect::<Vec<_>>());
+            let is_new: Vec<bool> = (0..N)
+                .map(|i| {
+                    assert_eq!(db.get_id(ids[i]).unwrap().as_deref(), Some(text(i).as_bytes()));
+                    let found = [old(i), new(i)].map(|e| nearest(&db, 1, &e).contains(&ids[i]));
+                    assert_ne!(found[0], found[1], "seed {seed}, memory {i}: {found:?}");
+                    found[1]
+                })
+                .collect();
+            (backend, db, is_new)
+        };
+
+        let finished = seed % 3 == 0;
+        let written = seed % 3 == 1;
+        if finished {
+            // The same memory twice in one call: the last one counts.
+            let twice: Vec<_> = [(ids[N - 1], &new_ones[0][..])].into_iter().chain(set.clone()).collect();
+            assert_eq!(db.set_embeddings(1, &twice).unwrap(), N + 1);
+        } else {
+            // Stops after 30 new records, before any old one is erased.
+            let mut broken = set.clone();
+            broken[30].1 = &too_long;
+            assert!(db.set_embeddings(1, &broken).is_err());
+            if written {
+                db.sync_all().unwrap();
+            }
+        }
+        let (backend, db, is_new) = crash(&backend, seed);
+        let n = is_new.iter().filter(|x| **x).count();
+        if finished {
+            assert_eq!(n, N, "seed {seed}: it was durable when the call returned");
+        } else {
+            assert!(!is_new[30..].contains(&true));
+            assert!(!written || n == 30, "seed {seed}: lost {} new records", 30 - n);
+        }
+        db.sync_all().unwrap();
+        drop(db);
+        let (backend, db, again) = crash(&backend, seed + 1000);
+        assert_eq!(again, is_new, "seed {seed}: changed by opening it");
+        // Whatever was left behind, it can be done again.
+        assert_eq!(db.set_embeddings(1, &set).unwrap(), N);
+        drop(db);
+        let (backend, db, all_new) = crash(&backend, seed + 2000);
+        assert_eq!(all_new, [true; N], "seed {seed}");
+        // One alone is durable too, with nothing else written that would sync its lane.
+        let one = seed as usize % N;
+        assert_eq!(db.set_embeddings(1, &[(ids[one], &old(one))]).unwrap(), 1);
+        drop(db);
+        let is_new = crash(&backend, seed + 3000).2;
+        assert!((0..N).all(|i| is_new[i] != (i == one)), "seed {seed}, memory {one}: {is_new:?}");
+    }
+}
