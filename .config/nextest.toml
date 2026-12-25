@@ -1,0 +1,11 @@
+[profile.default]
+# Run tests across all available CPU cores while keeping crash-kill / disk-heavy
+# integration suites isolated so they cannot contend with each other.
+fail-fast = false
+
+[test-groups]
+serial-crash = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(pocket_l0) | binary(crash_torture) | binary(bosses)'
+test-group = 'serial-crash'
