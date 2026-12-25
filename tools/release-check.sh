@@ -113,19 +113,23 @@ run_clippy() {
 }
 
 run_tests() {
-    section "Release tests (workspace, sequential, ci-release profile)"
-    # Run release tests sequentially (not alongside debug builds) to avoid the
-    # scheduler timing contention noted in docs/crash-testing.md.
+    section "Release tests (workspace, ci-release profile)"
     # Use --profile ci-release (opt-level=3, lto=off, codegen-units=16) to avoid
-    # serializing 15+ test binaries through thin-LTO + CGU=1.
-    cargo test "${CARGO_NET_ARGS[@]}" --profile ci-release --workspace
-    section "The pocket L0 tier again, with the cold tier on disk"
-    # Reuse the already-compiled pocket_l0 test binary from the workspace build above
-    # instead of re-invoking cargo without --workspace (which triggers a full recompile).
-    local pocket_bin=""
-    if command -v python3 >/dev/null 2>&1; then
-        pocket_bin="$(cargo test "${CARGO_NET_ARGS[@]}" --profile ci-release --workspace --no-run --message-format=json \
-            | python3 -c 'import json,sys
+    # serializing 15+ test binaries through thin-LTO + CGU=1, and run with
+    # cargo-nextest when installed (serializing crash-kill suites via .config/nextest.toml).
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run "${CARGO_NET_ARGS[@]}" --cargo-profile ci-release --workspace
+        section "The pocket L0 tier again, with the cold tier on disk"
+        KIBAN_TEST_COLD_ON_DISK=1 cargo nextest run "${CARGO_NET_ARGS[@]}" --cargo-profile ci-release -p kiban-omega --test pocket_l0
+    else
+        cargo test "${CARGO_NET_ARGS[@]}" --profile ci-release --workspace
+        section "The pocket L0 tier again, with the cold tier on disk"
+        # Reuse the already-compiled pocket_l0 test binary from the workspace build above
+        # instead of re-invoking cargo without --workspace (which triggers a full recompile).
+        local pocket_bin=""
+        if command -v python3 >/dev/null 2>&1; then
+            pocket_bin="$(cargo test "${CARGO_NET_ARGS[@]}" --profile ci-release --workspace --no-run --message-format=json \
+                | python3 -c 'import json,sys
 found = ""
 for line in sys.stdin:
     if found:
@@ -138,11 +142,12 @@ for line in sys.stdin:
         found = m["executable"]
 if found:
     print(found)')"
-    fi
-    if [[ -n "$pocket_bin" && -x "$pocket_bin" ]]; then
-        KIBAN_TEST_COLD_ON_DISK=1 "$pocket_bin"
-    else
-        KIBAN_TEST_COLD_ON_DISK=1 cargo test "${CARGO_NET_ARGS[@]}" --profile ci-release --test pocket_l0
+        fi
+        if [[ -n "$pocket_bin" && -x "$pocket_bin" ]]; then
+            KIBAN_TEST_COLD_ON_DISK=1 "$pocket_bin"
+        else
+            KIBAN_TEST_COLD_ON_DISK=1 cargo test "${CARGO_NET_ARGS[@]}" --profile ci-release --test pocket_l0
+        fi
     fi
     echo "NOTE: Privileged kernel probes (dm-flakey, dm-log-writes) and physical power-loss tests are not run here."
 }
