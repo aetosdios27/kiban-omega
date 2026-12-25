@@ -201,7 +201,6 @@ fn main() {
 
         omega_turn_ns.push((db_part1 + gate_part).as_nanos() as u64);
     }
-    let omega_dedup = db.dedup_stats();
     let omega_disk_bytes = dir_bytes(&omega_dir);
     drop(db);
 
@@ -309,14 +308,13 @@ fn main() {
 
     let (op50, op99, op999) = percentiles_us(&mut omega_turn_ns);
     println!(
-        "  Unified KibanOmega (Light-Cone+MemoryId+A2/A3/A5/A6)| turn p50/p99/p999 = {:7.1} / {:7.1} / {:7.1} us | verified_reads = {} | pre-sat gates = {}/{} | A6 WA = {:.3}x | WAL = {:.2} MB",
+        "  Unified KibanOmega (Light-Cone+MemoryId+A2/A3/A5/A6)| turn p50/p99/p999 = {:7.1} / {:7.1} / {:7.1} us | verified_reads = {} | pre-sat gates = {}/{} | WAL = {:.2} MB",
         op50,
         op99,
         op999,
         omega_verified_reads,
         omega_gates_pre_satisfied,
         measured_turns,
-        omega_dedup.write_amplification(),
         omega_disk_bytes as f64 / 1e6
     );
 

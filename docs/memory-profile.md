@@ -226,7 +226,8 @@ via `compact_cold_records()` -> `replace_lane_atomic()`.
 5. **Re-examine `DedupManifold` wiring and fixed baselines.**
    - Either wire `aux.dedup` into actual physical storage + persistence (and
      dedup *before* rANS, not after, where Run 2 hit `wa=1.425`), or default it
-     off / make it purely opt-in telemetry until persisted.
+     off / make it purely opt-in telemetry until persisted. Done: it is off by
+     default, and `compact()` no longer feeds it even with `dedup=on`.
    - Consider lazy allocation of `decay_fast_slots` (currently 3.5 MiB fixed
      even for pure KV DBs with zero agents) and reusing a small worker pool
      instead of spawning OS threads per `compact()` / `compute_logical_lthash()`.

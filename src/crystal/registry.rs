@@ -4,7 +4,8 @@
 //! - Cold view payloads (`TopKSummary`, `MaxBy`, `LatestPerField`, `SeenSet`)
 //!   are lazily allocated ONLY for views explicitly registered for that prefix.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::algebra::{BloomSummary, HlcStamp, JoinSemilattice, ValueLocator};
 use crate::crystal::views::{
@@ -24,6 +25,7 @@ impl CrystalMask {
     pub const SEEN_SET: Self = Self(1 << 5);
     pub const ALL: Self = Self(0b0011_1111);
     pub const AGENT_DEFAULT: Self = Self((1 << 0) | (1 << 1) | (1 << 2));
+    const TOP_LISTS: Self = Self((1 << 1) | (1 << 2) | (1 << 3));
 
     #[inline]
     pub const fn contains(self, flag: Self) -> bool {
@@ -104,6 +106,56 @@ impl PrefixCrystals {
         }
     }
 
+    fn clear_top_lists(&mut self) {
+        if let Some(tr) = self.top_recent.as_deref_mut() {
+            *tr = TopKSummary::bottom();
+        }
+        if let Some(tk) = self.top_ranked.as_deref_mut() {
+            *tk = TopKSummary::bottom();
+        }
+        if let Some(mb) = self.max_by.as_deref_mut() {
+            *mb = TopKSummary::bottom();
+        }
+    }
+
+    fn add_to_top_lists(&mut self, e: &BaseEntry) {
+        if e.is_delete {
+            return;
+        }
+        let item = |score| TopKItem {
+            score,
+            stamp: e.stamp,
+            locator: e.locator,
+            key: InlineKey::from_slice(&e.key),
+        };
+        if let Some(tr) = self.top_recent.as_deref_mut() {
+            tr.insert_item(item(e.stamp.as_u64()));
+        }
+        if let Some(m) = e.rank_metric {
+            if let Some(tk) = self.top_ranked.as_deref_mut() {
+                tk.insert_item(item(m));
+            }
+            if let Some(mb) = self.max_by.as_deref_mut() {
+                mb.insert_item(item(m));
+            }
+        }
+    }
+
+    /// Whether a registered list ran short and has to be rebuilt from base data.
+    #[inline]
+    fn needs_recompute(&self) -> bool {
+        self.top_recent.as_deref().is_some_and(TopKSummary::needs_recompute)
+            || self.top_ranked.as_deref().is_some_and(TopKSummary::needs_recompute)
+            || self.max_by.as_deref().is_some_and(TopKSummary::needs_recompute)
+    }
+
+    /// Whether the recent list holds fewer entries than it should. Version 0.1.0 emptied the
+    /// lists of an agent when enough of its memories tied, and checkpoints kept them so.
+    fn lost_recent_entries(&self) -> bool {
+        self.mask.contains(CrystalMask::COUNT)
+            && self.top_recent.as_deref().is_some_and(|t| (t.len() as u64) < self.count.live().min(10))
+    }
+
     /// Total memory footprint (hot header + allocated cold views) in bytes.
     pub fn memory_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>();
@@ -125,6 +177,11 @@ impl PrefixCrystals {
         total
     }
 }
+
+/// `KibanOmega` files every ordered key under this prefix, whatever the key itself looks like,
+/// so the entries of a top list for it could never be found again by their keys. Nobody reads
+/// such a list either, so there is none.
+const ORDERED_KEYS_PREFIX: &[u8] = b"kv:";
 
 /// Registry maintaining incremental `PrefixCrystals` keyed by prefix/agent ID.
 #[derive(Clone, Debug, Default)]
@@ -158,6 +215,11 @@ impl CrystalRegistry {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn lose_top_lists(&mut self, prefix: &[u8]) {
+        self.prefixes.get_mut(&InlineKey::from_slice(prefix)).unwrap().clear_top_lists();
+    }
+
     /// Explicitly registers a prefix with a specific `CrystalMask`.
     pub fn register_prefix(&mut self, prefix: &[u8], mask: CrystalMask) {
         let pk = InlineKey::from_slice(prefix);
@@ -175,6 +237,9 @@ impl CrystalRegistry {
 
     /// Applies a single write to `prefix`'s registered crystals in `O(1)` with
     /// zero heap allocations on the steady-state path.
+    ///
+    /// `live_count_after` counts what is live under the prefix, not more: a higher count
+    /// makes lists look incomplete that are not, and each such list costs a `base_scan`.
     #[inline]
     pub fn apply_write<F>(
         &mut self,
@@ -185,12 +250,91 @@ impl CrystalRegistry {
     ) where
         F: FnOnce() -> Vec<BaseEntry>,
     {
+        let entry = self.update(write, existed_live_before, Some(live_count_after));
+        if entry.needs_recompute() {
+            Self::recompute_retractable(entry, &base_scan());
+            entry.recompute_count += 1;
+        }
+    }
+
+    /// [`Self::apply_write`] with the registry's own count of what is live under the prefix.
+    #[inline]
+    pub(crate) fn apply_counted<F>(
+        &mut self,
+        write: &CrystalWrite<'_>,
+        existed_live_before: bool,
+        base_scan: F,
+    ) where
+        F: FnOnce() -> Vec<BaseEntry>,
+    {
+        let entry = self.update(write, existed_live_before, None);
+        if entry.needs_recompute() {
+            Self::recompute_retractable(entry, &base_scan());
+            entry.recompute_count += 1;
+        }
+    }
+
+    /// [`Self::apply_counted`] for replay: lists that ran short stay that way until
+    /// [`Self::finish_replay`], so that a prefix is scanned once and not once per record.
+    #[inline]
+    pub(crate) fn replay_write(&mut self, write: &CrystalWrite<'_>, existed_live_before: bool) {
+        self.update(write, existed_live_before, None);
+    }
+
+    /// Rebuilds every list that ran short during replay, in one pass over `base`.
+    /// `prefix_lens` are the lengths of the prefixes in the replayed records.
+    pub(crate) fn finish_replay<'a>(
+        &mut self,
+        mut prefix_lens: BTreeSet<usize>,
+        base: impl FnOnce() -> Box<dyn Iterator<Item = Cow<'a, BaseEntry>> + 'a>,
+    ) {
+        let short: HashSet<InlineKey> = self
+            .prefixes
+            .iter()
+            .filter(|(_, c)| c.needs_recompute() || c.lost_recent_entries())
+            .map(|(p, _)| *p)
+            .collect();
+        if short.is_empty() {
+            return;
+        }
+        for p in &short {
+            let c = self.prefixes.get_mut(p).expect("it was just listed");
+            c.clear_top_lists();
+            c.recompute_count += 1;
+            // 255 marks a digest of a longer prefix. Those only come from replayed records.
+            let (len, _) = p.raw_parts();
+            if len != 255 {
+                prefix_lens.insert(usize::from(len));
+            }
+        }
+        for e in base() {
+            for &len in &prefix_lens {
+                let Some(prefix) = e.key.get(..len) else { break };
+                let prefix = InlineKey::from_slice(prefix);
+                if short.contains(&prefix) {
+                    self.prefixes.get_mut(&prefix).expect("it was just listed").add_to_top_lists(&e);
+                }
+            }
+        }
+    }
+
+    /// Updates the views in place. The result may need a recompute.
+    #[inline]
+    fn update(
+        &mut self,
+        write: &CrystalWrite<'_>,
+        existed_live_before: bool,
+        live_count_after: Option<usize>,
+    ) -> &mut PrefixCrystals {
         let pk = InlineKey::from_slice(write.prefix);
         let default_mask = self.default_mask;
-        let entry = self
-            .prefixes
-            .entry(pk)
-            .or_insert_with(|| PrefixCrystals::with_mask(default_mask));
+        let entry = self.prefixes.entry(pk).or_insert_with(|| {
+            let mut mask = default_mask;
+            if write.prefix == ORDERED_KEYS_PREFIX {
+                mask.0 &= !CrystalMask::TOP_LISTS.0;
+            }
+            PrefixCrystals::with_mask(mask)
+        });
 
         // 1. Hot Count crystal (always in cache line 0).
         if entry.mask.contains(CrystalMask::COUNT) {
@@ -217,25 +361,37 @@ impl CrystalRegistry {
             || entry.top_ranked.is_some()
             || entry.max_by.is_some();
         if !has_topk {
-            return;
+            return entry;
         }
 
         let ikey = InlineKey::from_slice(write.key);
 
         // 4. Retract old version on overwrite/delete.
         if existed_live_before {
+            let live_after = live_count_after.unwrap_or_else(|| {
+                if entry.mask.contains(CrystalMask::COUNT) {
+                    entry.count.live() as usize
+                } else {
+                    usize::MAX
+                }
+            });
+            // Without the version that step 5 inserts.
+            let others = live_after.saturating_sub(usize::from(!write.is_delete));
             if let Some(tr) = entry.top_recent.as_deref_mut() {
-                tr.retract_key(ikey, live_count_after);
+                tr.retract_key(ikey, others);
             }
             if let Some(tk) = entry.top_ranked.as_deref_mut() {
-                tk.retract_key(ikey, live_count_after);
+                tk.retract_key(ikey, others);
             }
             if let Some(mb) = entry.max_by.as_deref_mut() {
-                mb.retract_key(ikey, live_count_after);
+                mb.retract_key(ikey, others);
             }
         }
 
-        // 5. Insert new live version in-place.
+        // 5. Insert new live version in-place. That cannot make an exact list inexact: what
+        //    it pushes out, or keeps out, ranks below everything in a full buffer. So only
+        //    step 4 checks for underflow. Checking here as well took ties for underflows, and
+        //    a batch with one timestamp and importance paid for a scan with every record.
         if !write.is_delete {
             if let Some(tr) = entry.top_recent.as_deref_mut() {
                 tr.insert_item(TopKItem {
@@ -244,7 +400,6 @@ impl CrystalRegistry {
                     locator: write.locator,
                     key: ikey,
                 });
-                tr.check_underflow(live_count_after);
             }
 
             if let Some(m) = write.rank_metric {
@@ -256,83 +411,20 @@ impl CrystalRegistry {
                 };
                 if let Some(tk) = entry.top_ranked.as_deref_mut() {
                     tk.insert_item(item);
-                    tk.check_underflow(live_count_after);
                 }
                 if let Some(mb) = entry.max_by.as_deref_mut() {
                     mb.insert_item(item);
-                    mb.check_underflow(live_count_after);
                 }
             }
         }
 
-        // 6. Fallback recompute from base data ONLY when a registered buffer underflowed.
-        let underflowed = entry
-            .top_recent
-            .as_deref()
-            .is_some_and(TopKSummary::needs_recompute)
-            || entry
-                .top_ranked
-                .as_deref()
-                .is_some_and(TopKSummary::needs_recompute)
-            || entry
-                .max_by
-                .as_deref()
-                .is_some_and(TopKSummary::needs_recompute);
-        if underflowed {
-            let base = base_scan();
-            Self::recompute_retractable(entry, &base);
-            entry.recompute_count += 1;
-        }
+        entry
     }
 
     fn recompute_retractable(crystals: &mut PrefixCrystals, base: &[BaseEntry]) {
-        if let Some(tr) = crystals.top_recent.as_deref_mut() {
-            *tr = TopKSummary::bottom();
-        }
-        if let Some(tk) = crystals.top_ranked.as_deref_mut() {
-            *tk = TopKSummary::bottom();
-        }
-        if let Some(mb) = crystals.max_by.as_deref_mut() {
-            *mb = TopKSummary::bottom();
-        }
-
+        crystals.clear_top_lists();
         for e in base {
-            if e.is_delete {
-                continue;
-            }
-            let ikey = InlineKey::from_slice(&e.key);
-            if let Some(tr) = crystals.top_recent.as_deref_mut() {
-                tr.insert_item(TopKItem {
-                    score: e.stamp.as_u64(),
-                    stamp: e.stamp,
-                    locator: e.locator,
-                    key: ikey,
-                });
-            }
-            if let Some(m) = e.rank_metric {
-                let item = TopKItem {
-                    score: m,
-                    stamp: e.stamp,
-                    locator: e.locator,
-                    key: ikey,
-                };
-                if let Some(tk) = crystals.top_ranked.as_deref_mut() {
-                    tk.insert_item(item);
-                }
-                if let Some(mb) = crystals.max_by.as_deref_mut() {
-                    mb.insert_item(item);
-                }
-            }
-        }
-
-        if let Some(tr) = crystals.top_recent.as_deref_mut() {
-            tr.clear_underflow();
-        }
-        if let Some(tk) = crystals.top_ranked.as_deref_mut() {
-            tk.clear_underflow();
-        }
-        if let Some(mb) = crystals.max_by.as_deref_mut() {
-            mb.clear_underflow();
+            crystals.add_to_top_lists(e);
         }
     }
 
@@ -502,19 +594,19 @@ impl CrystalRegistry {
             let inserts = read_u64(buf, &mut c)?;
             let deletes = read_u64(buf, &mut c)?;
             let recompute_count = read_u64(buf, &mut c)?;
-            let mask = CrystalMask(read_u8(buf, &mut c)?);
+            let mut mask = CrystalMask(read_u8(buf, &mut c)?);
             let present = read_u8(buf, &mut c)?;
-            let top_recent = if (present & (1 << 0)) != 0 {
+            let mut top_recent = if (present & (1 << 0)) != 0 {
                 Some(Box::new(read_topk(buf, &mut c)?))
             } else {
                 None
             };
-            let top_ranked = if (present & (1 << 1)) != 0 {
+            let mut top_ranked = if (present & (1 << 1)) != 0 {
                 Some(Box::new(read_topk(buf, &mut c)?))
             } else {
                 None
             };
-            let max_by = if (present & (1 << 2)) != 0 {
+            let mut max_by = if (present & (1 << 2)) != 0 {
                 Some(Box::new(read_topk(buf, &mut c)?))
             } else {
                 None
@@ -553,6 +645,11 @@ impl CrystalRegistry {
             } else {
                 None
             };
+            // Checkpoints written by 0.1.0 have these.
+            if pk == InlineKey::from_slice(ORDERED_KEYS_PREFIX) {
+                mask.0 &= !CrystalMask::TOP_LISTS.0;
+                (top_recent, top_ranked, max_by) = (None, None, None);
+            }
             prefixes.insert(
                 pk,
                 PrefixCrystals {

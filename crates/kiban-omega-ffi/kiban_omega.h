@@ -35,6 +35,7 @@ typedef struct KoTopEntry {
     uint64_t locator;
 } KoTopEntry;
 
+/* All but frames_healed_on_open describe the deduplication cache. It is off, so they are 0. */
 typedef struct KoStats {
     uint64_t logical_writes;
     uint64_t logical_bytes;

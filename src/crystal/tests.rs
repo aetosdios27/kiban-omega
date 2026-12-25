@@ -533,3 +533,112 @@ proptest! {
         }
     }
 }
+
+/// Version 0.1.0 wrote checkpoints with top lists for ordered keys, and with lists of agents
+/// that had lost entries.
+#[test]
+fn lists_from_older_checkpoints_are_dropped_or_repaired() {
+    let agent = b"ag:000001:";
+    let mut old = CrystalRegistry::new();
+    old.register_prefix(b"kv:", crate::crystal::CrystalMask::ALL);
+    let mut base = Vec::new();
+    for i in 1..=30u64 {
+        let e = BaseEntry {
+            key: format!("ag:000001:m{i:010}").into_bytes(),
+            stamp: HlcStamp::new(i, 0),
+            locator: ValueLocator::new(0, i),
+            is_delete: false,
+            rank_metric: Some(7),
+            field: None,
+            decay_meta: None,
+        };
+        let w = |key, prefix| CrystalWrite {
+            key,
+            prefix,
+            value: &[],
+            stamp: e.stamp,
+            locator: e.locator,
+            is_delete: false,
+            rank_metric: e.rank_metric,
+            field: None,
+        };
+        old.apply_write(&w(b"some key", b"kv:"), false, 0, Vec::new);
+        // The count goes up, but the entries get lost, as they did.
+        old.apply_write(&w(&e.key, agent), false, 0, Vec::new);
+        base.push(e);
+    }
+    old.lose_top_lists(agent);
+    assert!(old.get(b"kv:").unwrap().top_recent.is_some());
+    assert!(old.get(agent).unwrap().top_recent.as_deref().unwrap().is_empty());
+
+    let mut bytes = Vec::new();
+    old.encode_snapshot_into(&mut bytes);
+    let (mut new, used) = CrystalRegistry::decode_snapshot(&bytes).unwrap();
+    assert_eq!(used, bytes.len());
+    let kv = new.get(b"kv:").unwrap();
+    assert!(kv.top_recent.is_none() && kv.top_ranked.is_none() && kv.max_by.is_none());
+    assert_eq!(kv.count.live(), 30);
+
+    new.finish_replay(Default::default(), || Box::new(base.iter().map(std::borrow::Cow::Borrowed)));
+    let want = CrystalRegistry::rebuild_from_base(agent, &base, None);
+    let got = new.get(agent).unwrap();
+    assert_eq!(got.top_recent.as_deref().unwrap().top_k(), want.top_recent.as_deref().unwrap().top_k());
+    assert_eq!(got.top_ranked.as_deref().unwrap().top_k(), want.top_ranked.as_deref().unwrap().top_k());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2_000, .. ProptestConfig::default() })]
+
+    /// Few ranks, so nearly everything ties, and few enough keys that lists run short. The
+    /// lists have to match a plain sort, whether scans happen at once or after a replay.
+    #[test]
+    fn tied_ranks_keep_lists_exact(
+        ops in prop::collection::vec((0u8..40, 1u64..4, prop::bool::weighted(0.4)), 1..160),
+    ) {
+        let prefix = b"ag:000001:";
+        let mut live = CrystalRegistry::new();
+        let mut replayed = CrystalRegistry::new();
+        let mut base: BTreeMap<Vec<u8>, BaseEntry> = BTreeMap::new();
+        let check = |reg: &CrystalRegistry, base: &BTreeMap<Vec<u8>, BaseEntry>| {
+            let c = reg.get(prefix).unwrap();
+            let mut all: Vec<_> = base.values().filter(|e| !e.is_delete).collect();
+            all.sort_by_key(|e| std::cmp::Reverse(e.stamp));
+            let want: Vec<_> = all.iter().take(10).map(|e| e.stamp).collect();
+            let got: Vec<_> = c.top_recent.as_deref().unwrap().top_k().iter().map(|i| i.stamp).collect();
+            assert_eq!(got, want);
+            all.sort_by_key(|e| std::cmp::Reverse((e.rank_metric, e.stamp)));
+            let want: Vec<_> = all.iter().take(10).map(|e| e.stamp).collect();
+            let got: Vec<_> = c.top_ranked.as_deref().unwrap().top_k().iter().map(|i| i.stamp).collect();
+            assert_eq!(got, want);
+            let got = c.max_by.as_deref().unwrap().top_k().first().map(|i| i.stamp);
+            assert_eq!(got, want.first().copied());
+        };
+        for (step, (id, rank, is_delete)) in ops.into_iter().enumerate() {
+            let e = BaseEntry {
+                key: format!("ag:000001:m{id:010}").into_bytes(),
+                stamp: HlcStamp::new(step as u64 + 1, 0),
+                locator: ValueLocator::new(0, step as u64 + 1),
+                is_delete,
+                rank_metric: (!is_delete).then_some(rank),
+                field: None,
+                decay_meta: None,
+            };
+            let existed = base.insert(e.key.clone(), e.clone()).is_some_and(|old| !old.is_delete);
+            let w = CrystalWrite {
+                key: &e.key,
+                prefix,
+                value: &[],
+                stamp: e.stamp,
+                locator: e.locator,
+                is_delete,
+                rank_metric: e.rank_metric,
+                field: None,
+            };
+            live.apply_counted(&w, existed, || base.values().cloned().collect());
+            replayed.replay_write(&w, existed);
+            check(&live, &base);
+        }
+        replayed.finish_replay(Default::default(), || Box::new(base.values().map(std::borrow::Cow::Borrowed)));
+        check(&replayed, &base);
+    }
+}

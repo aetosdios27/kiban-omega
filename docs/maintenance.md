@@ -7,8 +7,7 @@ using newly appended WAL bytes since open. A successful scan retires only the
 captured debt. Concurrent writes remain pending and failures retain work for retry.
 A return of None can also mean backoff. The scheduler does not track pre-open
 records or subtract work performed by the separate full compactor, so mixing
-these calls can cause redundant scans. It skips the ordered-tier rebuild and
-dedup refresh. The default full compactor is unchanged.
+these calls can cause redundant scans. It skips the ordered-tier rebuild. The default full compactor is unchanged.
 
 The adapter tracks scan demand, not physical garbage or unsynced bytes.
 A lane can require a full rewrite even for a small ticket. Hard write admission

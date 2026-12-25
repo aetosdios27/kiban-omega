@@ -4,7 +4,8 @@
 //! `ValueManifold` and `CrystalRegistry`, with `GF(2^8)` torn-sector parity
 //! self-healing on recovery.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -462,22 +463,29 @@ pub struct MintedMeta {
     pub t0_bits: u64,
 }
 
+impl MintedMeta {
+    fn to_entry(self) -> BaseEntry {
+        let prefix = crate::db::format_agent_prefix(self.agent_id);
+        BaseEntry {
+            key: crate::db::format_agent_key(&prefix, self.global_seq).to_vec(),
+            stamp: self.stamp,
+            locator: ValueLocator::new(self.memory_id.arena_id(), self.memory_id.offset()),
+            is_delete: false,
+            rank_metric: Some(self.rank_metric),
+            field: Some(b"mem".to_vec()),
+            decay_meta: Some((self.s0_bits, self.t0_bits)),
+        }
+    }
+}
+
 /// Everything live under `prefix`, as input for rebuilding its crystals. Fresh memories are only
 /// in `minted_log`; the index gets them on a full replay.
 fn live_entries(live_keys: &LiveKeyMap, minted_log: &[MintedMeta], prefix: &[u8]) -> Vec<BaseEntry> {
     let indexed = live_keys.values().filter(|e| e.key.starts_with(prefix)).cloned();
-    let minted = minted_log.iter().filter_map(|m| {
-        let own = crate::db::format_agent_prefix(m.agent_id);
-        (own == prefix).then(|| BaseEntry {
-            key: crate::db::format_agent_key(&own, m.global_seq).to_vec(),
-            stamp: m.stamp,
-            locator: ValueLocator::new(m.memory_id.arena_id(), m.memory_id.offset()),
-            is_delete: false,
-            rank_metric: Some(m.rank_metric),
-            field: Some(b"mem".to_vec()),
-            decay_meta: Some((m.s0_bits, m.t0_bits)),
-        })
-    });
+    let minted = minted_log
+        .iter()
+        .filter(|m| crate::db::format_agent_prefix(m.agent_id) == prefix)
+        .map(|m| m.to_entry());
     indexed.chain(minted).collect()
 }
 
@@ -825,10 +833,6 @@ impl<B: StorageBackend> WalEngine<B> {
                 {
                     st.manifold.replay_put_with_id_flagged(mem_id, bytes, is_comp);
                     let prefix = infer_prefix_bytes(&entry.key).to_vec();
-                    let live_after = st
-                        .crystals
-                        .get(&prefix)
-                        .map_or(1, |c| c.count.live() as usize + 1);
                     let cw = CrystalWrite {
                         key: &entry.key,
                         prefix: &prefix,
@@ -841,18 +845,8 @@ impl<B: StorageBackend> WalEngine<B> {
                     };
                     st.live_keys.insert(entry.key.clone(), entry.clone());
                     st.live_count += 1;
-                    let WiredState {
-                        ref mut crystals,
-                        ref live_keys,
-                        ..
-                    } = st;
-                    crystals.apply_write(&cw, false, live_after, || {
-                        live_keys
-                            .values()
-                            .filter(|e| e.key.starts_with(&prefix))
-                            .cloned()
-                            .collect()
-                    });
+                    // Nothing is ever taken out here, so no list can run short.
+                    st.crystals.replay_write(&cw, false);
                 }
             }
             st
@@ -1257,7 +1251,6 @@ impl<B: StorageBackend> WalEngine<B> {
             if !existed {
                 st.live_count += 1;
             }
-            let live_after = st.live_count;
 
             let cw = CrystalWrite {
                 key,
@@ -1275,7 +1268,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 ref minted_log,
                 ..
             } = *st;
-            crystals.apply_write(&cw, existed, live_after, || {
+            crystals.apply_counted(&cw, existed, || {
                 live_entries(live_keys, minted_log, prefix)
             });
 
@@ -1350,8 +1343,13 @@ impl<B: StorageBackend> WalEngine<B> {
                 rank_metric: Some(rank_metric),
                 field: Some(b"mem"),
             };
-            // Append-only minted insert never retracts keys, so pass 0 for underflow check.
-            st.crystals.apply_write(&cw, false, 0, Vec::new);
+            let WiredState {
+                ref mut crystals,
+                ref live_keys,
+                ref minted_log,
+                ..
+            } = *st;
+            crystals.apply_counted(&cw, false, || live_entries(live_keys, minted_log, prefix));
 
             let tok = Self::append_slices_front_with_len(
                 &mut front,
@@ -1498,7 +1496,6 @@ impl<B: StorageBackend> WalEngine<B> {
             if existed {
                 st.live_count = st.live_count.saturating_sub(1);
             }
-            let live_after = st.live_count;
 
             let cw = CrystalWrite {
                 key,
@@ -1516,7 +1513,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 ref minted_log,
                 ..
             } = *st;
-            crystals.apply_write(&cw, existed, live_after, || {
+            crystals.apply_counted(&cw, existed, || {
                 live_entries(live_keys, minted_log, prefix)
             });
         }
@@ -2089,7 +2086,7 @@ impl<B: StorageBackend> WalEngine<B> {
     ///   failed replacement leaves memory uncompressed and immediately retryable.
     ///   Shard and front locks are released across `replace_lane_atomic` so readers
     ///   on the compacting lane also proceed unblocked.
-    /// - Phase 3 updates `dedup` after releasing `compaction_mu` and all lane barriers,
+    /// - Phase 3 feeds `dedup`, if the caller passes one, after releasing `compaction_mu` and all lane barriers,
     ///   and only after all lane swaps succeed.
     pub fn compact_cold_records_verified(
         &self,
@@ -4728,7 +4725,6 @@ impl<B: StorageBackend> WalEngine<B> {
         // (eliminating arena churn & allocations for superseded historical versions).
         let mut manifold = ValueManifold::with_arena_capacity(arena_capacity);
         let mut live_keys: LiveKeyMap = LiveKeyMap::with_capacity(global_latest.len());
-        let mut key_prefix: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut final_entries: Vec<(Vec<u8>, BaseEntry)> = Vec::with_capacity(global_latest.len());
 
         // Insert superseded hot-WAL Puts so direct `RecoveredState.state.manifold.get(old_mid)`
@@ -4763,7 +4759,6 @@ impl<B: StorageBackend> WalEngine<B> {
                     decay_meta: None,
                 },
             };
-            key_prefix.insert(key.clone(), prefix.clone());
             final_entries.push((prefix, entry.clone()));
             live_keys.insert(key, entry);
         }
@@ -4775,12 +4770,7 @@ impl<B: StorageBackend> WalEngine<B> {
         final_entries.sort_by_key(|(_, e)| e.stamp);
 
         let mut crystals = CrystalRegistry::new();
-        let mut live_counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         for (prefix, entry) in &final_entries {
-            if !entry.is_delete {
-                *live_counts.entry(prefix.clone()).or_insert(0) += 1;
-            }
-            let live_after = live_counts.get(prefix).copied().unwrap_or(0);
             let cw = CrystalWrite {
                 key: &entry.key,
                 prefix,
@@ -4791,13 +4781,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 rank_metric: entry.rank_metric,
                 field: entry.field.as_deref(),
             };
-            crystals.apply_write(&cw, false, live_after, || {
-                live_keys
-                    .values()
-                    .filter(|e| key_prefix.get(&e.key).map(Vec::as_slice) == Some(prefix.as_slice()))
-                    .cloned()
-                    .collect()
-            });
+            // Every key comes once, so nothing is taken out and no list can run short.
+            crystals.replay_write(&cw, false);
         }
 
         let recovered_live_count = live_keys.values().filter(|e| !e.is_delete).count();
@@ -5640,6 +5625,10 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         let mut floor = last_tick_ns;
         let mut applied = Vec::with_capacity(tail.records.len());
+        // Per shard: memories from `minted_log` deleted in the tail, and the lengths of the
+        // prefixes written to. Used once after the loop, not per record.
+        let mut deleted_minted: Vec<HashSet<MemoryId>> = vec![HashSet::new(); num_lanes];
+        let mut prefix_lens: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); num_lanes];
         for rec in tail.records {
             floor = floor.max(rec.stamp.hlc_ns());
             let shard = (rec.memory_id.arena_id() as usize) % num_lanes;
@@ -5652,6 +5641,7 @@ impl<B: StorageBackend> WalEngine<B> {
             if stale {
                 continue;
             }
+            prefix_lens[shard].insert(rec.prefix.len());
             match rec.op {
                 WalOp::Put => {
                     st.manifold
@@ -5684,7 +5674,6 @@ impl<B: StorageBackend> WalEngine<B> {
                     if !existed {
                         st.live_count += 1;
                     }
-                    let live_after = st.live_count;
                     let cw = CrystalWrite {
                         key: &rec.key,
                         prefix: &rec.prefix,
@@ -5695,15 +5684,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         rank_metric: rec.rank_metric,
                         field: rec.field.as_deref(),
                     };
-                    let WiredState {
-                        ref mut crystals,
-                        ref live_keys,
-                        ref minted_log,
-                        ..
-                    } = *st;
-                    crystals.apply_write(&cw, existed, live_after, || {
-                        live_entries(live_keys, minted_log, &rec.prefix)
-                    });
+                    st.crystals.replay_write(&cw, existed);
                 }
                 WalOp::Delete => {
                     let lane = rec.stamp.core_id() as usize;
@@ -5716,12 +5697,12 @@ impl<B: StorageBackend> WalEngine<B> {
                         st.manifold.delete(rec.memory_id)
                     };
                     st.manifold.replay_tombstone_with_id(rec.memory_id);
-                    // Remove from minted_log if a minted record was deleted after checkpoint.
-                    let removed_minted = {
-                        let before = st.minted_log.len();
-                        st.minted_log.retain(|m| m.memory_id != rec.memory_id);
-                        st.minted_log.len() < before
-                    };
+                    // The log is in id order.
+                    let removed_minted = st
+                        .minted_log
+                        .binary_search_by_key(&rec.memory_id, |m| m.memory_id)
+                        .is_ok()
+                        && deleted_minted[shard].insert(rec.memory_id);
                     let existed = if let Some(slot) = st.live_keys.get_mut(&rec.key) {
                         let was_live = !slot.is_delete;
                         slot.stamp = rec.stamp;
@@ -5749,7 +5730,6 @@ impl<B: StorageBackend> WalEngine<B> {
                     if existed {
                         st.live_count = st.live_count.saturating_sub(1);
                     }
-                    let live_after = st.live_count;
                     let cw = CrystalWrite {
                         key: &rec.key,
                         prefix: &rec.prefix,
@@ -5760,18 +5740,21 @@ impl<B: StorageBackend> WalEngine<B> {
                         rank_metric: None,
                         field: rec.field.as_deref(),
                     };
-                    let WiredState {
-                        ref mut crystals,
-                        ref live_keys,
-                        ref minted_log,
-                        ..
-                    } = *st;
-                    crystals.apply_write(&cw, existed, live_after, || {
-                        live_entries(live_keys, minted_log, &rec.prefix)
-                    });
+                    st.crystals.replay_write(&cw, existed);
                 }
             }
             applied.push(rec);
+        }
+
+        for ((st, deleted), lens) in shard_states.iter_mut().zip(deleted_minted).zip(prefix_lens) {
+            if !deleted.is_empty() {
+                st.minted_log.retain(|m| !deleted.contains(&m.memory_id));
+            }
+            let WiredState { crystals, live_keys, minted_log, .. } = st;
+            crystals.finish_replay(lens, || {
+                let indexed = live_keys.values().map(Cow::Borrowed);
+                Box::new(indexed.chain(minted_log.iter().map(|m| Cow::Owned(m.to_entry()))))
+            });
         }
 
         // Advance manifold epochs strictly past any checkpointed or replayed arenas.
