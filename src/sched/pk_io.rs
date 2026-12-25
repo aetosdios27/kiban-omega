@@ -57,6 +57,12 @@ impl PkIoScheduler {
         self.total_yields.load(Ordering::Relaxed)
     }
 
+    /// Number of foreground requests waiting or executing, for tests.
+    #[cfg(test)]
+    pub(super) fn foreground_waiting(&self) -> usize {
+        self.fg_waiting.load(Ordering::Acquire)
+    }
+
     /// Executes a high-priority foreground I/O operation (point read or WAL flush).
     ///
     /// Signals background workers to yield at the next slice boundary, acquires
