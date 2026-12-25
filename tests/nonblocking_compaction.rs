@@ -767,7 +767,7 @@ fn wal_cfg(num_lanes: usize) -> WalConfig {
     }
 }
 
-/// 1. Foreground puts, deletes, and commit flushes on lane 0 MUST complete promptly
+/// 1. Foreground puts, deletes, and commit flushes on lane 0 MUST complete
 ///    while lane 0's compaction is paused inside backend disk calls (`replace_cold_extent_atomic_no_truncate`,
 ///    `commit_cold_delta_no_truncate`, and `retire_sealed_hot_segment`).
 #[test]
@@ -796,8 +796,7 @@ fn put_and_commit_flush_on_same_lane_complete_while_compaction_paused_in_disk_ca
 
     entered_rep.wait("pause inside replace_cold_extent_atomic_no_truncate(0)", WAIT_TIMEOUT);
 
-    // Put, delete, and commit-flush on the SAME lane 0 must proceed promptly.
-    let t0 = Instant::now();
+    // Put, delete, and commit-flush on the SAME lane 0 must get through while it is paused.
     let k_during_1 = b"kv:l0:during:replace:1".to_vec();
     let v_during_1 = payload("during-rep", 1);
     let (id_during_1, tok_during_1) = wal
@@ -806,10 +805,9 @@ fn put_and_commit_flush_on_same_lane_complete_while_compaction_paused_in_disk_ca
     assert!(!wal.is_durable(tok_during_1), "is_durable returned true before flush");
     wal.flush_and_sync_lane(0).unwrap();
     assert!(wal.is_durable(tok_during_1), "is_durable stayed false after flush");
-    let elapsed_rep = t0.elapsed();
     assert!(
-        elapsed_rep < Duration::from_millis(500),
-        "lane 0 put+flush stalled during replace_cold_extent_atomic_no_truncate: {elapsed_rep:?}"
+        !c1.is_finished(),
+        "lane 0 put+flush only got through once replace_cold_extent_atomic_no_truncate was over"
     );
     expected.insert(k_during_1.clone(), v_during_1);
 
@@ -843,17 +841,15 @@ fn put_and_commit_flush_on_same_lane_complete_while_compaction_paused_in_disk_ca
 
     entered_delta.wait("pause inside commit_cold_delta_no_truncate(0)", WAIT_TIMEOUT);
 
-    let t1 = Instant::now();
     let k_delta = b"kv:l0:during:delta".to_vec();
     let v_delta = payload("during-delta", 42);
     let (_, tok_delta) = wal.put(0, b"kv:", &k_delta, &v_delta, None, None).unwrap();
     assert!(!wal.is_durable(tok_delta));
     wal.flush_and_sync_lane(0).unwrap();
     assert!(wal.is_durable(tok_delta));
-    let elapsed_delta = t1.elapsed();
     assert!(
-        elapsed_delta < Duration::from_millis(500),
-        "lane 0 put+flush stalled during commit_cold_delta_no_truncate: {elapsed_delta:?}"
+        !c2.is_finished(),
+        "lane 0 put+flush only got through once commit_cold_delta_no_truncate was over"
     );
     expected.insert(k_delta.clone(), v_delta);
 

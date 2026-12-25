@@ -10,6 +10,7 @@
 # - Inside a linked git worktree, defaults CARGO_TARGET_DIR to a shared cache
 #   (${KIBAN_SHARED_TARGET_DIR:-$HOME/.cache/kiban-omega-target}) unless already set
 #   or --isolated-target is passed.
+# - Refuses to run in a checkout whose built library is in use by a running program.
 # - With --bg, runs under nice -n 19 (and taskset -c "$KIBAN_BG_CPUS" if set) with
 #   capped Cargo jobs (${KIBAN_BG_JOBS:-4}) so foreground work and benchmarks stay quiet.
 set -euo pipefail
@@ -47,6 +48,11 @@ fi
 if [[ $# -eq 0 ]]; then
     echo "usage: tools/agent-cargo.sh [--bg] [--isolated-target] <cargo-args...>" >&2
     exit 2
+fi
+
+# Never build under a running memory server.
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$(dirname "${BASH_SOURCE[0]}")/agent-guards.py" --not-live
 fi
 
 # Disable incremental compilation when sccache is configured so builds hit the cache.

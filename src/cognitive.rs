@@ -2894,6 +2894,54 @@ mod bitemporal_tests {
         assert_eq!(o5.decision, AbstentionDecision::Abstain(Reason::UnsatisfiedConstraint));
     }
 
+    /// Results stay right when every write drops the caches, but the next search then rebuilds
+    /// them from the whole corpus. So this looks at the caches, not at the results.
+    #[test]
+    fn writes_in_order_keep_the_session_and_anchor_caches() {
+        use crate::retrieval::{ConstraintSchema, PredicateRule};
+
+        let mut idx = AgentCognitiveIndex::new();
+        // Without a constraint in the question, nothing asks the anchor cache.
+        let mut schema = ConstraintSchema::with_default_stopwords();
+        schema.predicates.push(PredicateRule::new(
+            "reverted",
+            vec!["reverted".into()],
+            vec![vec!["reverted".into()]],
+        ));
+        idx.set_constraint_schema(schema);
+        let w = HybridWeights::default();
+        let cov = TypedCoverageConfig::default();
+        let insert = |idx: &mut AgentCognitiveIndex, id: usize| {
+            idx.insert_with_context(
+                mid(id as u128),
+                "alpha rollout went fine",
+                &one_hot(0),
+                &[],
+                1e-9,
+                1.0,
+                100.0 * id as f64,
+                None,
+                "#eng",
+                "slack",
+                false,
+                HashMap::new(),
+                vec!["alice".into()],
+            );
+        };
+        insert(&mut idx, 1);
+        idx.search_session_hybrid("alpha", &one_hot(0), 6000.0, 5, w, &cov, true, 1000.0);
+        idx.search_with_abstention("was alpha rollout reverted?", &one_hot(0), 6000.0, 5, w, 0.1);
+        assert!(idx.session_cache.get_mut().unwrap().cache.is_some(), "the search built no session cache");
+        assert!(idx.anchor_cache.get_mut().unwrap().cache.is_some(), "the search built no anchor cache");
+        for id in 2..20 {
+            insert(&mut idx, id);
+            let session = idx.session_cache.get_mut().unwrap();
+            assert!(!session.dirty, "write {id} dropped the session cache");
+            let anchor = idx.anchor_cache.get_mut().unwrap();
+            assert!(!anchor.dirty, "write {id} dropped the anchor cache");
+        }
+    }
+
     #[test]
     fn incremental_session_and_anchor_caches_match_fresh_rebuild_and_isolate_gaps() {
         use crate::retrieval::{ConstraintSchema, PredicateRule};

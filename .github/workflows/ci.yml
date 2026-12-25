@@ -43,8 +43,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace and standalone crate clippy
-        run: bash tools/release-check.sh --clippy
+      - name: Run agent guards, workspace and standalone crate clippy
+        run: bash tools/release-check.sh --guards --clippy
 
   release-test:
     name: Release tests (Linux)
