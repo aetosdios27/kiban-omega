@@ -346,7 +346,9 @@ class FakeOllama:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
 
     def embed(self, text: str) -> list:
         words = set(text.lower().split())
@@ -480,7 +482,9 @@ class TestMcpSearchByMeaning(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
         url = f"http://127.0.0.1:{server.server_port}"
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         try:
             emb = Embedder("test-model", url)
             try:
@@ -510,7 +514,7 @@ class McpClient:
             [sys.executable, "-m", "kiban_omega_mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            env={**os.environ, "KIBAN_OMEGA_DIR": directory, "KIBAN_OMEGA_MCP_IDLE_SECS": "0.2"},
+            env={**os.environ, "KIBAN_OMEGA_DIR": directory, "KIBAN_OMEGA_MCP_IDLE_SECS": "0.05"},
             encoding="utf-8",
         )
         self.last_id = 0
