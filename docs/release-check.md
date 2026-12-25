@@ -30,7 +30,7 @@ bash tools/release-check.sh --strict
 | Job | Command | What it verifies |
 | --- | --- | --- |
 | `clippy` | `bash tools/release-check.sh --guards --clippy` | `tools/agent-guards.py` (short time limits in tests, `ci.yml` and `release.yml` out of step; see [`AGENTS.md`](../AGENTS.md)), then `cargo clippy --workspace --all-targets -- -D warnings` and standalone `tools/longmemeval` clippy. |
-| `release-test` | `bash tools/release-check.sh --test` | Sequential `cargo test --release --workspace` (unit tests, `tests/bosses.rs`, doc-tests). Run separately from debug builds to avoid scheduler timing contention noted in [`docs/crash-testing.md`](crash-testing.md). |
+| `release-test` | `bash tools/release-check.sh --test` | Workspace tests with `--profile ci-release` (using `cargo-nextest` when installed to serialize crash-kill suites via `.config/nextest.toml`, plus `KIBAN_TEST_COLD_ON_DISK=1` for `pocket_l0`, and doc-tests). Run separately from debug builds to avoid scheduler timing contention noted in [`docs/crash-testing.md`](crash-testing.md). |
 | `bindings-smoke` | `bash tools/release-check.sh --bindings` | Release build of `libkiban_omega_ffi.so`, `ko_*` symbol parity (`lib.rs` vs `.so` vs Python vs `kiban_omega.h`), Python byte-compile and `unittest` suite, stdio MCP `initialize`/`tools/list` smoke check, C11/C++17 header syntax checks, and C ABI compile/link/run smoke binary (`ko_open`/`ko_stats`/`ko_close`). |
 | `packaging` | `bash tools/release-check.sh --packaging` | Root `LICENSE` check, local `cargo package` verification of `kiban-pocket` and `kiban-omega` together into a temp target dir (no publish), `kiban-omega-ffi` packageability probe, `bindings/python/pyproject.toml` parse check, and local Python sdist/wheel build (with `python3 -m build` in CI). |
 
@@ -69,13 +69,8 @@ Nothing here publishes by itself. Versions on crates.io and PyPI can never be re
 ## Outstanding Release Requirements
 
 ### Code, Formatting, & Documentation Drift
-- Resolve the 7 clippy errors in the newly added `examples/batch_strategy.rs` so `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly again.
 - Run `cargo fmt --all` (currently `cargo fmt --all -- --check` reports pre-existing formatting diffs) and add it as a CI gate once clean.
-- Reconcile `bindings/python/kiban_omega_mcp/server.py`: `_dispatch_tool` handles `remember_cognitive` and `search_cognitive`, but `TOOLS` returned by `tools/list` omits both.
-- Update `README.md` drift:
-  - Test count still states 97 tests (workspace now has 177 lib + 7 `bosses` integration tests).
-  - MCP command shows `python3 -m kiban_omega_mcp --dir ./agent_mem`, whereas there is no `__main__.py` and `server.py` reads `KIBAN_OMEGA_DIR`.
-  - Python quickstart shows `db.put_new(42, 10.0, 1_700_000_000.0, b"...")` and `db.output_gate([tok])`, which do not match `put_new(agent_id, value, importance=1.0, ts_secs=None)` and `output_gate(causal: CausalTokenVec)`.
+- Reconcile `bindings/python/kiban_omega_mcp/server.py`: `_dispatch_tool` handles `remember_cognitive` and `search_cognitive` aliases, while `TOOLS` returned by `tools/list` exposes `remember` and `search`.
 - Review and resolve all dirty/untracked worktree changes before tagging a release so clean-checkout `cargo package` (without `--allow-dirty`) matches the intended commit.
 
 ### Testing, Platforms, & External Harnesses

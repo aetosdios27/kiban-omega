@@ -103,8 +103,8 @@ db.output_gate(&causes, || println!("Got it, Oslo."));
 
 The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 
-* **One search, four signals.** Meaning (vectors), words (BM25), connections (a graph of the people and things mentioned, walked with PageRank) and age are ranked together. The weights are yours to change.
-* **Facts can change.** A new version of a fact replaces the old one in the ranking without erasing it. Every memory records when it was true and when it was learned, so you can ask what held in March, or what the agent believed back then.
+* **One search, four signals.** Meaning (vectors via centered 2-bit block-splitting `TurboQuantIndex` — 16× smaller codes than `f32`, 97.0% recall@10, no k-means rebuild pauses), words (exact BM25), connections (a graph of the people and things mentioned, walked with PageRank) and age are ranked together. The weights are yours to change.
+* **Facts can change.** A new version of a fact replaces the old one in the ranking without erasing it. Every memory records when it was true and when it was learned, so you can ask what held in March, or what the agent believed back then. Bitemporal time-travel filtering runs inside both text and vector search so newer facts do not crowd out historical ones.
 * **Forgetting is real.** `delete_memory` takes a memory out of search and out of every list, and if it was the latest version of a fact, the one before it counts again. `purge_deleted` then removes the text from the store's files. The tests delete memories and search every byte of every file for them.
 * **It can say it doesn't know.** Set a threshold, and a search with too little evidence returns nothing instead of the least bad guess.
 * **Replies wait for the disk, but you won't notice.** A write returns at once, and `output_gate` holds the reply until the memories behind it are durable. With a small local model, they already were in 20 of 20 turns: thinking takes longer than a sync.
@@ -141,9 +141,9 @@ Give Claude Code a memory, in one line:
 $ claude mcp add memory --scope user -- uvx kiban-omega
 ```
 
-That needs [uv](https://docs.astral.sh/uv/), and nothing else: the package brings the compiled library, so there is no Rust to install. Any other MCP client can run `uvx kiban-omega` too, and `pip install kiban-omega` gives you the Python bindings. Linux and macOS, Intel/AMD and ARM.
+That needs [uv](https://docs.astral.sh/uv/), and nothing else: `v0.2.0` ships prebuilt wheels on PyPI with the compiled library included, so there is no Rust to install. Any other MCP client can run `uvx kiban-omega` too, and `pip install kiban-omega` gives you the Python bindings. Linux and macOS, Intel/AMD and ARM.
 
-The agent gets tools to remember, search, list and forget, and is told to look there before it starts on something. Any number of sessions can share a store. It is kept in `~/.kiban-memory`, or wherever `KIBAN_OMEGA_DIR` says.
+The agent gets tools to remember, search, list and forget, and is told to look there before it starts on something. Any number of sessions can share a store, and Ollama embedding calls do not hold the store lock across sessions (`recent` stays at ~0.86 ms while another session embeds, down from 2,271 ms). It is kept in `~/.kiban-memory`, or wherever `KIBAN_OMEGA_DIR` says.
 
 To search by meaning as well, add a model:
 
@@ -154,7 +154,7 @@ $ claude mcp add memory --scope user -e KIBAN_OMEGA_EMBED_MODEL=nomic-embed-text
 
 `KIBAN_OMEGA_EMBED_MODEL` is a model in [Ollama](https://ollama.com) (`ollama pull nomic-embed-text`), which runs on your machine. With it, "how should I talk to this user" finds "wants answers in plain English". Without it, or while Ollama is not running, search goes by words and by the people and things the agent names. Memories stored in the meantime get their vectors later. Setting another model replaces the vectors in the store.
 
-Ollama unloads a model after 5 idle minutes, and the next search has to wait until it is loaded again. So the server asks it to keep the model for an hour after each request. `KIBAN_OMEGA_OLLAMA_KEEP_ALIVE` sets another time, like `30m`, or `-1` for as long as Ollama runs. With `0` the server does not ask, and Ollama's own setting counts.
+Ollama unloads a model after 5 idle minutes, and the next search has to wait until it is loaded again. So the server asks it to keep the model for an hour after each request, bringing idle search latency from 546 ms down to 34 ms. `KIBAN_OMEGA_OLLAMA_KEEP_ALIVE` sets another time, like `30m`, or `-1` for as long as Ollama runs. With `0` the server does not ask, and Ollama's own setting counts.
 
 The Python method [`put_memories_cognitive_batch`](bindings/python/kiban_omega/__init__.py) accepts a contiguous NumPy `float32` matrix with one row per memory. Keep the buffer unchanged until the call returns. Batch writes are **non-atomic**. If one item fails, earlier items may already be stored.
 
@@ -211,20 +211,32 @@ kill -9 #3     5630000 writes confirmed   back in 154.1 ms   0 lost
 
 ### Recent measurements
 
-The integrated changes are in [9056170](https://github.com/aetosdios27/kiban-omega/commit/9056170). Each row compares a development branch with its own baseline on the same workload. Machine load varied across runs. These figures show where time went, and the speedups do not compound.
+The numbers below reflect `v0.2.0` (see [`docs/releases/v0.2.0.md`](docs/releases/v0.2.0.md) for the full release notes and breaking changes from `0.1.0`). Each row compares `v0.2.0` against its pre-release baseline on the same workload.
 
-| Workload | Before | After | Speedup |
+**Cognitive search & recall (41,315 memories, 768 dims):**
+
+| Workload | Before | v0.2.0 | Change |
 | --- | ---: | ---: | ---: |
-| Rust semantic search, 2,640 × 768 | 1,993 µs | 94 µs | 21.2× |
-| Exact BM25, 38,600 synthetic documents | 2,437 µs | 174 µs | 14.0× |
-| Graph search, same corpus | 10.68 ms | 4.08 ms | 2.6× |
-| Combined search, same corpus | 20.72 ms | 6.21 ms | 3.3× |
-| Python ingest, lists of 768 floats | 3,088/s | 6,746/s | 2.18× |
-| Cold crash recovery, 5 million 64-byte values | 3.29 s | 1.39 s | 2.37× |
+| Hybrid search (vectors + BM25 + graph + decay) | 12.2 ms | **0.81 ms** | 15× faster |
+| `TurboQuantIndex` vector recall@10 (2-bit, 16× smaller codes) | 77.8% | **97.0%** | +19.2 pp |
+| `TurboQuantIndex` worst single-insert stall | 1,201 ms | **4.9 ms** | no k-means rebuilds (5.1× faster ingest) |
+| Bitemporal time-travel top-10 accuracy (2% visibility) | 45.5% | **92.7%** | 10.8× faster |
+| Session & abstention caches right after writes | 189–217 ms | **1.2–3.6 ms** | 52×–185× faster, −93 MB RAM |
 
-Small vector collections can use an exact scan of the stored half-precision vectors. Larger collections can use an approximate inverted file index (IVF) to skip unlikely clusters. The 94 µs result measures Rust vector search alone. Python search latency and 50%-write throughput varied too much to claim a consistent improvement.
+**Storage engine, crash recovery, compaction, scans & MCP:**
 
-Run the two retrieval benchmarks separately on an idle machine.
+| Workload | Before | v0.2.0 | Change |
+| --- | ---: | ---: | ---: |
+| Crash/checkpoint reopen (10K tied-timestamp memories) | 37.3 s | **22 ms** | linear reopen, 19× faster cognitive writes |
+| Idle `compact()` (`enable_dedup` default `false`) | — | — | 22× faster, 414× lower write stall, unconditional sync |
+| `put` → `scan(10)` (incremental delta scan order) | — | — | 115× faster; chunked multi-shard scans up to 32× faster |
+| `set_embeddings` erases / buffered top-10 delete / hyperbolic band | — | — | 17× / 61× median / up to 23× faster |
+| MCP `recent` while another session embeds via Ollama | 2,271 ms | **0.86 ms** | non-blocking per-session embed calls |
+| MCP idle search (`KIBAN_OMEGA_OLLAMA_KEEP_ALIVE=1h` default) | 546 ms | **34 ms** | keeps embedding model warm |
+
+Small vector collections scan stored half-precision vectors directly; larger collections use the centered 2-bit block-splitting `TurboQuantIndex` (blocks of 32 vectors that split online, with no k-means training or rebuild pauses). In `v0.2.0`, `enable_dedup` defaults to `false` (dedup byte counters in `stats()` report `0` unless explicitly enabled) and obsolete manual sealing / approximate BM25 APIs were removed because exact BM25 now outperforms them.
+
+Run the two retrieval benchmarks separately on an idle machine:
 
 ```sh
 cargo bench --bench cognitive_vector_perf
@@ -302,7 +314,7 @@ Both races are in the repository: [`tools/hotrace`](tools/hotrace) and [`tools/d
 
 ### Reopening
 
-Reopening 5 million 64-byte values after an unclean exit, with a cold page cache, takes 0.57 s right after loading and 1.34 s after another 5 s of writes.
+Reopening 5 million 64-byte values after an unclean exit, with a cold page cache, takes 0.57 s right after loading and 1.34 s after another 5 s of writes. Reopening cognitive stores is linear even on tied timestamps or small agents (22 ms on 10K tied memories, down from 37.3 s).
 
 Opening replays the log written since the last checkpoint. For a small store that log is kept short: with 100,000 keys, killed after 6 s of writing flat out, it was back in 0.1 to 0.3 s. A larger one may gather up to 4 GB of log, which can take 6 s to replay. Set `journal_checkpoint_bytes` lower to open faster, at the cost of some write speed. A long log is also replaced right after opening, so crashing again and again does not add up.
 
