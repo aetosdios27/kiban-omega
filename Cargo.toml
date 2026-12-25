@@ -24,6 +24,14 @@ kiban-pocket = { path = "crates/kiban-pocket", version = "0.1.0" }
 [dev-dependencies]
 proptest = "1"
 
+[profile.dev]
+debug = "line-tables-only"
+
+# Compile dependencies (blake3, proptest, rand, io-uring) optimized once so debug
+# test runs execute at near-release speed while crate edits rebuild in ~2-4 seconds.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
