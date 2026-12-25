@@ -283,7 +283,11 @@ fn crash_simulator_10k_seeds_cross_lane_causal_taint() {
 fn blocking_output_gate_with_background_flusher_and_crash() {
     let num_lanes = 2usize;
     let prefix = b"ag:bg:";
-    let backend = Arc::new(SimBackend::new(num_lanes));
+    let backend = Arc::new(FlakySync {
+        inner: Arc::new(SimBackend::new(num_lanes)),
+        fail: false.into(),
+        heals_after: Some(std::thread::current().id()),
+    });
     let cfg = WalConfig {
         num_lanes,
         enable_parity: false,
@@ -293,8 +297,6 @@ fn blocking_output_gate_with_background_flusher_and_crash() {
     let engine = Arc::new(WalEngine::new(Arc::clone(&backend), cfg));
     engine.start_background_flusher();
 
-    // Synchronize with the background flusher so it has just finished a sweep and
-    // entered its 5ms sleep window before our measured unsynced put().
     let warmup_key = b"ag:bg:warmup";
     let warmup_val = b"warmup_payload";
     let (warmup_id, warmup_tok) = engine
@@ -303,7 +305,11 @@ fn blocking_output_gate_with_background_flusher_and_crash() {
     let (warmup_released, _) = engine.output_gate(warmup_tok, || true);
     assert!(warmup_released);
 
-    // Unsynced put immediately followed by output_gate WITHOUT flush_and_sync_lane().
+    // From here on no sync succeeds before output_gate has tried one itself, and failed. So the
+    // put cannot be durable before the gate looks, and only the flusher can release the gate.
+    backend.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // Unsynced put followed by output_gate WITHOUT flush_and_sync_lane().
     let key = b"ag:bg:gated_key";
     let val = b"blocking_condvar_wakeup_payload";
     let (id, tok) = engine.put(0, prefix, key, val, Some(42), Some(b"mem")).unwrap();
@@ -314,8 +320,10 @@ fn blocking_output_gate_with_background_flusher_and_crash() {
         "expected output_gate to block on Condvar until background flusher synced"
     );
 
+    assert!(!backend.fail.load(std::sync::atomic::Ordering::SeqCst));
+
     // Pull the power plug immediately after output_gate releases!
-    let crashed_disk = backend.crash_and_reboot(0xB6F1_0540);
+    let crashed_disk = backend.inner.crash_and_reboot(0xB6F1_0540);
     engine.stop_background_flusher();
 
     let rec = WalEngine::recover(&crashed_disk, num_lanes, 64 * 1024, false).unwrap();
@@ -484,6 +492,8 @@ fn atomic_compact_cold_records_survives_crash_and_reopen() {
 struct FlakySync {
     inner: Arc<SimBackend>,
     fail: std::sync::atomic::AtomicBool,
+    /// Failing ends once a sync of this thread has failed.
+    heals_after: Option<std::thread::ThreadId>,
 }
 
 impl crate::wal::StorageBackend for FlakySync {
@@ -492,6 +502,9 @@ impl crate::wal::StorageBackend for FlakySync {
     }
     fn fdatasync_lane(&self, l: u16) -> std::io::Result<()> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.heals_after == Some(std::thread::current().id()) {
+                self.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             return Err(std::io::Error::other("injected fdatasync failure"));
         }
         self.inner.fdatasync_lane(l)
@@ -528,7 +541,7 @@ fn open_frame_rewrites_never_lose_acknowledged_writes_3k_seeds() {
         let mut acked: Vec<(Vec<u8>, MemoryId, Vec<u8>)> = Vec::new();
         let mut recovered = None;
         for life in 0..2u64 {
-            let flaky = Arc::new(FlakySync { inner: Arc::clone(&disk), fail: false.into() });
+            let flaky = Arc::new(FlakySync { inner: Arc::clone(&disk), fail: false.into(), heals_after: None });
             let cfg = WalConfig {
                 num_lanes: 1,
                 enable_parity: rng.next_u64().is_multiple_of(2),
@@ -670,6 +683,7 @@ fn margit_failed_sync_holds_causal_output_until_retry() {
     let backend = Arc::new(FlakySync {
         inner: Arc::new(SimBackend::new(2)),
         fail: false.into(),
+        heals_after: None,
     });
     let opts = KibanOmegaOptions {
         num_lanes: 2,
@@ -693,7 +707,7 @@ fn margit_failed_sync_holds_causal_output_until_retry() {
     assert_eq!(rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout));
     backend.fail.store(false, Ordering::SeqCst);
     db.sync_all().unwrap();
-    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    rx.recv_timeout(Duration::from_secs(60)).unwrap();
     gate.join().unwrap();
     let after = Arc::new(backend.inner.crash_and_reboot(17));
     let reopened = KibanOmega::open_with_backend(after, opts).unwrap();

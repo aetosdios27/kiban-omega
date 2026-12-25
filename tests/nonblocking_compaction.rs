@@ -805,6 +805,7 @@ fn put_and_commit_flush_on_same_lane_complete_while_compaction_paused_in_disk_ca
     assert!(!wal.is_durable(tok_during_1), "is_durable returned true before flush");
     wal.flush_and_sync_lane(0).unwrap();
     assert!(wal.is_durable(tok_during_1), "is_durable stayed false after flush");
+    // Not a time limit: the compaction is still held, so nothing above can have waited for it.
     assert!(
         !c1.is_finished(),
         "lane 0 put+flush only got through once replace_cold_extent_atomic_no_truncate was over"

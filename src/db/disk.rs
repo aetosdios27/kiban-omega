@@ -2414,7 +2414,7 @@ mod tests {
         }
 
         // Wait for background mergers to compact v2 + v3 runs into pure v3.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while disk.stats().runs > 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }

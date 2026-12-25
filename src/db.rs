@@ -4474,6 +4474,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{KibanOmega, KibanOmegaOptions};
+
+    /// Only for what is stuck for good if it fails: whatever it waits behind is held until the
+    /// test lets go. So a slow machine gets all the time it needs.
+    const HANG: Duration = Duration::from_secs(60);
     use crate::algebra::JoinSemilattice;
     use crate::cognitive::HybridWeights;
     use crate::integrity::LtHash;
@@ -6434,7 +6438,7 @@ mod tests {
 
         // Wait until try_compact() is paused inside replace_lane_atomic.
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG)
             .expect("compaction never entered replace_lane_atomic");
 
         // All ordered reads, batch reads, ID reads, and crystal reads must complete
@@ -6469,7 +6473,7 @@ mod tests {
         });
 
         done_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG)
             .expect("foreground reads stalled behind replace_lane_atomic");
         reader_handle.join().unwrap();
 

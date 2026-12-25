@@ -149,7 +149,7 @@ fn files_with(dir: &Path, needle: &[u8]) -> Vec<String> {
         let path = entry.unwrap().path();
         if path.is_dir() {
             out.extend(files_with(&path, needle));
-        } else if std::fs::read(&path).unwrap().windows(needle.len()).any(|w| w == needle) {
+        } else if std::fs::read(&path).unwrap().windows(needle.len()).any(|w| w[0] == needle[0] && w == needle) {
             out.push(path.display().to_string());
         }
     }
@@ -262,55 +262,62 @@ fn deleting_the_current_version_of_a_fact_brings_back_the_one_before() {
     assert_eq!(current(&db), ids[0]);
 }
 
+// One test for each way to store the text, so that they run side by side.
 #[test]
-fn purging_removes_the_text_from_every_file() {
+fn purging_removes_plain_text_from_every_file() {
+    purging_removes_the_text_from_every_file("plain", false, CompressionPolicy::HotRawColdRans);
+}
+#[test]
+fn purging_removes_text_compressed_later_from_every_file() {
+    purging_removes_the_text_from_every_file("codec", true, CompressionPolicy::HotRawColdRans);
+}
+#[test]
+fn purging_removes_text_compressed_inline_from_every_file() {
+    purging_removes_the_text_from_every_file("inline", true, CompressionPolicy::InlineRans);
+}
+
+fn purging_removes_the_text_from_every_file(name: &str, compressed: bool, policy: CompressionPolicy) {
     let corpus: Vec<String> = (0..200).map(text).collect();
-    let corpus: Vec<&[u8]> = corpus.iter().map(|t| t.as_bytes()).collect();
-    for (name, codec, policy) in [
-        ("plain", None, CompressionPolicy::HotRawColdRans),
-        ("codec", Some(LangCodec::train(corpus.iter().copied())), CompressionPolicy::HotRawColdRans),
-        ("inline", Some(LangCodec::train(corpus.iter().copied())), CompressionPolicy::InlineRans),
-    ] {
-        let dir = TempDir::new(&format!("purge_{name}"));
-        let c = codec.as_ref();
-        // Compressing inline adds to the importance of unusual text.
-        let ranked = policy != CompressionPolicy::InlineRans;
-        let opts = KibanOmegaOptions { lang_codec: codec.clone(), compression_policy: policy, ..opts() };
-        let mut live: Vec<_> = Vec::new();
-        let mut dead = Vec::new();
-        let mut db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
-        for round in 0..6 {
-            live.extend((round * 100..(round + 1) * 100).map(|i| (i, remember(&db, 1, i))));
-            db.sync_all().unwrap();
-            if round % 2 == 1 {
-                db.flush_checkpoint().unwrap();
-            }
-            // One from every age, so some are in the log and some in old segments.
-            for at in (0..=round).rev().map(|r| r * 93 + 3) {
-                let m = live.remove(at);
-                assert!(!traces(c, &dir.0, m.0).is_empty(), "{name}: the search must work");
-                forget(&db, 1, m.1);
-                dead.push(m);
-            }
-            if round % 3 == 2 {
-                // The delete must be enough on its own, without anything kept in memory.
-                drop(db);
-                db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
-            }
-            db.purge_deleted().unwrap();
-            for m in &dead {
-                assert_eq!(traces(c, &dir.0, m.0), Vec::<String>::new(), "{name}: round {round}");
-            }
-            check_ranked(&db, 1, &live, &dead, ranked);
+    let codec = compressed.then(|| LangCodec::train(corpus.iter().map(|t| t.as_bytes())));
+    let dir = TempDir::new(&format!("purge_{name}"));
+    let c = codec.as_ref();
+    // Compressing inline adds to the importance of unusual text.
+    let ranked = policy != CompressionPolicy::InlineRans;
+    let opts = KibanOmegaOptions { lang_codec: codec.clone(), compression_policy: policy, ..opts() };
+    let mut live: Vec<_> = Vec::new();
+    let mut dead = Vec::new();
+    let mut db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
+    for round in 0..6 {
+        live.extend((round * 100..(round + 1) * 100).map(|i| (i, remember(&db, 1, i))));
+        db.sync_all().unwrap();
+        if round % 2 == 1 {
+            db.flush_checkpoint().unwrap();
         }
-        drop(db);
+        // One from every age, so some are in the log and some in old segments.
+        for at in (0..=round).rev().map(|r| r * 93 + 3) {
+            let m = live.remove(at);
+            assert!(!traces(c, &dir.0, m.0).is_empty(), "{name}: the search must work");
+            forget(&db, 1, m.1);
+            dead.push(m);
+        }
+        if round % 3 == 2 {
+            // The delete must be enough on its own, without anything kept in memory.
+            drop(db);
+            db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
+        }
+        db.purge_deleted().unwrap();
         for m in &dead {
-            assert_eq!(traces(c, &dir.0, m.0), Vec::<String>::new(), "{name}: after closing");
+            assert_eq!(traces(c, &dir.0, m.0), Vec::<String>::new(), "{name}: round {round}");
         }
-        let _ = std::fs::remove_file(dir.0.join("kiban_omega.ckpt"));
-        let db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
         check_ranked(&db, 1, &live, &dead, ranked);
     }
+    drop(db);
+    for m in &dead {
+        assert_eq!(traces(c, &dir.0, m.0), Vec::<String>::new(), "{name}: after closing");
+    }
+    let _ = std::fs::remove_file(dir.0.join("kiban_omega.ckpt"));
+    let db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
+    check_ranked(&db, 1, &live, &dead, ranked);
 }
 
 #[test]
