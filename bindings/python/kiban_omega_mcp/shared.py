@@ -13,6 +13,7 @@ as the last line. A server that gets this instead of a reply takes the message t
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import socket
 import sys
@@ -55,7 +56,7 @@ def host(directory: str) -> int:
     import signal
     from kiban_omega import KibanOmega
     from .embed import Embedder
-    from .server import KibanOmegaMcpServer, answer
+    from .server import KibanOmegaMcpServer, Stopped, answer
 
     idle_secs = float(os.environ.get("KIBAN_OMEGA_MCP_IDLE_SECS", "10"))
     # Held until this process ends, so also while the store closes.
@@ -71,12 +72,24 @@ def host(directory: str) -> int:
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 
     with KibanOmega(directory) as db, socket.socket(socket.AF_UNIX) as listener:
-        srv = KibanOmegaMcpServer(db, Embedder.from_env())
-        busy = threading.Lock()
+        busy = threading.Lock()  # Held by whoever uses the store, or anything below.
         clients: Dict[socket.socket, threading.Thread] = {}
-        # Held from taking up a request until its reply is sent.
+        # Held from when a request has been carried out until its reply is sent.
         replying: Dict[socket.socket, threading.Lock] = {}
         closed = False
+
+        @contextlib.contextmanager
+        def aside() -> Iterator[None]:
+            """Lets the other sessions use the store for as long as this one does not."""
+            busy.release()
+            try:
+                yield
+            finally:
+                busy.acquire()
+                if closed:
+                    raise Stopped
+
+        srv = KibanOmegaMcpServer(db, Embedder.from_env(), aside)
 
         def serve(conn: socket.socket, turn: threading.Lock) -> None:
             try:
@@ -85,14 +98,17 @@ def host(directory: str) -> int:
                     for line in requests:
                         if not line.endswith(b"\n"):
                             break  # Cut off. The client sends it again.
-                        with turn:
-                            with busy:
-                                if closed:
-                                    break  # The client is told below.
-                                reply = answer(srv, line)
+                        with busy:
+                            if closed:
+                                break  # The client is told below.
+                            reply = answer(srv, line)
+                            turn.acquire()  # Nobody else takes it before the store is `closed`.
+                        try:
                             conn.sendall(reply + b"\n")
-            except OSError:
-                pass  # The client is gone.
+                        finally:
+                            turn.release()
+            except (OSError, Stopped):
+                pass  # The client is gone, or is told below.
             finally:
                 with busy:
                     if not closed:  # Else that is done below, once the client was told.
@@ -134,17 +150,21 @@ def host(directory: str) -> int:
                 os.unlink(path)
                 with busy:
                     closed = True
-                # From here on no request is carried out. The clients have to be told: a request may
-                # have arrived that nobody read, and macOS throws those away on a shutdown.
+                # From here on no request is carried out, nor any that still waits for the model.
+                # The clients have to be told: a request may have arrived that nobody read, and
+                # macOS throws those away on a shutdown.
                 give_up = time.monotonic() + 2.0  # On clients that do not read their replies.
-                for conn, thread in clients.items():
+                for conn in clients:
                     if replying[conn].acquire(timeout=max(0.0, give_up - time.monotonic())):
                         with contextlib.suppress(OSError):
                             conn.send(STOPPING, socket.MSG_DONTWAIT)
                         replying[conn].release()
                     with contextlib.suppress(OSError):
                         conn.shutdown(socket.SHUT_RDWR)
-                    thread.join(timeout=2.0)
+                # A thread that waits for the model is left behind. It does not touch the store.
+                give_up = time.monotonic() + 0.2
+                for conn, thread in clients.items():
+                    thread.join(timeout=max(0.0, give_up - time.monotonic()))
                     conn.close()
 
 
@@ -225,7 +245,7 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
             continue
         line = line.rstrip(b"\r\n") + b"\n"
         reply = b""
-        give_up = time.monotonic() + RETRY_SECS
+        give_up = math.inf  # The model may take its time before a host stops.
         while time.monotonic() < give_up:
             try:
                 conn = conn or connect(directory)
@@ -235,6 +255,7 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
                 if conn:
                     conn.close()
                 conn = None
+                give_up = min(give_up, time.monotonic() + RETRY_SECS)
                 continue
             except HostError as e:
                 reply = _failure(line, str(e))
@@ -246,6 +267,7 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
             if reply == STOPPING:
                 conn.close()
                 conn = None
+                give_up = min(give_up, time.monotonic() + RETRY_SECS)
                 continue
             if not reply.endswith(b"\n"):
                 conn.close()

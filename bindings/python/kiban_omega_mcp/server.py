@@ -6,10 +6,11 @@ can use the same directory (see `shared`).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
 
 from kiban_omega import CausalTokenVec, KibanOmega, KibanOmegaError, MemoryId
 
@@ -159,14 +160,30 @@ def _strings(args: Dict[str, Any], name: str) -> List[str]:
     return [str(v) for v in value]
 
 
-class KibanOmegaMcpServer:
-    """Answers MCP requests from one database. With an `embedder`, search also goes by meaning."""
+class Stopped(Exception):
+    """The store closed while a request waited for the model. The request was not carried out."""
 
-    def __init__(self, db: KibanOmega, embedder: Optional[Embedder] = None) -> None:
+
+class KibanOmegaMcpServer:
+    """Answers MCP requests from one database. With an `embedder`, search also goes by meaning.
+
+    One thread at a time, except that a request steps `aside` while it waits for the model. Others
+    can then be carried out in full, so what it knew about the store may no longer hold after. If
+    the store has closed, `aside` raises `Stopped` at its end.
+    """
+
+    def __init__(
+        self,
+        db: KibanOmega,
+        embedder: Optional[Embedder] = None,
+        aside: Callable[[], ContextManager[Any]] = contextlib.nullcontext,
+    ) -> None:
         self.db = db
         self.embedder = embedder
+        self.aside = aside
         # Memories (agent, id) that still need an embedding. `None` until somebody looked.
         self.to_embed: Optional[List[Tuple[int, MemoryId]]] = None
+        self.embedding_now = 0  # How many of them a request is waiting for. They are not in there.
         self.causal = CausalTokenVec()
         self._causal_dirty = False
         if embedder is None:
@@ -277,8 +294,11 @@ class KibanOmegaMcpServer:
         self.to_embed = [(agent_id, mem_id) for agent_id, mem_id, dim in known if not dim]
 
     def _catch_up(self) -> None:
-        """Embeds what was stored without the model, for a while."""
+        """Embeds what was stored without the model, for a while. Unless another request is at it:
+        the model works on one batch after the other, and the last one would time out."""
         assert self.embedder is not None and self.to_embed is not None
+        if self.embedding_now:
+            return
         end = time.monotonic() + CATCH_UP_SECS
         while self.to_embed and time.monotonic() < end:
             agent_id = self.to_embed[-1][0]
@@ -288,10 +308,16 @@ class KibanOmegaMcpServer:
             texts = {i: t for i in ids if (t := self._text(i))}  # Or it was deleted since.
             if not texts:
                 continue
-            embeddings = self.embedder.texts(list(texts.values()))
+            self.embedding_now = len(texts)
+            try:
+                with self.aside():
+                    embeddings = self.embedder.texts(list(texts.values()))
+            finally:
+                self.embedding_now = 0
             if embeddings is None:
                 self.to_embed += [(agent_id, i) for i in texts]
                 return
+            # Skips those that were deleted in the meantime.
             self.db.set_embeddings(agent_id, list(texts), embeddings)
 
     def _text(self, mem_id: MemoryId) -> Optional[str]:
@@ -304,9 +330,12 @@ class KibanOmegaMcpServer:
             raise ToolError("content is empty")
         ts_secs, fact_key = args.get("ts_secs"), args.get("fact_key")
         agent_id, embedding = _agent_id(args), self._given_embedding(args)
-        if self.embedder and (made := self.embedder.texts([content])):
-            self._use_model()
-            embedding = made[0]
+        if self.embedder:
+            with self.aside():
+                made = self.embedder.texts([content])
+            if made:
+                self._use_model()
+                embedding = made[0]
         mem_id, tok = self.db.put_memory_cognitive(
             agent_id,
             content,
@@ -327,12 +356,13 @@ class KibanOmegaMcpServer:
         query = str(args.get("query", ""))
         notes = {}
         if self.embedder and query.strip():
-            if made := self.embedder.query(query):
+            with self.aside():
+                made = self.embedder.query(query)
+            if made:
                 embedding = made
                 self._use_model()
                 self._catch_up()
-                if self.to_embed:
-                    left = len(self.to_embed)
+                if left := len(self.to_embed or ()) + self.embedding_now:
                     notes["note"] = f"{left} older memories could only be matched by their words yet"
             else:
                 notes["note"] = f"matched by words only, try other words too ({self.embedder.problem})"
@@ -408,6 +438,8 @@ def answer(srv: KibanOmegaMcpServer, line: bytes) -> bytes:
         resp = srv.handle_request(json.loads(line))
     except (ValueError, RecursionError) as e:
         resp = _error(None, -32700, f"Parse error: {e}")
+    except Stopped:
+        raise
     except Exception as e:  # A bug here must not take the other sessions down.
         traceback.print_exc()
         resp = _error(None, -32603, f"Internal error: {type(e).__name__}")

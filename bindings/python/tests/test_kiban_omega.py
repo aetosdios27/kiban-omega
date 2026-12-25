@@ -346,17 +346,22 @@ class FakeOllama:
 
     def __init__(self, dim: int = 8) -> None:
         self.dim, self.requests, self.down = dim, [], False
+        self.held_text, self.held, self.go_on = None, threading.Event(), threading.Event()
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.requests.append(body)
-                self.send_response(503 if fake.down else 200)
-                self.end_headers()
-                if not fake.down:
-                    vectors = [fake.embed(t) for t in body["input"]]
-                    self.wfile.write(json.dumps({"embeddings": vectors}).encode())
+                if any(fake.held_text and fake.held_text in t for t in body["input"]):
+                    fake.held.set()
+                    fake.go_on.wait(60)
+                with contextlib.suppress(OSError):  # Whoever asked may be gone by now.
+                    self.send_response(503 if fake.down else 200)
+                    self.end_headers()
+                    if not fake.down:
+                        vectors = [fake.embed(t) for t in body["input"]]
+                        self.wfile.write(json.dumps({"embeddings": vectors}).encode())
 
             def log_message(self, *args: object) -> None:
                 pass
@@ -371,10 +376,19 @@ class FakeOllama:
         words = set(text.lower().split())
         return [float(bool(words & t)) for t in self.TOPICS] + [0.1] * (self.dim - 3)
 
+    def hold(self, text: str) -> None:
+        """Requests with this text get no answer until `go_on` is set. `held` tells of the next."""
+        self.held_text = text
+        self.held.clear()
+
+    def wait_until_held(self) -> None:
+        assert self.held.wait(30), f"no request to embed {self.held_text!r}"
+
     def __enter__(self) -> "FakeOllama":
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self.go_on.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -488,6 +502,26 @@ class TestMcpSearchByMeaning(unittest.TestCase):
                 marked = {e["content"]: e["superseded"] for e in entries}
                 self.assertEqual(marked, {"lives in Pune": True, "lives in Delhi": False})
 
+    def test_ollama_is_told_how_long_to_keep_the_model(self) -> None:
+        env = {"KIBAN_OMEGA_EMBED_MODEL": "some-model"}
+        with FakeOllama() as ollama:
+            env["KIBAN_OMEGA_EMBED_URL"] = ollama.url
+            # Ollama refuses a number in a string. "" and "0" leave it to Ollama.
+            for value, sent in [
+                (None, "1h"), ("30m", "30m"), ("-1", -1), ("600", 600), ("", None), ("0", None),
+            ]:
+                given = {} if value is None else {"KIBAN_OMEGA_OLLAMA_KEEP_ALIVE": value}
+                with self.subTest(value), mock.patch.dict(os.environ, {**env, **given}):
+                    if value is None:
+                        os.environ.pop("KIBAN_OMEGA_OLLAMA_KEEP_ALIVE", None)
+                    embedder = Embedder.from_env()
+                    for ask in (lambda: embedder.query("x"), lambda: embedder.texts(["x"])):
+                        self.assertIsNotNone(ask())
+                        expected = {"model": "some-model", "input": ["x"]}
+                        if sent is not None:
+                            expected["keep_alive"] = sent
+                        self.assertEqual(ollama.requests[-1], expected)
+
     def test_embedder_reuses_keepalive_connection_and_recovers_on_drop(self) -> None:
         connections_accepted = 0
         drop_next = False
@@ -545,19 +579,132 @@ class TestMcpSearchByMeaning(unittest.TestCase):
             http_server.server_close()
 
 
+class TestMcpSessionsWhileTheModelIsSlow(unittest.TestCase):
+    """A request of one session is held at the model, and the others go on without it."""
+
+    def setUp(self) -> None:
+        self.dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.ollama = self.enterContext(FakeOllama())
+
+    def session(self, wait: bool = False, model: str = "some-model") -> "McpClient":
+        env = {"KIBAN_OMEGA_EMBED_MODEL": model, "KIBAN_OMEGA_EMBED_URL": self.ollama.url}
+        client = McpClient(self.dir, wait, **env)
+        # The host is up before the next session looks for it. Otherwise that starts one as well,
+        # which may open the store when the test already has.
+        client.request("ping")
+        return client
+
+    def store(self, *contents: str) -> list:
+        """Stores memories without a model."""
+        with KibanOmega(self.dir) as db:
+            return [db.put_memory_cognitive(0, c)[0].to_hex() for c in contents]
+
+    def stored(self) -> dict:
+        """The length of the embedding of each memory. For when the host is gone."""
+        with KibanOmega(self.dir) as db:
+            dims = db.embedding_dims()
+            found = {db.get_id(i).decode(): dim for _, i, dim in dims}
+        self.assertEqual(len(found), len(dims), "a memory is stored twice")
+        return found
+
+    def test_the_other_sessions_go_on(self) -> None:
+        with self.session(wait=True) as a, self.session() as b:
+            known = b.tool("remember", content="they like pizza")["memory_id"]
+            self.ollama.hold("their car is red")
+            a.start_tool("remember", content="their car is red")
+            self.ollama.wait_until_held()
+            # If these had to wait for the other session, its memory would be there by then.
+            recent = b.tool("recent")["entries"]
+            self.assertEqual([e["content"] for e in recent], ["they like pizza"])
+            self.assertTrue(b.tool("recall_by_id", memory_id=known)["found"])
+            # So do those that need the model themselves.
+            b.tool("remember", content="their house is big")
+            hits = b.tool("search", query="dinner")["hits"]
+            self.assertEqual(hits[0]["content"], "they like pizza")
+            self.assertNotIn("their car is red", [h["content"] for h in hits])
+            self.ollama.go_on.set()
+            new = a.finish_tool()["memory_id"]
+            self.assertEqual(b.tool("recent", k=1)["entries"][0]["memory_id"], new)
+        self.assertEqual(
+            self.stored(), {"they like pizza": 8, "their house is big": 8, "their car is red": 8}
+        )
+
+    def test_a_memory_deleted_while_it_is_embedded_stays_deleted(self) -> None:
+        gone, _ = self.store("their secret car", "their other car")
+        with self.session(wait=True) as a, self.session() as b:
+            self.ollama.hold("their secret car")
+            a.start_tool("search", query="automobile")
+            self.ollama.wait_until_held()
+            found = b.tool("search", query="automobile")
+            self.assertEqual(found["hits"], [])
+            self.assertIn("2 older memories", found["note"])
+            self.assertEqual(b.tool("forget", memory_ids=[gone])["forgotten"], [gone])
+            self.ollama.go_on.set()
+            found = a.finish_tool()
+            self.assertEqual([h["content"] for h in found["hits"]], ["their other car"])
+            self.assertNotIn("note", found)
+            for c in (a, b):
+                self.assertFalse(c.tool("recall_by_id", memory_id=gone)["found"])
+        self.assertEqual(self.stored(), {"their other car": 8})
+        files = [p for p in Path(self.dir).rglob("*") if p.is_file()]
+        self.assertFalse([p for p in files if b"secret" in p.read_bytes()])
+
+    def test_the_next_host_does_what_waited_for_the_model(self) -> None:
+        for tool, args in (
+            ("remember", {"content": "their car is red"}),
+            ("search", {"query": "their car is red"}),
+        ):
+            with self.subTest(tool), self.session(wait=True) as a:
+                self.ollama.go_on.clear()
+                self.ollama.hold("their car is red")
+                a.start_tool(tool, **args)
+                self.ollama.wait_until_held()
+                self.ollama.hold("their car is red")
+                os.kill(host_of(self.dir), signal.SIGTERM)
+                self.ollama.wait_until_held()  # Asked by the next host, and the first never told.
+                self.ollama.go_on.set()
+                a.finish_tool()
+                recent = [e["content"] for e in a.tool("recent")["entries"]]
+                self.assertEqual(recent, ["their car is red"])
+        self.assertEqual(self.stored(), {"their car is red": 8})
+
+    def test_another_model_replaces_all_embeddings(self) -> None:
+        with self.session(wait=True, model="old") as a:
+            a.tool("remember", content="they like pizza")
+            a.tool("remember", content="their house is big")
+        self.ollama.dim = 12
+        with self.session(wait=True, model="new") as a, self.session(model="new") as b:
+            self.ollama.hold("their car is red")
+            a.start_tool("remember", content="their car is red")
+            self.ollama.wait_until_held()
+            self.assertEqual(b.tool("search", query="dinner")["hits"][0]["content"], "they like pizza")
+            self.ollama.go_on.set()
+            a.finish_tool()
+            hits = a.tool("search", query="automobile")["hits"]
+            self.assertEqual(hits[0]["content"], "their car is red")
+        self.assertEqual(
+            self.stored(), {"they like pizza": 12, "their house is big": 12, "their car is red": 12}
+        )
+
+
 class McpClient:
     """Talks to `python -m kiban_omega_mcp`.
 
     Leaving it waits until the host is gone too. Pass `wait=False` if another session keeps it.
     """
 
-    def __init__(self, directory: str, wait: bool = True) -> None:
+    def __init__(self, directory: str, wait: bool = True, **env: str) -> None:
         self.directory, self.wait = directory, wait
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "kiban_omega_mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            env={**os.environ, "KIBAN_OMEGA_DIR": directory, "KIBAN_OMEGA_MCP_IDLE_SECS": "0.05"},
+            env={
+                **os.environ,
+                "KIBAN_OMEGA_DIR": directory,
+                "KIBAN_OMEGA_MCP_IDLE_SECS": "0.05",
+                **env,
+            },
             encoding="utf-8",
         )
         self.last_id = 0
@@ -581,15 +728,28 @@ class McpClient:
     def read(self) -> dict:
         return json.loads(self.proc.stdout.readline())
 
-    def request(self, method: str, **params: object) -> dict:
+    def start(self, method: str, **params: object) -> None:
         self.last_id += 1
         self.send({"jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params})
+
+    def finish(self) -> dict:
         reply = self.read()
         assert reply["id"] == self.last_id, reply
         return reply
 
+    def request(self, method: str, **params: object) -> dict:
+        self.start(method, **params)
+        return self.finish()
+
+    def start_tool(self, name: str, **arguments: object) -> None:
+        self.start("tools/call", name=name, arguments=arguments)
+
     def tool(self, name: str, **arguments: object) -> dict:
-        reply = self.request("tools/call", name=name, arguments=arguments)
+        self.start_tool(name, **arguments)
+        return self.finish_tool()
+
+    def finish_tool(self) -> dict:
+        reply = self.finish()
         assert not reply.get("result", reply).get("isError", "error" in reply), reply
         result = reply["result"]
         return json.loads(result["content"][0]["text"])

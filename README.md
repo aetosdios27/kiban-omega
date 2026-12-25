@@ -154,6 +154,8 @@ $ claude mcp add memory --scope user -e KIBAN_OMEGA_EMBED_MODEL=nomic-embed-text
 
 `KIBAN_OMEGA_EMBED_MODEL` is a model in [Ollama](https://ollama.com) (`ollama pull nomic-embed-text`), which runs on your machine. With it, "how should I talk to this user" finds "wants answers in plain English". Without it, or while Ollama is not running, search goes by words and by the people and things the agent names. Memories stored in the meantime get their vectors later. Setting another model replaces the vectors in the store.
 
+Ollama unloads a model after 5 idle minutes, and the next search has to wait until it is loaded again. So the server asks it to keep the model for an hour after each request. `KIBAN_OMEGA_OLLAMA_KEEP_ALIVE` sets another time, like `30m`, or `-1` for as long as Ollama runs. With `0` the server does not ask, and Ollama's own setting counts.
+
 The Python method [`put_memories_cognitive_batch`](bindings/python/kiban_omega/__init__.py) accepts a contiguous NumPy `float32` matrix with one row per memory. Keep the buffer unchanged until the call returns. Batch writes are **non-atomic**. If one item fails, earlier items may already be stored.
 
 ### Not there yet
