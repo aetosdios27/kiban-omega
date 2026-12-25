@@ -15,11 +15,12 @@
 //! Logged negatives (B6 Fractional Cascading, B8 sparse Sort-then-Sweep) are
 //! intentionally excluded from the default hot path.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
@@ -463,6 +464,10 @@ const MAX_DELTA_NEW_KEYS: usize = 4_096;
 /// (cannot be mutated in place).
 const MAX_SEALED_DELTAS: usize = 4;
 
+/// Pockets a lookup walks past before it turns to binary search. Runs of up to 4 pockets
+/// with one coordinate, there and back, are still walked, as that is cheaper.
+const MAX_POCKET_STEPS: usize = 8;
+
 /// Returns the number of distinct new (unindexed) keys in a shard's delta layer
 /// at which compaction triggers a full merge + `TransportIndex` rebuild.
 #[inline]
@@ -575,20 +580,36 @@ impl OrderedGeneration {
 
     #[inline]
     fn get_index(&self, key: &[u8]) -> Option<usize> {
-        self.transport
-            .get(key, |i| {
-                let entry = &self.entries[i as usize];
-                // Overlap the value DRAM miss with the key-verification DRAM miss.
-                let vptr = entry.1.as_ptr();
-                let vlen = entry.1.len();
-                crate::simd::pocket::prefetch_read(vptr);
-                if vlen > 1 && ((vptr as usize) & 63) + vlen > 64 {
-                    // SAFETY: `vlen > 1` guarantees `vlen - 1` is in-bounds of `entry.1`.
-                    crate::simd::pocket::prefetch_read(unsafe { vptr.add(vlen - 1) });
-                }
-                entry.0.as_ref() == key
-            })
-            .map(|i| i as usize)
+        let (pred, coord, fp) = self.transport.prefetch_key(key)?;
+        self.get_index_prefetched(key, pred, coord, fp)
+    }
+
+    /// Second half of [`Self::get_index`], after [`TransportIndex::prefetch_key`].
+    #[inline]
+    fn get_index_prefetched(&self, key: &[u8], pred: usize, coord: u64, fp: u8) -> Option<usize> {
+        let is_key = |i: u32| {
+            let entry = &self.entries[i as usize];
+            // Overlap the value DRAM miss with the key-verification DRAM miss.
+            let vptr = entry.1.as_ptr();
+            let vlen = entry.1.len();
+            crate::simd::pocket::prefetch_read(vptr);
+            if vlen > 1 && ((vptr as usize) & 63) + vlen > 64 {
+                // SAFETY: `vlen > 1` guarantees `vlen - 1` is in-bounds of `entry.1`.
+                crate::simd::pocket::prefetch_read(unsafe { vptr.add(vlen - 1) });
+            }
+            entry.0.as_ref() == key
+        };
+        match self.transport.probe_within(MAX_POCKET_STEPS, pred, coord, fp, is_key) {
+            Some(found) => found.map(|i| i as usize),
+            None => self.search_index(key),
+        }
+    }
+
+    /// Finds a key whose pocket the index cannot tell from its neighbours.
+    #[cold]
+    #[inline(never)]
+    fn search_index(&self, key: &[u8]) -> Option<usize> {
+        self.entries.binary_search_by(|e| e.0.as_ref().cmp(key)).ok()
     }
 
     #[inline]
@@ -636,11 +657,66 @@ struct OrderedShard {
     base_carried_lthash: LtHash,
     /// Incremental rotating `LtHash` verification cursor over `base.entries`.
     verify_state: ShardVerifyState,
-    /// Counts keys added to `active`.
-    added: u64,
-    /// The keys of all deltas in order, as of some `added`, for scans. Some may since
-    /// have gone to `base`, or altogether.
-    delta_order: Mutex<(u64, Arc<Vec<SharedBytes>>)>,
+    /// The keys of all deltas in order, for scans.
+    delta_order: RwLock<DeltaOrder>,
+}
+
+/// The keys of a shard's deltas in order. Scans build it and keep it sorted; until the
+/// first scan, writes pay nothing for it.
+///
+/// Once built, it has every key of every delta. It may also have keys that have since been
+/// merged into `base`.
+#[derive(Default)]
+struct DeltaOrder {
+    built: bool,
+    sorted: BTreeSet<SharedBytes>,
+    /// Added since the last scan. The next one sorts them in, so that writes need not.
+    fresh: Vec<SharedBytes>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+impl DeltaOrder {
+    /// This many keys are never worth starting over for.
+    const FEW: usize = 1024;
+
+    /// A key is new in a delta.
+    #[inline]
+    fn add(&mut self, key: &SharedBytes) {
+        if self.built {
+            self.fresh.push(Arc::clone(key));
+            if self.fresh.len() > self.sorted.len() + Self::FEW {
+                // Nobody has scanned for long. Sorting from scratch is as good by now, and
+                // until then there is no need to remember anything.
+                self.clear();
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &[u8]) {
+        self.sort_fresh();
+        self.sorted.remove(key);
+    }
+
+    fn clear(&mut self) {
+        self.built = false;
+        self.sorted = BTreeSet::new();
+        self.fresh = Vec::new();
+    }
+
+    fn sort_fresh(&mut self) {
+        self.sorted.extend(self.fresh.drain(..));
+    }
+
+    /// Whether a scan can use it as it is, with `live` keys in the deltas.
+    fn ready(&self, live: usize) -> bool {
+        self.built && self.fresh.is_empty() && !self.mostly_stale(live)
+    }
+
+    fn mostly_stale(&self, live: usize) -> bool {
+        // An empty delta costs nothing to rebuild from, and lets go of all keys.
+        self.sorted.len() > if live == 0 { 0 } else { 2 * live + Self::FEW }
+    }
 }
 
 /// Keys to take out of an `OrderedShard`, with everything that takes long already done.
@@ -696,6 +772,7 @@ impl OrderedShard {
     fn apply_removal(&mut self, plan: Removal<'_>) {
         for (key, hash) in &plan.keys {
             self.active.remove(*key);
+            self.delta_order.get_mut().unwrap().remove(key);
             self.live_count -= 1;
             self.syndrome.toggle(*hash);
         }
@@ -730,7 +807,6 @@ impl OrderedShard {
             sealed: Vec::new(),
             active: OrderedDelta::with_hasher(FxBuildHasher),
             active_gate: DeltaGate::empty(gate_words, gate_shift),
-            added: 0,
             delta_order: Default::default(),
             sealed_gate: DeltaGate::empty(gate_words, gate_shift),
             live_count: 0,
@@ -870,24 +946,39 @@ impl OrderedShard {
         }
     }
 
+    /// The keys of all deltas in order, brought up to date.
+    fn delta_order(&self) -> RwLockReadGuard<'_, DeltaOrder> {
+        // Compaction leaves some keys in several deltas, so this may count too many.
+        let live = self.active.len() + self.sealed.iter().map(|d| d.entries.len()).sum::<usize>();
+        let order = self.delta_order.read().unwrap();
+        if order.ready(live) {
+            return order;
+        }
+        drop(order);
+        let mut order = self.delta_order.write().unwrap();
+        if !order.built || order.mostly_stale(live) {
+            order.clear();
+            let maps = self.sealed.iter().map(|d| &d.entries).chain([&self.active]);
+            order.sorted = maps.flat_map(|m| m.keys().cloned()).collect();
+            order.built = true;
+            #[cfg(test)]
+            (order.rebuilds += 1);
+        } else {
+            order.sort_fresh();
+        }
+        drop(order);
+        // Still up to date: adding a key takes `&mut self`.
+        self.delta_order.read().unwrap()
+    }
+
     /// Pairs with keys from `start` on and before `end`, in order: the first `most`.
     fn range(&self, start: &[u8], end: Option<&[u8]>, most: usize, out: &mut Vec<(SharedBytes, SharedBytes)>) {
-        let names = {
-            let mut c = self.delta_order.lock().unwrap();
-            if c.0 != self.added {
-                let maps = self.sealed.iter().map(|d| &d.entries).chain([&self.active]);
-                let mut all: Vec<SharedBytes> = maps.flat_map(|m| m.keys().cloned()).collect();
-                all.sort_unstable();
-                all.dedup();
-                *c = (self.added, Arc::new(all));
-            }
-            c.1.clone()
-        };
+        let order = self.delta_order();
         let inside = |k: &[u8]| end.is_none_or(|e| k < e);
         let base = &self.base.entries;
         let mut base = base[base.partition_point(|e| e.0.as_ref() < start)..].iter().take_while(|e| inside(&e.0)).peekable();
-        let names = names[names.partition_point(|k| k.as_ref() < start)..].iter().take_while(|k| inside(k));
-        let mut names = names.peekable();
+        let names = order.sorted.range::<[u8], _>((Bound::Included(start), Bound::Unbounded));
+        let mut names = names.take_while(|k| inside(k)).peekable();
         let full = out.len().saturating_add(most);
         while out.len() < full {
             let from_base = match (base.peek(), names.peek()) {
@@ -955,7 +1046,7 @@ impl OrderedShard {
         if !is_overwrite {
             self.live_count += 1;
         }
-        self.added += 1;
+        self.delta_order.get_mut().unwrap().add(&key_arc);
         self.active.insert(key_arc, value);
     }
 
@@ -985,14 +1076,15 @@ impl OrderedShard {
             let old_val = Arc::clone(existing_val);
             // Set gate bit before inserting into `active` so allocation happens first.
             self.active_gate.insert_hash(hash);
-            self.added += 1;
+            self.delta_order.get_mut().unwrap().add(&shared_key);
             self.active.insert(shared_key, value);
             return Some(old_val);
         }
         self.active_gate.insert_hash(hash);
         self.live_count += 1;
-        self.added += 1;
-        self.active.insert(Arc::from(key), value);
+        let key: SharedBytes = Arc::from(key);
+        self.delta_order.get_mut().unwrap().add(&key);
+        self.active.insert(key, value);
         None
     }
 }
@@ -3385,23 +3477,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             if let Some((pred, coord, fp)) = ring[slot] {
                 let shard = guards[routes[i] as usize].as_ref().unwrap();
                 let key = keys[i];
-                if let Some(loc) =
-                    shard
-                        .base
-                        .transport
-                        .probe_prefetched(pred, coord, fp, |loc| {
-                            let entry = &shard.base.entries[loc as usize];
-                            let vptr = entry.1.as_ptr();
-                            let vlen = entry.1.len();
-                            crate::simd::pocket::prefetch_read(vptr);
-                            if vlen > 1 && ((vptr as usize) & 63) + vlen > 64 {
-                                // SAFETY: `vlen > 1` guarantees `vlen - 1` is in-bounds.
-                                crate::simd::pocket::prefetch_read(unsafe { vptr.add(vlen - 1) });
-                            }
-                            entry.0.as_ref() == key
-                        })
-                {
-                    out_refs[i] = Some(shard.base.entries[loc as usize].1.as_ref());
+                if let Some(at) = shard.base.get_index_prefetched(key, pred, coord, fp) {
+                    out_refs[i] = Some(shard.base.entries[at].1.as_ref());
                 }
             }
             let next = i + WIDTH;
@@ -4422,7 +4499,6 @@ fn decode_ordered_shard_snapshot(buf: &[u8], shard_count: usize) -> Option<Order
         sealed: Vec::new(),
         active: OrderedDelta::with_hasher(FxBuildHasher),
         active_gate: DeltaGate::empty(gate_words, gate_shift),
-        added: 0,
         delta_order: Default::default(),
         sealed_gate: DeltaGate::empty(gate_words, gate_shift),
         live_count,
@@ -8271,5 +8347,47 @@ mod tests {
                 assert_eq!(decode_verify(k as u64, &got_reopen), expected_v);
             }
         }
+    }
+
+    /// A write must not throw away the order of the delta's keys: the next scan would pay
+    /// for sorting all of them again.
+    #[test]
+    fn writes_keep_the_delta_order() {
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let db = KibanOmega::open_with_backend(Arc::new(SimBackend::new(1)), opts).unwrap();
+        let rebuilds = || -> Vec<_> {
+            db.ordered.iter().map(|s| s.state.read().unwrap().delta_order.read().unwrap().rebuilds).collect()
+        };
+        let held = || -> usize {
+            db.ordered.iter().map(|s| s.state.read().unwrap().delta_order.read().unwrap().sorted.len()).sum()
+        };
+        let key = |i: u32| i.wrapping_mul(0x9e37_79b9).to_be_bytes();
+        for i in 0..2000 {
+            db.put(&key(i), b"v").unwrap();
+        }
+        assert_eq!(held(), 0, "stores that never scan do not pay");
+        assert_eq!(db.scan(b"", None, usize::MAX).len(), 2000);
+        assert_eq!(rebuilds(), [1; 4]);
+        for i in 2000..2500 {
+            db.put(&key(i), b"v").unwrap();
+            db.delete(&key(i - 2000)).unwrap();
+            db.put(&key(i - 1), b"over").unwrap();
+            assert_eq!(db.scan(b"", None, usize::MAX).len(), 2000);
+        }
+        assert_eq!(rebuilds(), [1; 4]);
+        assert_eq!(held(), 2000, "deleted keys are let go");
+        // Once the deltas are merged, there is nothing to keep.
+        assert!(db.compact().lthash_verified);
+        assert_eq!(db.scan(b"", None, usize::MAX).len(), 2000);
+        assert_eq!(held(), 0);
+        // Nor does it grow for ever if nobody scans any more.
+        for i in 10_000..30_000 {
+            db.put(&key(i), b"v").unwrap();
+        }
+        let fresh: usize = (db.ordered.iter())
+            .map(|s| s.state.read().unwrap().delta_order.read().unwrap().fresh.len())
+            .sum();
+        assert!(fresh <= 4 * 1025, "{fresh}");
+        assert_eq!(db.scan(b"", None, usize::MAX).len(), 22_000);
     }
 }
