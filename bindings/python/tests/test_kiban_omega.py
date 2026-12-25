@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -16,9 +17,10 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 from kiban_omega import CausalTokenVec, KibanOmega, MemoryId
-from kiban_omega_mcp import shared
+from kiban_omega_mcp import server, shared
 from kiban_omega_mcp.embed import Embedder
 from kiban_omega_mcp.server import KibanOmegaMcpServer
 
@@ -206,7 +208,7 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
 
             with ThreadPoolExecutor(sessions) as pool:
                 list(pool.map(session, range(sessions)))
-            with McpClient(directory) as a, McpClient(directory) as b:
+            with McpClient(directory) as a, McpClient(directory, wait=False) as b:
                 hits = a.tool("search", query="session3", k=100)["hits"]
                 self.assertEqual(
                     {h["content"] for h in hits if h["content"].startswith("session3 ")},
@@ -220,7 +222,9 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                 self.assertFalse(a.tool("recall_by_id", memory_id=new["memory_id"])["found"])
 
     def test_mcp_session_survives_the_death_of_the_host(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as a, McpClient(tmp) as b:
+        with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as a, McpClient(
+            tmp, wait=False
+        ) as b:
             a.request("ping")
             b.request("ping")
             for sig in (signal.SIGKILL, signal.SIGTERM):
@@ -231,30 +235,35 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                     self.assertTrue(c.tool("recall_by_id", memory_id=kept)["found"])
 
     def test_mcp_requests_during_a_restart_are_done_once(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, McpClient(tmp) as c:
-            c.request("ping")
-            done = threading.Event()
+        restarts, n = 20, 0
+        with tempfile.TemporaryDirectory() as tmp:
+            with McpClient(tmp) as c:
+                c.request("ping")
+                killed, done = set(), threading.Event()
 
-            def restart() -> None:
-                while not done.wait(0.15):
-                    with contextlib.suppress(ValueError, ProcessLookupError):
-                        os.kill(host_of(tmp), signal.SIGTERM)
+                def restart() -> None:
+                    while len(killed) < restarts and not done.wait(0.15):
+                        with contextlib.suppress(ValueError, ProcessLookupError):
+                            if (host := host_of(tmp)) not in killed:
+                                os.kill(host, signal.SIGTERM)
+                                killed.add(host)
 
-            killer = threading.Thread(target=restart)
-            killer.start()
-            try:
-                end, n = time.monotonic() + 3, 0
-                while time.monotonic() < end:
-                    c.tool("remember", content=f"note number{n}")
-                    n += 1
-            finally:
-                done.set()
-                killer.join()
-            hits = c.tool("search", query="note", k=100)["hits"] if n <= 100 else []
-            recent = [e["content"] for e in c.tool("recent")["entries"]]
-            self.assertEqual(recent, [f"note number{n - 1 - i}" for i in range(min(n, 10))])
-            if hits:
-                self.assertEqual(len(hits), n)
+                killer = threading.Thread(target=restart)
+                killer.start()
+                try:
+                    while killer.is_alive():
+                        c.tool("remember", content=f"note number{n}")
+                        n += 1
+                finally:
+                    done.set()
+                    killer.join()
+                self.assertEqual(len(killed), restarts)
+                recent = [e["content"] for e in c.tool("recent")["entries"]]
+                self.assertEqual(recent, [f"note number{n - 1 - i}" for i in range(min(n, 10))])
+            # All of them, and none twice.
+            with KibanOmega(tmp) as db:
+                stored = [db.get_id(mem_id).decode() for _, mem_id, _ in db.embedding_dims()]
+            self.assertEqual(sorted(stored), sorted(f"note number{i}" for i in range(n)))
 
     def test_mcp_host_says_that_it_stops(self) -> None:
         # Without this a client cannot know whether its last request was carried out.
@@ -322,6 +331,14 @@ def host_of(directory: str) -> int:
     return int(Path(directory, "mcp.lock").read_text(encoding="utf-8"))
 
 
+class LocalHttpServer(http.server.ThreadingHTTPServer):
+    """Does not look up the name of 127.0.0.1, which can take a Mac half a minute."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class FakeOllama:
     """Embeds a text as the topics it is about, so that synonyms match."""
 
@@ -344,7 +361,7 @@ class FakeOllama:
             def log_message(self, *args: object) -> None:
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LocalHttpServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -388,6 +405,8 @@ class TestMcpSearchByMeaning(unittest.TestCase):
             refused = self.call(srv, "remember", content="x", embedding=[1.0] * 8)
             self.assertIn("leave out embedding", refused["error"])
 
+    # However slow the machine is: a search gives up on catching up after a while.
+    @mock.patch.object(server, "CATCH_UP_SECS", float("inf"))
     def test_memories_stored_without_the_model_get_embeddings_later(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, FakeOllama() as ollama:
             with KibanOmega(tmp) as db:
@@ -418,6 +437,27 @@ class TestMcpSearchByMeaning(unittest.TestCase):
                 srv = KibanOmegaMcpServer(db, Embedder("some-model", ollama.url))
                 self.assertEqual(self.first(srv, "automobile"), "their car is red")
                 self.assertEqual(len(ollama.requests), 1, "only the query was left to embed")
+
+    def test_catching_up_stops_after_a_while_and_goes_on_with_the_next_search(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, FakeOllama() as ollama, KibanOmega(tmp) as db:
+            srv = KibanOmegaMcpServer(db)
+            self.call(srv, "remember", content="their car is red")
+            for i in range(70):
+                self.call(srv, "remember", content=f"note {i}")
+            srv = KibanOmegaMcpServer(db, Embedder("some-model", ollama.url))
+            # Every request takes this long, so there is time for two batches.
+            secs = server.CATCH_UP_SECS * 0.75
+            clock = mock.Mock(monotonic=lambda: secs * len(ollama.requests))
+            with mock.patch.object(server, "time", clock):
+                left = 71 - 2 * server.CATCH_UP_BATCH
+                found = self.call(srv, "search", query="automobile")
+                self.assertIn(f"{left} older memories", found["note"])
+                self.assertEqual(sum(not dim for _, _, dim in db.embedding_dims()), left)
+                # The newest come first, and the car is the oldest.
+                found = self.call(srv, "search", query="automobile")
+                self.assertNotIn("note", found)
+                self.assertEqual(found["hits"][0]["content"], "their car is red")
+            self.assertTrue(all(dim == 8 for _, _, dim in db.embedding_dims()))
 
     def test_another_model_replaces_all_embeddings_once_it_works(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, FakeOllama() as old, FakeOllama(12) as new:
@@ -480,10 +520,10 @@ class TestMcpSearchByMeaning(unittest.TestCase):
             def log_message(self, *args: object) -> None:
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
-        url = f"http://127.0.0.1:{server.server_port}"
+        http_server = LocalHttpServer(("127.0.0.1", 0), KeepAliveHandler)
+        url = f"http://127.0.0.1:{http_server.server_port}"
         threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            target=http_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         ).start()
         try:
             emb = Embedder("test-model", url)
@@ -501,12 +541,15 @@ class TestMcpSearchByMeaning(unittest.TestCase):
             finally:
                 emb.close()
         finally:
-            server.shutdown()
-            server.server_close()
+            http_server.shutdown()
+            http_server.server_close()
 
 
 class McpClient:
-    """Talks to `python -m kiban_omega_mcp`."""
+    """Talks to `python -m kiban_omega_mcp`.
+
+    Leaving it waits until the host is gone too. Pass `wait=False` if another session keeps it.
+    """
 
     def __init__(self, directory: str, wait: bool = True) -> None:
         self.directory, self.wait = directory, wait
@@ -526,8 +569,7 @@ class McpClient:
         self.proc.communicate(timeout=30)
         if self.wait and not exc[0]:
             self.wait = False
-            with contextlib.suppress(TimeoutError):
-                wait_until_free(self.directory, 2.0)  # Unless another session keeps it.
+            wait_until_free(self.directory)
 
     def write(self, line: str) -> None:
         self.proc.stdin.write(line + "\n")

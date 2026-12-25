@@ -6506,6 +6506,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{WalConfig, WalEngine};
+
+    /// Only for what is stuck for good if it fails: whatever it waits behind is held until the
+    /// test lets go. So a slow machine gets all the time it needs.
+    const HANG: Duration = Duration::from_secs(60);
     use crate::algebra::HlcStamp;
     use crate::compress::LangCodec;
     use crate::manifold::{DedupManifold, MemoryId};
@@ -6735,7 +6739,7 @@ mod tests {
         let c1 = thread::spawn(move || wal_c1.compact_cold_records_verified(Some(&codec_c1), None));
 
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG)
             .expect("compaction never entered replace_lane_atomic on lane 0");
 
         // Readers on lane 0 still proceed and observe uncompressed bytes before publication.
@@ -6753,7 +6757,7 @@ mod tests {
             r0_tx.send((raw, is_comp)).unwrap();
         });
         let (r0_bytes, r0_comp) = r0_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG)
             .expect("lane 0 reader stalled during replace_lane_atomic");
         r0.join().unwrap();
         assert!(!r0_comp, "lane 0 must stay uncompressed until replacement succeeds");
@@ -6788,7 +6792,7 @@ mod tests {
                 .unwrap();
         });
         let ((k1, v1), (k2, v2), (km, vm)) = w_ind_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG)
             .expect("independent lane 1/2 writers stalled behind lane 0 compaction");
         w_ind.join().unwrap();
 
@@ -6832,13 +6836,13 @@ mod tests {
         assert_eq!(s1.in_lthash, s1.out_lthash);
 
         let (k0_after, v0_after, tok0) = w0_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG)
             .expect("lane 0 writer did not unblock after replacement");
         w0.join().unwrap();
         assert!(tok0.lsn > pre_frontier.lane_lsns[0]);
 
         let s2 = c2_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG)
             .expect("second compactor did not complete")
             .unwrap();
         c2.join().unwrap();
@@ -7027,7 +7031,7 @@ mod tests {
         let comp_handle =
             thread::spawn(move || wal_c.compact_cold_records_verified(Some(&codec_c), None));
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG)
             .expect("compaction never entered replace_lane_atomic on lane 1");
 
         // Cross-lane delete (lane=0, shard=1) must block on lane 1's barrier.
@@ -7059,7 +7063,7 @@ mod tests {
                 .unwrap();
             w_tx.send(()).unwrap();
         });
-        w_rx.recv_timeout(Duration::from_secs(2))
+        w_rx.recv_timeout(HANG)
             .expect("independent lane 0/2 writers stalled behind waiting cross-lane delete");
         w_handle.join().unwrap();
 
@@ -7067,7 +7071,7 @@ mod tests {
         let stats = comp_handle.join().unwrap().unwrap();
         assert_eq!(stats.in_lthash, stats.out_lthash);
         del_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG)
             .expect("cross-lane delete did not unblock");
         del_handle.join().unwrap();
 

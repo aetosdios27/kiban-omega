@@ -143,12 +143,13 @@ fn verify(dir: &Path, mode: &str) -> Vec<u64> {
     }
     let mut want = BTreeMap::new();
     for t in 0..THREADS {
-        let mut last = BTreeMap::new();
-        last.extend((1..=done[t as usize]).map(|i| ((mix(t << 40 | i) >> 8) % KEYS, i)));
+        // The newest step on each key, or 0. A plain array: there are millions of steps.
+        let mut last = vec![0; KEYS as usize];
+        (1..=done[t as usize]).for_each(|i| last[((mix(t << 40 | i) >> 8) % KEYS) as usize] = i);
         // The epoch may have ended inside the next step, after its first write.
         let (k, del) = step(t, done[t as usize] + 1);
         let next = (!del).then(|| value(t, done[t as usize] + 1));
-        for i in last.into_values() {
+        for i in last.into_iter().filter(|&i| i > 0) {
             let (k, del) = step(t, i);
             if !del {
                 want.insert(k, value(t, i));
