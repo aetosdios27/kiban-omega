@@ -761,3 +761,31 @@ all ordered locks. The earlier soak with concurrent build activity recorded
 a 6.11 s worst read and 552,870 ops/s. Both recovered all two million keys.
 
 [Reproduction, limitations and raw results](docs/sustained/README.md)
+
+---
+
+## Hyperbolic Search in Local Frames (`MobiusConeIndex`)
+
+**Command:** `cargo bench --bench mobius_cones -- <shape> <dimension> <count> <radii>`
+**Protocol:** One P-core (`taskset -c 2`), k = 10, 200 queries that are not in the index, recall against an `f64` ground truth, median time per query. All data is synthetic. "2-bit" is `HyperbolicIndex` with 2-bit codes and QJL signs, "Möbius" is `MobiusConeIndex` with 2-bit codes and 64 candidates compared by local `f16` coordinates. The ranges are over radii of 2 to 12.
+
+| Data | Points | 2-bit: recall / us | Möbius: recall / us | Faster |
+| --- | ---: | ---: | ---: | ---: |
+| Separate clouds of 500 | 8,000 x 128 | 7–11% / 38–41 | 100% / 3.4–3.6 | 11–12x |
+| Separate clouds of 500 | 100,000 x 128 | 9–13% / 443–485 | 99.9–100% / 7.5–8.1 | 56–63x |
+| Separate clouds of 500 | 8,000 x 768 | 14–32% / 77–102 | 100% / 11–12 | 7–9x |
+| Separate clouds of 500 | 100,000 x 768 | 14–30% / 1,345–1,657 | 100% / 24–29 | 50–62x |
+| 16 large clouds | 100,000 x 128 | 3–4% / 422–516 | 99.8% / 13 | 33–40x |
+| Overlapping clouds, queries between them | 8,000 x 128 | 2–8% / 32–39 | 100% / 12 | 2.7–3.3x |
+| Overlapping clouds, queries between them | 100,000 x 128 | 2–7% / 422–481 | 100% / 17–20 | 23–26x |
+| Overlapping clouds, queries between them | 8,000 x 768 | 7–22% / 75–100 | 100% / 42–46 | 1.7–2.3x |
+| No clouds at all | 100,000 x 128 | 64–69% / 437–442 | 92–96% / 133–139 | 3.2–3.3x |
+| No clouds at all | 8,000 x 768 | 76–81% / 81–84 | 96–99.8% / 49–51 | 1.7x |
+
+What to make of it:
+
+- **Recall comes from the frames.** A 2-bit index of only the query's own cloud, but without a boost, finds the same few as the global one if the clouds are apart.
+- **Speed comes from skipped cones, and some of it from a faster scan.** Without clusters nothing is skipped, and what is left is 1.7–3.3x. A `HyperbolicIndex` that did not write down a score for every point would get closer.
+- **Near the origin `HyperbolicConeIndex` is the one to beat.** At radii of 2 and 4 it finds all neighbours as well, and takes 4 to 8 times as long with separate clouds. Beyond that `f32` runs out of digits: brute force finds 96% at 6, 11% at 8 and 0.3% at 12 (8,000 x 128).
+- **Memory:** 317 bytes per vector for 128 dimensions and 1,777 for 768, against 80 and 320 for codes alone. With `with_store_exact(false)` it is 81 and 341, and recall 81–88% and 91–94% where there are clouds.
+- **Without clusters 64 candidates are too few for many points.** 128 give 96–100%, for up to 8% more time.

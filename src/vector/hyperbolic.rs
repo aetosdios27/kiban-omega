@@ -265,6 +265,10 @@ pub struct HyperbolicHit {
 }
 
 /// Lorentz-Hyperbolic (`H_c^d`) vector index backed by [`TurboQuantIndex`] for spatial coordinates.
+///
+/// The codes are of coordinates as large as `sinh(radius)`, and so is their error. For neighbours far
+/// from the origin use [`MobiusConeIndex`](super::mobius::MobiusConeIndex), which finds almost all of
+/// them where this finds one in ten, and also works beyond [`DEFAULT_MAX_SCALED_RADIUS`].
 #[derive(Clone, Debug)]
 pub struct HyperbolicIndex {
     cfg: HyperbolicConfig,
@@ -444,6 +448,9 @@ impl HyperbolicIndex {
     /// Top-`k` nearest neighbor search on `H_c^d` using `TurboQuant + QJL` spatial inner-product
     /// estimation (`score = q_0 * x_0 - <q_s, x_s>_hat`) and optional exact Lorentz reranking
     /// over the top `rerank_candidates` slots.
+    ///
+    /// `rerank_candidates` is a number of slots and not a multiple of `k`: with 4 and `k = 10`, ten
+    /// are chosen by their codes and then only sorted.
     pub fn search_lorentz(
         &self,
         q0: f32,

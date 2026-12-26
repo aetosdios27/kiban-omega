@@ -167,6 +167,13 @@ impl RandomHadamardRotation {
         self.rotate_in_place(out);
     }
 
+    /// The signs times the scale, for a rotation in `f64`.
+    pub(super) fn scaled_signs(&self) -> Vec<f64> {
+        let square = if self.d_pad.is_power_of_two() { self.d_pad } else { self.d_pad / 3 };
+        let scale = 1.0 / (square as f64).sqrt();
+        self.signs.iter().map(|&sign| f64::from(sign) * scale).collect()
+    }
+
     /// Applies `P` to a vector that has all of the padded length.
     pub(super) fn rotate_in_place(&self, x: &mut [f32]) {
         assert_eq!(x.len(), self.d_pad);
