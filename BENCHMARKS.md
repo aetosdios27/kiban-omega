@@ -789,3 +789,28 @@ What to make of it:
 - **Near the origin `HyperbolicConeIndex` is the one to beat.** At radii of 2 and 4 it finds all neighbours as well, and takes 4 to 8 times as long with separate clouds. Beyond that `f32` runs out of digits: brute force finds 96% at 6, 11% at 8 and 0.3% at 12 (8,000 x 128).
 - **Memory:** 317 bytes per vector for 128 dimensions and 1,777 for 768, against 80 and 320 for codes alone. With `with_store_exact(false)` it is 81 and 341, and recall 81–88% and 91–94% where there are clouds.
 - **Without clusters 64 candidates are too few for many points.** 128 give 96–100%, for up to 8% more time.
+
+### Through the database
+
+**Command:** `cargo bench --bench hyperbolic_db -- <shape> <dimension> <count> <radii>`
+**Protocol:** `put_memory_cognitive_hyperbolic` and `search_cognitive_hyperbolic` of a `KibanOmega` on tmpfs, one P-core, k = 10, 200 new points as queries, recall against an `f64` ground truth, median time per search. "Before" is the same benchmark on the commit before, where the database used `HyperbolicIndex`. All data is synthetic.
+
+| Data | Radius | Before: recall / us | Now: recall / us | Faster | Now, after a reopen |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clouds of 500, 20,000 x 128 | 4 | 19.8% / 115 | 100% / 6.7 | 17x | 100% / 5.9 |
+| Clouds of 500, 100,000 x 128 | 4 | 20.0% / 807 | 100% / 17 | 47x | 100% / 9.7 |
+| Clouds of 500, 100,000 x 128 | 10 | 1.8% / 795 | 100% / 16 | 51x | 100% / 9.2 |
+| The same, one cloud after the other | 10 | 2.1% / 623 | 100% / 9.2 | 68x | 100% / 9.2 |
+| Clouds of 500, 50,000 x 768 | 4 | 24.1% / 1,382 | 100% / 42 | 33x | 100% / 28 |
+| Clouds of 500, 50,000 x 768 | 10 | 2.0% / 1,257 | 100% / 40 | 32x | 100% / 31 |
+| No clouds at all, 100,000 x 128 | 0–12 | 96.3% / 818 | 98.3% / 227 | 3.6x | 98.1% / 228 |
+
+Before, a reopened store found nothing: the radii were not on disk. From Python, 20,000 x 128 at radius 10 went from 2.1% in 130 us to 100% in 15 us.
+
+What it costs:
+
+- **A write now and then takes long.** Whenever the index has doubled, one write sorts all of it anew: 0.75 s at 65,536 x 128, 1 s at 32,768 x 768. Searches and other writes go on meanwhile. The median write is no slower.
+- **A reopen takes longer,** because it now builds the index: 1.4 s instead of 0.7 s for 100,000 x 128, and 3.1 s instead of 1.1 s for 50,000 x 768.
+- **A band with 1% of the radii is up to 1.8x slower at radius 4** (57 us instead of 40 for 100,000 x 128, 89 instead of 63 for 50,000 x 768), as it is now compared in `f64`. At radius 10 it used to find nothing. Half of the radii: 20 us instead of 1,122, and 100% instead of 20%.
+- **Bands of about 5% have a long tail:** 17 us in the median, but 517 us for one search in a hundred, whose own cloud has nothing in the band.
+- **Memory:** the peak of the whole benchmark went from 1,063 to 1,154 MB for 100,000 x 128, and from 2,077 to 2,343 MB for 50,000 x 768.

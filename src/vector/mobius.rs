@@ -48,6 +48,12 @@ const REFINEMENTS: usize = 4;
 /// Points so many times farther from a centroid than others are, on average, get other cones. The
 /// sample can miss them, and a single one would make the whole cone as wide.
 const STRAY: f64 = 3.0;
+/// In a cone with at most one in so many of its points in the band of radii that a search is for,
+/// those are compared by their local coordinates without a look at the codes.
+const NARROW_BAND: usize = 14;
+/// Points in the tangent space are at most so far from the origin, times `1 / sqrt(c)`: beyond that
+/// `f64` ends to be enough.
+pub(crate) const MAX_TANGENT_RADIUS: f64 = 16.0;
 /// Room for rounding in the comparison of a cone's bound with the `k`-th distance.
 const BOUND_SLACK: f64 = 1.0 + 1e-3;
 
@@ -57,9 +63,9 @@ const BOUND_SLACK: f64 = 1.0 + 1e-3;
 
 /// Compiles a function a second time for CPUs with AVX2, and calls the one that fits.
 macro_rules! with_avx2 {
-    ($(#[$doc:meta])* fn $name:ident($($arg:ident: $type:ty),*) $(-> $out:ty)? $body:block) => {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident($($arg:ident: $type:ty),*) $(-> $out:ty)? $body:block) => {
         $(#[$doc])*
-        fn $name($($arg: $type),*) $(-> $out)? {
+        $vis fn $name($($arg: $type),*) $(-> $out)? {
             #[inline(always)]
             fn plain($($arg: $type),*) $(-> $out)? $body
             #[cfg(target_arch = "x86_64")]
@@ -86,6 +92,22 @@ with_avx2! {
             }
         }
         sums.iter().sum::<f64>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f64>()
+    }
+}
+
+with_avx2! {
+    /// The square of the distance between `times * v` and `q`, as if space were flat.
+    pub(crate) fn square_distance(v: &[f32], times: f64, q: &[f64]) -> f64 {
+        let ((v, v_rest), (q, q_rest)) = (v.as_chunks::<16>(), q.as_chunks::<16>());
+        let mut sums = [0.0f64; 16];
+        for (v, q) in v.iter().zip(q) {
+            for i in 0..16 {
+                let by = f64::from(v[i]) * times - q[i];
+                sums[i] += by * by;
+            }
+        }
+        let rest = v_rest.iter().zip(q_rest).map(|(v, q)| (f64::from(*v) * times - q).powi(2));
+        sums.iter().sum::<f64>() + rest.sum::<f64>()
     }
 }
 
@@ -306,6 +328,8 @@ struct Cone {
     ids: Vec<u64>,
     /// Distance from the origin of the whole space, times `sqrt(c)`.
     radii: Vec<f32>,
+    /// None of those is less or more than this. Some that were may be gone.
+    span: [f32; 2],
     /// 32 points together, transposed like those of a `TurboQuantIndex`.
     codes: Vec<u8>,
     /// For each of the 32: what turns the product with a code into the one with the point, and the
@@ -326,6 +350,7 @@ impl Cone {
             reach: [1.0, 0.0],
             ids: Vec::new(),
             radii: Vec::new(),
+            span: [f32::INFINITY, f32::NEG_INFINITY],
             codes: Vec::new(),
             factors: Vec::new(),
             signs: Vec::new(),
@@ -345,6 +370,48 @@ impl Cone {
         self.exact.shrink_to_fit();
         self.largest.shrink_to_fit();
     }
+}
+
+/// The radii that a search is for, in the units of the caller.
+#[derive(Clone, Copy, Debug)]
+struct Band {
+    min: f32,
+    max: f32,
+    /// `sqrt(c)`
+    scale: f32,
+}
+
+impl Band {
+    /// A limit that is NaN is none.
+    fn new((min, max): (f32, f32), scale: f64) -> Self {
+        let min = if min.is_nan() { f32::NEG_INFINITY } else { min };
+        let max = if max.is_nan() { f32::INFINITY } else { max };
+        Self { min, max, scale: scale as f32 }
+    }
+
+    /// Whether it has a radius times `sqrt(c)`. The hits say the same radius, so none contradicts
+    /// the limits.
+    #[inline(always)]
+    fn has(&self, scaled_radius: f32) -> bool {
+        let radius = scaled_radius / self.scale;
+        (radius >= self.min) & (radius <= self.max)
+    }
+
+    fn has_all_of(&self, span: [f32; 2]) -> bool {
+        self.has(span[0]) && self.has(span[1])
+    }
+
+    fn has_none_of(&self, span: [f32; 2]) -> bool {
+        span[1] / self.scale < self.min || span[0] / self.scale > self.max
+    }
+}
+
+/// What to multiply a tangent vector at the origin by to get the spatial coordinates of the point
+/// that it leads to, for the curvature -1. `scale` is `sqrt(c)`.
+pub(crate) fn tangent_factor(v: &[f32], radius: Option<f32>, scale: f64) -> f64 {
+    let norm = v.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
+    let radius = radius.map_or(norm, |r| f64::from(r.max(0.0))) * scale;
+    if norm > 0.0 { radius.min(MAX_TANGENT_RADIUS).sinh() / norm } else { 0.0 }
 }
 
 /// Where a point is.
@@ -430,6 +497,8 @@ struct Scratch {
     /// What the codes of the current cone say.
     scores: Vec<f32>,
     found: Vec<u32>,
+    /// The points of the current cone that are in the band.
+    inside: Vec<u32>,
     /// The best of those, of all cones so far, and where in the current cone they are from.
     pool: Vec<(f32, u32)>,
     /// The best so far, best first: `cosh d(q, x)`, id and radius.
@@ -565,9 +634,7 @@ impl MobiusConeIndex {
     /// radii beyond 16 (times `1 / sqrt(c)`) are cut off, where `f64` ends to be enough.
     pub fn insert_tangent(&mut self, id: u64, v: &[f32], abstraction_radius: Option<f32>) {
         assert_eq!(v.len(), self.cfg.dim, "tangent dimension mismatch");
-        let norm = v.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
-        let radius = abstraction_radius.map_or(norm, |r| f64::from(r.max(0.0))) * self.scale();
-        let times = if norm > 0.0 { radius.min(16.0).sinh() / norm } else { 0.0 };
+        let times = tangent_factor(v, abstraction_radius, self.scale());
         self.insert(id, v.iter().map(|&v| f64::from(v) * times));
     }
 
@@ -695,7 +762,9 @@ impl MobiusConeIndex {
             cone.fine.push(fine);
         }
         cone.ids.push(id);
-        cone.radii.push(x0.acosh() as f32);
+        let radius = x0.acosh() as f32;
+        cone.radii.push(radius);
+        cone.span = [cone.span[0].min(radius), cone.span[1].max(radius)];
         self.places.insert(id, Place::Cone(c as u32, at as u32));
     }
 
@@ -924,14 +993,57 @@ impl MobiusConeIndex {
     pub fn search_lorentz_f64(&self, qs: &[f64], k: usize, rerank_candidates: usize) -> Vec<HyperbolicHit> {
         assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
         let scale = self.scale();
-        self.search(qs.iter().map(|x| x * scale), k, rerank_candidates, 0).0
+        self.search(qs.iter().map(|x| x * scale), None, k, rerank_candidates, 0).0
     }
 
     /// The same for a query in the Poincaré ball.
     pub fn search_poincare(&self, u: &[f32], k: usize, rerank_candidates: usize) -> Vec<HyperbolicHit> {
         assert_eq!(u.len(), self.cfg.dim, "poincare dimension mismatch");
         let times = self.poincare_factor(u);
-        self.search(u.iter().map(|&u| f64::from(u) * times), k, rerank_candidates, 0).0
+        self.search(u.iter().map(|&u| f64::from(u) * times), None, k, rerank_candidates, 0).0
+    }
+
+    /// The same for a tangent vector at the origin, which means the same point here as in
+    /// [`insert_tangent`](Self::insert_tangent).
+    pub fn search_tangent(
+        &self,
+        v: &[f32],
+        radius: Option<f32>,
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<HyperbolicHit> {
+        self.search_tangent_in_band(v, radius, None, k, rerank_candidates)
+    }
+
+    /// The same, but only for points whose radius is within the limits, if there are any.
+    pub(crate) fn search_tangent_in_band(
+        &self,
+        v: &[f32],
+        radius: Option<f32>,
+        band: Option<(f32, f32)>,
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<HyperbolicHit> {
+        assert_eq!(v.len(), self.cfg.dim, "tangent dimension mismatch");
+        let times = tangent_factor(v, radius, self.scale());
+        self.search(v.iter().map(|&v| f64::from(v) * times), band, k, rerank_candidates, 0).0
+    }
+
+    /// Like [`search_lorentz`](Self::search_lorentz), but only for points whose hyperbolic radius
+    /// is within `[min_radius, max_radius]`. Cones that have none of those are skipped too.
+    pub fn search_by_abstraction(
+        &self,
+        _q0: f32,
+        qs: &[f32],
+        min_radius: f32,
+        max_radius: f32,
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<HyperbolicHit> {
+        assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
+        let scale = self.scale();
+        let band = Some((min_radius, max_radius));
+        self.search(qs.iter().map(|&x| f64::from(x) * scale), band, k, rerank_candidates, 0).0
     }
 
     /// Like [`search_lorentz`](Self::search_lorentz), but looks into at most `nprobe` cones if that
@@ -947,17 +1059,19 @@ impl MobiusConeIndex {
     ) -> (Vec<HyperbolicHit>, ConeSearchStats) {
         assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
         let scale = self.scale();
-        self.search(qs.iter().map(|&x| f64::from(x) * scale), k, rerank_candidates, nprobe)
+        self.search(qs.iter().map(|&x| f64::from(x) * scale), None, k, rerank_candidates, nprobe)
     }
 
     fn search(
         &self,
         qs: impl Iterator<Item = f64>,
+        band: Option<(f32, f32)>,
         k: usize,
         rerank: usize,
         nprobe: usize,
     ) -> (Vec<HyperbolicHit>, ConeSearchStats) {
-        let k = k.min(self.len());
+        let band = band.map(|limits| Band::new(limits, self.scale()));
+        let (k, rerank) = (k.min(self.len()), rerank.min(self.len()));
         let mut stats = ConeSearchStats { total_vectors: self.len(), ..Default::default() };
         if k == 0 {
             return (Vec::new(), stats);
@@ -971,12 +1085,15 @@ impl MobiusConeIndex {
             scratch.top.clear();
             for (x, &id) in self.pending.chunks_exact(self.d_pad).zip(&self.pending_ids) {
                 let x0 = time(x);
-                let cosh = (q0 * x0 - dot(&scratch.query, x)) as f32;
-                keep(&mut scratch.top, k, (cosh, id, x0.acosh() as f32));
+                let radius = x0.acosh() as f32;
+                if band.is_none_or(|band| band.has(radius)) {
+                    let cosh = (q0 * x0 - dot(&scratch.query, x)) as f32;
+                    keep(&mut scratch.top, k, (cosh, id, radius));
+                }
             }
             stats.vectors_scanned = self.pending_ids.len();
-            self.order_cones(q0, k, scratch);
-            self.scan_cones(q0, k, rerank, nprobe, scratch, &mut stats);
+            self.order_cones(q0, band, k, scratch);
+            self.scan_cones(q0, band, k, rerank, nprobe, scratch, &mut stats);
             stats.cones_pruned = self.num_cones() - stats.cones_checked;
 
             let (c, scale) = (self.cfg.curvature, self.scale() as f32);
@@ -992,7 +1109,7 @@ impl MobiusConeIndex {
 
     /// Finds the cones that could have one of the `k` closest points, and sorts them by the least
     /// distance that a point in them can have.
-    fn order_cones(&self, q0: f64, k: usize, scratch: &mut Scratch) {
+    fn order_cones(&self, q0: f64, band: Option<Band>, k: usize, scratch: &mut Scratch) {
         let Scratch { query, klein, rough, order, .. } = scratch;
         klein.resize(self.d_pad, 0.0);
         narrow(query, 1.0 / q0, klein);
@@ -1001,12 +1118,12 @@ impl MobiusConeIndex {
         let mut surely = f64::INFINITY;
         rough.clear();
         for (i, cone) in self.cones.iter().enumerate() {
-            if cone.ids.is_empty() {
+            if cone.ids.is_empty() || band.is_some_and(|band| band.has_none_of(cone.span)) {
                 continue;
             }
             let (cosh, error) = self.centers.roughly(i, q0, klein);
             rough.push((cosh, error, i as u32));
-            if cone.ids.len() >= k {
+            if cone.ids.len() >= k && band.is_none_or(|band| band.has_all_of(cone.span)) {
                 surely = surely.min(cosh_of_sum((cosh + error).max(1.0), cone.reach[0], cone.reach[1]));
             }
         }
@@ -1026,9 +1143,18 @@ impl MobiusConeIndex {
         order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     }
 
+    /// `cosh` of the distance to a point, by its local coordinates in `f16`.
+    #[inline(always)]
+    fn local_cosh(&self, cone: &Cone, at: usize, q0: f32, local: &[f32]) -> f32 {
+        let x = &cone.exact[at * self.d_pad..][..self.d_pad];
+        q0 * cone.factors[at / LANES][1][at % LANES] - dot_f16_f32(x, local) * cone.largest[at]
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn scan_cones(
         &self,
         q0: f64,
+        band: Option<Band>,
         k: usize,
         rerank: usize,
         nprobe: usize,
@@ -1036,7 +1162,7 @@ impl MobiusConeIndex {
         stats: &mut ConeSearchStats,
     ) {
         let (d, bits) = (self.d_pad, self.cfg.stage1_bits as usize);
-        let Scratch { query, order, local, luts, scores, found, pool, top, .. } = scratch;
+        let Scratch { query, order, local, luts, scores, found, inside, pool, top, .. } = scratch;
         let (pool_len, block, words) = (rerank.max(k), d / 8 * bits * LANES, d.div_ceil(64));
         local.resize(d, 0.0);
         pool.clear();
@@ -1055,6 +1181,27 @@ impl MobiusConeIndex {
             let times = boost_factor(self.centers.times[c as usize], product, q0, 1.0);
             add_scaled_f32(query, times, self.centers.get(c as usize), local);
             let q0 = (1.0 + dot_f32(local, local)).sqrt();
+
+            // Not all of the cone is in the band.
+            let part = band.filter(|band| !band.has_all_of(cone.span));
+            if let Some(band) = part {
+                // Without a branch, because nobody could guess which are.
+                inside.resize(cone.radii.len(), 0);
+                let mut count = 0;
+                for (at, &radius) in (0..).zip(&cone.radii) {
+                    inside[count] = at;
+                    count += usize::from(band.has(radius));
+                }
+                inside.truncate(count);
+                if self.cfg.store_exact && inside.len() <= cone.ids.len() / NARROW_BAND {
+                    for &at in inside.iter() {
+                        let at = at as usize;
+                        let cosh = self.local_cosh(cone, at, q0, local);
+                        keep(top, k, (cosh, cone.ids[at], cone.radii[at]));
+                    }
+                    continue;
+                }
+            }
             let (offset, scale) = match bits {
                 1 => tabulate::<4>(local, luts),
                 2 => tabulate::<2>(local, luts),
@@ -1075,6 +1222,13 @@ impl MobiusConeIndex {
                 fastscan_scores_32(&sums, [offset, scale], [products, &plus], min, scores);
             }
             scores.truncate(cone.ids.len());
+            if let Some(band) = part {
+                for (score, &radius) in scores.iter_mut().zip(&cone.radii) {
+                    if !band.has(radius) {
+                        *score = f32::NEG_INFINITY;
+                    }
+                }
+            }
 
             // The best of these and of what is there from other cones.
             for candidate in pool.iter_mut() {
@@ -1089,6 +1243,9 @@ impl MobiusConeIndex {
                 }
             } else {
                 find_at_least(scores, min, None, found);
+            }
+            if part.is_some() {
+                found.retain(|&at| scores[at as usize] > f32::NEG_INFINITY);
             }
             pool.extend(found.iter().map(|&at| (scores[at as usize], at)));
             if pool.len() >= pool_len {
@@ -1110,7 +1267,7 @@ impl MobiusConeIndex {
                 let cosh = if rerank == 0 {
                     -score
                 } else if self.cfg.store_exact {
-                    q0 * x0 - dot_f16_f32(&cone.exact[at * d..][..d], local) * cone.largest[at]
+                    self.local_cosh(cone, at, q0, local)
                 } else {
                     let code = if products > 0.0 { (score + q0 * x0) / products } else { 0.0 };
                     let signs = qjl_asymmetric_dot(&cone.signs[at * words..][..words], local);
@@ -1422,6 +1579,55 @@ mod tests {
             index.insert_lorentz_f64(5, &points[0]);
             index.rebuild();
             assert_eq!(index.search_lorentz_f64(&points[0], 10, 64)[0].id, 5);
+        }
+    }
+
+    #[test]
+    fn a_band_has_the_closest_points_with_such_a_radius() {
+        let mut rng = Rng(0xBA4D_7E57);
+        for (exact, c) in [(true, 1.0), (true, 2.3), (false, 1.0)] {
+            let dim = 32;
+            let cfg = MobiusConfig::new(dim).with_curvature(c as f32).with_store_exact(exact);
+            let c = f64::from(cfg.curvature);
+            // Some clouds within a single band, others across the limits, and a few points that wait.
+            let mut points = Vec::new();
+            for radius in [1.0, 4.0, 10.0] {
+                points.extend(rng.clouds(dim, 4, 600, radius, c));
+            }
+            let mut index = index(cfg, &points);
+            for x in rng.clouds(dim, 1, 40, 7.0, c) {
+                index.insert_lorentz_f64(points.len() as u64, &x);
+                points.push(x);
+            }
+            assert!(index.pending_len() > 0);
+            let radius_of = |x: &[f64]| ((1.0 + c * dot(x, x)).sqrt().acosh() as f32) / c.sqrt() as f32;
+            let to = |scaled: f64| (scaled / c.sqrt()) as f32;
+            let (mut found, mut all) = (0, 0);
+            for (min, max) in
+                [(0.0, 1.0), (0.0, 2.0), (3.9, 3.95), (3.5, 10.0), (6.0, 8.0), (9.99, 10.01), (0.0, 99.0), (12.0, 99.0)]
+            {
+                let (min, max) = (to(min), to(max));
+                let inside = || enumerate(&points).filter(|(_, x)| (min..=max).contains(&radius_of(x)));
+                for q in points.iter().step_by(173) {
+                    let truth = truth(inside(), q, c);
+                    let q0 = (1.0 / c + dot(q, q)).sqrt() as f32;
+                    let q: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+                    let hits = index.search_by_abstraction(q0, &q, min, max, 10, 64);
+                    assert_eq!(hits.len(), truth.len().min(10), "{min}..{max}");
+                    assert!(hits.iter().all(|hit| (min..=max).contains(&hit.radius)));
+                    found += hits.iter().filter(|hit| truth[..hits.len()].iter().any(|t| t.0 == hit.id)).count();
+                    all += hits.len();
+                    // More than there are: every one of them, once.
+                    let hits = index.search_by_abstraction(q0, &q, min, max, usize::MAX, usize::MAX);
+                    let ids: std::collections::BTreeSet<_> = hits.iter().map(|hit| hit.id).collect();
+                    assert_eq!((hits.len(), ids), (truth.len(), inside().map(|x| x.0).collect()));
+                }
+            }
+            let least = if exact { 0.98 } else { 0.8 };
+            assert!(found as f64 >= least * all as f64, "{found} of {all}");
+            let q = vec![0.1; dim];
+            assert!(index.search_by_abstraction(0.0, &q, 5.0, 4.0, 10, 64).is_empty());
+            assert_eq!(index.search_by_abstraction(0.0, &q, f32::NAN, f32::NAN, 10, 64).len(), 10);
         }
     }
 

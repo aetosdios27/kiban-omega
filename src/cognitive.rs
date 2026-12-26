@@ -29,12 +29,21 @@ use crate::retrieval::{
         compose_hybrid_result_cached,
     },
 };
-use crate::vector::{HyperbolicConfig, HyperbolicIndex, TurboQuantConfig, TurboQuantIndex};
+use crate::vector::live_cones::{LiveCones, Regroup};
+use crate::vector::{TurboQuantConfig, TurboQuantIndex};
 
 /// Reserved ordered-key prefix used to persist cognitive metadata through the Light-Cone WAL.
 pub const COGNITIVE_WAL_PREFIX: &[u8] = b"\x00cog:";
 const COG_MAGIC_V1: &[u8; 4] = b"KCG1";
 const COG_MAGIC: &[u8; 4] = b"KCG2";
+/// Starts what follows a record whose embedding is also a tangent vector in hyperbolic space: this,
+/// and the abstraction radius in `f32`, NaN for the length of the vector. Version 0.2.0 does not read
+/// that far, so it opens such records as ordinary ones.
+const HYPERBOLIC_TAG: &[u8; 4] = b"HYP1";
+pub(crate) const HYPERBOLIC_TRAILER_LEN: usize = 8;
+/// `Some` for a memory that is in the hyperbolic index as well, with its abstraction radius if that is
+/// not the length of the embedding.
+pub(crate) type HyperbolicRadius = Option<Option<f32>>;
 
 /// Bitemporal coordinates of one memory.
 ///
@@ -249,8 +258,23 @@ impl CognitiveRecord {
         out
     }
 
+    /// [`Self::encode`], followed by what makes the memory part of the hyperbolic index.
+    pub(crate) fn encode_with(&self, hyperbolic: HyperbolicRadius) -> Vec<u8> {
+        let mut out = self.encode();
+        if let Some(radius) = hyperbolic {
+            out.extend_from_slice(HYPERBOLIC_TAG);
+            out.extend_from_slice(&radius.unwrap_or(f32::NAN).to_le_bytes());
+        }
+        out
+    }
+
     /// Decodes a cognitive sidecar record from bytes written by [`Self::encode`].
     pub fn decode(data: &[u8]) -> Option<Self> {
+        Self::decode_with(data).map(|(rec, _)| rec)
+    }
+
+    /// The same for [`Self::encode_with`].
+    pub(crate) fn decode_with(data: &[u8]) -> Option<(Self, HyperbolicRadius)> {
         if data.len() < 4 + 4 + 16 + 24 + 1 + 2 + 2 + 2 {
             return None;
         }
@@ -339,12 +363,21 @@ impl CognitiveRecord {
                 return None;
             }
             let rd = |o: usize| f64::from_le_bytes(data[o..o + 8].try_into().unwrap());
-            Bitemporal { valid_from: rd(off), valid_to: rd(off + 8), tx_time: rd(off + 16) }
+            off += 24;
+            Bitemporal { valid_from: rd(off - 24), valid_to: rd(off - 16), tx_time: rd(off - 8) }
         } else {
             Bitemporal::point(t0)
         };
 
-        Some(Self {
+        let hyperbolic = match data[off..].strip_prefix(HYPERBOLIC_TAG) {
+            Some(radius) if v2 => {
+                let radius = f32::from_le_bytes(*radius.first_chunk()?);
+                Some(Some(radius).filter(|r| !r.is_nan()))
+            }
+            _ => None,
+        };
+
+        let rec = Self {
             agent_id,
             memory_id: MemoryId(mem_raw),
             lambda,
@@ -354,7 +387,8 @@ impl CognitiveRecord {
             entities,
             embedding,
             bitemporal,
-        })
+        };
+        Some((rec, hyperbolic))
     }
 }
 
@@ -459,7 +493,7 @@ pub struct AgentCognitiveIndex {
     /// maintained incrementally on in-order inserts.
     session_cache: RwLock<SessionCacheSlot>,
     /// Opt-in Lorentz-Hyperbolic (`H^d`) hierarchical memory index (lazily initialized on first use).
-    hyperbolic: Option<HyperbolicIndex>,
+    hyperbolic: Option<LiveCones>,
 }
 
 struct SessionCacheSlot {
@@ -1188,7 +1222,7 @@ impl AgentCognitiveIndex {
         let id = slot as u64;
         self.drop_embedding(slot);
         if let Some(h) = &mut self.hyperbolic {
-            h.delete(id);
+            h.delete(slot);
         }
         self.seismic.delete(id);
         self.graph.delete_memory(id);
@@ -1298,7 +1332,11 @@ impl AgentCognitiveIndex {
     }
 
     /// Attaches Lorentz-Hyperbolic coordinates to an already-inserted cognitive memory,
-    /// lazily initializing the opt-in [`HyperbolicIndex`] on first use.
+    /// lazily initializing the opt-in index on first use. The index is a
+    /// [`MobiusConeIndex`](crate::vector::MobiusConeIndex), so radii up to 16 keep their neighbours
+    /// apart; larger ones count as 16.
+    ///
+    /// Every time the number of memories has doubled this makes all cones anew.
     pub fn attach_hyperbolic(
         &mut self,
         memory_id: MemoryId,
@@ -1308,24 +1346,69 @@ impl AgentCognitiveIndex {
         if tangent_embedding.is_empty() {
             return;
         }
+        self.place_hyperbolic(memory_id, tangent_embedding, abstraction_radius);
+        if let Some(mut made) = self.sort_in_hyperbolic() {
+            made.build();
+            self.adopt_hyperbolic(made);
+        }
+    }
+
+    /// The first part of [`Self::attach_hyperbolic`], which leaves the upkeep to the caller. Without
+    /// an embedding it only takes away one that is there.
+    pub(crate) fn place_hyperbolic(
+        &mut self,
+        memory_id: MemoryId,
+        tangent_embedding: &[f32],
+        abstraction_radius: Option<f32>,
+    ) {
         let Some(&slot) = self.id_to_slot.get(&memory_id) else {
             return;
         };
-        let hidx = self
-            .hyperbolic
-            .get_or_insert_with(|| HyperbolicIndex::new(HyperbolicConfig::new(tangent_embedding.len())));
-        if hidx.dim() != tangent_embedding.len() {
+        if let Some(index) = &mut self.hyperbolic {
+            index.delete(slot);
+        }
+        if tangent_embedding.is_empty() {
             return;
         }
-        hidx.insert_tangent(slot as u64, tangent_embedding, abstraction_radius);
+        // Like the other embeddings, all need the same length, unless there are none left.
+        let dim = tangent_embedding.len();
+        let index = match &mut self.hyperbolic {
+            Some(index) if index.dim() == dim => index,
+            Some(index) if !index.is_empty() => return,
+            none => none.insert(LiveCones::new(dim)),
+        };
+        index.insert(slot, tangent_embedding, abstraction_radius);
+    }
+
+    /// The upkeep of the hyperbolic index that is due after an insert. If that takes long, it is for
+    /// the caller to do: [`Regroup::build`], without a lock, and then [`Self::adopt_hyperbolic`].
+    pub(crate) fn sort_in_hyperbolic(&mut self) -> Option<Regroup> {
+        self.hyperbolic.as_mut()?.sort_in()
+    }
+
+    /// The upkeep after a store was opened and all of its memories were placed.
+    pub(crate) fn sort_first_hyperbolic(&mut self) {
+        if let Some(index) = &mut self.hyperbolic {
+            index.sort_first();
+        }
+    }
+
+    pub(crate) fn adopt_hyperbolic(&mut self, made: Regroup) {
+        if let Some(index) = &mut self.hyperbolic {
+            index.adopt(made);
+        }
     }
 
     /// Searches the opt-in Lorentz-Hyperbolic hierarchy index for `query_tangent`.
     ///
     /// - If `query_radius` is `Some(r)`, `query_tangent` is rescaled to hyperbolic radius `r`
-    ///   before applying the origin exponential map (matching [`HyperbolicIndex::insert_tangent`]).
-    /// - If `min_radius` or `max_radius` is provided, filters candidates to `[min_r, max_r]` via
-    ///   [`HyperbolicIndex::search_by_abstraction`]; otherwise calls [`HyperbolicIndex::search_lorentz`].
+    ///   before applying the origin exponential map, like the memories themselves.
+    /// - If `min_radius` or `max_radius` is provided, only memories with a radius in
+    ///   `[min_r, max_r]` are found.
+    /// - `rerank_candidates` is how many of the memories that look best by their codes are compared
+    ///   more closely. 128, or `4 * k`, are in any case.
+    ///
+    /// The distances and scores of the hits are exact.
     pub fn search_hyperbolic(
         &self,
         query_tangent: &[f32],
@@ -1335,45 +1418,16 @@ impl AgentCognitiveIndex {
         k: usize,
         rerank_candidates: usize,
     ) -> Vec<CognitiveHyperbolicHit> {
-        let Some(hidx) = self.hyperbolic.as_ref() else {
+        let Some(index) = self.hyperbolic.as_ref() else {
             return Vec::new();
         };
-        if k == 0 || query_tangent.len() != hidx.dim() {
+        if k == 0 || query_tangent.len() != index.dim() {
             return Vec::new();
         }
-        let cfg = hidx.config();
-        let (q0, qs) = match query_radius {
-            Some(r) => {
-                let r_clamped = r.max(0.0);
-                let norm = crate::simd::vector::dot_f32(query_tangent, query_tangent).sqrt();
-                if norm < 1e-12 || r_clamped == 0.0 {
-                    (1.0 / cfg.curvature.sqrt(), vec![0.0f32; cfg.dim])
-                } else {
-                    let scale = r_clamped / norm;
-                    let scaled: Vec<f32> = query_tangent.iter().map(|&x| x * scale).collect();
-                    crate::vector::hyperbolic::exp_map_origin_clamped(
-                        &scaled,
-                        cfg.curvature,
-                        cfg.max_scaled_radius,
-                    )
-                }
-            }
-            None => crate::vector::hyperbolic::exp_map_origin_clamped(
-                query_tangent,
-                cfg.curvature,
-                cfg.max_scaled_radius,
-            ),
-        };
-
-        let raw_hits = if min_radius.is_some() || max_radius.is_some() {
-            let min_r = min_radius.unwrap_or(0.0).max(0.0);
-            let max_r = max_radius.unwrap_or(f32::INFINITY);
-            hidx.search_by_abstraction(q0, &qs, min_r, max_r, k)
-        } else {
-            hidx.search_lorentz(q0, &qs, k, rerank_candidates)
-        };
-
-        raw_hits
+        let band = (min_radius.is_some() || max_radius.is_some())
+            .then(|| (min_radius.unwrap_or(0.0), max_radius.unwrap_or(f32::INFINITY)));
+        index
+            .search(query_tangent, query_radius, band, k, rerank_candidates)
             .into_iter()
             .filter_map(|h| {
                 let slot = h.id as usize;
@@ -2427,6 +2481,18 @@ mod bitemporal_tests {
         assert_eq!(old.bitemporal, Bitemporal::point(123.0));
         // A truncated KCG2 trailer must be rejected, not misread.
         assert!(CognitiveRecord::decode(&bytes[..bytes.len() - 5]).is_none());
+
+        // The hyperbolic trailer comes after everything that version 0.2.0 reads.
+        assert_eq!(rec.encode_with(None), bytes);
+        assert_eq!(CognitiveRecord::decode_with(&bytes).unwrap().1, None);
+        for radius in [None, Some(0.0), Some(10.5)] {
+            let longer = rec.encode_with(Some(radius));
+            assert_eq!(longer.len(), bytes.len() + HYPERBOLIC_TRAILER_LEN);
+            assert!(longer.starts_with(&bytes));
+            let (back, hyperbolic) = CognitiveRecord::decode_with(&longer).unwrap();
+            assert_eq!((back.bitemporal, hyperbolic), (rec.bitemporal, Some(radius)));
+            assert!(CognitiveRecord::decode(&longer[..longer.len() - 1]).is_none());
+        }
     }
 
     #[test]
