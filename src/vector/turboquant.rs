@@ -33,7 +33,7 @@ use crate::simd::vector::{
 use crate::vector::fwht::RandomHadamardRotation;
 
 /// Vectors in a full block.
-const LANES: usize = 32;
+pub(super) const LANES: usize = 32;
 /// A block with fewer vectors than this is given up, unless it is the only one.
 const FEWEST: usize = 8;
 /// A search looks into so many blocks before it asks whether others can have anything better.
@@ -98,9 +98,9 @@ const ROUND: f32 = 8_388_608.0;
 
 /// Compiles a function a second time for CPUs with AVX2, and calls the one that fits.
 macro_rules! with_avx2 {
-    ($(#[$doc:meta])* fn $name:ident<const $n:ident: usize>($($arg:ident: $type:ty),*) $(-> $out:ty)? $body:block) => {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident<const $n:ident: usize>($($arg:ident: $type:ty),*) $(-> $out:ty)? $body:block) => {
         $(#[$doc])*
-        fn $name<const $n: usize>($($arg: $type),*) $(-> $out)? {
+        $vis fn $name<const $n: usize>($($arg: $type),*) $(-> $out)? {
             #[inline(always)]
             fn plain<const $n: usize>($($arg: $type),*) $(-> $out)? $body
             #[cfg(target_arch = "x86_64")]
@@ -140,7 +140,7 @@ fn unpack<const BITS: usize>(bytes: [u8; BITS]) -> [usize; 8] {
 
 with_avx2! {
     /// Writes the code of a unit vector, and returns the product of the two.
-    fn encode<const BITS: usize>(x: &[f32], code: &mut [u8]) -> f32 {
+    pub(super) fn encode<const BITS: usize>(x: &[f32], code: &mut [u8]) -> f32 {
         let centroids = centroids_for_bits(BITS);
         let up = (x.len() as f32).sqrt();
         let mut products = [0.0f32; 8];
@@ -167,7 +167,7 @@ with_avx2! {
     /// Makes one lookup table for every `N` coordinates of `y`, whose codes are 4 bits together.
     /// Returns `offset` and `scale`: `offset + sum * scale` is the product of `y` and a code, if
     /// `sum` is that of the entries for the code.
-    fn tabulate<const N: usize>(y: &[f32], luts: &mut Vec<[u8; 16]>) -> (f32, f32) {
+    pub(super) fn tabulate<const N: usize>(y: &[f32], luts: &mut Vec<[u8; 16]>) -> (f32, f32) {
         let bits = 4 / N;
         let centroids = centroids_for_bits(bits);
         let patterns: [[f32; 16]; N] = std::array::from_fn(|i| {
@@ -235,7 +235,7 @@ fn sum_lanes<const BITS: usize>(codes: &[u8], lanes: u32, sums: &mut [f32]) {
 }
 
 /// What the code leaves of a unit vector.
-fn residual<const BITS: usize>(x: &[f32], code: &[u8], left: &mut [f32]) {
+pub(super) fn residual<const BITS: usize>(x: &[f32], code: &[u8], left: &mut [f32]) {
     let centroids = centroids_for_bits(BITS);
     let down = 1.0 / (x.len() as f32).sqrt();
     let eights = x.as_chunks::<8>().0.iter().zip(left.as_chunks_mut::<8>().0);
@@ -384,7 +384,7 @@ impl Block {
     }
 }
 
-fn write_lane(codes: &mut [u8], lane: usize, code: &[u8]) {
+pub(super) fn write_lane(codes: &mut [u8], lane: usize, code: &[u8]) {
     for (row, byte) in codes.as_chunks_mut::<LANES>().0.iter_mut().zip(code) {
         row[lane] = *byte;
     }

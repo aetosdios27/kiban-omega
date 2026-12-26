@@ -115,6 +115,10 @@ name = "v3_frontier_math"
 harness = false
 
 [[bench]]
+name = "mobius_cones"
+harness = false
+
+[[bench]]
 name = "cognitive_vector_perf"
 harness = false
 
