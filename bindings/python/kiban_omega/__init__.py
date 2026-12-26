@@ -1804,7 +1804,12 @@ class KibanOmega:
         fact_key: Optional[str] = None,
     ) -> Tuple[MemoryId, DurabilityToken]:
         """Store a cognitive memory through the WAL and index it in the opt-in
-        Lorentz-Hyperbolic hierarchy index."""
+        Lorentz-Hyperbolic hierarchy index.
+
+        ``abstraction_radius`` (default: the length of the vector) is how deep in the
+        hierarchy the memory is. Radii up to 16 are kept apart, larger ones count as
+        16. It is stored with the memory and still there after a reopen.
+        """
         ts = time.time() if ts_secs is None else ts_secs
         text_b = text.encode("utf-8")
         emb_ptr, emb_len, _emb_keep = _as_f32_buf(tangent_embedding)
@@ -1845,7 +1850,8 @@ class KibanOmega:
         """Search the agent's opt-in Lorentz-Hyperbolic hierarchy index.
 
         Supports both full geodesic nearest-neighbor recall and abstraction-band
-        radius zooming via ``min_radius`` / ``max_radius``.
+        radius zooming via ``min_radius`` / ``max_radius``. At least 128 and ``4 * k``
+        candidates are compared closely, whatever ``rerank_candidates`` says.
         """
         q_ptr, q_len, _q_keep = _as_f32_buf(query_tangent)
         out_ptr = ctypes.POINTER(_KoHyperbolicHit)()

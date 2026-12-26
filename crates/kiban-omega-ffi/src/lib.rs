@@ -1888,6 +1888,7 @@ pub unsafe extern "C" fn ko_free_hyperbolic_hits(ptr: *mut KoHyperbolicHit, len:
 /// Lorentz-Hyperbolic hierarchy index.
 ///
 /// Pass `abstraction_radius < 0.0` (or NaN) to use the natural tangent vector norm (`None`).
+/// Radii up to 16 are kept apart, larger ones count as 16. They are stored with the memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ko_put_memory_cognitive_hyperbolic(
     db: *mut KoDb,
@@ -1968,6 +1969,7 @@ pub unsafe extern "C" fn ko_put_memory_cognitive_hyperbolic(
 /// Searches the agent's opt-in Lorentz-Hyperbolic hierarchy index.
 ///
 /// Pass `< 0.0` (or NaN) for `query_radius`, `min_radius`, or `max_radius` to leave unset (`None`).
+/// At least 128 and `4 * k` candidates are compared closely, whatever `rerank_candidates` says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ko_search_cognitive_hyperbolic(
     db: *mut KoDb,
@@ -2035,6 +2037,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn deep_hyperbolic_memories_are_told_apart_and_survive_a_reopen() {
+        let dir = temp_dir("hyperbolic");
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let open = || {
+            let mut db: *mut KoDb = std::ptr::null_mut();
+            assert_eq!(unsafe { ko_open(dir_c.as_ptr(), 2, 1, &mut db) }, KoStatus::Ok);
+            db
+        };
+        // At radius 10 neighbours differ by an angle of about exp(-10).
+        let point = |i: usize| [1.0f32, i as f32 * 5e-5, 0.0, 0.0];
+        let mut db = open();
+        let mut ids = Vec::new();
+        for i in 0..600 {
+            let (v, mut id, mut tok) = (point(i), KoMemoryId::default(), KoDurabilityToken::default());
+            let radius = if i == 0 { -1.0 } else { 10.0 };
+            let status = unsafe {
+                ko_put_memory_cognitive_hyperbolic(
+                    db, 3, b"m".as_ptr(), 1, v.as_ptr(), v.len(), radius, std::ptr::null(), 1e-9, 1.0,
+                    i as f64, std::ptr::null(), &mut id, &mut tok,
+                )
+            };
+            assert_eq!(status, KoStatus::Ok);
+            ids.push((id.lo, id.hi));
+        }
+        let search = |db, i: usize, min: f32, max: f32, k: usize| {
+            let (v, mut hits, mut len) = (point(i), std::ptr::null_mut(), 0);
+            let status = unsafe {
+                ko_search_cognitive_hyperbolic(
+                    db, 3, v.as_ptr(), v.len(), 10.0, min, max, k, 0, &mut hits, &mut len,
+                )
+            };
+            assert_eq!(status, KoStatus::Ok);
+            if len == 0 {
+                return Vec::new();
+            }
+            let found = unsafe { slice::from_raw_parts(hits, len) }.to_vec();
+            unsafe { ko_free_hyperbolic_hits(hits, len) };
+            found
+        };
+        for _ in 0..2 {
+            for i in [1, 77, 300, 599] {
+                let hits = search(db, i, -1.0, -1.0, 3);
+                assert_eq!((hits[0].memory_id.lo, hits[0].memory_id.hi), ids[i]);
+                assert_eq!(hits[0].radius, 10.0);
+                assert!(hits[0].distance < 1e-3 && hits[1].distance > 0.5, "{hits:?}");
+            }
+            // The first one is as far out as its vector is long.
+            let near = search(db, 5, 0.5, 2.0, 10);
+            assert_eq!(near.len(), 1);
+            assert_eq!((near[0].memory_id.lo, near[0].memory_id.hi), ids[0]);
+            assert!(search(db, 5, 11.0, -1.0, 10).is_empty());
+            unsafe {
+                assert_eq!(ko_sync_all(db), KoStatus::Ok);
+                ko_close(db);
+            }
+            db = open();
+        }
+        unsafe { ko_close(db) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
