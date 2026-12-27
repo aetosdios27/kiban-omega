@@ -26,8 +26,7 @@ use std::time::Duration;
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
 use crate::cognitive::{
     AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveChange, CognitiveHit,
-    CognitiveHyperbolicHit, CognitiveRecord, CognitiveSearchOutcome, HYPERBOLIC_TRAILER_LEN, HybridWeights,
-    HyperbolicRadius, TimeTravel,
+    CognitiveHyperbolicHit, CognitiveRecord, CognitiveSearchOutcome, Extras, HybridWeights, TimeTravel,
 };
 use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopKEntry, TopKItem};
@@ -2241,19 +2240,19 @@ impl<B: StorageBackend> KibanOmega<B> {
         db: &Self,
         owners: &HashMap<u128, Option<u32>>,
     ) -> io::Result<()> {
-        let mut cog_records: Vec<(u32, (CognitiveRecord, HyperbolicRadius))> = Vec::new();
+        let mut cog_records: Vec<(u32, (CognitiveRecord, Extras))> = Vec::new();
         let mut orphans: Vec<Vec<u8>> = Vec::new();
         let mut add = |k: &[u8], v: &[u8]| -> io::Result<()> {
             if !k.starts_with(COGNITIVE_WAL_PREFIX) {
                 return Ok(());
             }
             let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
-            let (rec, hyperbolic) =
+            let (rec, extras) =
                 CognitiveRecord::decode_with(v).ok_or_else(|| invalid("invalid cognitive record"))?;
             let revision = CognitiveRecord::parse_wal_key(k).map_or(0, |(_, revision)| revision);
             if k == CognitiveRecord::wal_key_of(rec.agent_id, rec.memory_id, revision) {
                 if owners.get(&rec.memory_id.0) == Some(&Some(rec.agent_id)) {
-                    cog_records.push((revision, (rec, hyperbolic)));
+                    cog_records.push((revision, (rec, extras)));
                     return Ok(());
                 }
                 // A crash can hit the writer of a memory that was being deleted by another.
@@ -2275,7 +2274,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         }
         // Keep the latest entry of a memory that is present in both base and delta. A crash
         // during a rewrite can also leave two revisions.
-        let mut latest: HashMap<u128, (u32, (CognitiveRecord, HyperbolicRadius))> = HashMap::new();
+        let mut latest: HashMap<u128, (u32, (CognitiveRecord, Extras))> = HashMap::new();
         for (revision, rec) in cog_records {
             let (agent_id, id) = (rec.0.agent_id, rec.0.memory_id);
             let other = match latest.get(&id.0) {
@@ -2291,7 +2290,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             let mut unique: Vec<_> = latest.into_values().collect();
             unique.sort_unstable_by_key(|(_, (r, _))| r.memory_id);
             let mut cog_map = db.cognitive.write().unwrap();
-            for (revision, (rec, hyperbolic)) in unique {
+            for (revision, (rec, extras)) in unique {
                 let text = db
                     .get_id(rec.memory_id)
                     .ok()
@@ -2317,7 +2316,8 @@ impl<B: StorageBackend> KibanOmega<B> {
                     rec.bitemporal,
                 );
                 idx.set_revision(rec.memory_id, revision);
-                if let Some(radius) = hyperbolic {
+                idx.set_scope(rec.memory_id, &extras.scope);
+                if let Some(radius) = extras.hyperbolic {
                     idx.place_hyperbolic(rec.memory_id, &rec.embedding, radius);
                 }
             }
@@ -3055,7 +3055,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             let revision = self.cognitive.read().unwrap().get(&agent_id).and_then(|i| i.revision(id));
             let Some(revision) = revision else { continue };
             let old_key = CognitiveRecord::wal_key_of(agent_id, id, revision);
-            let (mut rec, hyperbolic) = self
+            let (mut rec, extras) = self
                 .cold_value(&old_key)
                 .and_then(|v| CognitiveRecord::decode_with(&v))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a memory has no search record"))?;
@@ -3064,14 +3064,14 @@ impl<B: StorageBackend> KibanOmega<B> {
             if embedding.len() > u16::MAX as usize {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "embedding too long"));
             }
-            newest = Some(self.put_ordered(lane as u16, &key, &rec.encode_with(hyperbolic))?);
+            newest = Some(self.put_ordered(lane as u16, &key, &rec.encode_with(&extras))?);
             if let Some(idx) = self.cognitive.write().unwrap().get_mut(&agent_id) {
                 idx.set_embedding(id, embedding, revision + 1);
-                if let Some(radius) = hyperbolic {
+                if let Some(radius) = extras.hyperbolic {
                     idx.place_hyperbolic(id, embedding, radius);
                 }
             }
-            if hyperbolic.is_some() {
+            if extras.hyperbolic.is_some() {
                 self.sort_in_hyperbolic(agent_id);
             }
             changed.push(old_key);
@@ -3936,8 +3936,32 @@ impl<B: StorageBackend> KibanOmega<B> {
         fact_key: Option<&str>,
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        self.put_memory_scoped(agent_id, "", text, embedding, entities, lambda, s0, t0, fact_key, bt)
+    }
+
+    /// [`Self::put_memory_bitemporal`] for an agent that works on several projects: `scope` names
+    /// the one this memory belongs to, or is empty. Case and outer spaces do not matter.
+    ///
+    /// Searches still cover everything. Once an agent has scopes, they rank near copies of other
+    /// memories lower, and prefer the projects that the question names something of or whose words
+    /// it matches best. Searches of the past, or without an embedding, do neither.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_scoped(
+        &self,
+        agent_id: u32,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        let extras = Extras { scope: scope.trim().to_string(), ..Default::default() };
         self.put_memory_indexed(
-            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, bt, None,
+            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, bt, extras,
             |idx, id| {
                 idx.insert_bitemporal(id, text, embedding, entities, lambda, s0, t0, fact_key, bt);
             },
@@ -3957,7 +3981,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
-        hyperbolic: HyperbolicRadius,
+        extras: Extras,
         index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId),
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         if bt.valid_from.is_nan()
@@ -3995,13 +4019,16 @@ impl<B: StorageBackend> KibanOmega<B> {
             .saturating_add(2)
             .saturating_add(embedding.len().saturating_mul(4))
             .saturating_add(24)
-            .saturating_add(if hyperbolic.is_some() { HYPERBOLIC_TRAILER_LEN } else { 0 });
+            .saturating_add(extras.len());
         let dummy_wal_key = CognitiveRecord::wal_key(agent_id, MemoryId::from_le_bytes([0u8; 16]));
         let cog_wal_len = 44usize
             .saturating_add(b"kv:".len())
             .saturating_add(dummy_wal_key.len())
             .saturating_add(cog_encoded_len);
-        if cog_wal_len > MAX_RECORD_BYTES || embedding.len() > u16::MAX as usize {
+        if cog_wal_len > MAX_RECORD_BYTES
+            || embedding.len() > u16::MAX as usize
+            || extras.scope.len() > u16::MAX as usize
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -4024,7 +4051,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             bitemporal: bt,
         };
         let wal_key = CognitiveRecord::wal_key(agent_id, mem_id);
-        let payload = rec.encode_with(hyperbolic);
+        let payload = rec.encode_with(&extras);
         let tok2 = self.put_ordered(lane as u16, &wal_key, &payload)?;
 
         let mut cog = self.cognitive.write().unwrap();
@@ -4034,7 +4061,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             self.erase_sidecar(&self.aux.lock().unwrap(), &wal_key)?;
             return Ok((mem_id, tok2));
         }
-        index(cog.entry(agent_id).or_default(), mem_id);
+        let idx = cog.entry(agent_id).or_default();
+        index(idx, mem_id);
+        idx.set_scope(mem_id, &extras.scope);
         Ok((mem_id, tok2))
     }
 
@@ -4143,7 +4172,8 @@ impl<B: StorageBackend> KibanOmega<B> {
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         // In one step: context attached later throws away the caches that searches rely on.
         self.put_memory_indexed(
-            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, Bitemporal::point(t0), None,
+            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, Bitemporal::point(t0),
+            Extras::default(),
             |idx, id| {
                 idx.insert_with_context(
                     id, text, embedding, entities, lambda, s0, t0, fact_key, channel, kind,
@@ -4253,8 +4283,9 @@ impl<B: StorageBackend> KibanOmega<B> {
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let radius = abstraction_radius.map(|r| r.max(0.0));
+        let extras = Extras { hyperbolic: Some(radius), ..Default::default() };
         let done = self.put_memory_indexed(
-            agent_id, text, tangent_embedding, entities, lambda, s0, t0, fact_key, bt, Some(radius),
+            agent_id, text, tangent_embedding, entities, lambda, s0, t0, fact_key, bt, extras,
             |idx, id| {
                 idx.insert_bitemporal(id, text, tangent_embedding, entities, lambda, s0, t0, fact_key, bt);
                 idx.place_hyperbolic(id, tangent_embedding, radius);

@@ -411,6 +411,25 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                 self.assertEqual(len(deep), 599)
                 self.assertEqual(db.search_cognitive_hyperbolic(agent, point(0), max_radius=9.0, **band), [])
 
+    def test_scope_prefers_the_project_of_who_is_asked_about(self) -> None:
+        axis = lambda i: [float(i == j) for j in range(8)]
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                ids = [
+                    db.put_memory_cognitive(
+                        7, f"The launch checklist, item {i}", axis(i), [who], ts_secs=1.0, scope=scope
+                    )[0]
+                    for scope, who in (("atlas", "Alice"), ("Überwald", "Boris"))
+                    for i in range(5)
+                ]
+                db.put_memory_cognitive(7, "Quartz", entities=["Dmitri"], ts_secs=1.0, scope="Überwald")
+                db.sync_all()
+            for _ in range(2):
+                with KibanOmega(tmp, num_lanes=2) as db:
+                    question = "What is item 3 of the launch checklist of Dmitri?"
+                    hits = db.search_cognitive(7, question, axis(3), now_t=2.0, k=20)
+                    self.assertEqual([h["memory_id"] for h in hits[:2]], [ids[8], ids[3]])
+
     def test_mutable_embedding_storage_pinned_during_native_call(self) -> None:
         from kiban_omega import _as_f32_buf
 

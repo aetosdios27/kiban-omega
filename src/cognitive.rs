@@ -23,6 +23,7 @@ use crate::retrieval::{
     FeedbackReceipt, HippoRagGraph, KernelFeedbackMemory, Reason, SeismicIndex, SessionSegmenter,
     SessionUnit, TypedCoverageConfig, VerificationOutcome, cascade_abstain, extract_entities,
     score_sessions_rrf,
+    scope::{Crowd, Scopes},
     seismic::FxBuildHasher,
     session_burst::{
         DEFAULT_BURST_KINDS, DEFAULT_EXTERNAL_THRESHOLD, DEFAULT_RRF_K, DEFAULT_SESSION_GAP_SECS,
@@ -40,10 +41,27 @@ const COG_MAGIC: &[u8; 4] = b"KCG2";
 /// and the abstraction radius in `f32`, NaN for the length of the vector. Version 0.2.0 does not read
 /// that far, so it opens such records as ordinary ones.
 const HYPERBOLIC_TAG: &[u8; 4] = b"HYP1";
-pub(crate) const HYPERBOLIC_TRAILER_LEN: usize = 8;
+/// Starts what comes last in the record of a memory with a scope: this, and the length and the name.
+const SCOPE_TAG: &[u8; 4] = b"KSC1";
 /// `Some` for a memory that is in the hyperbolic index as well, with its abstraction radius if that is
 /// not the length of the embedding.
 pub(crate) type HyperbolicRadius = Option<Option<f32>>;
+
+/// What the record of a memory may hold besides a [`CognitiveRecord`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Extras {
+    pub(crate) hyperbolic: HyperbolicRadius,
+    /// Empty for none.
+    pub(crate) scope: String,
+}
+
+impl Extras {
+    /// Bytes they add to a record.
+    pub(crate) fn len(&self) -> usize {
+        let scope = if self.scope.is_empty() { 0 } else { SCOPE_TAG.len() + 2 + self.scope.len() };
+        scope + if self.hyperbolic.is_some() { HYPERBOLIC_TAG.len() + 4 } else { 0 }
+    }
+}
 
 /// Bitemporal coordinates of one memory.
 ///
@@ -273,12 +291,17 @@ impl CognitiveRecord {
         out
     }
 
-    /// [`Self::encode`], followed by what makes the memory part of the hyperbolic index.
-    pub(crate) fn encode_with(&self, hyperbolic: HyperbolicRadius) -> Vec<u8> {
+    /// [`Self::encode`], followed by the extras. The scope must fit in 64 KiB.
+    pub(crate) fn encode_with(&self, extras: &Extras) -> Vec<u8> {
         let mut out = self.encode();
-        if let Some(radius) = hyperbolic {
+        if let Some(radius) = extras.hyperbolic {
             out.extend_from_slice(HYPERBOLIC_TAG);
             out.extend_from_slice(&radius.unwrap_or(f32::NAN).to_le_bytes());
+        }
+        if !extras.scope.is_empty() {
+            out.extend_from_slice(SCOPE_TAG);
+            out.extend_from_slice(&(extras.scope.len() as u16).to_le_bytes());
+            out.extend_from_slice(extras.scope.as_bytes());
         }
         out
     }
@@ -289,7 +312,7 @@ impl CognitiveRecord {
     }
 
     /// The same for [`Self::encode_with`].
-    pub(crate) fn decode_with(data: &[u8]) -> Option<(Self, HyperbolicRadius)> {
+    pub(crate) fn decode_with(data: &[u8]) -> Option<(Self, Extras)> {
         if data.len() < 4 + 4 + 16 + 24 + 1 + 2 + 2 + 2 {
             return None;
         }
@@ -384,13 +407,18 @@ impl CognitiveRecord {
             Bitemporal::point(t0)
         };
 
-        let hyperbolic = match data[off..].strip_prefix(HYPERBOLIC_TAG) {
-            Some(radius) if v2 => {
-                let radius = f32::from_le_bytes(*radius.first_chunk()?);
-                Some(Some(radius).filter(|r| !r.is_nan()))
-            }
-            _ => None,
-        };
+        let mut extras = Extras::default();
+        let mut rest = if v2 { &data[off..] } else { &[] };
+        if let Some(radius) = rest.strip_prefix(HYPERBOLIC_TAG) {
+            let (radius, after) = radius.split_first_chunk()?;
+            extras.hyperbolic = Some(Some(f32::from_le_bytes(*radius)).filter(|r| !r.is_nan()));
+            rest = after;
+        }
+        if let Some(scope) = rest.strip_prefix(SCOPE_TAG) {
+            let (len, name) = scope.split_first_chunk()?;
+            let name = name.get(..u16::from_le_bytes(*len) as usize)?;
+            extras.scope = String::from_utf8(name.to_vec()).ok()?;
+        }
 
         let rec = Self {
             agent_id,
@@ -403,7 +431,7 @@ impl CognitiveRecord {
             embedding,
             bitemporal,
         };
-        Some((rec, hyperbolic))
+        Some((rec, extras))
     }
 }
 
@@ -485,6 +513,10 @@ pub struct AgentCognitiveIndex {
     graph: HippoRagGraph,
     slots: Vec<MemMeta>,
     versions: Vec<Version>,
+    /// The project each memory was stored under, if any.
+    scopes: Scopes,
+    /// Which embeddings are close to each other. Only kept once there are scopes.
+    crowd: Option<Crowd>,
     /// Fast `MemoryId -> slot` lookup for feedback receipt extraction and context attachment.
     id_to_slot: HashMap<MemoryId, usize>,
     /// The slot of the newest version of every `fact_key`.
@@ -836,6 +868,8 @@ impl AgentCognitiveIndex {
             graph: HippoRagGraph::default(),
             slots: Vec::new(),
             versions: Vec::new(),
+            scopes: Scopes::default(),
+            crowd: None,
             id_to_slot: HashMap::new(),
             facts: HashMap::new(),
             exact: Vec::new(),
@@ -919,7 +953,7 @@ impl AgentCognitiveIndex {
         let (q_bytes, fp16_bytes) = self.vector_ram_bytes();
         let meta_bytes =
             self.slots.len() * (std::mem::size_of::<MemMeta>() + std::mem::size_of::<Version>());
-        q_bytes + fp16_bytes + meta_bytes
+        q_bytes + fp16_bytes + meta_bytes + self.crowd.as_ref().map_or(0, Crowd::ram_bytes)
     }
 
     /// Pre-bitemporal insert: open-ended validity from `t0`, recorded at `t0`.
@@ -1092,6 +1126,7 @@ impl AgentCognitiveIndex {
             self.vector = Some(TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, false)));
             self.exact_live_count = 0;
             self.exact_contiguous = slot == 0 && self.slots.len() == 1;
+            self.crowd = self.crowd.take().map(|_| Crowd::default());
         }
         let row_idx = self.exact.len() / self.exact_dim;
         self.exact_off[slot] = row_idx as u32;
@@ -1107,10 +1142,24 @@ impl AgentCognitiveIndex {
         if let Some(index) = &mut self.vector {
             index.upsert(slot as u64, embedding);
         }
+        if self.crowd.is_some() {
+            self.meet_neighbours(slot);
+        }
         let n = self.exact_live_count;
         if n.is_power_of_two() && (RECENTER_FIRST..=RECENTER_LAST).contains(&n) {
             self.recenter_if_moved();
         }
+    }
+
+    /// Compares the embedding of a memory with those next to it in the quantized index.
+    fn meet_neighbours(&mut self, slot: usize) {
+        let Some(embedding) = self.exact_vec_f32(slot) else { return };
+        let (Some(crowd), Some(index)) = (&mut self.crowd, &self.vector) else { return };
+        let rows: Vec<u32> = index.next_to(slot as u64).map(|id| self.exact_off[id as usize]).collect();
+        let mut products = vec![0.0; rows.len()];
+        batch_dot_f16_f32_indexed(&self.exact, self.exact_dim, &rows, &embedding, &mut products);
+        let length = dot_f32(&embedding, &embedding).sqrt();
+        crowd.add(self.exact_off[slot], length, &rows, &products);
     }
 
     fn drop_embedding(&mut self, slot: usize) {
@@ -1119,6 +1168,9 @@ impl AgentCognitiveIndex {
         }
         let off = std::mem::replace(&mut self.exact_off[slot], u32::MAX);
         if off != u32::MAX {
+            if let Some(crowd) = &mut self.crowd {
+                crowd.remove(off);
+            }
             self.count_embedding(off as usize, -1.0);
             self.exact_live_count = self.exact_live_count.saturating_sub(1);
             self.exact_contiguous = false;
@@ -1233,6 +1285,21 @@ impl AgentCognitiveIndex {
         }
     }
 
+    /// Puts a memory in a scope, usually a project, or takes it out if `scope` is empty. Once an
+    /// agent has scopes, a search ranks near copies lower. Once it has two, it also prefers those
+    /// that the question names something of or whose words it matches best. Both only happen in
+    /// searches with an embedding.
+    pub fn set_scope(&mut self, memory_id: MemoryId, scope: &str) {
+        let Some(&slot) = self.id_to_slot.get(&memory_id) else { return };
+        self.scopes.set(slot, scope);
+        if self.crowd.is_none() && self.scopes.in_use() {
+            self.crowd = Some(Crowd::default());
+            for slot in 0..self.slots.len() {
+                self.meet_neighbours(slot);
+            }
+        }
+    }
+
     /// Removes a memory from every index. If it was the current version of a fact, the newest
     /// remaining version becomes current again. Returns `false` if it is not here.
     pub fn delete(&mut self, memory_id: MemoryId) -> bool {
@@ -1246,6 +1313,7 @@ impl AgentCognitiveIndex {
         }
         self.seismic.delete(id);
         self.graph.delete_memory(id);
+        self.scopes.remove(slot);
 
         let m = &mut self.slots[slot];
         m.deleted = true;
@@ -1783,8 +1851,12 @@ impl AgentCognitiveIndex {
             && self.exact_live_count > 0
             && self.exact_dim == effective_query.len()
         {
-            let scored: Vec<(usize, f32)> = if self.exact_live_count <= EXACT_SCAN_MAX {
-                self.exact_scan_semantic(effective_query, cand_k, among)
+            // What is thinned out needs some more to choose from. A search of the past must not see
+            // what came later, so it does without.
+            let crowd = self.crowd.as_ref().filter(|_| !tt.is_active());
+            let keep = if crowd.is_some() { cand_k + 64 } else { cand_k };
+            let mut scored: Vec<(usize, f32)> = if self.exact_live_count <= EXACT_SCAN_MAX {
+                self.exact_scan_semantic(effective_query, keep, among)
             } else if let Some(ref vidx) = self.vector {
                 // Quantized Stage-1 FastScan over-fetches a candidate pool (skipping redundant
                 // Stage-2 QJL reranking because batched AVX2+F16C exact dot products immediately
@@ -1812,11 +1884,11 @@ impl AgentCognitiveIndex {
                     .into_iter()
                     .zip(rerank_dots)
                     .collect();
-                if out.len() > cand_k {
-                    out.select_nth_unstable_by(cand_k - 1, |a, b| {
+                if out.len() > keep {
+                    out.select_nth_unstable_by(keep - 1, |a, b| {
                         b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
                     });
-                    out.truncate(cand_k);
+                    out.truncate(keep);
                 }
                 out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 out
@@ -1833,13 +1905,15 @@ impl AgentCognitiveIndex {
                 }
             }
 
+            max_sem = scored.first().map_or(0.0, |best| best.1.max(0.0));
+            if let Some(crowd) = crowd {
+                crowd.thin_out(&mut scored, q_norm, |slot| self.exact_off[slot]);
+                scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                scored.truncate(cand_k);
+            }
             sem_ranked = scored;
             for (_, sc) in &mut sem_ranked {
-                let s = (*sc).max(0.0);
-                if s > max_sem {
-                    max_sem = s;
-                }
-                *sc = s;
+                *sc = sc.max(0.0);
             }
         }
 
@@ -1855,6 +1929,17 @@ impl AgentCognitiveIndex {
             max_lex = hits.first().map_or(0.0, |h| h.score);
             lex_ranked = hits.into_iter().map(|h| (h.id as usize, h.score)).collect();
         }
+
+        // Which projects this is about. By words alone, questions that compare a project with the
+        // others lost a little by this.
+        let focus = if self.scopes.in_use() && !sem_ranked.is_empty() && !query_text.is_empty() && !tt.is_active() {
+            let entities = extract_entities(query_text);
+            let words = if weights.lexical == 0.0 { &[][..] } else { &lex_ranked[..] };
+            self.scopes.focus(entities.iter().map(|e| self.graph.memories_with(e)), words, self.id_to_slot.len())
+        } else {
+            None
+        };
+        let factor = |slot: usize| focus.as_ref().map_or(1.0, |focus| focus.factor(slot));
 
         // 3. Multi-hop Associative Graph (HippoRAG-2 Sparse PPR)
         // Skip entirely when graph weight is zero and calibrated abstention is disabled.
@@ -1965,6 +2050,7 @@ impl AgentCognitiveIndex {
                 if superseded {
                     total *= weights.supersede_penalty;
                 }
+                total *= factor(slot);
                 out.push(CognitiveHit {
                     memory_id: m.memory_id,
                     score: total,
@@ -2062,6 +2148,7 @@ impl AgentCognitiveIndex {
             if superseded {
                 total *= weights.supersede_penalty;
             }
+            total *= factor(slot);
 
             out.push(CognitiveHit {
                 memory_id: m.memory_id,
@@ -2656,16 +2743,20 @@ mod bitemporal_tests {
         // A truncated KCG2 trailer must be rejected, not misread.
         assert!(CognitiveRecord::decode(&bytes[..bytes.len() - 5]).is_none());
 
-        // The hyperbolic trailer comes after everything that version 0.2.0 reads.
-        assert_eq!(rec.encode_with(None), bytes);
-        assert_eq!(CognitiveRecord::decode_with(&bytes).unwrap().1, None);
-        for radius in [None, Some(0.0), Some(10.5)] {
-            let longer = rec.encode_with(Some(radius));
-            assert_eq!(longer.len(), bytes.len() + HYPERBOLIC_TRAILER_LEN);
-            assert!(longer.starts_with(&bytes));
-            let (back, hyperbolic) = CognitiveRecord::decode_with(&longer).unwrap();
-            assert_eq!((back.bitemporal, hyperbolic), (rec.bitemporal, Some(radius)));
-            assert!(CognitiveRecord::decode(&longer[..longer.len() - 1]).is_none());
+        // The extras come after everything that version 0.2.0 reads.
+        assert_eq!(rec.encode_with(&Extras::default()), bytes);
+        for hyperbolic in [None, Some(None), Some(Some(0.0)), Some(Some(10.5))] {
+            for scope in ["", "Überwald", "HYP1"] {
+                let extras = Extras { hyperbolic, scope: scope.into() };
+                let longer = rec.encode_with(&extras);
+                assert_eq!(longer.len(), bytes.len() + extras.len());
+                assert!(longer.starts_with(&bytes));
+                let (back, found) = CognitiveRecord::decode_with(&longer).unwrap();
+                assert_eq!((back.bitemporal, &found), (rec.bitemporal, &extras));
+                if extras.len() > 0 {
+                    assert!(CognitiveRecord::decode(&longer[..longer.len() - 1]).is_none());
+                }
+            }
         }
     }
 

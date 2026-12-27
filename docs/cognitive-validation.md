@@ -76,7 +76,7 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
     - Two unit vectors differing by `> 5e-5` in `f32` cosine both round to `1.0` along the dominant dimension, tying in rerank and letting `MemoryId` order pick the worse vector.
 
 14. **No diversity deduplication / MMR** (`gap_near_duplicate_spam_crowds_out_diverse_hit_without_mmr`)
-    - 10 near-duplicate memories completely occupy top-5, excluding a distinct relevant document sharing the same query term and entity.
+    - 10 near-duplicate memories completely occupy top-5, excluding a distinct relevant document sharing the same query term and entity. An agent with scopes ranks near copies lower, see section 6.
 
 ### 5. Deletion
 
@@ -85,6 +85,37 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
     - After `purge_deleted`, no file of the store contains the text, its compressed form, its entities or its embedding, for records in the log and in cold segments, with and without a codec.
     - Not covered: copies the store does not own (backups, file system snapshots, flash blocks not yet reused), and process memory. Recorded feedback may hold copies until the store is closed, and so may the deduplication cache if `enable_dedup` is on with `InlineRans`.
     - Raw WAL deletion of a `\x00cog:` key is not a supported way to delete a memory (`gap_wal_delete_of_cog_sidecar_leaves_live_index_stale_and_reopen_drops_it`).
+
+### 6. Several projects in one agent
+
+An agent that works on several projects can store each memory with a `scope`. A search still covers everything. Three small changes to the ranking then apply:
+
+- **Near copies.** 35% of a memory's mean cosine similarity to its three nearest neighbours comes off its similarity to the question. The neighbours are looked for in its block of 32 in the quantized index. This also applies with one scope.
+- **Names.** If a name in the question occurs in few projects (80% of the possible information about the project), the others lose 18%.
+- **Words.** A project loses about 3% for every point by which its best BM25 score is below the best of all.
+
+Stores without scopes, searches of the past and searches without an embedding rank as before.
+
+`tools/herb/run_projects.py` puts the 24 held-out products of HERB in one store (32,984 chunks) and compares it with and without scopes. Gains are in points, with 95% intervals over products. `8k` is the share of the answer's items in the first 8,000 characters.
+
+| questions | n | cite@10 | cite@20 | 8k |
+| --- | ---: | ---: | ---: | ---: |
+| one product | 648 | 5.16, +1.17 [+0.7, +1.6] | 8.07, +1.58 [+1.1, +2.2] | 46.08, +5.81 [+3.2, +8.5] |
+| the same without its name | 648 | 1.62, +0.23 [+0.0, +0.4] | 2.51, +0.40 [+0.2, +0.6] | 28.11, +4.64 [+1.9, +7.7] |
+| "A and B" | 300 | 3.76, +0.86 [+0.6, +1.2] | 6.12, +1.09 [+0.8, +1.5] | 20.80, +5.18 [+2.6, +7.9] |
+| two questions in one | 300 | 2.10, +0.56 [+0.4, +0.8] | 3.58, +0.56 [+0.3, +0.9] | 19.27, +2.64 [+0.8, +4.7] |
+| "A, B and C" | 300 | 2.11, +0.44 [+0.2, +0.7] | 3.29, +0.86 [+0.5, +1.4] | 15.16, +6.36 [+5.1, +8.0] |
+| every product | 61 | 0.46, +0.07 [-0.1, +0.2] | 1.02, +0.07 [-0.0, +0.2] | 10.59, +0.98 [-1.4, +3.1] |
+| A compared with the others | 300 | 1.48, +0.15 [+0.1, +0.2] | 2.33, +0.24 [+0.1, +0.4] | 6.61, +0.02 [-1.0, +1.0] |
+| one product, in its own store | 648 | 7.27, +0.46 [+0.2, +0.7] | 11.88, +0.37 [+0.0, +0.7] | 53.37, +5.02 [+2.6, +7.7] |
+
+What to keep in mind:
+
+- The constants were chosen on the 6 development products. The held-out ones were looked at twice during this work and in earlier experiments, so the gains may be somewhat optimistic. New pairs, triples and joined questions on the same products gave similar ones.
+- In random order (`--shuffle`) the gains are smaller, because near copies end up in the same block less often: +0.57, +1.25 and +5.19 for one product. Without its name, cite@10 is then no longer clearly better: +0.18 [-0.0, +0.4].
+- Without embeddings, the same routing gained 5.5 points for one product (8k), but lost 0.3 [-0.7, -0.0] where A is compared with the others. So it is off there.
+- 65% of the questions without a name read the same for several products. Nothing can tell from the text which one is meant.
+- A question about A and one that compares A with the others name the same things. Preferring A more strongly helps the first and hurts the second, which is why the changes are this small.
 
 ## Not Tested Here
 

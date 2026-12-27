@@ -275,6 +275,30 @@ KoStatus ko_put_memory_bitemporal(
     KoDurabilityToken *out_token
 );
 
+/* ko_put_memory_bitemporal for an agent that works on several projects. scope names the one this
+ * memory belongs to, NULL or "" for none. Searches still cover everything. Once an agent has
+ * scopes, those with an embedding rank near copies lower and prefer the projects that a question
+ * is about. */
+KoStatus ko_put_memory_scoped(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *scope,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    double valid_from,
+    double valid_to,
+    double tx_time,
+    KoMemoryId *out_id,
+    KoDurabilityToken *out_token
+);
+
 /* Weighted, bitemporal search. Negative weight = engine default. NaN time = no filter:
  * as_of_valid ("true at"), as_of_tx ("as known at"), [valid_between_lo, valid_between_hi]. */
 KoStatus ko_search_cognitive_tt(

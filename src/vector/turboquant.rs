@@ -567,6 +567,13 @@ impl TurboQuantIndex {
         slot.is_some_and(|slot| self.take_out(slot))
     }
 
+    /// The ids of the vectors that are compared together with that of `id`, itself among them.
+    pub(crate) fn next_to(&self, id: u64) -> impl Iterator<Item = u64> {
+        let place = self.id_to_slot.get(&id).map(|&slot| self.places[slot]).filter(|&p| p != NOWHERE);
+        let block = place.map(|place| &self.blocks[place as usize / LANES]);
+        block.into_iter().flat_map(|b| &b.slots[..b.len]).map(|&slot| self.slot_ids[slot as usize])
+    }
+
     /// Without the center.
     fn centered(&self, vec: &[f32]) -> Vec<f32> {
         vec.iter().zip(&self.center).map(|(x, center)| x - center).collect()

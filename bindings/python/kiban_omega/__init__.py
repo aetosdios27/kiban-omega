@@ -849,6 +849,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(_KoDurabilityToken),
     ]
     lib.ko_put_memory_bitemporal.restype = ctypes.c_int
+    lib.ko_put_memory_scoped.argtypes = (
+        list(lib.ko_put_memory_bitemporal.argtypes[:2])
+        + [ctypes.c_char_p]  # scope
+        + list(lib.ko_put_memory_bitemporal.argtypes[2:])
+    )
+    lib.ko_put_memory_scoped.restype = ctypes.c_int
 
     lib.ko_search_cognitive_tt.argtypes = list(lib.ko_search_cognitive.argtypes[:9]) + [
         ctypes.c_float,  # w_semantic (negative = default)
@@ -1314,10 +1320,15 @@ class KibanOmega:
         valid_from: Optional[float] = None,
         valid_to: Optional[float] = None,
         tx_time: Optional[float] = None,
+        scope: Optional[str] = None,
     ) -> Tuple[MemoryId, DurabilityToken]:
         """Store a cognitive memory. Bitemporal: ``valid_from``/``valid_to`` bound when the fact is
         true in the world (default ``[ts_secs, +inf)``); ``tx_time`` is when it was learned
         (default ``ts_secs``). Writes sharing a ``fact_key`` form a version chain.
+
+        ``scope`` names the project it belongs to, for an agent that works on several. Searches
+        still cover all of them, but those with an embedding rank near copies lower and prefer
+        the projects that a question is about.
 
         ``embedding`` accepts ``None``, ``array('f')``, ``memoryview``, raw float32 ``bytes`` /
         ``bytearray``, float32 NumPy ``ndarray`` (zero-copy when writable and C-contiguous), or Python ``list[float]``.
@@ -1328,7 +1339,27 @@ class KibanOmega:
         ent_csv = ",".join(entities).encode("utf-8") if entities else None
         fk_b = fact_key.encode("utf-8") if fact_key else None
         s = _get_scratch()
-        if valid_from is None and valid_to is None and tx_time is None:
+        if scope:
+            rc = self._lib.ko_put_memory_scoped(
+                self._ptr,
+                agent_id,
+                scope.encode("utf-8"),
+                text_b,
+                len(text_b),
+                emb_ptr,
+                emb_len,
+                ent_csv,
+                decay_lambda,
+                importance,
+                ts,
+                fk_b,
+                ts if valid_from is None else valid_from,
+                math.inf if valid_to is None else valid_to,
+                ts if tx_time is None else tx_time,
+                s.out_id_ref,
+                s.out_tok_ref,
+            )
+        elif valid_from is None and valid_to is None and tx_time is None:
             rc = self._fn_put_cog(
                 self._ptr,
                 agent_id,
