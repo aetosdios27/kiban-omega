@@ -51,6 +51,11 @@ impl Scopes {
         self.of_slot.get(slot).copied().unwrap_or(UNSCOPED)
     }
 
+    #[cfg(test)]
+    pub(crate) fn of_slots(&self) -> &[u32] {
+        &self.of_slot
+    }
+
     /// Whether any memory has ever been in a scope.
     #[inline]
     pub(crate) fn in_use(&self) -> bool {

@@ -92,6 +92,40 @@ fn codec_opts(num_lanes: usize) -> KibanOmegaOptions {
 }
 
 /// (a) Clean reopen loads directly from `kiban_omega.ckpt` and preserves every read.
+/// Without parity a checkpoint does not have the frames of the stripe that it ends in, and the log
+/// after it may be shorter than that stripe.
+#[test]
+fn reopens_without_parity_after_a_crash_right_after_a_checkpoint() {
+    let mut dir = TempDir::new("no-parity");
+    let opts = || KibanOmegaOptions { enable_parity: false, checkpoint_on_close: true, ..base_opts(1) };
+    let mut ids = Vec::new();
+    for round in 0..30usize {
+        let mut write = |n: usize| {
+            let db = KibanOmega::open(dir.path(), opts()).unwrap();
+            for (i, &id) in ids.iter().enumerate() {
+                assert_eq!(db.get_id(id).unwrap(), Some(vec![i as u8; i * 7 % 900]), "round {round}");
+            }
+            for i in ids.len()..ids.len() + n {
+                let (id, token) = db.put_new(1, 1.0, 0.0, &vec![i as u8; i * 7 % 900]).unwrap();
+                db.wait_durable(token).unwrap();
+                ids.push(id);
+            }
+            db
+        };
+        // Closing it writes a checkpoint.
+        drop(write(round * 5 % 17));
+        let db = write(round % 13);
+        // What a crash at this point would leave.
+        let crashed = TempDir::new("no-parity");
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), crashed.path().join(file.file_name())).unwrap();
+        }
+        drop(db);
+        dir = crashed;
+    }
+}
+
 #[test]
 fn clean_reopen_from_checkpoint_is_bit_exact() {
     let dir = TempDir::new("clean");

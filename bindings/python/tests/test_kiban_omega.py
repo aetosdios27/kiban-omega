@@ -26,6 +26,18 @@ from kiban_omega_mcp.server import KibanOmegaMcpServer
 
 
 class TestKibanOmegaPythonAndMcp(unittest.TestCase):
+    def test_low_memory_and_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            put = []
+            for low_memory in (True, False, True):
+                with KibanOmega(tmp, num_lanes=1, low_memory=low_memory) as db:
+                    for full in (False, True):
+                        text = f"memory {len(put)}".encode()
+                        mid, token = db.put_new(1, text)
+                        db.commit(token, full=full)
+                        put.append((mid, text))
+                    self.assertEqual([db.get_id(mid) for mid, _ in put], [t for _, t in put])
+
     def test_put_get_crystals_reopen_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             saved_ids = []

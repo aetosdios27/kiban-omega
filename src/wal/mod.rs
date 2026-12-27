@@ -17,7 +17,7 @@ pub use checkpoint::{
     LaneCheckpointMeta, LoadedCheckpoint, SectionBlob, SectionDesc, SectionKind,
 };
 pub use engine::{
-    CausalTokenVec, ColdCompactStats, DurabilityToken, DurableFrontier, GateWaitStats,
+    CausalTokenVec, ColdCompactStats, Durability, DurabilityToken, DurableFrontier, GateWaitStats,
     L0_LANE, MAX_CAUSAL_LANES, RecoveredState, WalConfig, WalEngine,
 };
 pub use frame::{FRAME_SIZE, MAX_RECORD_BYTES, PARITY_STRIPE_K, WalOp, WalRecord};

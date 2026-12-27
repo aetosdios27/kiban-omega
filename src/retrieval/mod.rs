@@ -9,6 +9,7 @@ pub mod hipporag_ppr;
 pub mod hopfield;
 pub mod kernel_feedback;
 pub mod muvera;
+pub(crate) mod names;
 pub(crate) mod scope;
 pub mod seismic;
 pub mod session_burst;

@@ -180,9 +180,24 @@ impl Default for WalConfig {
     }
 }
 
+/// What a write has to survive before its caller goes on. The names are those of SQLite's
+/// `synchronous` setting in WAL mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// The death of the process, `SIGKILL` included. The record is in the log and the kernel has
+    /// it, but a power cut or a crash of the system can take back what was written since the last
+    /// `fdatasync`. The background flusher syncs every [`WalConfig::bg_flush_interval`].
+    Normal,
+    /// A power cut too: the log is synced.
+    #[default]
+    Full,
+}
+
 #[repr(C, align(64))]
 struct LaneDurability {
     durable_lsn: AtomicU64,
+    /// Up to where the log is written, though maybe not synced. See [`Self::written`].
+    written_lsn: AtomicU64,
     last_fsync_done_ns: AtomicU64,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
@@ -192,10 +207,17 @@ impl LaneDurability {
     fn new() -> Self {
         Self {
             durable_lsn: AtomicU64::new(0),
+            written_lsn: AtomicU64::new(0),
             last_fsync_done_ns: AtomicU64::new(0),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
         }
+    }
+
+    /// Up to where a killed process loses nothing.
+    #[inline]
+    fn written(&self) -> u64 {
+        self.written_lsn.load(Ordering::Acquire).max(self.durable_lsn.load(Ordering::Acquire))
     }
 }
 
@@ -297,17 +319,56 @@ impl LaneFront {
     }
 }
 
-/// The frame that is still filling. Its versions alternate between file positions `base` and
-/// `base + 1`, so a torn rewrite can only damage the slot that does not hold the last durable
-/// version. Recovery keeps whichever valid copy holds more records.
+/// How many file positions the versions of one frame can take up. While one holds the last durable
+/// version and another the one being synced, there is a third to write to.
+const FRAME_SLOTS: usize = 3;
+
+/// The frame that is still filling. A new version of it never goes where the last durable one is
+/// or where one is being synced, so a torn write cannot damage either. Recovery keeps the valid
+/// copy with the most records: see [`next_frame`]. When every write is synced before the next one,
+/// versions alternate between file positions `base` and `base + 1`.
 #[derive(Clone, Copy, Debug)]
 struct OpenFrame {
     lsn: u64,
     base: u64,
     latest: u64,
+    /// The position after the last one used.
+    end: u64,
+    /// Where the last durable version is, and the one a running `fdatasync` makes durable.
+    durable: Option<u64>,
+    syncing: Option<u64>,
     records: u32,
     hash_after: u64,
     crc: u32,
+}
+
+impl OpenFrame {
+    /// Where to write the next version.
+    fn next_slot(&self) -> u64 {
+        let keep = |pos: u64| self.durable == Some(pos) || self.syncing == Some(pos);
+        if !keep(self.latest) {
+            return self.latest;
+        }
+        (self.base..).find(|&pos| !keep(pos)).unwrap()
+    }
+
+    /// Where the frame after this one goes, if the latest version is the final one.
+    fn next_base(&self) -> u64 {
+        if self.durable == Some(self.latest) && self.syncing.is_none() {
+            self.latest + 1
+        } else {
+            self.end
+        }
+    }
+}
+
+/// Finds the next frame of a lane's chain at or after `pos`: the version with the most records.
+/// `fits` gives the number of records of the frame at a position if it continues the chain.
+fn next_frame(pos: usize, frames: usize, fits: impl Fn(usize) -> Option<u32>) -> Option<usize> {
+    (pos..frames.min(pos + FRAME_SLOTS))
+        .filter_map(|at| Some((fits(at)?, std::cmp::Reverse(at))))
+        .max()
+        .map(|(_, at)| at.0)
 }
 
 /// Contents of the last two parity stripes, keyed by stripe id (frame position / K).
@@ -422,6 +483,10 @@ struct LaneIoState {
     anchor_crc: u32,
     open: Option<OpenFrame>,
     stripes: StripeCache,
+    /// What was written since the last `fdatasync` began, to write it again if that fails.
+    unsynced: Vec<(u64, Box<[u8; FRAME_SIZE]>)>,
+    /// An `fdatasync` has failed, so the kernel may have dropped what is in `unsynced`.
+    rewrite: bool,
     /// Parity frames written since the last parity `fdatasync` (parity is synced off the
     /// commit path: it guards against media errors, not against losing acknowledged commits).
     parity_dirty: bool,
@@ -443,6 +508,8 @@ impl LaneIoState {
             anchor_crc: 0,
             open: None,
             stripes: StripeCache::default(),
+            unsynced: Vec::new(),
+            rewrite: false,
             parity_dirty: false,
             cold: ColdExtentState::new(lane_id),
             sealed_end: 0,
@@ -568,6 +635,9 @@ pub struct WalEngine<B: StorageBackend> {
     last_tick: AtomicU64,
     fronts: Vec<Mutex<LaneFront>>,
     io_states: Vec<Mutex<LaneIoState>>,
+    /// Held during an `fdatasync` of a lane, which leaves `io_states` free for writes that do not
+    /// wait for it. Whoever moves a lane to other files or positions holds both.
+    syncs: Vec<Mutex<()>>,
     durability: Arc<Vec<LaneDurability>>,
     /// Per-lane sharded `ValueManifold` + `CrystalRegistry` + `live_keys` under `RwLock`
     /// so concurrent threads across lanes never contend on a global lock.
@@ -581,7 +651,7 @@ pub struct WalEngine<B: StorageBackend> {
     ///
     /// Global lock order (strict DAG):
     /// `compaction_mu` -> `lane_compaction_locks[0..N]` (ascending) -> `shards[i]`
-    /// -> `io_states[i]` -> `fronts[i]` -> `durability[i].wait_lock`.
+    /// -> `syncs[i]` -> `io_states[i]` -> `fronts[i]` -> `durability[i].wait_lock`.
     lane_compaction_locks: Vec<RwLock<()>>,
     /// Foreground writers blocked on each shard lock. The sliced installer waits for this to
     /// reach zero between slices: `RwLock` lets a thread that relocks at once overtake
@@ -633,6 +703,7 @@ impl<B: StorageBackend> WalEngine<B> {
             erase_pending: (0..config.num_lanes).map(|_| AtomicBool::new(false)).collect(),
             fronts,
             io_states,
+            syncs: (0..config.num_lanes).map(|_| Mutex::new(())).collect(),
             durability,
             shards,
             compaction_mu: Mutex::new(None),
@@ -820,7 +891,12 @@ impl<B: StorageBackend> WalEngine<B> {
         let build_shard = |shard_idx: usize, mut entries: Vec<BaseEntry>| -> WiredState {
             entries.sort_by_key(|e| e.stamp);
             let mut st = WiredState {
-                manifold: ValueManifold::with_shard(shard_idx as u32, num_lanes as u32, arena_cap),
+                manifold: ValueManifold::with_scratch(
+                    shard_idx as u32,
+                    num_lanes as u32,
+                    arena_cap,
+                    rec_manifold.scratch().cloned(),
+                ),
                 crystals: CrystalRegistry::new(),
                 live_keys: LiveKeyMap::with_capacity(entries.len()),
                 minted_log: Vec::new(),
@@ -890,6 +966,7 @@ impl<B: StorageBackend> WalEngine<B> {
             erase_pending: Self::erases_in(&fronts),
             fronts,
             io_states,
+            syncs: (0..config.num_lanes).map(|_| Mutex::new(())).collect(),
             durability,
             shards,
             compaction_mu: Mutex::new(None),
@@ -1727,26 +1804,108 @@ impl<B: StorageBackend> WalEngine<B> {
     }
 
     /// Double-buffered flush: takes sealed batches plus a copy of the still-filling frame under
-    /// a short front lock, then frames, writes and syncs them without blocking foreground `put()`.
+    /// a short front lock, then frames, writes and syncs them without blocking foreground `put()`,
+    /// and without blocking [`Self::wait_written`] while it syncs.
     fn flush_lane(&self, lane_id: u16, sync_parity: bool) -> io::Result<u64> {
-        // Holding `io_states[lane_id]` serializes flushers of one lane in strict LSN order;
-        // a waiter that blocks here joins the next group commit.
-        let mut io_st = self.io_states[lane_id as usize].lock().unwrap();
-        let dur = &self.durability[lane_id as usize];
+        let lane = lane_id as usize;
+        // One flush of a lane at a time. A waiter that blocks here joins the next group commit.
+        let _syncs = self.syncs[lane].lock().unwrap();
+        let mut io_st = self.io_states[lane].lock().unwrap();
+        let written = self.write_lane(lane_id, &mut io_st)?;
+        if !io_st.unsynced.is_empty() {
+            let going = std::mem::take(&mut io_st.unsynced);
+            if let Some(o) = &mut io_st.open {
+                o.syncing = Some(o.latest);
+            }
+            drop(io_st);
+            let result = self.backend.fdatasync_lane(lane_id);
+            io_st = self.io_states[lane].lock().unwrap();
+            self.synced(lane_id, &mut io_st, going, written, result)?;
+        }
+        if sync_parity && std::mem::take(&mut io_st.parity_dirty) {
+            drop(io_st);
+            if let Err(e) = self.backend.fdatasync_parity(lane_id) {
+                self.io_states[lane].lock().unwrap().parity_dirty = true;
+                return Err(e);
+            }
+        }
+        Ok(written)
+    }
 
-        let (batches, synced_lsn) = {
+    /// Makes what is written to `lane_id` durable without letting go of its state, for callers
+    /// that hold `syncs[lane_id]` too.
+    fn sync_written(&self, lane_id: u16, io_st: &mut LaneIoState) -> io::Result<()> {
+        if io_st.unsynced.is_empty() {
+            return Ok(());
+        }
+        if io_st.rewrite {
+            self.write_again(lane_id, io_st)?;
+        }
+        let going = std::mem::take(&mut io_st.unsynced);
+        if let Some(o) = &mut io_st.open {
+            o.syncing = Some(o.latest);
+        }
+        let written = self.durability[lane_id as usize].written();
+        let result = self.backend.fdatasync_lane(lane_id);
+        self.synced(lane_id, io_st, going, written, result)
+    }
+
+    /// Takes note of how an `fdatasync` of the frames in `going` ended. They are all there is up to
+    /// `written`.
+    fn synced(
+        &self,
+        lane_id: u16,
+        io_st: &mut LaneIoState,
+        mut going: Vec<(u64, Box<[u8; FRAME_SIZE]>)>,
+        written: u64,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
+        // While one is under way the open frame can only be replaced by a later one, which has
+        // nothing in it that was being synced.
+        let syncing = io_st.open.as_mut().and_then(|o| o.syncing.take());
+        if let Err(e) = result {
+            going.append(&mut io_st.unsynced);
+            io_st.unsynced = going;
+            io_st.rewrite = true;
+            return Err(e);
+        }
+        if let Some(o) = &mut io_st.open
+            && syncing.is_some()
+        {
+            o.durable = syncing;
+        }
+        let dur = &self.durability[lane_id as usize];
+        let done_ns = self.epoch_start.elapsed().as_nanos() as u64;
+        dur.last_fsync_done_ns.store(done_ns, Ordering::Release);
+        let _g = dur.wait_lock.lock().unwrap();
+        dur.durable_lsn.fetch_max(written, Ordering::Release);
+        dur.wait_cv.notify_all();
+        Ok(())
+    }
+
+    fn write_again(&self, lane_id: u16, io_st: &mut LaneIoState) -> io::Result<()> {
+        for (pos, frame) in &io_st.unsynced {
+            self.backend.write_frame(lane_id, *pos, frame)?;
+        }
+        io_st.rewrite = false;
+        Ok(())
+    }
+
+    /// Hands everything buffered in `lane_id` to the backend, for the next `fdatasync`. Returns
+    /// the position of the last record that is written now.
+    fn write_lane(&self, lane_id: u16, io_st: &mut LaneIoState) -> io::Result<u64> {
+        let dur = &self.durability[lane_id as usize];
+        if io_st.rewrite {
+            self.write_again(lane_id, io_st)?;
+        }
+        let already_written = dur.written();
+        let (batches, written_lsn) = {
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
-            let already_durable = dur.durable_lsn.load(Ordering::Acquire);
-            if front.buffered_lsn <= already_durable && front.ready_batches.is_empty() {
-                drop(front);
-                if sync_parity && io_st.parity_dirty {
-                    self.backend.fdatasync_parity(lane_id)?;
-                    io_st.parity_dirty = false;
-                }
-                return Ok(already_durable);
+            if front.buffered_lsn <= already_written && front.ready_batches.is_empty() {
+                return Ok(already_written);
             }
             let mut batches = std::mem::take(&mut front.ready_batches);
-            if token_pos(front.next_lsn, front.pending_records) > already_durable
+            if token_pos(front.next_lsn, front.pending_records) > already_written
                 && let Some(open) = front.snapshot_open()
             {
                 batches.push(open);
@@ -1754,46 +1913,39 @@ impl<B: StorageBackend> WalEngine<B> {
             (batches, front.buffered_lsn)
         };
 
-        // Work on a copy of the I/O state and publish it only after `fdatasync` succeeds, so a
-        // failed attempt never moves the "latest durable slot" of the open frame.
+        // Work on a copy of the I/O state and publish it only after every write succeeds, so that
+        // a failed attempt is made again in the same place.
         let mut next_idx = io_st.next_frame_idx;
         let mut chain = io_st.chain_hash;
         let mut anchor_pos = io_st.anchor_pos;
         let mut anchor_lsn = io_st.anchor_lsn;
         let mut anchor_crc = io_st.anchor_crc;
         let mut open = io_st.open;
+        let mut unsynced: Vec<(u64, Box<[u8; FRAME_SIZE]>)> = Vec::with_capacity(batches.len());
         let mut touched = [0u64; 2];
         let mut touched_len = 0usize;
         let result: io::Result<()> = (|| {
             for batch in &batches {
                 if let Some(o) = open
-                    && o.lsn != batch.lsn
+                    && (o.lsn != batch.lsn || batch.sealed && o.records == batch.record_count)
                 {
-                    // Defensive: an open frame is always sealed under its own LSN first.
+                    // Sealing adds nothing the written copy lacks: finalize it where it is. (A
+                    // frame that is still open when the next one comes is not supposed to happen.)
                     chain = o.hash_after;
                     anchor_pos = o.latest;
                     anchor_lsn = o.lsn;
                     anchor_crc = o.crc;
-                    next_idx = o.latest + 1;
+                    next_idx = o.next_base();
                     open = None;
+                    if o.lsn == batch.lsn {
+                        continue;
+                    }
                 }
-                if let Some(o) = open
-                    && batch.sealed
-                    && o.records == batch.record_count
-                {
-                    // Sealing adds nothing the durable copy lacks: finalize it where it is.
-                    chain = o.hash_after;
-                    anchor_pos = o.latest;
-                    anchor_lsn = o.lsn;
-                    anchor_crc = o.crc;
-                    next_idx = o.latest + 1;
-                    open = None;
-                    continue;
+                let (base, pos) = open.map_or((next_idx, next_idx), |o| (o.base, o.next_slot()));
+                let end = open.map_or(0, |o| o.end).max(pos + 1);
+                if pos == base + 2 {
+                    self.backend.use_third_slot()?;
                 }
-                let (base, pos) = match open {
-                    Some(o) => (o.base, if o.latest == o.base { o.base + 1 } else { o.base }),
-                    None => (next_idx, next_idx),
-                };
                 let (frame, next_hash) = encode_frame_with_flags(
                     lane_id,
                     batch.flags,
@@ -1806,6 +1958,10 @@ impl<B: StorageBackend> WalEngine<B> {
                 );
                 let frame_crc = u32::from_le_bytes(frame[44..48].try_into().unwrap());
                 self.backend.write_frame(lane_id, pos, &frame)?;
+                match unsynced.last_mut() {
+                    Some(last) if last.0 == pos => *last.1 = frame,
+                    _ => unsynced.push((pos, Box::new(frame))),
+                }
                 if self.config.enable_parity {
                     let new_id = pos / PARITY_STRIPE_K as u64;
                     // Flush any completed stripe that would be evicted by inserting `new_id`
@@ -1834,15 +1990,18 @@ impl<B: StorageBackend> WalEngine<B> {
                     anchor_pos = pos;
                     anchor_lsn = batch.lsn;
                     anchor_crc = frame_crc;
-                    // A rewritten frame owns both slots until this flush is durable: the slot not
-                    // written now may hold its last durable version, so the next frame skips it.
-                    next_idx = if open.is_some() { base + 2 } else { pos + 1 };
+                    // A rewritten frame owns all its slots until this one is durable: one of the
+                    // others may hold its last durable version, so the next frame skips them.
+                    next_idx = end;
                     open = None;
                 } else {
                     open = Some(OpenFrame {
                         lsn: batch.lsn,
                         base,
                         latest: pos,
+                        end,
+                        durable: open.and_then(|o| o.durable),
+                        syncing: open.and_then(|o| o.syncing),
                         records: batch.record_count,
                         hash_after: next_hash,
                         crc: frame_crc,
@@ -1854,7 +2013,7 @@ impl<B: StorageBackend> WalEngine<B> {
                     self.backend.write_parity_frame(lane_id, id, &parity)?;
                 }
             }
-            self.backend.fdatasync_lane(lane_id)
+            Ok(())
         })();
 
         if let Err(e) = result {
@@ -1863,6 +2022,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut remaining: Vec<ReadyBatch> = batches.into_iter().filter(|b| b.sealed).collect();
             remaining.append(&mut front.ready_batches);
             front.ready_batches = remaining;
+            io_st.rewrite = true;
             return Err(e);
         }
         if let Some(spare) = batches
@@ -1885,22 +2045,28 @@ impl<B: StorageBackend> WalEngine<B> {
         io_st.anchor_lsn = anchor_lsn;
         io_st.anchor_crc = anchor_crc;
         io_st.open = open;
-        if touched_len > 0 {
-            io_st.parity_dirty = true;
-        }
-        if sync_parity && io_st.parity_dirty {
-            self.backend.fdatasync_parity(lane_id)?;
-            io_st.parity_dirty = false;
-        }
-
-        let done_ns = self.epoch_start.elapsed().as_nanos() as u64;
-        dur.last_fsync_done_ns.store(done_ns, Ordering::Release);
+        io_st.parity_dirty |= touched_len > 0;
+        // Only the last version of a slot matters, and that is what a rewrite in place replaces.
+        if let (Some(last), Some(new)) = (io_st.unsynced.last(), unsynced.first())
+            && last.0 == new.0
         {
-            let _g = dur.wait_lock.lock().unwrap();
-            dur.durable_lsn.fetch_max(synced_lsn, Ordering::Release);
-            dur.wait_cv.notify_all();
+            io_st.unsynced.pop();
         }
-        Ok(synced_lsn)
+        io_st.unsynced.append(&mut unsynced);
+        dur.written_lsn.fetch_max(written_lsn, Ordering::Release);
+        Ok(written_lsn)
+    }
+
+    /// Returns once the record behind `token` is written to the log, but maybe not yet synced:
+    /// killing the process no longer loses it, while a power cut or a crash of the system may.
+    /// The next `fdatasync` of the lane covers it, and never makes this wait.
+    pub fn wait_written(&self, token: DurabilityToken) -> io::Result<()> {
+        assert_ne!(token.lane_id, L0_LANE, "{NOT_OURS}");
+        let lane = token.lane_id as usize;
+        if self.durability[lane].written() < token.lsn {
+            self.write_lane(token.lane_id, &mut self.io_states[lane].lock().unwrap())?;
+        }
+        Ok(())
     }
 
     /// Token of the newest record buffered in `lane_id`.
@@ -2789,7 +2955,9 @@ impl<B: StorageBackend> WalEngine<B> {
 
         // Hold `io_states[lane_idx]` to serialize with `flush_lane(lane_idx)`.
         // `shards[lane_idx]` and `fronts[lane_idx]` are NOT held across disk replacement.
+        let _syncs = self.syncs[lane_idx].lock().unwrap();
         let mut io_st = self.io_states[lane_idx].lock().unwrap();
+        self.sync_written(lane_id, &mut io_st)?;
         let dur = &self.durability[lane_idx];
         let tomb_skip_ns = if use_delta {
             cold_snap.cut_stamp_ns
@@ -3117,7 +3285,9 @@ impl<B: StorageBackend> WalEngine<B> {
         // Flush buffered records to the active hot segment outside any lock `put()` needs.
         let _ = self.flush_and_sync_lane(lane_id)?;
 
+        let _syncs = self.syncs[lane_idx].lock().unwrap();
         let mut io_st = self.io_states[lane_idx].lock().unwrap();
+        self.sync_written(lane_id, &mut io_st)?;
         if self.backend.has_sealed_hot_segment(lane_id)? {
             return Ok(true);
         }
@@ -4162,19 +4332,11 @@ impl<B: StorageBackend> WalEngine<B> {
                 pos += 1;
                 continue;
             }
-            let here = matches(&headers[pos], expected_lsn, expected_hash);
-            let alt = pos + 1 < headers.len()
-                && matches(&headers[pos + 1], expected_lsn, expected_hash);
-            let sel = match (here, alt) {
-                (false, false) => break,
-                (true, false) => pos,
-                (false, true) => pos + 1,
-                (true, true) => {
-                    let c0 = headers[pos].map_or(0, |h| h.record_count);
-                    let c1 = headers[pos + 1].map_or(0, |h| h.record_count);
-                    if c1 > c0 { pos + 1 } else { pos }
-                }
+            let fits = |at: usize| {
+                let fits = matches(&headers[at], expected_lsn, expected_hash);
+                headers[at].filter(|_| fits).map(|h| h.record_count)
             };
+            let Some(sel) = next_frame(pos, headers.len(), fits) else { break };
             if healed_pos.contains(&sel) {
                 out.repaired_frames
                     .push((lane_id, sel as u64, raw_frames[sel]));
@@ -4312,6 +4474,17 @@ impl<B: StorageBackend> WalEngine<B> {
         backend: &B,
         num_lanes: usize,
         arena_capacity: usize,
+        enable_parity_healing: bool,
+    ) -> io::Result<RecoveredState> {
+        let manifold = ValueManifold::with_arena_capacity(arena_capacity);
+        Self::recover_into(manifold, backend, num_lanes, enable_parity_healing)
+    }
+
+    /// Like [`Self::recover`], into an empty manifold. That of the engine will be like it.
+    pub(crate) fn recover_into(
+        mut manifold: ValueManifold,
+        backend: &B,
+        num_lanes: usize,
         enable_parity_healing: bool,
     ) -> io::Result<RecoveredState> {
         struct LaneRecoveryOut {
@@ -4723,7 +4896,6 @@ impl<B: StorageBackend> WalEngine<B> {
 
         // Insert only the winning record per key into manifold, live_keys, and crystals
         // (eliminating arena churn & allocations for superseded historical versions).
-        let mut manifold = ValueManifold::with_arena_capacity(arena_capacity);
         let mut live_keys: LiveKeyMap = LiveKeyMap::with_capacity(global_latest.len());
         let mut final_entries: Vec<(Vec<u8>, BaseEntry)> = Vec::with_capacity(global_latest.len());
 
@@ -4733,7 +4905,10 @@ impl<B: StorageBackend> WalEngine<B> {
         for (mid, val, comp) in all_hot_superseded_puts {
             manifold.replay_put_with_id_flagged(mid, &val, comp);
         }
-        for (key, (rec, _)) in global_latest {
+        // One after the other in the arenas.
+        let mut in_place: Vec<_> = global_latest.into_iter().map(|(key, (rec, _))| (key, rec)).collect();
+        in_place.sort_unstable_by_key(|(_, rec)| (rec.memory_id.arena_id(), rec.memory_id.offset()));
+        for (key, rec) in in_place {
             let prefix = rec.prefix;
             let entry = match rec.op {
                 WalOp::Put => {
@@ -4835,7 +5010,9 @@ impl<B: StorageBackend> WalEngine<B> {
             }
         }
         let _ = self.flush_and_sync_lane(lane_id as u16)?;
+        let _syncs = self.syncs[lane_id].lock().unwrap();
         let mut io_st = self.io_states[lane_id].lock().unwrap();
+        self.sync_written(lane_id as u16, &mut io_st)?;
         if let Some(o) = io_st.open.take() {
             io_st.chain_hash = o.hash_after;
             io_st.anchor_pos = o.latest;
@@ -5307,18 +5484,11 @@ impl<B: StorageBackend> WalEngine<B> {
                     pos += 1;
                     continue;
                 }
-                let here = matches(&decoded[pos], expected_lsn, expected_hash);
-                let alt = pos + 1 < decoded.len()
-                    && matches(&decoded[pos + 1], expected_lsn, expected_hash);
-                let sel = match (here, alt) {
-                    (false, false) => break,
-                    (true, false) => pos,
-                    (false, true) => pos + 1,
-                    (true, true) => {
-                        let count = |i: usize| decoded[i].as_ref().map_or(0, |(h, _)| h.record_count);
-                        if count(pos + 1) > count(pos) { pos + 1 } else { pos }
-                    }
+                let fits = |at: usize| {
+                    let fits = matches(&decoded[at], expected_lsn, expected_hash);
+                    decoded[at].as_ref().filter(|_| fits).map(|(h, _)| h.record_count)
                 };
+                let Some(sel) = next_frame(pos, decoded.len(), fits) else { break };
                 if healed_pos.contains(&sel) {
                     repaired_frames.push((lane_id as u16, base_pos + sel as u64, raw_frames[sel]));
                 }
@@ -5427,7 +5597,8 @@ impl<B: StorageBackend> WalEngine<B> {
             }
             let global_frame_count = base_pos + next_pos as u64;
             let partial_rem = (global_frame_count % PARITY_STRIPE_K as u64) as usize;
-            let partial_stripe = if partial_rem > 0 {
+            // Without parity a checkpoint has no frames of the stripe it ends in, and none are needed.
+            let partial_stripe = if partial_rem > 0 && partial_rem <= next_pos {
                 raw_frames[next_pos - partial_rem..next_pos].to_vec()
             } else {
                 Vec::new()
@@ -5772,6 +5943,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 erase_pending: Self::erases_in(&fronts),
                 fronts,
                 io_states,
+                syncs: (0..config.num_lanes).map(|_| Mutex::new(())).collect(),
                 durability,
                 shards,
                 compaction_mu: Mutex::new(None),

@@ -9,6 +9,7 @@ pub mod arena;
 pub mod dedup;
 pub mod disk_arena;
 pub mod memory_id;
+pub(crate) mod scratch;
 
 #[cfg(test)]
 mod tests;

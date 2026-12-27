@@ -25,6 +25,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use crate::retrieval::names::Ids;
 use crate::simd::pocket::prefetch_read;
 use crate::simd::select::{find_at_least, guess_least};
 use crate::simd::vector::{
@@ -419,7 +420,7 @@ pub struct TurboQuantIndex {
     d_pad: usize,
     qjl_words: usize,
     /// External `id` per internal slot.
-    slot_ids: Vec<u64>,
+    slot_ids: Ids,
     /// Where the vector of a slot is, `block * 32 + lane`, or [`NOWHERE`].
     places: Vec<u32>,
     /// `||x||_2` per slot, without the center (Stage-1 quantizes the unit vector `x / ||x||_2`).
@@ -432,7 +433,7 @@ pub struct TurboQuantIndex {
     blocks: Vec<Block>,
     /// One for every 32 blocks.
     means: Vec<Means>,
-    /// External `id -> slot` map for `O(1)` updates and deletes.
+    /// The slots of the ids that are not their own slot.
     id_to_slot: HashMap<u64, usize>,
     live_count: usize,
 }
@@ -458,7 +459,7 @@ impl TurboQuantIndex {
             rot_qjl,
             d_pad,
             qjl_words,
-            slot_ids: Vec::new(),
+            slot_ids: Ids::default(),
             places: Vec::new(),
             norms: Vec::new(),
             qjl_scales: Vec::new(),
@@ -535,14 +536,23 @@ impl TurboQuantIndex {
             + self.qjl_bits.len() * 8
             + self.norms.len() * 4
             + self.qjl_scales.len() * 4
-            + self.slot_ids.len() * 8
+            + self.slot_ids.ram_bytes()
             + self.places.len() * 4
+    }
+
+    fn slot_of(&self, id: u64) -> Option<usize> {
+        let own = usize::try_from(id).ok().filter(|&slot| slot < self.slot_ids.len() && self.slot_ids.at(slot) == id);
+        own.or_else(|| self.id_to_slot.get(&id).copied())
     }
 
     /// Online insert or update for `id`. A vector that is not finite is never found.
     pub fn upsert(&mut self, id: u64, vec: &[f32]) {
         assert_eq!(vec.len(), self.cfg.dim, "embedding dimension mismatch");
-        let slot = *self.id_to_slot.entry(id).or_insert_with(|| {
+        let slot = self.slot_of(id).unwrap_or_else(|| {
+            let slot = self.slot_ids.len();
+            if id != slot as u64 {
+                self.id_to_slot.insert(id, slot);
+            }
             self.slot_ids.push(id);
             self.places.push(NOWHERE);
             self.norms.push(0.0);
@@ -550,7 +560,7 @@ impl TurboQuantIndex {
             if self.cfg.enable_qjl {
                 self.qjl_bits.resize(self.slot_ids.len() * self.qjl_words, 0);
             }
-            self.slot_ids.len() - 1
+            slot
         });
         self.take_out(slot);
         let mut x = PreparedQuery::default();
@@ -563,15 +573,14 @@ impl TurboQuantIndex {
 
     /// Native `O(1)` delete (zero graph degradation).
     pub fn delete(&mut self, id: u64) -> bool {
-        let slot = self.id_to_slot.get(&id).copied();
-        slot.is_some_and(|slot| self.take_out(slot))
+        self.slot_of(id).is_some_and(|slot| self.take_out(slot))
     }
 
     /// The ids of the vectors that are compared together with that of `id`, itself among them.
     pub(crate) fn next_to(&self, id: u64) -> impl Iterator<Item = u64> {
-        let place = self.id_to_slot.get(&id).map(|&slot| self.places[slot]).filter(|&p| p != NOWHERE);
+        let place = self.slot_of(id).map(|slot| self.places[slot]).filter(|&p| p != NOWHERE);
         let block = place.map(|place| &self.blocks[place as usize / LANES]);
-        block.into_iter().flat_map(|b| &b.slots[..b.len]).map(|&slot| self.slot_ids[slot as usize])
+        block.into_iter().flat_map(|b| &b.slots[..b.len]).map(|&slot| self.slot_ids.at(slot as usize))
     }
 
     /// Without the center.
@@ -951,7 +960,7 @@ impl TurboQuantIndex {
 
     /// Computes the full unbiased TurboQuant + QJL inner-product estimate for a given `id`.
     pub fn estimate_inner_product(&self, id: u64, pq: &PreparedQuery) -> Option<f32> {
-        let &slot = self.id_to_slot.get(&id)?;
+        let slot = self.slot_of(id)?;
         self.place(slot)?;
         Some(self.estimate_inner_product_slot(slot, pq))
     }
@@ -1017,7 +1026,7 @@ impl TurboQuantIndex {
         let mut pq = PreparedQuery::default();
         self.prepare_stage1(query, &mut pq);
         let best = self.scan(&pq, k, pool, 0, among);
-        best.into_iter().map(move |(slot, score)| VectorHit { id: self.slot_ids[slot], score: score + pq.base })
+        best.into_iter().map(move |(slot, score)| VectorHit { id: self.slot_ids.at(slot), score: score + pq.base })
     }
 
     /// Top-`k` inner-product search that looks into exactly `nprobe` blocks, or as many as seem to
@@ -1041,7 +1050,7 @@ impl TurboQuantIndex {
                 } else {
                     score + pq.base
                 };
-                VectorHit { id: self.slot_ids[slot], score }
+                VectorHit { id: self.slot_ids.at(slot), score }
             })
             .collect();
         results.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -1080,7 +1089,7 @@ impl TurboQuantIndex {
             }
             order.select_nth_unstable_by(first - 1, by_rank);
             order.truncate(first);
-            order.sort_unstable_by(by_rank);
+            sort_by_rank(&mut order, &ranks);
             self.look_into(&order, y, None, among, &mut best);
             if nprobe == 0 {
                 // Whatever else could have one of the best.
@@ -1089,7 +1098,7 @@ impl TurboQuantIndex {
                 order.clear();
                 find_at_least(&ranks, best.bar, None, &mut order);
                 order.retain(|b| by_rank(b, &last).is_gt());
-                order.sort_unstable_by(by_rank);
+                sort_by_rank(&mut order, &ranks);
                 self.look_into(&order, y, Some(&ranks), among, &mut best);
             }
         }
@@ -1142,12 +1151,28 @@ impl TurboQuantIndex {
             // After the first few blocks hardly any vector is still good enough.
             for lane in ones(above & block.lanes()) {
                 let slot = block.slots[lane] as usize;
-                if among.is_none_or(|among| among(self.slot_ids[slot])) {
+                if among.is_none_or(|among| among(self.slot_ids.at(slot))) {
                     best.found.push((slot, scores[lane]));
                 }
             }
             best.cut_if_long();
         }
+    }
+}
+
+/// Puts the blocks with the highest rank first, and those with the same one in order.
+fn sort_by_rank(blocks: &mut [u32], ranks: &[f32]) {
+    // As numbers, which are compared without a look at `ranks`.
+    let key = |&b: &u32| {
+        let bits = ranks[b as usize].to_bits();
+        // Like in `total_cmp`, but the other way around.
+        let rank = if bits >> 31 == 0 { !bits ^ (1 << 31) } else { bits };
+        u64::from(rank) << 32 | u64::from(b)
+    };
+    let mut keys: Vec<u64> = blocks.iter().map(key).collect();
+    keys.sort_unstable();
+    for (b, key) in blocks.iter_mut().zip(keys) {
+        *b = key as u32;
     }
 }
 
@@ -1181,6 +1206,17 @@ mod tests {
             }
             v
         }
+    }
+
+    #[test]
+    fn blocks_are_sorted_by_total_order() {
+        let ranks = [1.5, -0.0, 0.0, f32::NEG_INFINITY, -2.0, 1.5, f32::NAN, f32::INFINITY, -f32::NAN, -1e-40, 3e-39];
+        let mut sorted: Vec<u32> = (0..ranks.len() as u32).rev().collect();
+        sort_by_rank(&mut sorted, &ranks);
+        let mut want = sorted.clone();
+        want.sort_by(|&a, &b| ranks[b as usize].total_cmp(&ranks[a as usize]).then(a.cmp(&b)));
+        assert_eq!(sorted, want);
+        assert_eq!(sorted[..4], [6, 7, 0, 5]);
     }
 
     #[test]
@@ -1452,7 +1488,7 @@ mod tests {
                 let scores = idx.score_all_prepared(&pq);
                 assert_eq!(scores.len(), idx.slot_len());
                 for (slot, &score) in scores.iter().enumerate() {
-                    match idx.estimate_inner_product(idx.slot_ids[slot], &pq) {
+                    match idx.estimate_inner_product(idx.slot_ids.at(slot), &pq) {
                         Some(estimate) => assert!((estimate - score).abs() <= off, "{estimate} {score} {off}"),
                         None => assert_eq!(score, 0.0),
                     }

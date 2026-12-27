@@ -40,8 +40,10 @@ pub const CHECKPOINT_FILENAME: &str = "kiban_omega.ckpt";
 const CHECKPOINT_TMP_FILENAME: &str = "kiban_omega.ckpt.tmp";
 /// 8-byte format magic (`"KOCKPT01"`).
 pub const CHECKPOINT_MAGIC: &[u8; 8] = b"KOCKPT01";
-/// Current binary checkpoint format version.
-pub const CHECKPOINT_VERSION: u32 = 1;
+/// Current binary checkpoint format version. In version 1 the ordered shards also had the search
+/// records of memories. A program that only knows that one would think there are none, so it must
+/// not read later versions; it replays the log instead.
+pub const CHECKPOINT_VERSION: u32 = 2;
 /// Fixed header byte size.
 pub const HEADER_SIZE: usize = 128;
 /// Fixed section descriptor byte size.
@@ -330,7 +332,7 @@ fn decode_header(hdr: &[u8; HEADER_SIZE]) -> Option<CheckpointHeader> {
         return None;
     }
     let version = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
-    if version != CHECKPOINT_VERSION {
+    if !(1..=CHECKPOINT_VERSION).contains(&version) {
         return None;
     }
     let flags = u32::from_le_bytes(hdr[12..16].try_into().ok()?);

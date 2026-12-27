@@ -113,6 +113,7 @@ The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 * **It can say it doesn't know.** Set a threshold, and a search with too little evidence returns nothing instead of the least bad guess.
 * **Replies wait for the disk, but you won't notice.** A write returns at once, and `output_gate` holds the reply until the memories behind it are durable. With a small local model, they already were in 20 of 20 turns: thinking takes longer than a sync.
 * **The 10 most recent and most important memories are always ready.** Listing them takes less than 0.1 µs.
+* **It can run in little RAM.** With `low_memory: true` the texts and the exact embeddings stay in a file, and searches return the same results. 100,000 memories with 384-dimensional embeddings then take 88 MiB of RAM instead of 341. The store needs more than twice the disk while it is open.
 
 ### How it compares
 
@@ -194,6 +195,7 @@ The invariants that make this safe are written down at the top of [`kiban-pocket
 
 * A write is durable after its 5 ms epoch plus the time the disk takes to sync. When the disk cannot keep up, epochs last up to 80 ms, unless a thread is waiting for one.
 * `wait_durable(token)` returns when that write is on disk. `sync_all()` does the same for everything.
+* `commit(token, Durability::Normal)` returns as soon as the write is in the log file, without waiting for a sync. The write then survives `SIGKILL`. A power cut can take the last few milliseconds of writes, but none that an earlier sync covered. This is the guarantee of SQLite's `synchronous=NORMAL` in WAL mode. Agent memories and the ordered tier support it. Writes to the hot tier always wait for the sync.
 * After a crash, the hot tier comes back as it was at the end of one epoch, never older than one you were told was durable.
 * If an effect survived, so did its cause. A thread can't have seen a write that is gone after recovery.
 * Log records are chained and checksummed with BLAKE3. A torn tail is cut off.
@@ -328,6 +330,8 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 
 * **Disk format upgrades are one-way.** The disk tier reads existing `KIBANRN2` runs and writes `KIBANRN3` runs. Once new runs are written, older readers cannot open the store. Back up the closed store before upgrading. Experimental v3 files written before `857de12` use an incompatible checksum.
 
+* **Earlier versions, 0.2.0 included, may refuse a store that this one has written.** This happens once a write arrives with `Durability::Normal` while an older one is being synced, as the log then has a layout they do not know. They also cannot read its checkpoints, and replay the log instead.
+* **`low_memory` relies on the page cache.** Searches read the exact embeddings from a file. They get much slower if the kernel has no RAM left to cache it. Opening a store replays the log every time. With 100,000 memories that takes 2.4 s instead of 1.3 s, and up to 490 MiB of RAM until it is done.
 * **It is young.** All results come from one laptop, and there are no known production users. If you run [`tools/hotrace`](tools/hotrace) or [`tools/diskrace`](tools/diskrace) on other hardware, please [open an issue](https://github.com/aetosdios27/kiban-omega/issues) with what you get, whoever wins.
 * **Data larger than RAM is opt-in.** By default the ordered tier keeps its keys and values in memory. `cold_on_disk: true` keeps them on disk instead, at about 2.4 bytes of memory per key. There is no way back, merging needs up to twice the space, and a read panics if the disk fails or a file is damaged.
 * **Nothing outruns the disk.** When data arrives faster than the disk takes it, writers are slowed down. Most waits are short, but while loading the 1 GB test above the longest was between 0.13 and 0.35 s, depending on the run.
