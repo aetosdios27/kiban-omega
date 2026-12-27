@@ -661,6 +661,17 @@ impl HippoRagGraph {
         })
     }
 
+    /// The memories with the entity `name` that a normal walk sees.
+    pub(crate) fn memories_with(&self, name: &str) -> impl Iterator<Item = u64> {
+        let (lone, shared) = match self.lookup_entity(name) {
+            Some(&e) if e & LONE != 0 => (Some(e ^ LONE), &[][..]),
+            Some(&e) => (None, &self.entity_links[e as usize][..]),
+            None => (None, &[][..]),
+        };
+        let all = lone.into_iter().chain(shared.iter().copied()).map(|m| m as usize);
+        all.filter(|&m| self.mem_seen[m]).map(|m| self.mem_ext_ids[m])
+    }
+
     /// Returns `true` if `name` exists in the graph and is linked to at least one live,
     /// visible memory according to `is_visible`.
     pub fn contains_visible_entity<F>(&self, name: &str, mut is_visible: F) -> bool

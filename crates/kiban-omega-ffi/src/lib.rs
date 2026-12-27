@@ -1190,6 +1190,90 @@ pub unsafe extern "C" fn ko_put_memory_bitemporal(
     })
 }
 
+/// `ko_put_memory_bitemporal` with the project the memory belongs to. NULL or empty means none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_put_memory_scoped(
+    db: *mut KoDb,
+    agent_id: u32,
+    scope: *const c_char,
+    text_ptr: *const u8,
+    text_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    entities_csv: *const c_char,
+    lambda: f64,
+    s0: f64,
+    t0: f64,
+    fact_key: *const c_char,
+    valid_from: f64,
+    valid_to: f64,
+    tx_time: f64,
+    out_id: *mut KoMemoryId,
+    out_token: *mut KoDurabilityToken,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (text_len > 0 && text_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_id.is_null()
+            || out_token.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(text_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let fk_opt = match unsafe { parse_cstr_opt(fact_key) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let scope = match unsafe { parse_cstr_opt(scope) } {
+            Ok(v) => v.unwrap_or(""),
+            Err(status) => return status,
+        };
+        let bt = kiban_omega::cognitive::Bitemporal {
+            valid_from,
+            valid_to,
+            tx_time,
+        };
+        let res = match unsafe {
+            with_csv_cstr_refs(entities_csv, |ent_refs| {
+                db.inner.put_memory_scoped(
+                    agent_id, scope, text, emb, ent_refs, lambda, s0, t0, fk_opt, bt,
+                )
+            })
+        } {
+            Ok(r) => r,
+            Err(status) => return status,
+        };
+
+        match res {
+            Ok((id, tok)) => {
+                unsafe {
+                    *out_id = id.into();
+                    *out_token = KoDurabilityToken {
+                        lane_id: tok.lane_id,
+                        lsn: tok.lsn,
+                    };
+                }
+                KoStatus::Ok
+            }
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
 /// Weighted, bitemporal variant of `ko_search_cognitive`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ko_search_cognitive_tt(
