@@ -211,7 +211,7 @@ impl Crowd {
         let row = self.rows.get(row as usize)?;
         let here = row.near.iter().filter(|n| n.0 != NOBODY && self.rows[n.0 as usize].length > 0.0);
         let (n, sum) = here.fold((0, 0.0), |(n, sum), near| (n + 1, sum + near.1));
-        (n > 0).then(|| row.length * sum / n as f32)
+        if n > 0 { Some(row.length * sum / n as f32) } else { None }
     }
 
     /// Takes off what is due from `found`, slots with their products with a question of this length.
