@@ -633,6 +633,24 @@ Idle machine (~89% CPU idle), real WD PC SN740 NVMe + `dm-crypt` + `btrfs`. Ever
 
 ---
 
+## Finding what changed (`tools/templama/run_changes.py`)
+
+**Command:** `python tools/templama/run_changes.py --split test`
+
+[TempLAMA](https://github.com/google-research/language/tree/master/language/templama) has facts from Wikidata with their value in every year from 2010 to 2020. We store one memory per fact and year, and ask for the changes: who joined or left O, when did S change, and what changed in two given years. An answer is a pair, the version before and the one after, and it counts if the object really changed. The facts and changes are real. The wordings (four per relation, so that an unchanged fact is said in other words from year to year) and the questions are templates from the script.
+
+The held-out subjects have 13,850 memories, 12,334 pairs of neighbouring versions and 2,300 real changes. MRR over the first 10 answers, `nomic-embed-text`:
+
+| | joined (250) | left (250) | when did S change (250) | in two years (45) | p50 / p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `search_cognitive`, all versions | 0.753 | 0.041 | 0.478 | 0.281 | 1.06 / 2.20 ms |
+| the same, and the caller walks to the next versions | 0.723 | 0.459 | 0.487 | 0.333 | 1.29 / 2.46 ms |
+| `search_cognitive_changes` | 0.744 | **0.744** | **0.938** | **0.818** | **0.68 / 0.93 ms** |
+
+The first two get 200 hits per question, the last one 50, which is part of why it is faster. With 95% intervals from resampling the questions, it is ahead of the better of the other two by 0.286 [0.237, 0.334], 0.450 [0.406, 0.495] and 0.485 [0.372, 0.589]. On "who joined" there is no difference.
+
+What does it: how far the embedding moved tells real changes from other wordings (AUC 0.986, against 0.850 for the share of different words). The direction in which it moved did not help. An index of all these differences, ranked by their direction or by both sides, was worse than the hybrid search over the versions, so there is none. All of this was measured with one embedding model.
+
 ## Salesforce HERB Enterprise Retrieval Benchmark (`tools/herb/run_herb.py`)
 
 **Command:** `tools/block_showdown/.venv/bin/python tools/herb/run_herb.py`

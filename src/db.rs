@@ -25,9 +25,9 @@ use std::time::Duration;
 
 use crate::algebra::{AtomicSeqlock, CoreHlc, HlcStamp, ValueLocator};
 use crate::cognitive::{
-    AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveHit, CognitiveHyperbolicHit,
-    CognitiveRecord, CognitiveSearchOutcome, HYPERBOLIC_TRAILER_LEN, HybridWeights, HyperbolicRadius,
-    TimeTravel,
+    AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveChange, CognitiveHit,
+    CognitiveHyperbolicHit, CognitiveRecord, CognitiveSearchOutcome, HYPERBOLIC_TRAILER_LEN, HybridWeights,
+    HyperbolicRadius, TimeTravel,
 };
 use crate::compress::{LangCodec, SieveCache};
 use crate::crystal::{DecayNamespace, DecayTopKEntry, TopKItem};
@@ -4074,6 +4074,26 @@ impl<B: StorageBackend> KibanOmega<B> {
         let cog = self.cognitive.read().unwrap();
         match cog.get(&agent_id) {
             Some(idx) => idx.search_time_travel(query_text, query_embedding, now_t, k, weights, tt),
+            None => Vec::new(),
+        }
+    }
+
+    /// What changed about the things the query is about, optionally only `between` two times: pairs
+    /// of versions of a fact, before and after. See [`AgentCognitiveIndex::search_changes`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_cognitive_changes(
+        &self,
+        agent_id: u32,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        between: Option<(f64, f64)>,
+    ) -> Vec<CognitiveChange> {
+        let cog = self.cognitive.read().unwrap();
+        match cog.get(&agent_id) {
+            Some(idx) => idx.search_changes(query_text, query_embedding, now_t, k, weights, between),
             None => Vec::new(),
         }
     }

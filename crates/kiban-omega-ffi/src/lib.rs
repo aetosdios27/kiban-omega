@@ -1327,6 +1327,86 @@ pub unsafe extern "C" fn ko_search_cognitive_tt_into(
     })
 }
 
+/// One change of a fact, written by `ko_search_cognitive_changes_into`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KoCognitiveChange {
+    pub before: KoMemoryId,
+    pub after: KoMemoryId,
+    pub changed_at: f64,
+    /// NaN if one of the two has no embedding.
+    pub drift: f32,
+    pub score: f32,
+}
+
+/// Finds changes of facts (before and after) that match a query, into a caller buffer. NaN for an
+/// end of the time between which they have to happen leaves that end open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_search_cognitive_changes_into(
+    db: *mut KoDb,
+    agent_id: u32,
+    query_ptr: *const u8,
+    query_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    now_t: f64,
+    k: usize,
+    between_lo: f64,
+    between_hi: f64,
+    out_buf: *mut KoCognitiveChange,
+    cap: usize,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || (cap > 0 && out_buf.is_null())
+            || out_len.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let q_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let Ok(query_text) = std::str::from_utf8(q_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let or = |t: f64, open: f64| if t.is_nan() { open } else { t };
+        let between = (or(between_lo, f64::NEG_INFINITY), or(between_hi, f64::INFINITY));
+        let changes = db.inner.search_cognitive_changes(
+            agent_id,
+            query_text,
+            emb,
+            now_t,
+            k.min(cap),
+            kiban_omega::cognitive::HybridWeights::default(),
+            Some(between),
+        );
+        for (i, c) in changes.iter().enumerate() {
+            let change = KoCognitiveChange {
+                before: c.before.into(),
+                after: c.after.into(),
+                changed_at: c.changed_at,
+                drift: c.drift.unwrap_or(f32::NAN),
+                score: c.score,
+            };
+            // SAFETY: there are at most `cap` changes, and the caller's buffer has room for those.
+            unsafe { out_buf.add(i).write(change) };
+        }
+        unsafe { *out_len = changes.len() };
+        KoStatus::Ok
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ko_free_cognitive_hits(ptr: *mut KoCognitiveHit, len: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {

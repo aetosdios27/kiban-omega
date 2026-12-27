@@ -154,6 +154,21 @@ pub struct CognitiveHyperbolicHit {
     pub radius: f32,
 }
 
+/// One change of a fact, returned by [`AgentCognitiveIndex::search_changes`] /
+/// [`KibanOmega::search_cognitive_changes`](crate::db::KibanOmega::search_cognitive_changes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CognitiveChange {
+    /// The version of the fact that was replaced, and the next one.
+    pub before: MemoryId,
+    pub after: MemoryId,
+    /// When the new version starts to be true (its `valid_from`).
+    pub changed_at: f64,
+    /// How far apart the embeddings of the two are, both scaled to length 1: near 0 for the same
+    /// fact in other words, up to 2. `None` if one of them has no embedding.
+    pub drift: Option<f32>,
+    pub score: f32,
+}
+
 /// Outcome of [`AgentCognitiveIndex::search_with_abstention`] /
 /// [`KibanOmega::search_cognitive_with_abstention`](crate::db::KibanOmega::search_cognitive_with_abstention),
 /// pairing ranked hits with the two-stage (`OOD-A` cosine + `OOD-B` anchor-verify) abstention decision.
@@ -443,6 +458,11 @@ struct Version {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// How much the distance between two versions of a fact counts among its changes, as a power. A
+/// fact in other words moves its embedding about half as far as a new fact does. This only lowers
+/// the score of small moves: a fixed limit would depend on the embedding model.
+const DRIFT_POWER: f32 = 0.25;
 
 /// Total order of fact versions: later valid_from wins, then later tx_time, then later insert.
 fn is_newer(versions: &[Version], a: u32, b: u32) -> bool {
@@ -1509,7 +1529,12 @@ impl AgentCognitiveIndex {
 
     /// Direct AVX2+F16C+FMA exact scan over all visible stored `f16` embeddings, returning the
     /// top `cand_k` `(slot, dot_score)` pairs sorted descending by score (tie-broken by slot).
-    fn exact_scan_semantic(&self, q: &[f32], cand_k: usize, tt: &TimeTravel) -> Vec<(usize, f32)> {
+    fn exact_scan_semantic(
+        &self,
+        q: &[f32],
+        cand_k: usize,
+        among: Option<&dyn Fn(u64) -> bool>,
+    ) -> Vec<(usize, f32)> {
         const CHUNK: usize = 256;
         let dim = self.exact_dim;
         let mut scored: Vec<(usize, f32)> = Vec::with_capacity(cand_k * 2 + CHUNK);
@@ -1538,7 +1563,7 @@ impl AgentCognitiveIndex {
             }
         }
 
-        if self.exact_contiguous && !tt.is_active() {
+        if self.exact_contiguous && among.is_none() {
             let n_rows = self.exact_live_count;
             let mut row = 0usize;
             while row < n_rows {
@@ -1569,9 +1594,9 @@ impl AgentCognitiveIndex {
             let mut slot_buf = [0usize; CHUNK];
             let mut off_buf = [0u32; CHUNK];
             let mut len = 0usize;
-            for (slot, (&off, version)) in self.exact_off.iter().zip(&self.versions).enumerate() {
+            for (slot, &off) in self.exact_off.iter().enumerate() {
                 // A deleted memory has no embedding.
-                if off == u32::MAX || !tt.sees(&version.bt) {
+                if off == u32::MAX || among.is_some_and(|among| !among(slot as u64)) {
                     continue;
                 }
                 slot_buf[len] = slot;
@@ -1643,9 +1668,81 @@ impl AgentCognitiveIndex {
         weights: HybridWeights,
         tt: TimeTravel,
     ) -> Vec<CognitiveHit> {
-        self.search_time_travel_inner(query_text, query_embedding, now_t, k, weights, tt).0
+        self.search_time_travel_inner(query_text, query_embedding, now_t, k, weights, tt, None).0
     }
 
+    /// What changed about the things the query is about, the best match first: "when did Ana move?".
+    ///
+    /// A change is two versions of a fact (memories with the same `fact_key`) that follow each
+    /// other in valid time and differ in their text. With `between`, only changes in that time
+    /// count, both ends included. Either version can match the query, so "who left the team?" finds
+    /// a change by what was true before it. The further the embedding moved, the higher the score,
+    /// so that new facts come before old ones in other words.
+    pub fn search_changes(
+        &self,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+        between: Option<(f64, f64)>,
+    ) -> Vec<CognitiveChange> {
+        let (from, to) = between.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+        let changed = |older: u32, newer: u32| {
+            older != NONE && newer != NONE && {
+                let at = self.versions[newer as usize].bt.valid_from;
+                let text = |slot: u32| self.slots[slot as usize].text_raw.as_str();
+                from <= at && at <= to && (text(older) != text(newer) || text(newer).is_empty())
+            }
+        };
+        let changes_of = |slot: u32| {
+            let Version { older, newer, .. } = self.versions[slot as usize];
+            [(older, slot), (slot, newer)].into_iter().filter(move |&(a, b)| changed(a, b))
+        };
+        let in_a_change = |slot: u64| changes_of(slot as u32).next().is_some();
+        // Old versions count as much as new ones.
+        let ever = TimeTravel {
+            valid_between: Some((f64::NEG_INFINITY, f64::INFINITY)),
+            ..Default::default()
+        };
+        // Two memories can stand for the same change, and `drift` still reorders them.
+        let wide = k.saturating_mul(5).min(self.slots.len());
+        let (hits, _) = self.search_time_travel_inner(
+            query_text, query_embedding, now_t, wide, weights, ever, Some(&in_a_change),
+        );
+        let mut found: Vec<CognitiveChange> = Vec::new();
+        let mut seen = HashSet::new();
+        for (rank, hit) in hits.iter().enumerate() {
+            for (older, newer) in changes_of(self.id_to_slot[&hit.memory_id] as u32) {
+                // The better one of the two versions comes first.
+                if !seen.insert(newer) {
+                    continue;
+                }
+                let drift = self.drift(older as usize, newer as usize);
+                let moved = drift.map_or(1.0, |d| d.powf(DRIFT_POWER));
+                found.push(CognitiveChange {
+                    before: self.slots[older as usize].memory_id,
+                    after: self.slots[newer as usize].memory_id,
+                    changed_at: self.versions[newer as usize].bt.valid_from,
+                    drift,
+                    score: 60.0 / (60.0 + rank as f32) * moved,
+                });
+            }
+        }
+        // Stable, so that equal ones stay in the order of the search.
+        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        found.truncate(k);
+        found
+    }
+
+    /// The distance between the embeddings of two memories, scaled to length 1.
+    fn drift(&self, a: usize, b: usize) -> Option<f32> {
+        let a = self.exact_vec_f32(a)?;
+        let cos = self.exact_cosine(b, &a, dot_f32(&a, &a).sqrt())?;
+        Some((2.0 - 2.0 * cos).max(0.0).sqrt())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_time_travel_inner(
         &self,
         query_text: &str,
@@ -1654,14 +1751,18 @@ impl AgentCognitiveIndex {
         k: usize,
         weights: HybridWeights,
         tt: TimeTravel,
+        only: Option<&dyn Fn(u64) -> bool>,
     ) -> (Vec<CognitiveHit>, f32) {
         if k == 0 || self.slots.is_empty() {
             return (Vec::new(), 0.0);
         }
         let cand_k = (k * 6).max(32);
         // Nothing outside the world as seen through `tt` may take the place of what is in it.
-        let sees = |slot: u64| tt.sees(&self.versions[slot as usize].bt);
-        let among: Option<&dyn Fn(u64) -> bool> = if tt.is_active() { Some(&sees) } else { None };
+        let sees = |slot: u64| {
+            tt.sees(&self.versions[slot as usize].bt) && only.is_none_or(|only| only(slot))
+        };
+        let among: Option<&dyn Fn(u64) -> bool> =
+            if tt.is_active() || only.is_some() { Some(&sees) } else { None };
 
         // Apply gated kernel online feedback query warp only when feedback or static offset exists.
         let warped_buf: Option<Vec<f32>> = if !query_embedding.is_empty()
@@ -1683,7 +1784,7 @@ impl AgentCognitiveIndex {
             && self.exact_dim == effective_query.len()
         {
             let scored: Vec<(usize, f32)> = if self.exact_live_count <= EXACT_SCAN_MAX {
-                self.exact_scan_semantic(effective_query, cand_k, &tt)
+                self.exact_scan_semantic(effective_query, cand_k, among)
             } else if let Some(ref vidx) = self.vector {
                 // Quantized Stage-1 FastScan over-fetches a candidate pool (skipping redundant
                 // Stage-2 QJL reranking because batched AVX2+F16C exact dot products immediately
@@ -1765,8 +1866,8 @@ impl AgentCognitiveIndex {
             // random walk so invisible/future/expired/superseded passages cannot bridge mass.
             // The graph itself knows which memories are deleted, and which ones are superseded
             // when nobody asks about the past.
-            let past = tt
-                .is_active()
+            let past = among
+                .is_some()
                 .then_some(|slot: u64| sees(slot) && !self.superseded_under(slot as usize, &tt));
             let seed_ents = if query_text.is_empty() {
                 Vec::new()
@@ -2149,6 +2250,7 @@ impl AgentCognitiveIndex {
             k,
             weights,
             TimeTravel::default(),
+            None,
         );
 
         match &self.constraint_schema {
@@ -2372,6 +2474,78 @@ mod bitemporal_tests {
         let at = |v: f64| TimeTravel { as_of_valid: Some(v), ..Default::default() };
         assert_eq!(view(&idx, at(49.0)), vec![(9, false)]);
         assert!(view(&idx, at(50.0)).is_empty(), "valid_to is exclusive");
+    }
+
+    fn changes(idx: &AgentCognitiveIndex, q: &str, between: Option<(f64, f64)>) -> Vec<(u128, u128)> {
+        idx.search_changes(q, &[], 1000.0, 10, HybridWeights::default(), between)
+            .into_iter()
+            .map(|c| (c.before.0, c.after.0))
+            .collect()
+    }
+
+    #[test]
+    fn changes_are_pairs_of_versions_next_to_each_other() {
+        let mut idx = ceo_chain();
+        let sorted = |idx: &AgentCognitiveIndex, between| {
+            let mut found = changes(idx, "who became CEO?", between);
+            found.sort_unstable();
+            found
+        };
+        // Alice until 150, Carol until 200, although Carol was learned last. Then Bob.
+        assert_eq!(sorted(&idx, None), vec![(1, 3), (3, 2)]);
+        assert_eq!(sorted(&idx, Some((150.0, 199.0))), vec![(1, 3)]);
+        assert_eq!(sorted(&idx, Some((151.0, 200.0))), vec![(3, 2)]);
+        assert_eq!(sorted(&idx, Some((201.0, 900.0))), vec![]);
+        assert_eq!(sorted(&idx, Some((f64::NAN, 900.0))), vec![]);
+        // Without Carol, Bob came after Alice.
+        idx.delete(mid(3));
+        assert_eq!(sorted(&idx, None), vec![(1, 2)]);
+        idx.delete(mid(2));
+        assert_eq!(sorted(&idx, None), vec![]);
+    }
+
+    #[test]
+    fn a_change_is_found_by_what_was_before_it() {
+        let mut idx = AgentCognitiveIndex::new();
+        let mut put = |id, text: &str, t, key| idx.insert(mid(id), text, &[], &[], 1e-9, 1.0, t, key);
+        put(1, "Ana lives in Lisbon", 100.0, Some("home of ana"));
+        put(2, "Ana lives in Lisbon", 150.0, Some("home of ana"));
+        put(3, "Ana lives in Oslo", 200.0, Some("home of ana"));
+        put(4, "Lisbon is sunny", 300.0, None);
+        put(5, "Lisbon has trams", 300.0, Some("lisbon"));
+        // Saying it again is no change, and neither are facts with one version.
+        assert_eq!(changes(&idx, "who left Lisbon?", None), vec![(2, 3)]);
+        assert_eq!(idx.search_changes("Lisbon", &[], 1000.0, 9, HybridWeights::default(), None)[0].drift, None);
+        assert!(idx.search_changes("Lisbon", &[], 1000.0, 0, HybridWeights::default(), None).is_empty());
+    }
+
+    #[test]
+    fn new_facts_come_before_old_ones_in_other_words() {
+        for others in [0, EXACT_SCAN_MAX] {
+            let mut idx = AgentCognitiveIndex::new();
+            let near = |i: usize, by: f32| {
+                let mut v = one_hot(i);
+                let next = (i + 1) % v.len();
+                v[next] += by;
+                v
+            };
+            // Memories that match as well but are no change must not crowd the changes out.
+            for i in 0..others {
+                idx.insert(mid(1000 + i as u128), "Ana has a job", &near(0, 0.1), &[], 1e-9, 1.0, 1.0, None);
+            }
+            let mut put = |id, text: &str, v: &[f32], t| {
+                idx.insert(mid(id), text, v, &[], 1e-9, 1.0, t, Some("job of ana"));
+            };
+            put(1, "Ana works at Initech", &near(0, 0.0), 100.0);
+            put(2, "Ana has a job at Initech", &near(0, 0.1), 200.0);
+            put(3, "Ana works at Hooli", &near(1, 0.0), 300.0);
+            let found = idx.search_changes(
+                "where does Ana have a job?", &near(0, 0.1), 1000.0, 10, HybridWeights::default(), None,
+            );
+            let pairs: Vec<_> = found.iter().map(|c| (c.before.0, c.after.0, c.changed_at)).collect();
+            assert_eq!(pairs, vec![(2, 3, 300.0), (1, 2, 200.0)], "{others} others");
+            assert!(found[0].drift.unwrap() > 1.0 && found[1].drift.unwrap() < 0.2, "{found:?}");
+        }
     }
 
     #[test]

@@ -111,6 +111,16 @@ class _KoCognitiveHit(ctypes.Structure):
     ]
 
 
+class _KoCognitiveChange(ctypes.Structure):
+    _fields_ = [
+        ("before", _KoMemoryId),
+        ("after", _KoMemoryId),
+        ("changed_at", ctypes.c_double),
+        ("drift", ctypes.c_float),
+        ("score", ctypes.c_float),
+    ]
+
+
 class _KoHyperbolicHit(ctypes.Structure):
     _fields_ = [
         ("memory_id", _KoMemoryId),
@@ -869,6 +879,15 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.ko_search_cognitive_tt_into.restype = ctypes.c_int
 
+    lib.ko_search_cognitive_changes_into.argtypes = list(lib.ko_search_cognitive.argtypes[:8]) + [
+        ctypes.c_double,  # between lo
+        ctypes.c_double,  # between hi
+        ctypes.POINTER(_KoCognitiveChange),
+        ctypes.c_size_t,  # cap
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_search_cognitive_changes_into.restype = ctypes.c_int
+
     lib.ko_free_cognitive_hits.argtypes = [ctypes.POINTER(_KoCognitiveHit), ctypes.c_size_t]
     lib.ko_free_cognitive_hits.restype = None
 
@@ -1531,6 +1550,59 @@ class KibanOmega:
         if rc != 0:
             raise KibanOmegaError(f"ko_search_cognitive failed: {rc}")
         return _unpack_cognitive_hits_buf(hit_buf, s.out_len.value)
+
+    def search_cognitive_changes(
+        self,
+        agent_id: int,
+        query_text: str,
+        query_embedding: Any = None,
+        now_t: Optional[float] = None,
+        k: int = 10,
+        *,
+        between: Optional[Tuple[Optional[float], Optional[float]]] = None,
+    ) -> list[dict]:
+        """What changed about the things the query is about, the best match first.
+
+        A change is two versions of a fact (memories with the same ``fact_key``) that follow each
+        other in valid time and differ in their text. ``between=(a, b)`` keeps those in that time;
+        ``None`` leaves an end open. Each result has the ids ``before`` and ``after``,
+        ``changed_at``, ``score``, and ``drift``: how far the embedding moved, near 0 for the same
+        fact in other words, or ``None`` without embeddings.
+        """
+        if k <= 0:
+            return []
+        q_b = query_text.encode("utf-8") if query_text else b""
+        emb_ptr, emb_len, _emb_keep = _as_f32_buf(query_embedding)
+        lo, hi = between if between is not None else (None, None)
+        buf = (_KoCognitiveChange * k)()
+        n = ctypes.c_size_t()
+        rc = self._lib.ko_search_cognitive_changes_into(
+            self._ptr,
+            agent_id,
+            q_b,
+            len(q_b),
+            emb_ptr,
+            emb_len,
+            time.time() if now_t is None else now_t,
+            k,
+            math.nan if lo is None else lo,
+            math.nan if hi is None else hi,
+            buf,
+            k,
+            ctypes.byref(n),
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_search_cognitive_changes failed: {rc}")
+        return [
+            {
+                "before": MemoryId(c.before.lo, c.before.hi),
+                "after": MemoryId(c.after.lo, c.after.hi),
+                "changed_at": c.changed_at,
+                "drift": None if math.isnan(c.drift) else c.drift,
+                "score": c.score,
+            }
+            for c in buf[: n.value]
+        ]
 
     @staticmethod
     def _extract_cognitive_hits(

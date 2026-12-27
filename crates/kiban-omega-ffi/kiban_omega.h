@@ -323,6 +323,32 @@ KoStatus ko_search_cognitive_tt_into(
     size_t *out_len
 );
 
+/* One change of a fact: the version that was replaced, and the next one. */
+typedef struct KoCognitiveChange {
+    KoMemoryId before;
+    KoMemoryId after;
+    double changed_at; /* valid_from of the new version */
+    float drift; /* distance of their unit embeddings; NaN if one has none */
+    float score;
+} KoCognitiveChange;
+
+/* Changes of facts that match a query, the best first. NaN leaves an end of between open. */
+KoStatus ko_search_cognitive_changes_into(
+    KoDb *db,
+    uint32_t agent_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    double between_lo,
+    double between_hi,
+    KoCognitiveChange *out_buf,
+    size_t cap,
+    size_t *out_len
+);
+
 void ko_free_cognitive_hits(KoCognitiveHit *ptr, size_t len);
 
 typedef struct KoHyperbolicHit {
