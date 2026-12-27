@@ -83,6 +83,32 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                 self.assertEqual(len(hits_a), 2)
                 self.assertEqual(hits_a[0]["memory_id"], m_a)
 
+    def test_search_cognitive_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp) as db:
+                put = lambda text, vec, t: db.put_memory_cognitive(  # noqa: E731
+                    1, text, embedding=vec, fact_key="home of ana", ts_secs=t, valid_from=t, tx_time=t
+                )[0]
+                lisbon = put("Ana lives in Lisbon", [1.0, 0.0, 0.0, 0.0], 100.0)
+                again = put("Lisbon is where Ana lives", _norm([1.0, 0.1, 0.0, 0.0]), 200.0)
+                oslo = put("Ana moved to Oslo", [0.0, 0.0, 1.0, 0.0], 300.0)
+            # The versions are linked again when the store is opened.
+            with KibanOmega(tmp) as db:
+                find = lambda **kw: db.search_cognitive_changes(  # noqa: E731
+                    1, "when did Ana move?", [0.5, 0.0, 0.5, 0.0], now_t=400.0, **kw
+                )
+                moved, reworded = find()
+                self.assertEqual((moved["before"], moved["after"]), (again, oslo))
+                self.assertEqual(moved["changed_at"], 300.0)
+                self.assertGreater(moved["drift"], 1.0)
+                self.assertEqual((reworded["before"], reworded["after"]), (lisbon, again))
+                self.assertLess(reworded["drift"], 0.2)
+                self.assertEqual([c["after"] for c in find(between=(None, 200.0))], [again])
+                self.assertEqual([c["after"] for c in find(between=(201.0, None))], [oslo])
+                self.assertEqual(len(find(k=1)), 1)
+                self.assertEqual(find(k=0), [])
+                self.assertEqual(db.search_cognitive_changes(2, "when did Ana move?"), [])
+
     def test_put_memory_with_context_and_search_cognitive_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with KibanOmega(tmp, num_lanes=2) as db:

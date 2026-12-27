@@ -95,6 +95,9 @@ let hits = db.search_cognitive(42, "where does Ana live?", &q, now, 5, HybridWei
 let march = TimeTravel { as_of_valid: Some(march), ..Default::default() };
 let hits = db.search_cognitive_time_travel(42, "where does Ana live?", &q, now, 5, HybridWeights::default(), march);
 
+// What changed? Lisbon before, Oslo after, in June.
+let moves = db.search_cognitive_changes(42, "when did Ana move?", &q, now, 5, HybridWeights::default(), None);
+
 // Say nothing before the memories behind it are on disk.
 let mut causes = CausalTokenVec::default();
 causes.record_token(token);
