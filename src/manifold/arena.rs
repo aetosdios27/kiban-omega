@@ -2,7 +2,10 @@
 //! order-preserving GC relocation, and `O(1)` granule-level live-bitmap + rank1
 //! directory (`new_offset = rank1(live, old_granule) * GRANULE_SIZE`).
 
+use std::sync::Arc;
+
 use crate::manifold::memory_id::{MemoryId, fast_crc32};
+use crate::manifold::scratch::{Bytes, Scratch};
 
 /// Record header magic (`"KΩ"`).
 const RECORD_MAGIC: u16 = 0x4B57;
@@ -52,7 +55,7 @@ pub struct GcStats {
 #[derive(Clone, Debug)]
 struct ValueArena {
     epoch: u32,
-    data: Vec<u8>,
+    data: Bytes,
     live_records: usize,
     live_bytes: usize,
     total_bytes: usize,
@@ -60,10 +63,10 @@ struct ValueArena {
 }
 
 impl ValueArena {
-    fn new(epoch: u32, capacity: usize) -> Self {
+    fn new(epoch: u32, capacity: usize, scratch: Option<&Arc<Scratch>>) -> Self {
         Self {
             epoch,
-            data: Vec::with_capacity(capacity),
+            data: Bytes::with_capacity(capacity, scratch),
             live_records: 0,
             live_bytes: 0,
             total_bytes: 0,
@@ -177,6 +180,20 @@ pub struct ValueManifold {
     remaps: Vec<Option<GranuleRankRemap>>,
     active_arena: u32,
     total_live_records: usize,
+    /// Where the arenas are, if not in RAM.
+    scratch: Option<Arc<Scratch>>,
+}
+
+/// The [`RECORD_HEADER_LEN`] bytes before a payload.
+#[inline]
+fn header(flags: u16, len: usize, id: MemoryId, crc: u32) -> [u8; RECORD_HEADER_LEN] {
+    let mut h = [0; RECORD_HEADER_LEN];
+    h[0..2].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+    h[2..4].copy_from_slice(&flags.to_le_bytes());
+    h[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    h[8..24].copy_from_slice(&id.to_le_bytes());
+    h[24..28].copy_from_slice(&crc.to_le_bytes());
+    h
 }
 
 impl ValueManifold {
@@ -196,9 +213,19 @@ impl ValueManifold {
     /// concurrent shards never contend and `shard = id.arena_id() % num_shards`
     /// resolves in O(1) with zero lookup table.
     pub fn with_shard(shard_id: u32, num_shards: u32, arena_capacity: usize) -> Self {
+        Self::with_scratch(shard_id, num_shards, arena_capacity, None)
+    }
+
+    /// Like [`Self::with_shard`], with the arenas in a file.
+    pub(crate) fn with_scratch(
+        shard_id: u32,
+        num_shards: u32,
+        arena_capacity: usize,
+        scratch: Option<Arc<Scratch>>,
+    ) -> Self {
         assert!(arena_capacity >= 256, "arena_capacity must be >= 256 bytes");
         assert!(num_shards >= 1 && shard_id < num_shards);
-        let first = ValueArena::new(0, arena_capacity);
+        let first = ValueArena::new(0, arena_capacity, scratch.as_ref());
         Self {
             epoch: 0,
             arena_capacity,
@@ -208,6 +235,19 @@ impl ValueManifold {
             remaps: vec![None],
             active_arena: 0,
             total_live_records: 0,
+            scratch,
+        }
+    }
+
+    pub(crate) fn scratch(&self) -> Option<&Arc<Scratch>> {
+        self.scratch.as_ref()
+    }
+
+    /// Gives back the RAM that reading arenas in a file takes, once in a while.
+    #[inline]
+    fn has_read(&self) {
+        if self.scratch.as_ref().is_some_and(|s| s.has_read_much()) {
+            self.arenas.iter().for_each(|a| a.data.let_go());
         }
     }
 
@@ -302,7 +342,7 @@ impl ValueManifold {
     fn alloc_arena(&mut self, min_bytes: usize) -> u32 {
         let cap = self.arena_capacity.max(min_bytes);
         let id = self.arenas.len() as u32;
-        self.arenas.push(ValueArena::new(self.epoch, cap));
+        self.arenas.push(ValueArena::new(self.epoch, cap, self.scratch.as_ref()));
         self.remaps.push(None);
         id
     }
@@ -364,15 +404,13 @@ impl ValueManifold {
         };
         while self.arenas.len() <= target_arena {
             let cap = self.arena_capacity;
-            self.arenas.push(ValueArena::new(id.epoch(), cap));
+            self.arenas.push(ValueArena::new(id.epoch(), cap, self.scratch.as_ref()));
             self.remaps.push(None);
         }
         let arena = &mut self.arenas[target_arena];
         let target_off = id.offset() as usize;
         let end = target_off + align_up_granule(RECORD_HEADER_LEN);
-        if arena.data.len() < end {
-            arena.data.resize(end, 0);
-        }
+        arena.data.grow(end);
         // Never clobber a live record that happened to share an offset in a newer replay.
         let existing_magic = u16::from_le_bytes([arena.data[target_off], arena.data[target_off + 1]]);
         let existing_flags =
@@ -384,16 +422,11 @@ impl ValueManifold {
                     .unwrap(),
             );
             if existing_id == id {
-                arena.data[target_off + 2..target_off + 4]
-                    .copy_from_slice(&FLAG_TOMBSTONE.to_le_bytes());
+                arena.data.put(target_off + 2, &FLAG_TOMBSTONE.to_le_bytes());
             }
             return;
         }
-        arena.data[target_off..target_off + 2].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
-        arena.data[target_off + 2..target_off + 4].copy_from_slice(&FLAG_TOMBSTONE.to_le_bytes());
-        arena.data[target_off + 4..target_off + 8].copy_from_slice(&0u32.to_le_bytes());
-        arena.data[target_off + 8..target_off + 24].copy_from_slice(&id.to_le_bytes());
-        arena.data[target_off + 24..target_off + 28].copy_from_slice(&0u32.to_le_bytes());
+        arena.data.put(target_off, &header(FLAG_TOMBSTONE, 0, id, 0));
         arena.total_bytes = arena.total_bytes.max(end);
     }
 
@@ -411,16 +444,14 @@ impl ValueManifold {
             .expect("replay_put_with_id_flagged called on wrong shard");
         while self.arenas.len() <= target_arena {
             let cap = self.arena_capacity;
-            self.arenas.push(ValueArena::new(id.epoch(), cap));
+            self.arenas.push(ValueArena::new(id.epoch(), cap, self.scratch.as_ref()));
             self.remaps.push(None);
         }
         let arena = &mut self.arenas[target_arena];
         let target_off = id.offset() as usize;
         let aligned_len = align_up_granule(RECORD_HEADER_LEN + value.len());
         let end = target_off + aligned_len;
-        if arena.data.len() < end {
-            arena.data.resize(end, 0);
-        }
+        arena.data.grow(end);
 
         // Idempotent replay: if this exact record was already replayed, don't double-count.
         let existing_magic = u16::from_le_bytes([arena.data[target_off], arena.data[target_off + 1]]);
@@ -437,14 +468,7 @@ impl ValueManifold {
             FLAG_LIVE
         };
         let payload_crc = fast_crc32(value);
-        arena.data[target_off..target_off + 2].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
-        arena.data[target_off + 2..target_off + 4].copy_from_slice(&flags.to_le_bytes());
-        arena.data[target_off + 4..target_off + 8]
-            .copy_from_slice(&(value.len() as u32).to_le_bytes());
-        arena.data[target_off + 8..target_off + 24].copy_from_slice(&id.to_le_bytes());
-        arena.data[target_off + 24..target_off + 28].copy_from_slice(&payload_crc.to_le_bytes());
-        arena.data[target_off + RECORD_HEADER_LEN..target_off + RECORD_HEADER_LEN + value.len()]
-            .copy_from_slice(value);
+        arena.data.put_record(target_off, &header(flags, value.len(), id, payload_crc), value);
 
         if !already_present {
             arena.live_records += 1;
@@ -469,16 +493,7 @@ impl ValueManifold {
         let aligned_len = align_up_granule(raw_len);
         let pad = aligned_len - raw_len;
 
-        arena.data.reserve(aligned_len);
-        arena.data.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-        arena.data.extend_from_slice(&flags.to_le_bytes());
-        arena.data.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        arena.data.extend_from_slice(&id.to_le_bytes());
-        arena.data.extend_from_slice(&payload_crc.to_le_bytes());
-        arena.data.extend_from_slice(value);
-        if pad > 0 {
-            arena.data.resize(arena.data.len() + pad, 0);
-        }
+        arena.data.append(&header(flags, value.len(), id, payload_crc), value, pad);
 
         arena.live_records += 1;
         arena.live_bytes += aligned_len;
@@ -515,6 +530,7 @@ impl ValueManifold {
     /// for uncompressed records also verifies `id.verify_check_bits`.
     #[inline]
     pub fn get_with_flags(&self, id: MemoryId) -> Result<Option<(&[u8], bool)>, ManifoldError> {
+        self.has_read();
         let Some((arena_id, offset)) = self.resolve_location(id.arena_id(), id.offset()) else {
             return Ok(None);
         };
@@ -560,6 +576,7 @@ impl ValueManifold {
 
     /// Inspects a live record directly at `(arena_id, offset)` (used by cold compaction).
     pub fn get_at_locator(&self, arena_id: u32, offset: u64) -> Option<(MemoryId, &[u8], bool)> {
+        self.has_read();
         let (aid, off_u64) = self.resolve_location(arena_id, offset)?;
         let arena = self.arenas.get(aid)?;
         let off = off_u64 as usize;
@@ -627,11 +644,7 @@ impl ValueManifold {
         }
         let comp_crc = fast_crc32(compressed);
         let flags = (FLAG_LIVE | FLAG_COMPRESSED) | ((slack_granules as u16) << FLAG_SLACK_SHIFT);
-        arena.data[off + 2..off + 4].copy_from_slice(&flags.to_le_bytes());
-        arena.data[off + 4..off + 8].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
-        arena.data[off + 24..off + 28].copy_from_slice(&comp_crc.to_le_bytes());
-        arena.data[off + RECORD_HEADER_LEN..off + RECORD_HEADER_LEN + compressed.len()]
-            .copy_from_slice(compressed);
+        arena.data.put_record(off, &header(flags, compressed.len(), id, comp_crc), compressed);
         true
     }
 
@@ -669,9 +682,7 @@ impl ValueManifold {
         ]) as usize;
         let slack_granules = (flags >> FLAG_SLACK_SHIFT) as usize;
         let tomb_flags = FLAG_TOMBSTONE | (flags & !FLAG_MASK);
-        let tomb = tomb_flags.to_le_bytes();
-        arena.data[off + 2] = tomb[0];
-        arena.data[off + 3] = tomb[1];
+        arena.data.put(off + 2, &tomb_flags.to_le_bytes());
 
         let aligned_len = align_up_granule(RECORD_HEADER_LEN + payload_len);
         let slot_len = aligned_len + slack_granules * GRANULE_SIZE;
@@ -691,7 +702,7 @@ impl ValueManifold {
             // Compressing in place leaves the end of the longer payload in the slack.
             let end = off + align_up_granule(RECORD_HEADER_LEN + len) + slack * GRANULE_SIZE;
             let end = end.min(data.len());
-            data[off + RECORD_HEADER_LEN..end].fill(0);
+            data.put(off + RECORD_HEADER_LEN, &vec![0; end - off - RECORD_HEADER_LEN]);
         }
         Ok(deleted)
     }
@@ -882,7 +893,7 @@ impl ValueManifold {
             };
             let data_len = read_u64(&mut c)? as usize;
             let data_end = c.checked_add(data_len)?;
-            let data = buf.get(c..data_end)?.to_vec();
+            let data = Bytes::Ram(buf.get(c..data_end)?.to_vec());
             c = data_end;
             arenas.push(ValueArena {
                 epoch: a_epoch,
@@ -943,6 +954,7 @@ impl ValueManifold {
                 remaps,
                 active_arena,
                 total_live_records,
+                scratch: None,
             },
             c,
         ))
@@ -953,7 +965,8 @@ impl ValueManifold {
         let local_idx = self
             .to_local_arena(arena_id)
             .expect("arena_id belongs to another shard");
-        self.arenas[local_idx].data[byte_offset] ^= 0x01;
+        let data = &mut self.arenas[local_idx].data;
+        data.put(byte_offset, &[data[byte_offset] ^ 0x01]);
     }
 }
 

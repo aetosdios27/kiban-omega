@@ -607,6 +607,148 @@ fn open_frame_rewrites_never_lose_acknowledged_writes_3k_seeds() {
     }
 }
 
+/// Runs something in the middle of an `fdatasync`, before it has made anything durable.
+struct DuringSync {
+    inner: Arc<SimBackend>,
+    hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl crate::wal::StorageBackend for DuringSync {
+    fn write_frame(&self, l: u16, i: u64, f: &[u8; crate::wal::FRAME_SIZE]) -> std::io::Result<()> {
+        self.inner.write_frame(l, i, f)
+    }
+    fn fdatasync_lane(&self, l: u16) -> std::io::Result<()> {
+        // Only what is written by now is covered, as with a real one that is slow to return.
+        let covered = self.inner.kill();
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected fdatasync failure"));
+        }
+        self.inner.settle(&covered, l);
+        Ok(())
+    }
+    fn read_frame(&self, l: u16, i: u64, o: &mut [u8; crate::wal::FRAME_SIZE]) -> std::io::Result<bool> {
+        self.inner.read_frame(l, i, o)
+    }
+    fn lane_frame_count(&self, l: u16) -> std::io::Result<u64> {
+        self.inner.lane_frame_count(l)
+    }
+    fn write_parity_frame(&self, l: u16, s: u64, f: &[u8; crate::wal::FRAME_SIZE]) -> std::io::Result<()> {
+        self.inner.write_parity_frame(l, s, f)
+    }
+    fn fdatasync_parity(&self, l: u16) -> std::io::Result<()> {
+        self.inner.fdatasync_parity(l)
+    }
+    fn truncate_lane(&self, l: u16, data: u64, parity: u64) -> std::io::Result<()> {
+        self.inner.truncate_lane(l, data, parity)
+    }
+    fn read_parity_frame(&self, l: u16, s: u64, o: &mut [u8; crate::wal::FRAME_SIZE]) -> std::io::Result<bool> {
+        self.inner.read_parity_frame(l, s, o)
+    }
+}
+
+/// Writes that only wait for the page cache go on during an `fdatasync`. Whenever the process
+/// dies, every one of them that returned is there. Whenever the power goes, every write that waited
+/// for the disk is, whatever happened to the unsynced frames. Syncs may also fail and be repeated.
+#[test]
+fn writes_during_a_sync_endanger_nothing_1k_seeds() {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering::SeqCst;
+    type Records = Vec<(Vec<u8>, Vec<u8>)>;
+    let prefix = b"ag:open:";
+    thread_local!(static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    let now = &SEED;
+    let check = move |disk: &SimBackend, records: &Records, what: &str| {
+        let rec = WalEngine::recover(disk, 1, 64 * 1024, true).unwrap();
+        for (key, value) in records {
+            let entry = rec.state.live_keys.get(key);
+            let entry = entry.unwrap_or_else(|| panic!("seed {}, {what}: lost {}", now.get(), String::from_utf8_lossy(key)));
+            let found = rec.state.manifold.get_at_locator(entry.locator.arena_id(), entry.locator.offset());
+            assert_eq!(found.unwrap().1, &value[..], "{what}");
+        }
+        rec
+    };
+    for seed in 0..1_000u64 {
+        SEED.set(seed);
+        let mut rng = Rng::new(seed ^ 0x5EED_0F5C);
+        let mut disk = Arc::new(SimBackend::new(1));
+        let mut recovered = None;
+        let mut durable = Records::new();
+        for life in 0..3u64 {
+            let backend = Arc::new(DuringSync {
+                inner: Arc::clone(&disk),
+                hook: Mutex::new(None),
+                fail: false.into(),
+            });
+            let cfg = WalConfig {
+                num_lanes: 1,
+                enable_parity: rng.next_u64().is_multiple_of(2),
+                bg_flush_interval: Duration::from_millis(10),
+                arena_capacity: 64 * 1024,
+            };
+            let engine = Arc::new(match recovered.take() {
+                None => WalEngine::new(Arc::clone(&backend), cfg),
+                Some(r) => WalEngine::from_recovered(Arc::clone(&backend), cfg, r),
+            });
+            let written = Arc::new(Mutex::new(durable.clone()));
+            let names = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // Some small ones that share a frame, some that fill it and some that need several.
+            let longest = [60, 400, 1_700, 6_000][(rng.next_u64() % 4) as usize];
+            let write_some = {
+                let (engine, written) = (Arc::downgrade(&engine), Arc::clone(&written));
+                move |rng: &mut Rng| {
+                    let engine = engine.upgrade().unwrap();
+                    for _ in 0..rng.next_u64() % 6 {
+                        let name = names.fetch_add(1, SeqCst);
+                        let key = format!("ag:open:{life}:{name}").into_bytes();
+                        let len = 1 + rng.next_u64() as usize % longest;
+                        let value: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+                        let (_, token) = engine.put(0, prefix, &key, &value, None, None).unwrap();
+                        engine.wait_written(token).unwrap();
+                        written.lock().unwrap().push((key, value));
+                    }
+                }
+            };
+            for _ in 0..1 + rng.next_u64() % 12 {
+                write_some(&mut rng);
+                let mut covered = written.lock().unwrap().clone();
+                if !rng.next_u64().is_multiple_of(3) {
+                    let (write_some, written) = (write_some.clone(), Arc::clone(&written));
+                    let (inner, before) = (Arc::clone(&disk), durable.clone());
+                    let mut rng = Rng::new(rng.next_u64());
+                    *backend.hook.lock().unwrap() = Some(Box::new(move || {
+                        write_some(&mut rng);
+                        check(&inner.kill(), &written.lock().unwrap(), "killed during a sync");
+                        let after = inner.crash_and_reboot(rng.next_u64());
+                        check(&after, &before, "power cut during a sync");
+                    }));
+                }
+                let fail = rng.next_u64().is_multiple_of(5);
+                backend.fail.store(fail, SeqCst);
+                let synced = engine.flush_and_sync_lane(0);
+                if synced.is_ok() {
+                    durable.append(&mut covered.split_off(durable.len()));
+                }
+                *backend.hook.lock().unwrap() = None;
+                check(&disk.kill(), &written.lock().unwrap(), "killed");
+                check(&disk.crash_and_reboot(rng.next_u64()), &durable, "power cut");
+            }
+            write_some(&mut rng);
+            let after = Arc::new(if rng.next_u64().is_multiple_of(2) {
+                durable = written.lock().unwrap().clone();
+                disk.kill()
+            } else {
+                disk.crash_and_reboot(rng.next_u64())
+            });
+            recovered = Some(check(&after, &durable, "between lives"));
+            disk = after;
+        }
+    }
+}
+
 /// Exercise public DB replay, including state that WAL-only oracles cannot see.
 #[test]
 fn crash_reopen_preserves_binary_values_and_decay() {

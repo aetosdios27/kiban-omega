@@ -23,6 +23,7 @@ pub use lattice::{
     KeySetSummary, PrefixBitmask,
 };
 pub use seqlock::AtomicSeqlock;
+pub(crate) use seqlock::SeqlockTable;
 pub use topk::{TopKEntry, TopKLattice, ValueLocator};
 
 #[cfg(test)]

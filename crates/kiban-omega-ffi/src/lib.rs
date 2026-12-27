@@ -18,7 +18,7 @@ use kiban_omega::retrieval::anchor_verify::{
     AbstentionDecision, ConstraintSchema, PredicateRule, Reason,
 };
 use kiban_omega::retrieval::session_burst::TypedCoverageConfig;
-use kiban_omega::wal::{CausalTokenVec, FileBackend, MAX_CAUSAL_LANES};
+use kiban_omega::wal::{CausalTokenVec, Durability, DurabilityToken, FileBackend, MAX_CAUSAL_LANES};
 
 /// Opaque database handle exposed over the C ABI.
 pub struct KoDb {
@@ -96,7 +96,26 @@ pub unsafe extern "C" fn ko_open(
     enable_parity: c_int,
     out_db: *mut *mut KoDb,
 ) -> KoStatus {
+    let flags = if enable_parity != 0 { KO_OPEN_PARITY } else { 0 };
+    unsafe { ko_open_flags(dir_utf8, num_lanes, flags, out_db) }
+}
+
+pub const KO_OPEN_PARITY: u32 = 1;
+pub const KO_OPEN_LOW_MEMORY: u32 = 2;
+
+/// Like [`ko_open`], with any of the `KO_OPEN_*` flags. [`KO_OPEN_LOW_MEMORY`] is
+/// [`KibanOmegaOptions::low_memory`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_open_flags(
+    dir_utf8: *const c_char,
+    num_lanes: u32,
+    flags: u32,
+    out_db: *mut *mut KoDb,
+) -> KoStatus {
     guard(|| {
+        if flags & !(KO_OPEN_PARITY | KO_OPEN_LOW_MEMORY) != 0 {
+            return KoStatus::ErrInvalidArg;
+        }
         if dir_utf8.is_null() || out_db.is_null() || num_lanes == 0 {
             return KoStatus::ErrInvalidArg;
         }
@@ -105,7 +124,8 @@ pub unsafe extern "C" fn ko_open(
         };
         let opts = KibanOmegaOptions {
             num_lanes: (num_lanes as usize).min(MAX_CAUSAL_LANES),
-            enable_parity: enable_parity != 0,
+            enable_parity: flags & KO_OPEN_PARITY != 0,
+            low_memory: flags & KO_OPEN_LOW_MEMORY != 0,
             ..KibanOmegaOptions::default()
         };
         match KibanOmega::open(Path::new(path_str), opts) {
@@ -452,6 +472,31 @@ pub unsafe extern "C" fn ko_output_gate(
             unsafe { *out_was_already_durable = c_int::from(stats.was_already_durable) };
         }
         KoStatus::Ok
+    })
+}
+
+/// [`Durability::Normal`] and [`Durability::Full`].
+pub const KO_DURABILITY_NORMAL: c_int = 1;
+pub const KO_DURABILITY_FULL: c_int = 2;
+
+/// Waits until the write behind `token`, and every earlier one of its lane, survives what
+/// `durability` says: see [`KibanOmega::commit`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_commit(db: *mut KoDb, token: KoDurabilityToken, durability: c_int) -> KoStatus {
+    guard(|| {
+        if db.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let durability = match durability {
+            KO_DURABILITY_NORMAL => Durability::Normal,
+            KO_DURABILITY_FULL => Durability::Full,
+            _ => return KoStatus::ErrInvalidArg,
+        };
+        let token = DurabilityToken { lane_id: token.lane_id, lsn: token.lsn };
+        match unsafe { &*db }.inner.commit(token, durability) {
+            Ok(()) => KoStatus::Ok,
+            Err(_) => KoStatus::ErrIo,
+        }
     })
 }
 
@@ -2201,6 +2246,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn open_flags_and_commit() {
+        let dir = temp_dir("flags");
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let open = |flags| {
+            let mut db: *mut KoDb = std::ptr::null_mut();
+            (unsafe { ko_open_flags(dir_c.as_ptr(), 1, flags, &mut db) }, db)
+        };
+        assert_eq!(open(4), (KoStatus::ErrInvalidArg, std::ptr::null_mut()));
+        let mut ids = Vec::new();
+        for flags in [KO_OPEN_LOW_MEMORY, 0, KO_OPEN_LOW_MEMORY] {
+            let (status, db) = open(flags);
+            assert_eq!(status, KoStatus::Ok);
+            for durability in [KO_DURABILITY_NORMAL, KO_DURABILITY_FULL, 0] {
+                let (mut id, mut tok) = (KoMemoryId::default(), KoDurabilityToken::default());
+                let text = format!("memory {}", ids.len());
+                let put = unsafe { ko_put_new(db, 1, 1.0, 0.0, text.as_ptr(), text.len(), &mut id, &mut tok) };
+                assert_eq!(put, KoStatus::Ok);
+                let want = if durability == 0 { KoStatus::ErrInvalidArg } else { KoStatus::Ok };
+                assert_eq!(unsafe { ko_commit(db, tok, durability) }, want);
+                ids.push((id, text));
+            }
+            for (id, text) in &ids {
+                let kept = unsafe { &*db }.inner.get_id((*id).into()).unwrap();
+                assert_eq!(kept.as_deref(), Some(text.as_bytes()));
+            }
+            unsafe { ko_close(db) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! one array over the memories. The best are then picked from that array.
 
 use std::cell::Cell;
+use super::names::{Ids, Names};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
@@ -265,6 +266,35 @@ struct Posting {
     len: u16,
 }
 
+/// The memories that use a term. For most terms that is one, and then it needs no allocation.
+#[derive(Clone, Debug)]
+enum Uses {
+    One(Posting),
+    Many(Vec<Posting>),
+}
+
+impl Uses {
+    fn push(&mut self, posting: Posting) {
+        match self {
+            Self::Many(all) if all.is_empty() => *self = Self::One(posting),
+            Self::Many(all) => all.push(posting),
+            Self::One(first) => *self = Self::Many(vec![*first, posting]),
+        }
+    }
+}
+
+impl std::ops::Deref for Uses {
+    type Target = [Posting];
+
+    #[inline]
+    fn deref(&self) -> &[Posting] {
+        match self {
+            Self::One(posting) => std::slice::from_ref(posting),
+            Self::Many(all) => all,
+        }
+    }
+}
+
 /// Stands for all lengths that do not fit. Those are in `doc_lens`.
 const LONG: u16 = u16::MAX;
 
@@ -369,10 +399,10 @@ unsafe fn add_term_avx2<const TOUCH: bool>(
 /// An index of all words in the memories' texts.
 #[derive(Clone, Debug)]
 pub struct SeismicIndex {
-    term_to_id: HashMap<String, u32, FxBuildHasher>,
+    terms: Names,
     /// For every term its postings, by rising slot.
-    postings: Vec<Vec<Posting>>,
-    ext_ids: Vec<u64>,
+    postings: Vec<Uses>,
+    ext_ids: Ids,
     /// `doc_len as f32` for live docs (`>= 1.0`), `0.0` for deleted docs.
     doc_lens: Vec<f32>,
     id_to_slot: HashMap<u64, u32, FxBuildHasher>,
@@ -395,9 +425,9 @@ impl Default for SeismicIndex {
 impl SeismicIndex {
     pub fn new() -> Self {
         Self {
-            term_to_id: HashMap::with_hasher(FxBuildHasher),
+            terms: Names::default(),
             postings: Vec::new(),
-            ext_ids: Vec::new(),
+            ext_ids: Ids::default(),
             doc_lens: Vec::new(),
             id_to_slot: HashMap::with_hasher(FxBuildHasher),
             sequential_ids: true,
@@ -409,7 +439,6 @@ impl SeismicIndex {
     }
 
     pub fn reserve_docs(&mut self, additional: usize) {
-        self.ext_ids.reserve(additional);
         self.doc_lens.reserve(additional);
     }
 
@@ -429,7 +458,7 @@ impl SeismicIndex {
         }
         self.sequential_ids = false;
         self.id_to_slot.reserve(self.ext_ids.len());
-        for (slot, &ext_id) in self.ext_ids.iter().enumerate() {
+        for (slot, ext_id) in self.ext_ids.iter().enumerate() {
             self.id_to_slot.insert(ext_id, slot as u32);
         }
     }
@@ -455,18 +484,11 @@ impl SeismicIndex {
         // Tokenize and intern terms with zero String allocations for existing vocabulary.
         let mut scratch = std::mem::take(&mut self.insert_scratch);
         scratch.clear();
-        let term_to_id = &mut self.term_to_id;
-        let postings = &mut self.postings;
         for_each_token(text, |tok| {
-            let tid = if let Some(&existing) = term_to_id.get(tok) {
-                existing
-            } else {
-                let new_id = postings.len() as u32;
-                term_to_id.insert(tok.to_string(), new_id);
-                postings.push(Vec::new());
-                new_id
-            };
-            scratch.push(tid);
+            scratch.push(self.terms.find(tok).unwrap_or_else(|| {
+                self.postings.push(Uses::Many(Vec::new()));
+                self.terms.add(tok)
+            }));
         });
 
         let doc_len = scratch.len().max(1);
@@ -487,15 +509,18 @@ impl SeismicIndex {
         self.insert_scratch = scratch;
     }
 
-    /// Marks `id` as deleted in `O(1)`.
-    pub fn delete(&mut self, id: u64) -> bool {
-        let slot_opt = if self.sequential_ids {
-            let s = id as usize;
-            (s < self.doc_lens.len()).then_some(s)
+    #[inline]
+    fn slot_of(&self, id: u64) -> Option<usize> {
+        if self.sequential_ids {
+            Some(id as usize).filter(|&s| s < self.doc_lens.len())
         } else {
             self.id_to_slot.get(&id).map(|&s| s as usize)
-        };
-        if let Some(slot) = slot_opt
+        }
+    }
+
+    /// Marks `id` as deleted in `O(1)`.
+    pub fn delete(&mut self, id: u64) -> bool {
+        if let Some(slot) = self.slot_of(id)
             && self.doc_lens[slot] > 0.0
         {
             self.doc_lens[slot] = 0.0;
@@ -510,7 +535,7 @@ impl SeismicIndex {
     fn collect_query_terms(&self, query: &str, out: &mut Vec<(u32, f32)>) {
         out.clear();
         for_each_token(query, |tok| {
-            if let Some(&tid) = self.term_to_id.get(tok) {
+            if let Some(tid) = self.terms.find(tok) {
                 if let Some(entry) = out.iter_mut().find(|e| e.0 == tid) {
                     entry.1 += 1.0;
                 } else {
@@ -532,6 +557,19 @@ impl SeismicIndex {
         k: usize,
         among: Option<&dyn Fn(u64) -> bool>,
     ) -> Vec<SparseHit> {
+        self.search_and_score(query, k, among, &mut [])
+    }
+
+    /// Like [`Self::search_among`], and also scores the memories in `also`, whether or not they
+    /// are among the best. One that has none of the words or is not here scores 0.
+    pub(crate) fn search_and_score(
+        &self,
+        query: &str,
+        k: usize,
+        among: Option<&dyn Fn(u64) -> bool>,
+        also: &mut [(u64, f32)],
+    ) -> Vec<SparseHit> {
+        also.iter_mut().for_each(|a| a.1 = 0.0);
         if k == 0 || self.live_count == 0 || query.is_empty() {
             return Vec::new();
         }
@@ -545,7 +583,7 @@ impl SeismicIndex {
             Term { postings, weight: q_weight * idf * BM25_K1_PLUS_1, done: 0 }
         };
         let mut terms: Vec<Term> = scratch.q_terms.iter().map(term).collect();
-        let hits = self.best(&mut terms, k, among, &mut scratch);
+        let hits = self.best(&mut terms, k, among, &mut scratch, also);
         SCRATCH.set(scratch);
         hits
     }
@@ -556,6 +594,7 @@ impl SeismicIndex {
         k: usize,
         among: Option<&dyn Fn(u64) -> bool>,
         scratch: &mut Scratch,
+        also: &mut [(u64, f32)],
     ) -> Vec<SparseHit> {
         let slots = self.ext_ids.len();
         let per_len = BM25_K1_B / (self.total_tokens as f32 / slots as f32).max(1.0);
@@ -563,7 +602,7 @@ impl SeismicIndex {
         let few = postings * 8 < slots;
         let all_count = self.live_count == slots && among.is_none();
         let counts = |slot: usize| {
-            self.doc_lens[slot] > 0.0 && among.is_none_or(|among| among(self.ext_ids[slot]))
+            self.doc_lens[slot] > 0.0 && among.is_none_or(|among| among(self.ext_ids.at(slot)))
         };
 
         let Scratch { scores, touched, packed, found, .. } = scratch;
@@ -580,6 +619,14 @@ impl SeismicIndex {
                     self.add_term::<true>(term, (start, end), per_len, scores, touched);
                 } else {
                     self.add_term::<false>(term, (start, end), per_len, scores, touched);
+                }
+            }
+            for (id, score) in &mut *also {
+                if let Some(slot) = self.slot_of(*id)
+                    && (start..end).contains(&slot)
+                    && self.doc_lens[slot] > 0.0
+                {
+                    *score = scores[slot - start];
                 }
             }
             if few {
@@ -610,7 +657,7 @@ impl SeismicIndex {
                 }
                 want = want.saturating_mul(8);
             }
-            best.extend(found.iter().map(|&i| rank(self.ext_ids[slot(i)], seen[i as usize])));
+            best.extend(found.iter().map(|&i| rank(self.ext_ids.at(slot(i)), seen[i as usize])));
             if best.len() >= k {
                 best.select_nth_unstable(k - 1);
                 best.truncate(k);
@@ -710,7 +757,7 @@ mod tests {
             let postings = &idx.postings[tid as usize];
             let (n, df) = (n as f32, postings.len() as f32);
             let weight = q_weight * ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01) * 2.2;
-            for p in postings {
+            for p in postings.iter() {
                 let len = idx.doc_lens[p.slot as usize];
                 if len > 0.0 {
                     let below = f32::from(p.tf) + BM25_K1_ONE_MINUS_B + len * per_len;
@@ -720,7 +767,7 @@ mod tests {
         }
         let mut hits: Vec<SparseHit> = (0..n)
             .filter(|&slot| scores[slot] > 0.0)
-            .map(|slot| SparseHit { id: idx.ext_ids[slot], score: scores[slot] })
+            .map(|slot| SparseHit { id: idx.ext_ids.at(slot), score: scores[slot] })
             .collect();
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
         hits.truncate(k);
@@ -758,6 +805,14 @@ mod tests {
                 for k in [1, 7, 60, 600] {
                     let (hits, plain) = (idx.search(q, k), plain_search(&idx, q, k));
                     assert_eq!(hits, plain, "{memories} memories, {q}, k = {k}");
+                    let mut also: Vec<(u64, f32)> =
+                        (0..memories as u64).step_by(97).map(|id| (id, 9.0)).collect();
+                    assert_eq!(idx.search_and_score(q, k, None, &mut also), plain);
+                    let all = plain_search(&idx, q, usize::MAX);
+                    for (id, score) in also {
+                        let want = all.iter().find(|h| h.id == id).map_or(0.0, |h| h.score);
+                        assert_eq!(score, want, "{memories} memories, {q}, id {id}");
+                    }
                 }
             }
         }

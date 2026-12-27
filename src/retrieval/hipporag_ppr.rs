@@ -17,6 +17,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use super::names::{Ids, Names};
 use super::seismic::FxBuildHasher;
 use crate::simd::pocket::prefetch_read;
 use crate::simd::select::find_at_least;
@@ -339,12 +340,14 @@ pub struct PprHit {
 /// Mass below this is not passed on, which keeps a walk near its seeds.
 const EPS: f32 = 1e-5;
 
-/// Set in `entity_to_id` for an entity that is in one memory only. The other bits are the slot of
+/// Set in `entity_at` for an entity that is in one memory only. The other bits are the slot of
 /// that memory. Without it they are the number of the entity among the shared ones.
 const LONE: u32 = 1 << 31;
 
 /// How much shares may grow from one round to the next before a carried bound has to be raised.
 const SLACK: f32 = 1.05;
+/// How many memories an entity needs for a walk to try to do without going to all of them.
+const HUB: u32 = if cfg!(test) { 4 } else { 256 };
 /// Takes more off a bound than rounding can have.
 const ROUNDING: f32 = 0.999;
 
@@ -549,12 +552,14 @@ struct Span {
 ///   have enough mass to pass on, and to add up only those: see `walk_from`.
 #[derive(Clone, Debug)]
 pub struct HippoRagGraph {
-    entity_to_id: HashMap<String, u32, FxBuildHasher>,
+    entities: Names,
+    /// For every one of them its number among the shared ones, or [`LONE`] and its memory.
+    entity_at: Vec<u32>,
     /// The memories each shared entity is in.
     entity_links: Vec<Vec<u32>>,
     /// How many of those a normal walk sees.
     entity_degree: Vec<u32>,
-    mem_ext_ids: Vec<u64>,
+    mem_ext_ids: Ids,
     mem_span: Vec<Span>,
     mem_links: Vec<u32>,
     mem_live: Vec<bool>,
@@ -577,10 +582,11 @@ impl Default for HippoRagGraph {
 impl HippoRagGraph {
     pub fn new() -> Self {
         Self {
-            entity_to_id: HashMap::with_hasher(FxBuildHasher),
+            entities: Names::default(),
+            entity_at: Vec::new(),
             entity_links: Vec::new(),
             entity_degree: Vec::new(),
-            mem_ext_ids: Vec::new(),
+            mem_ext_ids: Ids::default(),
             mem_span: Vec::new(),
             mem_links: Vec::new(),
             mem_live: Vec::new(),
@@ -594,7 +600,7 @@ impl HippoRagGraph {
 
     #[inline]
     pub fn num_entities(&self) -> usize {
-        self.entity_to_id.len()
+        self.entities.len()
     }
 
     #[inline]
@@ -617,10 +623,11 @@ impl HippoRagGraph {
     /// The number of an entity, in the one place where it is written down.
     #[inline]
     fn lookup_entity(&self, name: &str) -> Option<&u32> {
+        let get = |name: &str| self.entities.find(name).map(|n| &self.entity_at[n as usize]);
         let trimmed = name.trim();
         if trimmed.is_ascii() {
             if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-                return self.entity_to_id.get(trimmed);
+                return get(trimmed);
             }
             if trimmed.len() <= 256 {
                 let mut buf = [0u8; 256];
@@ -628,10 +635,10 @@ impl HippoRagGraph {
                     *dst = src.to_ascii_lowercase();
                 }
                 let key = unsafe { std::str::from_utf8_unchecked(&buf[..trimmed.len()]) };
-                return self.entity_to_id.get(key);
+                return get(key);
             }
         }
-        self.entity_to_id.get(&trimmed.to_lowercase())
+        get(&trimmed.to_lowercase())
     }
 
     #[inline]
@@ -669,7 +676,7 @@ impl HippoRagGraph {
             None => (None, &[][..]),
         };
         let all = lone.into_iter().chain(shared.iter().copied()).map(|m| m as usize);
-        all.filter(|&m| self.mem_seen[m]).map(|m| self.mem_ext_ids[m])
+        all.filter(|&m| self.mem_seen[m]).map(|m| self.mem_ext_ids.at(m))
     }
 
     /// Returns `true` if `name` exists in the graph and is linked to at least one live,
@@ -679,7 +686,7 @@ impl HippoRagGraph {
         F: FnMut(u64) -> bool,
     {
         let mut sees =
-            |m: u32| self.mem_live[m as usize] && is_visible(self.mem_ext_ids[m as usize]);
+            |m: u32| self.mem_live[m as usize] && is_visible(self.mem_ext_ids.at(m as usize));
         match self.lookup_entity(name) {
             Some(&e) if e & LONE != 0 => sees(e ^ LONE),
             Some(&e) => self.entity_links[e as usize].iter().any(|&m| sees(m)),
@@ -693,7 +700,7 @@ impl HippoRagGraph {
         }
         self.sequential_ids = false;
         self.mem_id_to_slot.reserve(self.mem_ext_ids.len());
-        for (slot, &ext_id) in self.mem_ext_ids.iter().enumerate() {
+        for (slot, ext_id) in self.mem_ext_ids.iter().enumerate() {
             self.mem_id_to_slot.insert(ext_id, slot as u32);
         }
     }
@@ -732,9 +739,10 @@ impl HippoRagGraph {
         let mut shared = std::mem::take(&mut self.upsert_scratch);
         shared.clear();
         let mut lone = 0;
-        let mut link = |graph: &mut Self, name: &str| match graph.entity_to_id.get_mut(name) {
+        let mut link = |graph: &mut Self, name: &str| match graph.entities.find(name).map(|n| &mut graph.entity_at[n as usize]) {
             None => {
-                graph.entity_to_id.insert(name.to_string(), LONE | m_slot);
+                graph.entities.add(name);
+                graph.entity_at.push(LONE | m_slot);
                 lone += 1;
             }
             Some(&mut at) if at == LONE | m_slot => {}
@@ -913,9 +921,9 @@ impl HippoRagGraph {
         let view = match is_visible {
             None => View::Normal { seen: &self.mem_seen, degree: &self.entity_degree },
             Some(mut is_visible) => {
-                let ids = self.mem_live.iter().zip(&self.mem_ext_ids);
+                let ids = self.mem_live.iter().zip(self.mem_ext_ids.iter());
                 seen.clear();
-                seen.extend(ids.map(|(&live, &id)| live && is_visible(id)));
+                seen.extend(ids.map(|(&live, id)| live && is_visible(id)));
                 degree.clear();
                 degree.resize(self.entity_links.len(), 0);
                 View::Own { seen: &seen, degree: &mut degree }
@@ -1009,7 +1017,7 @@ impl HippoRagGraph {
 
         self.walk_from(view, seeds, &lone, &shared, k, iterations, alpha, w)
             .into_iter()
-            .map(|(m, score)| PprHit { memory_id: self.mem_ext_ids[m as usize], score })
+            .map(|(m, score)| PprHit { memory_id: self.mem_ext_ids.at(m as usize), score })
             .collect()
     }
 
@@ -1080,6 +1088,9 @@ impl HippoRagGraph {
         back.start(num_m, 0);
         next_back.start(num_m, 0);
         let mut carried = false;
+        // The entities left out of `memories`, and what a memory with all of them gets from them.
+        let mut hubs: Vec<u32> = Vec::new();
+        let mut from_hubs = 0.0f32;
         // How many links the memories have that passed mass on in the last round.
         let mut last_links = 0;
         for left in (0..iterations.div_ceil(2)).rev() {
@@ -1116,7 +1127,16 @@ impl HippoRagGraph {
                 }
             }
 
-            carried = memories.everywhere && risen_links + last_links < links;
+            // `memories` is no bound after a round that left something out.
+            let carries = memories.everywhere && hubs.is_empty() && risen_links + last_links < links;
+            let most = if carries { risen_links + last_links } else { links };
+            let left_out = self.leave_out(active, share, degree, left == 0, &mut hubs);
+            from_hubs = hubs.iter().map(|&e| share[e as usize]).sum();
+            if left_out * 2 <= links || links - left_out >= most {
+                hubs.clear();
+                from_hubs = 0.0;
+            }
+            carried = carries && hubs.is_empty();
             if carried {
                 for x in &mut memories.at[..num_m] {
                     *x *= SLACK;
@@ -1128,6 +1148,7 @@ impl HippoRagGraph {
                     unsafe { memories.spread(&self.entity_links[e as usize], more) };
                 }
             } else {
+                let links = if hubs.is_empty() { links } else { links - left_out };
                 memories.start(num_m, links + back.touched.len());
                 if back.everywhere {
                     for (x, b) in memories.at[..num_m].iter_mut().zip(&back.at) {
@@ -1141,9 +1162,13 @@ impl HippoRagGraph {
                     if let Some(&next) = active.get(i + 4) {
                         prefetch_read(self.entity_links[next as usize].as_ptr());
                     }
-                    unsafe { memories.spread(&self.entity_links[e as usize], share[e as usize]) };
+                    if !hubs.contains(&e) {
+                        unsafe { memories.spread(&self.entity_links[e as usize], share[e as usize]) };
+                    }
                 }
             }
+            // Whether `memories` has bounds, which `from_hubs` may have to be added to, or masses.
+            let bounds = carried || !hubs.is_empty();
             for s in &seeds {
                 if let Some(x) = memories.at.get_mut(s.memory as usize) {
                     *x = 0.0;
@@ -1153,7 +1178,9 @@ impl HippoRagGraph {
                 break;
             }
 
-            memories.at_least(if carried { EPS * ROUNDING } else { EPS }, Some(view.seen()), order);
+            // Whoever has nothing but hubs gets less than `EPS`.
+            let least = if bounds { (EPS * ROUNDING - from_hubs).max(f32::MIN_POSITIVE) } else { EPS };
+            memories.at_least(least, Some(view.seen()), order);
             entities.start(num_e, seed_links + self.sort_by_links(order, before));
             next_back.start(num_m, order.len());
             last_links = 0;
@@ -1162,7 +1189,7 @@ impl HippoRagGraph {
                     prefetch_read(&self.mem_links[self.mem_span[next as usize].start as usize]);
                 }
                 let returned = back.at[m as usize];
-                let x = if carried { returned + asked(m, share) } else { memories.at[m as usize] };
+                let x = if bounds { returned + asked(m, share) } else { memories.at[m as usize] };
                 let gives = gives(m, x);
                 memories.at[m as usize] = x;
                 if gives > 0.0 {
@@ -1189,7 +1216,7 @@ impl HippoRagGraph {
 
         let mut hits: Vec<(u32, f32)> = Vec::new();
         self.find_best(memories, view.seen(), k, &mut hits);
-        if carried {
+        if carried || !hubs.is_empty() {
             // There are `k` memories with at least the lowest of these masses. Others need a bound
             // of as much to be better.
             let mass = |m: u32| back.at[m as usize] + asked(m, share);
@@ -1198,10 +1225,17 @@ impl HippoRagGraph {
             } else {
                 hits.iter().map(|&(m, _)| mass(m)).fold(f32::INFINITY, f32::min)
             };
-            let least = (lowest * ROUNDING).max(f32::MIN_POSITIVE);
+            let least = (lowest * ROUNDING - from_hubs).max(f32::MIN_POSITIVE);
             memories.at_least(least, Some(view.seen()), order);
             hits.clear();
             hits.extend(order.iter().map(|&m| (m, mass(m))));
+            if let &[hub] = &hubs[..]
+                && lowest <= from_hubs
+            {
+                let no_seed = |m: u32| seeds.binary_search_by_key(&m, |s| s.memory).is_err();
+                let new = |m: u32| memories.at[m as usize] == 0.0 && view.seen()[m as usize] && no_seed(m);
+                self.first_of(hub, k, new, |m| hits.push((m, from_hubs)));
+            }
         }
         let mass = |s: &Seed| held * s.weight + s.back + asked(s.memory, share);
         hits.extend(seeds.iter().map(|s| (s.memory, mass(s))));
@@ -1216,6 +1250,45 @@ impl HippoRagGraph {
             mass.clear();
         }
         hits
+    }
+
+    /// Finds the entities with so many memories that it is not worth going to all of them. Those
+    /// get so little from all `hubs` together that they pass nothing on, unless they get something
+    /// from elsewhere too. In the last round there is at most one, because then the memories that
+    /// get nothing else count as well, and with one hub they all get the same. Returns how many
+    /// links the hubs have.
+    fn leave_out(&self, active: &[u32], share: &[f32], degree: &[u32], last: bool, hubs: &mut Vec<u32>) -> usize {
+        hubs.clear();
+        hubs.extend(active.iter().copied().filter(|&e| degree[e as usize] >= HUB));
+        hubs.sort_unstable_by_key(|&e| std::cmp::Reverse(degree[e as usize]));
+        if last {
+            hubs.truncate(1);
+        } else {
+            let mut sum = 0.0;
+            let few = hubs.iter().take_while(|&&e| {
+                sum += share[e as usize];
+                sum < EPS * ROUNDING
+            });
+            let few = few.count();
+            hubs.truncate(few);
+        }
+        hubs.iter().map(|&e| degree[e as usize] as usize).sum()
+    }
+
+    /// Goes through the `k` memories of `entity` with the lowest ids, of those that `counts`.
+    fn first_of(&self, entity: u32, k: usize, counts: impl Fn(u32) -> bool, mut each: impl FnMut(u32)) {
+        let mut first = std::collections::BinaryHeap::with_capacity(k + 1);
+        for &m in &self.entity_links[entity as usize] {
+            let id = self.mem_ext_ids.at(m as usize);
+            let early = first.len() < k || first.peek().is_some_and(|&(most, _)| id < most);
+            if early && counts(m) {
+                first.push((id, m));
+                if first.len() > k {
+                    first.pop();
+                }
+            }
+        }
+        first.into_iter().for_each(|(_, m)| each(m));
     }
 
     /// Puts memories with the same number of links next to each other, so that the CPU can guess
@@ -1245,7 +1318,7 @@ impl HippoRagGraph {
     }
 
     fn best_first(&self, a: &(u32, f32), b: &(u32, f32)) -> Ordering {
-        let id = |m: u32| self.mem_ext_ids[m as usize];
+        let id = |m: u32| self.mem_ext_ids.at(m as usize);
         b.1.total_cmp(&a.1).then_with(|| id(a.0).cmp(&id(b.0)))
     }
 
@@ -1260,14 +1333,17 @@ impl HippoRagGraph {
     /// Finds the `k` memories in `seen` with the most mass.
     fn find_best(&self, mass: &Mass, seen: &[bool], k: usize, hits: &mut Vec<(u32, f32)>) {
         let enough = k.saturating_mul(2).saturating_add(64);
-        // With less than this a memory is not among the best.
+        // With less than this a memory is not among the best, and with as much not if its id is
+        // higher than `last`.
         let mut min = f32::MIN_POSITIVE;
+        let mut last = u64::MAX;
         let mut offer = |min: &mut f32, m: u32, x: f32| {
-            if x >= *min && seen[m as usize] {
+            if (x > *min || x == *min && self.mem_ext_ids.at(m as usize) <= last) && seen[m as usize] {
                 hits.push((m, x));
                 if hits.len() >= enough {
                     self.keep_best(hits, k);
                     *min = hits[k - 1].1;
+                    last = self.mem_ext_ids.at(hits[k - 1].0 as usize);
                 }
             }
         };
@@ -1565,6 +1641,68 @@ mod tests {
                 let name = format!("e_{e}");
                 let found = (0..memories).any(|m| seen[m] && links[m].contains(&e));
                 assert_eq!(graph.contains_seen_entity(&name), found);
+            }
+        }
+    }
+
+    /// Entities that nearly all memories share are left out of a walk. That has to change neither
+    /// which memories are the best nor their masses, for walks that see everything or not.
+    #[test]
+    fn leaving_out_hubs_changes_nothing() {
+        const MEMORIES: usize = 20_000;
+        const ENTITIES: usize = 400;
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for hubs in 0..4 {
+            let mut graph = HippoRagGraph::new();
+            // Ids fall while slots rise, so that ties are not settled by slot.
+            let id = |m: usize| (MEMORIES - m) as u64;
+            let links: Vec<Vec<usize>> = (0..MEMORIES)
+                .map(|m| {
+                    let mut l: Vec<usize> = (0..hubs).filter(|&h| below(10) >= h).collect();
+                    let more = below(4);
+                    l.extend((0..more).map(|_| 10 + below(ENTITIES - 10)));
+                    l.sort_unstable();
+                    l.dedup();
+                    let names: Vec<String> = l.iter().map(|e| format!("e_{e}")).collect();
+                    graph.upsert_memory(id(m), "", &names.iter().map(String::as_str).collect::<Vec<_>>());
+                    l
+                })
+                .collect();
+            for case in 0..6 {
+                let own: Vec<bool> = (0..MEMORIES).map(|m| case % 2 == 0 || m % 3 != 0).collect();
+                let seed_e: Vec<usize> = [vec![], vec![0], vec![20, 1]][case % 3].clone();
+                let seed_m: Vec<(usize, f32)> = (0..3).map(|i| (below(MEMORIES), 0.1 + i as f32 / 9.0)).collect();
+                let names: Vec<String> = seed_e.iter().map(|e| format!("e_{e}")).collect();
+                let seeds: Vec<(u64, f32)> = seed_m.iter().map(|&(m, w)| (id(m), w)).collect();
+                let known: Vec<usize> =
+                    seed_e.iter().copied().filter(|&e| links.iter().any(|l| l.contains(&e))).collect();
+                let want = plain_walk(&links, ENTITIES, &own, &known, &seed_m, 10, 0.2);
+                let mut best: Vec<f32> = want.iter().copied().filter(|&s| s > 0.0).collect();
+                best.sort_unstable_by(|a, b| b.total_cmp(a));
+                for k in [1, 60, 2000] {
+                    let hits = if case % 2 == 0 {
+                        graph.personalized_pagerank(&names, &seeds, k, 10, 0.2)
+                    } else {
+                        let sees = |i: u64| own[MEMORIES - i as usize];
+                        graph.personalized_pagerank_with_visibility(&names, &seeds, k, 10, 0.2, sees)
+                    };
+                    assert_eq!(hits.len(), k.min(best.len()), "{hubs} hubs, case {case}, k = {k}");
+                    let close = |a: f32, b: f32| (a - b).abs() <= 1e-6 + b * 1e-4;
+                    for (h, &best) in hits.iter().zip(&best) {
+                        let want = want[MEMORIES - h.memory_id as usize];
+                        assert!(close(h.score, want), "{hubs} hubs, case {case}: {} for {want}", h.score);
+                        assert!(close(h.score, best), "{hubs} hubs, case {case}: {} for {best}", h.score);
+                    }
+                    assert!(hits.is_sorted_by(|a, b| {
+                        a.score > b.score || a.score == b.score && a.memory_id < b.memory_id
+                    }));
+                }
             }
         }
     }

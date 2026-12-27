@@ -233,6 +233,10 @@ impl StorageBackend for IoUringBackend {
         self.fallback.write_frame(lane_id, frame_idx, frame)
     }
 
+    fn use_third_slot(&self) -> io::Result<()> {
+        self.fallback.use_third_slot()
+    }
+
     fn fdatasync_lane(&self, lane_id: u16) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(ref rings) = self.rings {

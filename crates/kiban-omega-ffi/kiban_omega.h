@@ -47,6 +47,13 @@ typedef struct KoStats {
 } KoStats;
 
 KoStatus ko_open(const char *dir_utf8, uint32_t num_lanes, int enable_parity, KoDb **out_db);
+
+/* Like ko_open, with any of these flags. KO_OPEN_LOW_MEMORY keeps values and embeddings in an
+ * unnamed file next to the store instead of in RAM: searches find the same, the store takes more
+ * than twice the disk while it is open, and opening it takes longer. */
+#define KO_OPEN_PARITY 1u
+#define KO_OPEN_LOW_MEMORY 2u
+KoStatus ko_open_flags(const char *dir_utf8, uint32_t num_lanes, uint32_t flags, KoDb **out_db);
 void ko_close(KoDb *db);
 
 KoStatus ko_put_new(
@@ -129,6 +136,15 @@ KoStatus ko_output_gate(
     size_t num_lanes,
     int *out_was_already_durable
 );
+
+/* Waits until the write behind token, and every earlier one of its lane, survives:
+ * KO_DURABILITY_NORMAL: a crash of this process, even SIGKILL. A power failure can take the last
+ *   few milliseconds of writes, never earlier ones. Does not wait for the disk.
+ * KO_DURABILITY_FULL: a power failure as well. The same as ko_output_gate for one token.
+ * These are the guarantees of SQLite's synchronous=NORMAL and FULL in WAL mode. */
+#define KO_DURABILITY_NORMAL 1
+#define KO_DURABILITY_FULL 2
+KoStatus ko_commit(KoDb *db, KoDurabilityToken token, int durability);
 
 KoStatus ko_sync_all(KoDb *db);
 KoStatus ko_compact(KoDb *db, int *out_proof_ok);

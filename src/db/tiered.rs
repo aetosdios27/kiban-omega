@@ -26,7 +26,7 @@
 
 use super::hot::{Batch, Entries, Found, Hot};
 use super::*;
-use crate::wal::L0_LANE;
+use crate::wal::{Durability, L0_LANE};
 use std::collections::{BinaryHeap, binary_heap::PeekMut};
 use std::fs;
 
@@ -156,20 +156,9 @@ impl<B: StorageBackend> Cold<B> {
     /// index merge is running.
     fn delete(
         &self,
-        no_merge: &ColdAuxiliaryState,
-        at: usize,
-        keys: Vec<(&[u8], u64)>,
-    ) -> io::Result<DurabilityToken> {
-        self.remove(no_merge, at, keys, false)
-    }
-
-    /// [`Self::delete`], optionally with the values erased from disk by the next compaction.
-    fn remove(
-        &self,
         _no_merge: &ColdAuxiliaryState,
         at: usize,
         keys: Vec<(&[u8], u64)>,
-        erase: bool,
     ) -> io::Result<DurabilityToken> {
         let (slot, home) = (&self.ordered[at], self.lane(at));
         let _write_order = slot.write_order.lock().unwrap();
@@ -192,11 +181,7 @@ impl<B: StorageBackend> Cold<B> {
                     let id = id.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "a live key has no record")
                     })?;
-                    if erase {
-                        self.wal.erase(lane as u16, b"kv:", key, id, None)?;
-                    } else {
-                        self.wal.delete(lane as u16, b"kv:", key, id, None)?;
-                    }
+                    self.wal.delete(lane as u16, b"kv:", key, id, None)?;
                     any = true;
                 }
             }
@@ -633,24 +618,23 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.put_ordered((shard % self.opts.num_lanes) as u16, key, value)
     }
 
-    /// Remove the search record of a memory, if there is one under this key.
-    pub(super) fn erase_sidecar(&self, no_merge: &ColdAuxiliaryState, key: &[u8]) -> io::Result<()> {
-        let hash = hash_of(key);
-        let at = shard_of(self.ordered.len(), hash);
-        self.cold().remove(no_merge, at, vec![(key, hash)], true).map(drop)
-    }
-
-    /// [`Self::erase_sidecar`] for many keys (no duplicates). Each removal rebuilds a shard and
-    /// may sync a lane, however many keys it takes out, so there is one per shard.
-    pub(super) fn erase_sidecars(&self, no_merge: &ColdAuxiliaryState, keys: &[Vec<u8>]) -> io::Result<()> {
-        let mut shards: Vec<Vec<(&[u8], u64)>> = vec![Vec::new(); self.ordered.len()];
-        for key in keys {
-            let hash = hash_of(key);
-            shards[shard_of(self.ordered.len(), hash)].push((key, hash));
-        }
-        let cold = self.cold();
-        for (at, keys) in shards.into_iter().enumerate().filter(|(_, keys)| !keys.is_empty()) {
-            cold.remove(no_merge, at, keys, true)?;
+    /// Remove the search record of a memory, if there is one under this key, and have the next
+    /// compaction take it off the disk. `_no_merge` keeps out compactions and other deletes.
+    pub(super) fn erase_sidecar(&self, _no_merge: &ColdAuxiliaryState, key: &[u8]) -> io::Result<()> {
+        let (hash, lanes) = (hash_of(key), self.wal.num_lanes());
+        let home = CognitiveRecord::agent_of_wal_key(key).map(|agent| agent as usize % lanes);
+        for lane in 0..lanes {
+            let id = self.wal.with_shard(lane, |st| {
+                let e = st.live_keys.get_hashed(key, hash).filter(|e| !e.is_delete)?;
+                Some(st.manifold.get_at_locator(e.locator.arena_id(), e.locator.offset()).map(|r| r.0))
+            });
+            let Some(id) = id else { continue };
+            let id = id.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a live key has no record"))?;
+            self.wal.erase(lane as u16, b"kv:", key, id, None)?;
+            // What follows goes to the memory's own lane, and must not reach the disk before this.
+            if Some(lane) != home {
+                self.wal.flush_lane_for_commit(lane as u16)?;
+            }
         }
         Ok(())
     }
@@ -667,13 +651,6 @@ impl<B: StorageBackend> KibanOmega<B> {
         let hash = hash_of(key);
         let aux = self.aux.lock().unwrap();
         self.cold().delete(&aux, shard_of(self.ordered.len(), hash), vec![(key, hash)])
-    }
-
-    /// The value of `key` in the in-memory index of the cold tier.
-    pub(super) fn cold_value(&self, key: &[u8]) -> Option<Arc<[u8]>> {
-        let hash = hash_of(key);
-        let shard = self.ordered[self.ordered_idx(hash)].state.read().unwrap();
-        shard.get_shared_hashed(key, hash).cloned()
     }
 
     /// Current value of `key`.
@@ -878,6 +855,17 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot.wait_durable(token.lsn)?;
         }
         Ok(GateWaitStats { was_already_durable, wait_duration: t0.elapsed(), fsync_to_release: Duration::ZERO })
+    }
+    /// Block until the write behind `token`, and every earlier one of its lane, survives what
+    /// `durability` says. With [`Durability::Normal`] this is a write to the page cache and does
+    /// not wait for the disk, not even while another write is being synced.
+    ///
+    /// Writes to the pocket L0 tier are always [`Durability::Full`].
+    pub fn commit(&self, token: DurabilityToken, durability: Durability) -> io::Result<()> {
+        if durability == Durability::Normal && token.lane_id != L0_LANE {
+            return self.wal.wait_written(token);
+        }
+        self.wait_durable(token).map(drop)
     }
     pub fn is_durable(&self, token: DurabilityToken) -> bool {
         if token.lane_id != L0_LANE {

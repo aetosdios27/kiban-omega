@@ -110,6 +110,33 @@ impl SimBackend {
         }
     }
 
+    /// The disk as a new process finds it when only the old one died: the page cache is still there.
+    pub fn kill(&self) -> Self {
+        let g = self.inner.lock().unwrap();
+        Self {
+            inner: Mutex::new(SimInner {
+                num_lanes: g.num_lanes,
+                pending_data: g.pending_data.clone(),
+                durable_data: g.durable_data.clone(),
+                pending_parity: g.pending_parity.clone(),
+                durable_parity: g.durable_parity.clone(),
+            }),
+        }
+    }
+
+    /// Makes the data frames of `lane_id` durable that `covered`, an earlier state of this disk,
+    /// already had. Frames written again since then stay in the page cache.
+    #[cfg(test)]
+    fn settle(&self, covered: &Self, lane_id: u16) {
+        let mut g = self.inner.lock().unwrap();
+        for (&at, frame) in covered.inner.lock().unwrap().pending_data.iter().filter(|(at, _)| at.0 == lane_id) {
+            g.durable_data.insert(at, *frame);
+            if g.pending_data.get(&at) == Some(frame) {
+                g.pending_data.remove(&at);
+            }
+        }
+    }
+
     /// Injects a torn 512-byte sector (or full 4 KiB corruption) into a durable
     /// data frame on disk to test A1c `GF(2^8)` parity self-healing.
     pub fn inject_durable_sector_tear(

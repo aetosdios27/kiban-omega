@@ -17,8 +17,11 @@
 //! explicit zeroed padding fields), so bitwise transfer through `[AtomicU64; WORDS]`
 //! never observes uninitialized padding bytes.
 
+use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, size_of};
+use std::ops::Deref;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 /// RAII guard that releases `AtomicSeqlock::write_lock` with `Release` ordering on drop.
@@ -179,13 +182,62 @@ impl<T: Copy + Send + Sync + 'static, const WORDS: usize> AtomicSeqlock<T, WORDS
     }
 }
 
+/// Many seqlocks, all zero at first. Those that nobody writes to take no RAM.
+pub(crate) struct SeqlockTable<T: Copy + Send + Sync + 'static, const WORDS: usize> {
+    slots: NonNull<AtomicSeqlock<T, WORDS>>,
+    len: usize,
+    raw: NonNull<u8>,
+}
+
+// SAFETY: It owns its slots, which are `Send` and `Sync` themselves.
+unsafe impl<T: Copy + Send + Sync + 'static, const WORDS: usize> Send for SeqlockTable<T, WORDS> {}
+unsafe impl<T: Copy + Send + Sync + 'static, const WORDS: usize> Sync for SeqlockTable<T, WORDS> {}
+
+impl<T: Copy + Send + Sync + 'static, const WORDS: usize> SeqlockTable<T, WORDS> {
+    /// # Safety
+    /// A `T` of only zero bytes must be valid.
+    pub(crate) unsafe fn zeroed(len: usize) -> Self {
+        let layout = Self::layout(len);
+        // SAFETY: The layout is not empty.
+        let raw = NonNull::new(unsafe { alloc_zeroed(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
+        // SAFETY: There is room for this many bytes before the slots.
+        let slots = unsafe { raw.add(raw.align_offset(align_of::<AtomicSeqlock<T, WORDS>>())) };
+        Self { slots: slots.cast(), len, raw }
+    }
+
+    /// Asks for no more than the usual alignment. For any other, Rust zeroes the memory itself, and
+    /// so all of it would be in RAM.
+    fn layout(len: usize) -> Layout {
+        let slot = Layout::new::<AtomicSeqlock<T, WORDS>>();
+        let bytes = slot.size().checked_mul(len).and_then(|n| n.checked_add(slot.align()));
+        Layout::from_size_align(bytes.expect("table too large"), align_of::<u64>()).expect("table too large")
+    }
+}
+
+impl<T: Copy + Send + Sync + 'static, const WORDS: usize> Deref for SeqlockTable<T, WORDS> {
+    type Target = [AtomicSeqlock<T, WORDS>];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `zeroed` made room for them, and zeros are a free lock around a valid `T`.
+        unsafe { std::slice::from_raw_parts(self.slots.as_ptr(), self.len) }
+    }
+}
+
+impl<T: Copy + Send + Sync + 'static, const WORDS: usize> Drop for SeqlockTable<T, WORDS> {
+    fn drop(&mut self) {
+        // SAFETY: Allocated with the same layout. The slots have nothing to drop.
+        unsafe { dealloc(self.raw.as_ptr(), Self::layout(self.len)) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    use super::AtomicSeqlock;
+    use super::{AtomicSeqlock, SeqlockTable};
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +246,18 @@ mod tests {
         b: u64,
         c: u64,
         checksum: u64,
+    }
+
+    #[test]
+    fn a_table_starts_with_zeros_and_keeps_its_slots_apart() {
+        for len in [0, 1, 5000] {
+            // SAFETY: Numbers may be zero.
+            let table = unsafe { SeqlockTable::<[u64; 3], 3>::zeroed(len) };
+            assert_eq!((table.len(), table.as_ptr() as usize % 64), (len, 0));
+            assert!(table.iter().all(|slot| slot.load() == [0; 3]));
+            table.iter().enumerate().for_each(|(i, slot)| slot.store([i as u64; 3]));
+            assert!(table.iter().enumerate().all(|(i, slot)| slot.load() == [i as u64; 3]));
+        }
     }
 
     #[test]

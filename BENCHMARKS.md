@@ -832,3 +832,37 @@ What it costs:
 - **A band with 1% of the radii is up to 1.8x slower at radius 4** (57 us instead of 40 for 100,000 x 128, 89 instead of 63 for 50,000 x 768), as it is now compared in `f64`. At radius 10 it used to find nothing. Half of the radii: 20 us instead of 1,122, and 100% instead of 20%.
 - **Bands of about 5% have a long tail:** 17 us in the median, but 517 us for one search in a hundred, whose own cloud has nothing in the band.
 - **Memory:** the peak of the whole benchmark went from 1,063 to 1,154 MB for 100,000 x 128, and from 2,077 to 2,343 MB for 50,000 x 768.
+
+---
+
+## One store shared by eight workers, against SQLite
+
+**Setup:** The benchmark of the `t3code` branch `bench/kiban-omega-vs-sqlite`. Node 26 calls kiban-omega through Koffi. SQLite 3.54 runs in WAL mode with `synchronous=NORMAL`, FTS5 and a brute-force dot product in C. 100,000 memories with 384-dimensional embeddings. Two workers write, together 120 times a second, and six search as fast as they can. Every search uses the embedding and one word of a stored memory and counts as a miss unless that memory comes first. "Before" is `ba42bfd`. Laptop as above, btrfs on dm-crypt, medians of 3 alternating rounds with the range of the p50.
+
+| | SQLite | before | now, `Full` | now, `Normal` | now, `Normal` and `low_memory` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Search p50 | 77.99 ms (76.7 to 86.2) | 2.70 ms (2.66 to 3.04) | 0.549 ms (0.544 to 0.573) | 0.547 ms (0.546 to 0.557) | 0.613 ms (0.601 to 0.613) |
+| Search p99 | 98.7 ms | 6.04 ms | 1.37 ms | 1.35 ms | 1.44 ms |
+| Write p50 | 0.288 ms (0.284 to 0.309) | 2.62 ms (2.57 to 2.81) | 1.25 ms (1.15 to 1.33) | 0.116 ms (0.114 to 0.117) | 0.130 ms (0.130 to 0.136) |
+| Write p99 | 1.59 ms | 4.40 ms | 2.76 ms | 0.27 ms | 0.66 ms |
+| Reads and writes per second | 189 | 2,142 | 10,281 | 10,256 | 9,181 |
+| Peak RSS of the Node process | 289.7 MiB | 738.7 MiB | 543.7 MiB | 543.8 MiB | 285.4 MiB |
+| Files on disk | 235 MiB | 199 MiB | 199 MiB | 199 MiB | 199 MiB, and 250 MiB while open |
+| Misses | 0 of 668 | 20 of 17,434 | 0 of 90,093 | 0 of 91,119 | 0 of 82,307 |
+| Confirmed writes found after `SIGKILL` | all 1,077 | all 1,077 | all 1,077 | all 1,077 | all 1,077 |
+
+About 200 MiB of the peak is Node itself and the benchmark. The store alone is measured by `cargo run --release --example shared_store -- 100000 5 normal low`, on the same data without Node:
+
+| | before | now | now, `low_memory` |
+| --- | ---: | ---: | ---: |
+| Peak RSS | 562 MiB | 341 MiB | 88 MiB |
+| Peak RSS while opening the store again | 1,278 MiB | 727 MiB | 489 MiB |
+| Time to open it again | 1.35 s | 1.29 s | 2.41 s |
+
+What to know about these numbers:
+
+- **All 100,000 are found.** The rounds above are too short to ask for every memory. Longer runs of the example asked for each at least once, with and without `low_memory`, and all came first. Before, about 1 in 1,000 did not. Many memories share the word and tie, the oldest of them came first, and its rank there outweighed the embedding.
+- **SQLite compares every embedding.** That is what limits it here, and an index for vectors would make it faster.
+- **CPU time limits the searches.** One thread alone needs 0.5 ms for one, so the eight workers do not hold each other up.
+- **`Full` waits for the disk.** A sync takes most of its 1.25 ms. `Normal` has the guarantee that SQLite has here.
+- **The page cache holds the file of `low_memory`.** RSS does not include it, and neither does it include SQLite's file. The kernel can take that memory back, but searches then have to read from the disk.

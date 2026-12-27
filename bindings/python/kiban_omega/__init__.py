@@ -617,6 +617,14 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.ko_open.restype = ctypes.c_int
 
+    lib.ko_open_flags.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.ko_open_flags.restype = ctypes.c_int
+
     lib.ko_close.argtypes = [ctypes.c_void_p]
     lib.ko_close.restype = None
 
@@ -711,6 +719,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_int),
     ]
     lib.ko_output_gate.restype = ctypes.c_int
+
+    lib.ko_commit.argtypes = [ctypes.c_void_p, _KoDurabilityToken, ctypes.c_int]
+    lib.ko_commit.restype = ctypes.c_int
 
     lib.ko_sync_all.argtypes = [ctypes.c_void_p]
     lib.ko_sync_all.restype = ctypes.c_int
@@ -1018,18 +1029,22 @@ class KibanOmega:
         num_lanes: int = 4,
         enable_parity: bool = True,
         lib_path: Optional[str] = None,
+        low_memory: bool = False,
     ) -> None:
+        """``low_memory`` keeps values and embeddings in an unnamed file next to the store instead
+        of in RAM. Searches find the same, the store takes more than twice the disk while it is
+        open, and opening it takes longer."""
         lib = _load_lib(lib_path)
         self._lib = lib
         self._ptr = ctypes.c_void_p()
-        rc = lib.ko_open(
+        rc = lib.ko_open_flags(
             str(path).encode("utf-8"),
             num_lanes,
-            1 if enable_parity else 0,
+            (1 if enable_parity else 0) | (2 if low_memory else 0),
             _BYREF(self._ptr),
         )
         if rc != 0:
-            raise KibanOmegaError(f"ko_open failed with status {rc}")
+            raise KibanOmegaError(f"ko_open_flags failed with status {rc}")
 
         # Pre-bind hot FFI callables directly on the instance to avoid attribute lookups.
         self._fn_put_new = lib.ko_put_new
@@ -1168,6 +1183,16 @@ class KibanOmega:
         if rc != 0:
             raise KibanOmegaError(f"ko_output_gate failed: {rc}")
         return bool(s.out_int.value)
+
+    def commit(self, token: DurabilityToken, full: bool = True) -> None:
+        """Wait until the write behind ``token``, and every earlier one of its lane, survives a
+        power failure, or with ``full=False`` a crash of this process, even SIGKILL. The latter
+        does not wait for the disk, and a power failure can take the last few milliseconds."""
+        rc = self._lib.ko_commit(
+            self._ptr, _KoDurabilityToken(token.lane_id, token.lsn), 2 if full else 1
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_commit failed: {rc}")
 
     def sync_all(self) -> None:
         rc = self._lib.ko_sync_all(self._ptr)

@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::sync::{Arc, RwLock};
 
 use crate::manifold::MemoryId;
+use crate::manifold::scratch::{Rows, Scratch, Text};
 use crate::simd::vector::{
-    batch_dot_f16_f32_contiguous, batch_dot_f16_f32_indexed, dot_and_norm_sq_f16_f32, dot_f32,
+    batch_dot_f16_f32_contiguous, dot_and_norm_sq_f16_f32, dot_f32,
     f16_to_f32_slice, f32_to_f16_slice,
 };
 use crate::retrieval::{
@@ -24,6 +25,7 @@ use crate::retrieval::{
     SessionUnit, TypedCoverageConfig, VerificationOutcome, cascade_abstain, extract_entities,
     score_sessions_rrf,
     scope::{Crowd, Scopes},
+    names::Numbers,
     seismic::FxBuildHasher,
     session_burst::{
         DEFAULT_BURST_KINDS, DEFAULT_EXTERNAL_THRESHOLD, DEFAULT_RRF_K, DEFAULT_SESSION_GAP_SECS,
@@ -230,6 +232,12 @@ impl CognitiveRecord {
             k.extend_from_slice(&revision.to_be_bytes());
         }
         k
+    }
+
+    /// The agent in a key made by [`Self::wal_key_of`].
+    pub(crate) fn agent_of_wal_key(key: &[u8]) -> Option<u32> {
+        let agent = key.strip_prefix(COGNITIVE_WAL_PREFIX)?.first_chunk()?;
+        Some(u32::from_be_bytes(*agent))
     }
 
     /// The memory id and revision in a key made by [`Self::wal_key_of`].
@@ -441,6 +449,19 @@ struct MemMeta {
     lambda: f64,
     s0: f64,
     t0: f64,
+    /// Raw text retained for session-level BM25 and anchor-then-verify constraint checks.
+    text_raw: Text,
+    /// `None` for a memory without any of it, as most are.
+    context: Option<Box<Context>>,
+    /// Which key the record of this memory is under.
+    revision: u32,
+    /// Deleted. The slot stays, emptied, because slots are positions.
+    deleted: bool,
+}
+
+/// What only some memories come with.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Context {
     /// Normalized `fact_key`, if this memory is one version of a versioned fact.
     fact_key: Option<String>,
     /// Optional logical channel / thread identifier for session burst segmentation.
@@ -453,12 +474,23 @@ struct MemMeta {
     typed_entities: HashMap<String, Vec<String>>,
     /// Ordered speakers / participants (opener first) for role-constraint verification.
     speakers: Vec<String>,
-    /// Raw text retained for session-level BM25 and anchor-then-verify constraint checks.
-    text_raw: String,
-    /// Deleted. The slot stays, emptied, because slots are positions.
-    deleted: bool,
-    /// Which key the record of this memory is under.
-    revision: u32,
+}
+
+impl Context {
+    fn boxed(self) -> Option<Box<Self>> {
+        (self != Self::default()).then(|| Box::new(self))
+    }
+}
+
+/// A memory without a [`Context`] reads like one with an empty one.
+impl std::ops::Deref for MemMeta {
+    type Target = Context;
+
+    #[inline]
+    fn deref(&self) -> &Context {
+        static NONE: std::sync::LazyLock<Context> = std::sync::LazyLock::new(Context::default);
+        self.context.as_deref().unwrap_or_else(|| &NONE)
+    }
 }
 
 impl MemMeta {
@@ -467,7 +499,7 @@ impl MemMeta {
         AnchorSession {
             id,
             kind: self.kind.clone(),
-            text: self.text_raw.clone(),
+            text: self.text_raw.get().into_owned(),
             speakers: self.speakers.clone(),
             doc_author: None,
         }
@@ -517,12 +549,14 @@ pub struct AgentCognitiveIndex {
     scopes: Scopes,
     /// Which embeddings are close to each other. Only kept once there are scopes.
     crowd: Option<Crowd>,
-    /// Fast `MemoryId -> slot` lookup for feedback receipt extraction and context attachment.
-    id_to_slot: HashMap<MemoryId, usize>,
+    /// The slots of the memories by their ids: see [`Self::slot_of`].
+    by_id: Numbers,
+    /// Memories that are not deleted.
+    live: usize,
     /// The slot of the newest version of every `fact_key`.
     facts: HashMap<String, u32>,
     /// f16 copies of the embeddings for exact rescoring of quantized candidates.
-    exact: Vec<u16>,
+    exact: Rows,
     exact_dim: usize,
     exact_off: Vec<u32>,
     /// Number of live slots currently holding an f16 embedding (`exact_off[slot] != u32::MAX`).
@@ -590,7 +624,7 @@ impl AnchorCache {
             let delta = meta.t0 - *last_t0;
             if delta.is_finite() && delta <= DEFAULT_SESSION_GAP_SECS {
                 self.verifier
-                    .append_to_session(*sess_idx, &meta.text_raw, &meta.speakers);
+                    .append_to_session(*sess_idx, &meta.text_raw.get(), &meta.speakers);
                 *last_t0 = meta.t0;
             } else {
                 let burst_idx = *next_burst;
@@ -693,7 +727,7 @@ impl SessionCache {
                     if meta.is_external {
                         ext_count += 1;
                     }
-                    for tok in tokenize_session_text(&meta.text_raw) {
+                    for tok in tokenize_session_text(&meta.text_raw.get()) {
                         dl += 1;
                         *unit_tf.entry(tok).or_insert(0) += 1;
                     }
@@ -773,7 +807,7 @@ impl SessionCache {
 
         let mut unit_tf: HashMap<String, u32> = HashMap::new();
         let mut dl = 0usize;
-        for tok in tokenize_session_text(&meta.text_raw) {
+        for tok in tokenize_session_text(&meta.text_raw.get()) {
             dl += 1;
             *unit_tf.entry(tok).or_insert(0) += 1;
         }
@@ -860,6 +894,28 @@ impl Default for AgentCognitiveIndex {
     }
 }
 
+/// The cosine of two copies of one embedding is at least this, whatever rounding they went through.
+/// Those of different texts are hardly ever so close.
+const SAME_EMBEDDING: f32 = 0.999;
+
+/// Puts `slot`, which has the lexical score `score`, before all others in `ranked` with that
+/// score. It may be missing there: of those tied for the last places, the oldest got them.
+fn first_among_equals(ranked: &mut Vec<(usize, f32)>, slot: usize, score: f32) {
+    if score <= 0.0 || ranked.last().is_none_or(|r| score < r.1) {
+        return;
+    }
+    let first = ranked.partition_point(|r| r.1 > score);
+    match ranked.iter().position(|r| r.0 == slot) {
+        Some(at) => ranked[first..=at].rotate_right(1),
+        None => ranked.insert(first, (slot, score)),
+    }
+}
+
+fn id_hash(id: MemoryId) -> u64 {
+    // Not all halves differ between any two ids.
+    (id.0 as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (id.0 >> 64) as u64
+}
+
 impl AgentCognitiveIndex {
     pub fn new() -> Self {
         Self {
@@ -870,9 +926,10 @@ impl AgentCognitiveIndex {
             versions: Vec::new(),
             scopes: Scopes::default(),
             crowd: None,
-            id_to_slot: HashMap::new(),
+            by_id: Numbers::default(),
+            live: 0,
             facts: HashMap::new(),
-            exact: Vec::new(),
+            exact: Rows::default(),
             exact_dim: 0,
             exact_off: Vec::new(),
             exact_live_count: 0,
@@ -892,6 +949,20 @@ impl AgentCognitiveIndex {
             }),
             hyperbolic: None,
         }
+    }
+
+    /// Where a memory that was not deleted is.
+    fn slot_of(&self, id: MemoryId) -> Option<usize> {
+        let is_it = |slot: u32| {
+            let m = &self.slots[slot as usize];
+            m.memory_id == id && !m.deleted
+        };
+        self.by_id.find(id_hash(id), is_it).map(|slot| slot as usize)
+    }
+
+    /// An index that keeps the embeddings for exact rescoring in a file.
+    pub(crate) fn with_scratch(scratch: Option<Arc<Scratch>>) -> Self {
+        Self { exact: Rows::new(0, scratch), ..Self::new() }
     }
 
     #[inline]
@@ -943,7 +1014,7 @@ impl AgentCognitiveIndex {
             .as_ref()
             .map(TurboQuantIndex::memory_bytes)
             .unwrap_or(0);
-        let fp16_bytes = self.exact.len() * std::mem::size_of::<u16>()
+        let fp16_bytes = self.exact.ram_bytes()
             + self.exact_off.len() * std::mem::size_of::<u32>();
         (q_bytes, fp16_bytes)
     }
@@ -1027,23 +1098,32 @@ impl AgentCognitiveIndex {
         let key = fact_key
             .map(|fk| fk.trim().to_lowercase())
             .filter(|k| !k.is_empty());
+        self.live += usize::from(self.slot_of(memory_id).is_none());
         self.slots.push(MemMeta {
             memory_id,
             lambda,
             s0,
             t0,
-            fact_key: key.clone(),
-            channel,
-            kind,
-            is_external,
-            typed_entities,
-            speakers,
-            text_raw: text.to_string(),
-            deleted: false,
+            text_raw: Text::new(text, self.exact.scratch()),
+            context: Context {
+                fact_key: key.clone(),
+                channel,
+                kind,
+                is_external,
+                typed_entities,
+                speakers,
+            }
+            .boxed(),
             revision: 0,
+            deleted: false,
         });
         self.versions.push(Version { bt, newer: NONE, older: NONE });
-        self.id_to_slot.insert(memory_id, slot);
+        // The latest counts, should one id come twice.
+        let (hash, slots) = (id_hash(memory_id), &self.slots);
+        let same = |s: u32| slots[s as usize].memory_id == memory_id;
+        if !self.by_id.replace(hash, same, slot as u32) {
+            self.by_id.add(hash, slot as u32, |s| id_hash(slots[s as usize].memory_id));
+        }
 
         self.exact_off.push(u32::MAX);
         if self.fits(embedding.len()) {
@@ -1120,7 +1200,7 @@ impl AgentCognitiveIndex {
     fn store_embedding(&mut self, slot: usize, embedding: &[f32]) {
         if embedding.len() != self.exact_dim {
             self.exact_dim = embedding.len();
-            self.exact = Vec::new();
+            self.exact = Rows::new(embedding.len(), self.exact.scratch().cloned());
             self.exact_sum = vec![0.0; embedding.len()];
             self.exact_squares = 0.0;
             self.vector = Some(TurboQuantIndex::new(TurboQuantConfig::new(embedding.len(), 2, false)));
@@ -1128,16 +1208,14 @@ impl AgentCognitiveIndex {
             self.exact_contiguous = slot == 0 && self.slots.len() == 1;
             self.crowd = self.crowd.take().map(|_| Crowd::default());
         }
-        let row_idx = self.exact.len() / self.exact_dim;
+        let row_idx = self.exact.len();
         self.exact_off[slot] = row_idx as u32;
         self.exact_live_count += 1;
         if self.exact_contiguous {
             self.exact_contiguous =
                 row_idx == slot && self.exact_live_count == self.slots.len();
         }
-        let start = self.exact.len();
-        self.exact.resize(start + self.exact_dim, 0);
-        f32_to_f16_slice(embedding, &mut self.exact[start..]);
+        self.exact.push(|row| f32_to_f16_slice(embedding, row));
         self.count_embedding(row_idx, 1.0);
         if let Some(index) = &mut self.vector {
             index.upsert(slot as u64, embedding);
@@ -1157,7 +1235,7 @@ impl AgentCognitiveIndex {
         let (Some(crowd), Some(index)) = (&mut self.crowd, &self.vector) else { return };
         let rows: Vec<u32> = index.next_to(slot as u64).map(|id| self.exact_off[id as usize]).collect();
         let mut products = vec![0.0; rows.len()];
-        batch_dot_f16_f32_indexed(&self.exact, self.exact_dim, &rows, &embedding, &mut products);
+        self.exact.dots(&rows, &embedding, &mut products);
         let length = dot_f32(&embedding, &embedding).sqrt();
         crowd.add(self.exact_off[slot], length, &rows, &products);
     }
@@ -1174,15 +1252,14 @@ impl AgentCognitiveIndex {
             self.count_embedding(off as usize, -1.0);
             self.exact_live_count = self.exact_live_count.saturating_sub(1);
             self.exact_contiguous = false;
-            let start = off as usize * self.exact_dim;
-            self.exact[start..start + self.exact_dim].fill(0);
+            self.exact.zero(off as usize);
         }
     }
 
     /// Adds an embedding `times` times to the sums. One that is not finite would spoil them.
     fn count_embedding(&mut self, row: usize, times: f64) {
         let mut embedding = vec![0.0; self.exact_dim];
-        f16_to_f32_slice(&self.exact[row * self.exact_dim..][..self.exact_dim], &mut embedding);
+        f16_to_f32_slice(self.exact.row(row, &mut Vec::new()), &mut embedding);
         let square = dot_f32(&embedding, &embedding);
         if square.is_finite() {
             self.exact_squares += times * f64::from(square);
@@ -1194,7 +1271,7 @@ impl AgentCognitiveIndex {
 
     /// Replaces the embedding of a memory whose record is now under the key of `revision`.
     pub(crate) fn set_embedding(&mut self, memory_id: MemoryId, embedding: &[f32], revision: u32) {
-        if let Some(&slot) = self.id_to_slot.get(&memory_id) {
+        if let Some(slot) = self.slot_of(memory_id) {
             self.drop_embedding(slot);
             if self.fits(embedding.len()) {
                 self.store_embedding(slot, embedding);
@@ -1204,18 +1281,18 @@ impl AgentCognitiveIndex {
     }
 
     pub(crate) fn revision(&self, memory_id: MemoryId) -> Option<u32> {
-        self.id_to_slot.get(&memory_id).map(|&slot| self.slots[slot].revision)
+        self.slot_of(memory_id).map(|slot| self.slots[slot].revision)
     }
 
     pub(crate) fn set_revision(&mut self, memory_id: MemoryId, revision: u32) {
-        if let Some(&slot) = self.id_to_slot.get(&memory_id) {
+        if let Some(slot) = self.slot_of(memory_id) {
             self.slots[slot].revision = revision;
         }
     }
 
     /// Whether a newer version of the same fact has replaced this memory.
     pub fn is_superseded(&self, memory_id: MemoryId) -> bool {
-        self.id_to_slot.get(&memory_id).is_some_and(|&slot| self.versions[slot].newer != NONE)
+        self.slot_of(memory_id).is_some_and(|slot| self.versions[slot].newer != NONE)
     }
 
     /// Every memory, oldest first, with the length of the embedding it is searched by (0 if
@@ -1273,16 +1350,25 @@ impl AgentCognitiveIndex {
         typed_entities: HashMap<String, Vec<String>>,
         speakers: Vec<String>,
     ) {
-        if let Some(&slot) = self.id_to_slot.get(&memory_id)
+        if let Some(slot) = self.slot_of(memory_id)
             && let Some(meta) = self.slots.get_mut(slot)
         {
-            meta.channel = channel.to_string();
-            meta.kind = kind.to_string();
-            meta.is_external = is_external;
-            meta.typed_entities = typed_entities;
-            meta.speakers = speakers;
+            let context = Context {
+                fact_key: meta.fact_key.clone(),
+                channel: channel.to_string(),
+                kind: kind.to_string(),
+                is_external,
+                typed_entities,
+                speakers,
+            };
+            meta.context = context.boxed();
             self.mark_caches_dirty();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scopes_of_slots(&self) -> Vec<u32> {
+        self.scopes.of_slots().to_vec()
     }
 
     /// Puts a memory in a scope, usually a project, or takes it out if `scope` is empty. Once an
@@ -1290,7 +1376,7 @@ impl AgentCognitiveIndex {
     /// that the question names something of or whose words it matches best. Both only happen in
     /// searches with an embedding.
     pub fn set_scope(&mut self, memory_id: MemoryId, scope: &str) {
-        let Some(&slot) = self.id_to_slot.get(&memory_id) else { return };
+        let Some(slot) = self.slot_of(memory_id) else { return };
         self.scopes.set(slot, scope);
         if self.crowd.is_none() && self.scopes.in_use() {
             self.crowd = Some(Crowd::default());
@@ -1303,7 +1389,7 @@ impl AgentCognitiveIndex {
     /// Removes a memory from every index. If it was the current version of a fact, the newest
     /// remaining version becomes current again. Returns `false` if it is not here.
     pub fn delete(&mut self, memory_id: MemoryId) -> bool {
-        let Some(slot) = self.id_to_slot.remove(&memory_id) else {
+        let Some(slot) = self.slot_of(memory_id) else {
             return false;
         };
         let id = slot as u64;
@@ -1317,12 +1403,13 @@ impl AgentCognitiveIndex {
 
         let m = &mut self.slots[slot];
         m.deleted = true;
+        self.live -= 1;
         self.exact_contiguous = false;
-        m.text_raw = String::new();
-        m.channel = String::new();
-        m.typed_entities = HashMap::new();
-        m.speakers = Vec::new();
-        if let Some(key) = m.fact_key.take() {
+        m.text_raw.erase();
+        // What is left is what the caches still count a deleted memory by.
+        let context = m.context.take().map(|c| *c).unwrap_or_default();
+        m.context = Context { kind: context.kind, is_external: context.is_external, ..Context::default() }.boxed();
+        if let Some(key) = context.fact_key {
             self.unlink_version(&key, slot as u32);
         }
         self.mark_caches_dirty();
@@ -1342,12 +1429,12 @@ impl AgentCognitiveIndex {
     ) -> bool {
         let cited_vecs: Vec<Vec<f32>> = cited_ids
             .iter()
-            .filter_map(|id| self.id_to_slot.get(id).copied())
+            .filter_map(|&id| self.slot_of(id))
             .filter_map(|slot| self.exact_vec_f32(slot))
             .collect();
         let ignored_vecs: Vec<Vec<f32>> = ignored_ids
             .iter()
-            .filter_map(|id| self.id_to_slot.get(id).copied())
+            .filter_map(|&id| self.slot_of(id))
             .filter_map(|slot| self.exact_vec_f32(slot))
             .collect();
         let cited_refs: Vec<&[f32]> = cited_vecs.iter().map(Vec::as_slice).collect();
@@ -1449,7 +1536,7 @@ impl AgentCognitiveIndex {
         tangent_embedding: &[f32],
         abstraction_radius: Option<f32>,
     ) {
-        let Some(&slot) = self.id_to_slot.get(&memory_id) else {
+        let Some(slot) = self.slot_of(memory_id) else {
             return;
         };
         if let Some(index) = &mut self.hyperbolic {
@@ -1560,9 +1647,9 @@ impl AgentCognitiveIndex {
             return;
         }
         let mut index = TurboQuantIndex::with_center(TurboQuantConfig::new(d, 2, false), mean);
-        let mut buf = vec![0.0f32; d];
+        let (mut buf, mut row) = (vec![0.0f32; d], Vec::new());
         for (slot, &off) in self.exact_off.iter().enumerate().filter(|(_, off)| **off != u32::MAX) {
-            f16_to_f32_slice(&self.exact[off as usize * d..][..d], &mut buf);
+            f16_to_f32_slice(self.exact.row(off as usize, &mut row), &mut buf);
             index.upsert(slot as u64, &buf);
         }
         self.vector = Some(index);
@@ -1573,10 +1660,8 @@ impl AgentCognitiveIndex {
         if off == u32::MAX || self.exact_dim == 0 {
             return None;
         }
-        let base = off as usize * self.exact_dim;
-        let row = &self.exact[base..base + self.exact_dim];
         let mut out = vec![0.0f32; self.exact_dim];
-        f16_to_f32_slice(row, &mut out);
+        f16_to_f32_slice(self.exact.row(off as usize, &mut Vec::new()), &mut out);
         Some(out)
     }
 
@@ -1585,9 +1670,8 @@ impl AgentCognitiveIndex {
         if off == u32::MAX || q.len() != self.exact_dim || q_norm <= 1e-12 {
             return None;
         }
-        let base = off as usize * self.exact_dim;
-        let v = &self.exact[base..base + self.exact_dim];
-        let (dot, v_sq) = dot_and_norm_sq_f16_f32(v, q);
+        let mut buf = Vec::new();
+        let (dot, v_sq) = dot_and_norm_sq_f16_f32(self.exact.row(off as usize, &mut buf), q);
         let v_norm = v_sq.sqrt();
         if v_norm <= 1e-12 {
             return None;
@@ -1631,7 +1715,7 @@ impl AgentCognitiveIndex {
             }
         }
 
-        if self.exact_contiguous && among.is_none() {
+        if self.exact_contiguous && among.is_none() && let Some(flat) = self.exact.flat() {
             let n_rows = self.exact_live_count;
             let mut row = 0usize;
             while row < n_rows {
@@ -1639,7 +1723,7 @@ impl AgentCognitiveIndex {
                 let mat_start = row * dim;
                 let mat_end = (row + take) * dim;
                 batch_dot_f16_f32_contiguous(
-                    &self.exact[mat_start..mat_end],
+                    &flat[mat_start..mat_end],
                     dim,
                     q,
                     &mut scores_buf[..take],
@@ -1671,13 +1755,7 @@ impl AgentCognitiveIndex {
                 off_buf[len] = off;
                 len += 1;
                 if len == CHUNK {
-                    batch_dot_f16_f32_indexed(
-                        &self.exact,
-                        dim,
-                        &off_buf[..len],
-                        q,
-                        &mut scores_buf[..len],
-                    );
+                    self.exact.dots(&off_buf[..len], q, &mut scores_buf[..len]);
                     push_chunk(
                         &mut scored,
                         &mut min_score,
@@ -1689,13 +1767,7 @@ impl AgentCognitiveIndex {
                 }
             }
             if len > 0 {
-                batch_dot_f16_f32_indexed(
-                    &self.exact,
-                    dim,
-                    &off_buf[..len],
-                    q,
-                    &mut scores_buf[..len],
-                );
+                self.exact.dots(&off_buf[..len], q, &mut scores_buf[..len]);
                 push_chunk(
                     &mut scored,
                     &mut min_score,
@@ -1759,7 +1831,7 @@ impl AgentCognitiveIndex {
         let changed = |older: u32, newer: u32| {
             older != NONE && newer != NONE && {
                 let at = self.versions[newer as usize].bt.valid_from;
-                let text = |slot: u32| self.slots[slot as usize].text_raw.as_str();
+                let text = |slot: u32| self.slots[slot as usize].text_raw.get();
                 from <= at && at <= to && (text(older) != text(newer) || text(newer).is_empty())
             }
         };
@@ -1781,7 +1853,7 @@ impl AgentCognitiveIndex {
         let mut found: Vec<CognitiveChange> = Vec::new();
         let mut seen = HashSet::new();
         for (rank, hit) in hits.iter().enumerate() {
-            for (older, newer) in changes_of(self.id_to_slot[&hit.memory_id] as u32) {
+            for (older, newer) in changes_of(self.slot_of(hit.memory_id).unwrap() as u32) {
                 // The better one of the two versions comes first.
                 if !seen.insert(newer) {
                     continue;
@@ -1873,13 +1945,7 @@ impl AgentCognitiveIndex {
                     }
                 }
                 let mut rerank_dots = vec![0.0f32; vis_offs.len()];
-                batch_dot_f16_f32_indexed(
-                    &self.exact,
-                    self.exact_dim,
-                    &vis_offs,
-                    effective_query,
-                    &mut rerank_dots,
-                );
+                self.exact.dots(&vis_offs, effective_query, &mut rerank_dots);
                 let mut out: Vec<(usize, f32)> = vis_slots
                     .into_iter()
                     .zip(rerank_dots)
@@ -1925,9 +1991,17 @@ impl AgentCognitiveIndex {
                 || weights.graph != 0.0
                 || weights.abstention_threshold > 0.0)
         {
-            let hits = self.seismic.search_among(query_text, cand_k, among);
+            // Memories with the same words have the same score, and the oldest comes first. So one
+            // searched for by its own embedding could come last of them and lose to an older one.
+            let q_norm = dot_f32(effective_query, effective_query).sqrt();
+            let is_query = |slot| self.exact_cosine(slot, effective_query, q_norm).is_some_and(|c| c >= SAME_EMBEDDING);
+            let own = sem_ranked.first().map(|r| r.0).filter(|&slot| is_query(slot));
+            let mut nearest = [(own.map_or(u64::MAX, |slot| slot as u64), 0.0)];
+            let hits = self.seismic.search_and_score(query_text, cand_k, among, &mut nearest);
             max_lex = hits.first().map_or(0.0, |h| h.score);
             lex_ranked = hits.into_iter().map(|h| (h.id as usize, h.score)).collect();
+            let [(slot, score)] = nearest;
+            first_among_equals(&mut lex_ranked, slot as usize, score);
         }
 
         // Which projects this is about. By words alone, questions that compare a project with the
@@ -1935,7 +2009,7 @@ impl AgentCognitiveIndex {
         let focus = if self.scopes.in_use() && !sem_ranked.is_empty() && !query_text.is_empty() && !tt.is_active() {
             let entities = extract_entities(query_text);
             let words = if weights.lexical == 0.0 { &[][..] } else { &lex_ranked[..] };
-            self.scopes.focus(entities.iter().map(|e| self.graph.memories_with(e)), words, self.id_to_slot.len())
+            self.scopes.focus(entities.iter().map(|e| self.graph.memories_with(e)), words, self.live)
         } else {
             None
         };
@@ -2206,7 +2280,7 @@ impl AgentCognitiveIndex {
         let mut ranked_candidates: Vec<u64> = Vec::with_capacity(chunk_hits.len());
         let mut chunk_rankings: Vec<(u64, usize)> = Vec::with_capacity(chunk_hits.len());
         for (idx, hit) in chunk_hits.into_iter().enumerate() {
-            if let Some(&slot) = self.id_to_slot.get(&hit.memory_id) {
+            if let Some(slot) = self.slot_of(hit.memory_id) {
                 ranked_candidates.push(slot as u64);
                 chunk_rankings.push((slot as u64, idx + 1));
                 hit_by_slot.insert(slot, hit);
@@ -2460,11 +2534,12 @@ fn build_anchor_session_from_slice(
     let mut text = String::new();
     let mut speakers = Vec::new();
     for &(_, meta) in members {
-        if !meta.text_raw.is_empty() {
+        let own = meta.text_raw.get();
+        if !own.is_empty() {
             if !text.is_empty() {
                 text.push('\n');
             }
-            text.push_str(&meta.text_raw);
+            text.push_str(&own);
         }
         speakers.extend(meta.speakers.iter().cloned());
     }
@@ -2561,6 +2636,63 @@ mod bitemporal_tests {
         let at = |v: f64| TimeTravel { as_of_valid: Some(v), ..Default::default() };
         assert_eq!(view(&idx, at(49.0)), vec![(9, false)]);
         assert!(view(&idx, at(50.0)).is_empty(), "valid_to is exclusive");
+    }
+
+    #[test]
+    fn a_memory_searched_by_its_own_embedding_comes_before_all_with_the_same_words() {
+        let mut state = 1u32;
+        let mut embedding = || -> Vec<f32> {
+            let next = |_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as i32 as f32 / 2f32.powi(33)
+            };
+            (0..64).map(next).collect()
+        };
+        // Hundreds with the same score, so that most have no place among the lexical candidates.
+        let embeddings: Vec<Vec<f32>> = (0..1500).map(|_| embedding()).collect();
+        let mut idx = AgentCognitiveIndex::new();
+        for (i, e) in embeddings.iter().enumerate() {
+            idx.insert(mid(i as u128), &format!("note {} about project{}", 1000 + i, i % 3), e, &[], 0.0, 1.0, i as f64, None);
+        }
+        for (i, e) in embeddings.iter().enumerate() {
+            let words = format!("project{}", i % 3);
+            let hits = idx.search(&words, e, 1e6, 10, HybridWeights::default());
+            assert_eq!(hits[0].memory_id, mid(i as u128));
+        }
+    }
+
+    #[test]
+    fn only_the_embedding_of_a_memory_breaks_a_tie() {
+        let mut idx = AgentCognitiveIndex::new();
+        for (i, e) in [[1.0, 0.0], [0.0, 1.0]].iter().enumerate() {
+            idx.insert(mid(i as u128), "the same words", e, &[], 0.0, 1.0, 0.0, None);
+        }
+        let best = |q: &[f32]| {
+            let hit = &idx.search("words", q, 0.0, 2, HybridWeights::default())[0];
+            assert_eq!(hit.memory_id, mid(1));
+            hit.score
+        };
+        // First by meaning and by words, or second by words as it is newer.
+        assert_eq!(best(&[0.0, 1.0]), best(&[0.001, 5.0]));
+        assert!(best(&[0.1, 1.0]) < best(&[0.0, 1.0]));
+    }
+
+    #[test]
+    fn first_among_equals_moves_nothing_else() {
+        let ranked = [(4, 3.0), (1, 2.0), (2, 2.0), (3, 2.0), (0, 1.0)];
+        let with = |slot, score| {
+            let mut ranked = ranked.to_vec();
+            first_among_equals(&mut ranked, slot, score);
+            ranked.into_iter().map(|r| r.0).collect::<Vec<_>>()
+        };
+        assert_eq!(with(3, 2.0), [4, 3, 1, 2, 0]);
+        assert_eq!(with(1, 2.0), [4, 1, 2, 3, 0]);
+        assert_eq!(with(9, 1.0), [4, 1, 2, 3, 9, 0]);
+        // No words in common, or fewer than the last one here.
+        assert_eq!(with(9, 0.0), [4, 1, 2, 3, 0]);
+        assert_eq!(with(9, 0.5), [4, 1, 2, 3, 0]);
     }
 
     fn changes(idx: &AgentCognitiveIndex, q: &str, between: Option<(f64, f64)>) -> Vec<(u128, u128)> {

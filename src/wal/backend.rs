@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::manifold::fast_crc32;
@@ -16,6 +16,22 @@ use crate::wal::cold_segments::{ColdCommit, ColdManifest, ColdSegment};
 use crate::wal::frame::{FRAME_SIZE, PARITY_STRIPE_K};
 
 const META_MAGIC: &[u8; 8] = b"KOMEGA01";
+/// For a store whose log 0.2.0 and earlier cannot read: see [`StorageBackend::use_third_slot`].
+const META_MAGIC_2: &[u8; 8] = b"KOMEGA02";
+
+/// Writes the superblock of `dir`, durably once `dir` itself is synced.
+fn write_superblock(dir: &Path, magic: &[u8; 8], num_lanes: usize) -> io::Result<()> {
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(magic);
+    buf[8..12].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    let crc = fast_crc32(&buf[0..12]);
+    buf[12..16].copy_from_slice(&crc.to_le_bytes());
+    let tmp_path = dir.join("kiban_omega.meta.tmp");
+    let mut tf = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp_path)?;
+    tf.write_all(&buf)?;
+    tf.sync_all()?;
+    std::fs::rename(&tmp_path, dir.join("kiban_omega.meta"))
+}
 const EXT_MAGIC: &[u8; 8] = b"KOSEG001";
 const EXT_FLAG_TAIL_PARITY: u8 = 1;
 const EXT_HEADER_LEN: usize = 52;
@@ -153,6 +169,13 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// Writes a 4 KiB data frame at `(lane_id, frame_idx)` (into OS page cache until `fdatasync_lane`).
     fn write_frame(&self, lane_id: u16, frame_idx: u64, frame: &[u8; FRAME_SIZE])
     -> io::Result<()>;
+
+    /// Called before a frame that is still filling is written to a third position for the first
+    /// time. 0.2.0 and earlier only look at two, and would take the log to end there: they must not
+    /// open the store from now on.
+    fn use_third_slot(&self) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Flushes all buffered writes on `lane_id` to durable storage (`fdatasync`).
     fn fdatasync_lane(&self, lane_id: u16) -> io::Result<()>;
@@ -584,8 +607,8 @@ struct ColdLaneSlot {
 }
 
 struct SealedLaneSlot {
-    data_file: File,
-    parity_file: Option<File>,
+    data_file: Arc<File>,
+    parity_file: Option<Arc<File>>,
 }
 
 /// Real Linux filesystem backend: one WAL file + one parity file per lane,
@@ -595,8 +618,8 @@ struct SealedLaneSlot {
 /// hot segment (`wal_lane_XX.seal.{log,par}`) for non-blocking compaction.
 pub struct FileBackend {
     dir: PathBuf,
-    lanes: Vec<Mutex<File>>,
-    parities: Vec<Mutex<File>>,
+    lanes: Vec<Mutex<Arc<File>>>,
+    parities: Vec<Mutex<Arc<File>>>,
     cold: Vec<Mutex<ColdLaneSlot>>,
     segments: Vec<Mutex<ColdSegmentSlot>>,
     sealed: Vec<Mutex<Option<SealedLaneSlot>>>,
@@ -604,6 +627,8 @@ pub struct FileBackend {
     /// sync is pending or failed). `fdatasync_lane` syncs the directory before reporting
     /// success, so no write is acknowledged into a file a crash could unlink.
     dir_dirty: Vec<AtomicBool>,
+    /// Whether the superblock has [`META_MAGIC_2`].
+    third_slot: Mutex<bool>,
 }
 
 impl FileBackend {
@@ -613,10 +638,12 @@ impl FileBackend {
     pub fn open(dir: &Path, num_lanes: usize) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let meta_path = dir.join("kiban_omega.meta");
+        let mut third_slot = false;
         if meta_path.exists() {
             let mut buf = [0u8; 16];
             File::open(&meta_path)?.read_exact(&mut buf)?;
-            if &buf[0..8] != META_MAGIC {
+            third_slot = &buf[0..8] == META_MAGIC_2;
+            if !third_slot && &buf[0..8] != META_MAGIC {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "corrupt kiban_omega.meta superblock magic",
@@ -639,22 +666,7 @@ impl FileBackend {
                 ));
             }
         } else {
-            let mut buf = [0u8; 16];
-            buf[0..8].copy_from_slice(META_MAGIC);
-            buf[8..12].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-            let crc = fast_crc32(&buf[0..12]);
-            buf[12..16].copy_from_slice(&crc.to_le_bytes());
-            let tmp_path = dir.join("kiban_omega.meta.tmp");
-            {
-                let mut tf = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&tmp_path)?;
-                tf.write_all(&buf)?;
-                tf.sync_all()?;
-            }
-            std::fs::rename(&tmp_path, &meta_path)?;
+            write_superblock(dir, META_MAGIC, num_lanes)?;
         }
 
         let mut lanes = Vec::with_capacity(num_lanes);
@@ -690,7 +702,7 @@ impl FileBackend {
                 .create(true)
                 .truncate(false)
                 .open(wal_path)?;
-            lanes.push(Mutex::new(f));
+            lanes.push(Mutex::new(Arc::new(f)));
 
             let pf = OpenOptions::new()
                 .read(true)
@@ -698,7 +710,7 @@ impl FileBackend {
                 .create(true)
                 .truncate(false)
                 .open(par_path)?;
-            parities.push(Mutex::new(pf));
+            parities.push(Mutex::new(Arc::new(pf)));
 
             let seal_slot = if seal_wal_path.exists() {
                 let data_file = OpenOptions::new()
@@ -711,8 +723,8 @@ impl FileBackend {
                     None
                 };
                 Some(SealedLaneSlot {
-                    data_file,
-                    parity_file,
+                    data_file: Arc::new(data_file),
+                    parity_file: parity_file.map(Arc::new),
                 })
             } else {
                 None
@@ -786,6 +798,7 @@ impl FileBackend {
             segments,
             sealed,
             dir_dirty: (0..num_lanes).map(|_| AtomicBool::new(false)).collect(),
+            third_slot: Mutex::new(third_slot),
         })
     }
 
@@ -979,8 +992,19 @@ impl StorageBackend for FileBackend {
         f.write_all_at(frame, frame_idx * FRAME_SIZE as u64)
     }
 
+    fn use_third_slot(&self) -> io::Result<()> {
+        let mut used = self.third_slot.lock().unwrap();
+        if !*used {
+            write_superblock(&self.dir, META_MAGIC_2, self.lanes.len())?;
+            sync_dir(&self.dir)?;
+            *used = true;
+        }
+        Ok(())
+    }
+
     fn fdatasync_lane(&self, lane_id: u16) -> io::Result<()> {
-        let f = self.lanes[lane_id as usize].lock().unwrap();
+        // Not under the lock: `write_frame` goes on meanwhile.
+        let f = self.lanes[lane_id as usize].lock().unwrap().clone();
         f.sync_data()?;
         self.sync_dir_if_dirty(lane_id)
     }
@@ -1017,7 +1041,7 @@ impl StorageBackend for FileBackend {
     }
 
     fn fdatasync_parity(&self, lane_id: u16) -> io::Result<()> {
-        let f = self.parities[lane_id as usize].lock().unwrap();
+        let f = self.parities[lane_id as usize].lock().unwrap().clone();
         f.sync_data()
     }
 
@@ -1088,8 +1112,8 @@ impl StorageBackend for FileBackend {
         std::fs::rename(&par_tmp, &par_final)?;
         sync_dir(&self.dir)?;
 
-        *lane_guard = data;
-        *par_guard = parity;
+        *lane_guard = Arc::new(data);
+        *par_guard = Arc::new(parity);
         Ok(())
     }
 
@@ -1351,8 +1375,8 @@ impl StorageBackend for FileBackend {
         }
         self.dir_dirty[idx].store(true, Ordering::Release);
 
-        let sealed_data = std::mem::replace(&mut *lane_guard, new_wal);
-        let sealed_par = std::mem::replace(&mut *par_guard, new_par);
+        let sealed_data = std::mem::replace(&mut *lane_guard, Arc::new(new_wal));
+        let sealed_par = std::mem::replace(&mut *par_guard, Arc::new(new_par));
         *seal_guard = Some(SealedLaneSlot {
             data_file: sealed_data,
             parity_file: Some(sealed_par),
@@ -1678,6 +1702,23 @@ mod tests {
         assert!(!db.read_parity_frame(1, 0, &mut frame)?);
         drop(db);
         std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn a_log_with_third_slots_is_closed_to_earlier_builds() {
+        let dir = std::env::temp_dir().join(format!("kiban-third-slot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let magic = || std::fs::read(dir.join("kiban_omega.meta")).unwrap()[..8].to_vec();
+        let backend = FileBackend::open(&dir, 2).unwrap();
+        assert_eq!(magic(), META_MAGIC);
+        backend.use_third_slot().unwrap();
+        assert_eq!(magic(), META_MAGIC_2);
+        drop(backend);
+        // Not closed to this one, and it stays that way.
+        drop(FileBackend::open(&dir, 2).unwrap());
+        assert_eq!(magic(), META_MAGIC_2);
+        assert!(FileBackend::open(&dir, 3).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
