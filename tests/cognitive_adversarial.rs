@@ -1361,9 +1361,7 @@ fn gap_constraint_schema_lost_on_reopen() {
 }
 
 #[test]
-fn gap_hyperbolic_index_lost_on_reopen() {
-    // GAP: `HyperbolicIndex` coordinates and abstraction radii are not persisted in
-    // `CognitiveRecord` and are not rebuilt on `open_with_backend`.
+fn hyperbolic_index_survives_reopen() {
     let backend = Arc::new(SimBackend::new(2));
     let db = open_sim(Arc::clone(&backend));
     let agent = 34u32;
@@ -1382,21 +1380,15 @@ fn gap_hyperbolic_index_lost_on_reopen() {
         Bitemporal::point(100.0),
     )
     .unwrap();
-    assert_eq!(
-        db.search_cognitive_hyperbolic(agent, &emb, None, None, None, 5, 16)
-            .len(),
-        1
-    );
+    let before = db.search_cognitive_hyperbolic(agent, &emb, None, None, None, 5, 16);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].radius, 0.4);
 
     db.sync_all().unwrap();
     drop(db);
 
     let reopened = open_sim(backend);
-    assert!(
-        reopened
-            .search_cognitive_hyperbolic(agent, &emb, None, None, None, 5, 16)
-            .is_empty()
-    );
+    assert_eq!(reopened.search_cognitive_hyperbolic(agent, &emb, None, None, None, 5, 16), before);
 }
 
 #[test]

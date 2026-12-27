@@ -2,6 +2,7 @@
 
 pub mod fwht;
 pub mod hyperbolic;
+pub(crate) mod live_cones;
 pub mod mobius;
 pub mod turboquant;
 

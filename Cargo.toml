@@ -119,6 +119,10 @@ name = "mobius_cones"
 harness = false
 
 [[bench]]
+name = "hyperbolic_db"
+harness = false
+
+[[bench]]
 name = "cognitive_vector_perf"
 harness = false
 

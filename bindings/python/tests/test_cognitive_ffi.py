@@ -355,6 +355,36 @@ class TestCognitiveFfiExtensions(unittest.TestCase):
                     self.assertGreaterEqual(h["radius"], 2.0)
                     self.assertLessEqual(h["radius"], 4.0)
 
+    def test_deep_hyperbolic_memories_survive_delete_and_reopen(self) -> None:
+        agent = 45
+        # At radius 10 neighbours differ by an angle of about exp(-10).
+        point = lambda i: [1.0, i * 5e-5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                ids = [
+                    db.put_memory_cognitive_hyperbolic(
+                        agent, f"memory {i}", point(i), abstraction_radius=10.0, ts_secs=float(i)
+                    )[0]
+                    for i in range(600)
+                ]
+                db.delete_memory(agent, ids[301])
+                db.sync_all()
+                before = db.search_cognitive_hyperbolic(agent, point(300), query_radius=10.0, k=5)
+
+            with KibanOmega(tmp, num_lanes=2) as db:
+                hits = db.search_cognitive_hyperbolic(agent, point(300), query_radius=10.0, k=5)
+                self.assertEqual(hits, before)
+                self.assertEqual(hits[0]["memory_id"], ids[300])
+                self.assertEqual(hits[1]["memory_id"], ids[299])
+                self.assertEqual(hits[0]["radius"], 10.0)
+                self.assertLess(hits[0]["distance"], 1e-3)
+                self.assertGreater(hits[1]["distance"], 0.5)
+                self.assertNotIn(ids[301], [h["memory_id"] for h in hits])
+                band = dict(query_radius=10.0, k=1000)
+                deep = db.search_cognitive_hyperbolic(agent, point(0), min_radius=9.0, **band)
+                self.assertEqual(len(deep), 599)
+                self.assertEqual(db.search_cognitive_hyperbolic(agent, point(0), max_radius=9.0, **band), [])
+
     def test_mutable_embedding_storage_pinned_during_native_call(self) -> None:
         from kiban_omega import _as_f32_buf
 

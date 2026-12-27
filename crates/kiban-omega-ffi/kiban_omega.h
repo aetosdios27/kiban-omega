@@ -422,6 +422,8 @@ void ko_free_hyperbolic_hits(
     size_t len
 );
 
+/* Negative or NaN abstraction_radius: the length of the vector. Radii up to 16
+ * are kept apart, larger ones count as 16. They are stored with the memory. */
 KoStatus ko_put_memory_cognitive_hyperbolic(
     KoDb *db,
     uint32_t agent_id,
@@ -439,6 +441,8 @@ KoStatus ko_put_memory_cognitive_hyperbolic(
     KoDurabilityToken *out_token
 );
 
+/* Negative or NaN radii are unset. At least 128 and 4 * k candidates are compared
+ * closely, whatever rerank_candidates says. */
 KoStatus ko_search_cognitive_hyperbolic(
     KoDb *db,
     uint32_t agent_id,
