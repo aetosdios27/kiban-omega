@@ -1,0 +1,57 @@
+<div class="cuts">
+  <canvas aria-hidden="true"></canvas>
+  <p class="cuts-say" aria-hidden="true"></p>
+</div>
+<script>
+  import { mount } from "../lib/canvas";
+
+  const CUTS = 11_000;
+  for (const box of document.querySelectorAll<HTMLElement>(".cuts")) {
+    const c = box.querySelector("canvas") as HTMLCanvasElement;
+    const say = box.querySelector(".cuts-say") as HTMLElement;
+    let at = -1;
+    let cols = 0;
+    let p = 6;
+    let done = 0;
+    // As many columns as fit exactly, so that the field ends where the grid does.
+    const shape = () => {
+      p = c.clientWidth >= 1000 ? 6 : c.clientWidth >= 600 ? 5 : 4;
+      cols = Math.floor((c.clientWidth + 2) / p);
+      c.style.height = `${Math.ceil(CUTS / cols) * p - 2}px`;
+    };
+    shape();
+    new ResizeObserver(shape).observe(box);
+    const view = mount(c, ({ g, w, h, dt, color, calm, resized }) => {
+      if (done >= CUTS && !resized) return;
+      done = calm ? CUTS : Math.min(CUTS, done + dt * 9);
+      g.clearRect(0, 0, w, h);
+      g.fillStyle = color("--fg");
+      const s = p - 2;
+      const n = Math.floor(done);
+      for (let i = 0; i < n; i++) g.fillRect((i % cols) * p, Math.floor(i / cols) * p, s, s);
+      if (at >= 0 && at < n) {
+        const x = (at % cols) * p;
+        const y = Math.floor(at / cols) * p;
+        g.fillStyle = color("--bg");
+        g.fillRect(x - 6, y - 6, s + 12, s + 12);
+        g.fillStyle = color("--fg");
+        g.fillRect(x - 4, y - 4, s + 8, s + 8);
+      }
+    });
+    const move = (e: PointerEvent) => {
+      const r = c.getBoundingClientRect();
+      const i = Math.floor((e.clientY - r.top) / p) * cols + Math.min(cols - 1, Math.floor((e.clientX - r.left) / p));
+      at = i >= 0 && i < CUTS ? i : -1;
+      say.textContent = at < 0 ? "" : `cut ${(at + 1).toLocaleString("en-US")}: 0 lost`;
+      say.style.translate = `${Math.max(0, Math.min(r.width - 150, e.clientX - r.left - 75))}px ${(e.clientY - r.top) | 0}px`;
+      view.repaint();
+    };
+    c.addEventListener("pointermove", move);
+    c.addEventListener("pointerdown", move);
+    c.addEventListener("pointerleave", () => {
+      at = -1;
+      say.textContent = "";
+      view.repaint();
+    });
+  }
+</script>

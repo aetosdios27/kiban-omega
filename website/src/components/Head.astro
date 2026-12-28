@@ -1,0 +1,12 @@
+---
+/** A section's headline: the claim, and in a quieter tone what it means. */
+interface Props {
+  claim: string;
+  id: string;
+}
+const { claim, id } = Astro.props;
+---
+
+<header class="head">
+  <h2 id={id}>{claim} <span><slot /></span></h2>
+</header>

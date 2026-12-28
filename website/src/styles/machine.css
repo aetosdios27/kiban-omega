@@ -1,0 +1,230 @@
+/*
+ * Everything the canvas draws sits on boxes of this grid, and it asks them where they are. The table
+ * is a whole number of pockets wide: four slots of --s and a gap of 4, plus 8 of padding on each side.
+ */
+.mx {
+  --s: 14px;
+  --rail: 40px;
+  --pocket: calc(4 * var(--s) + 4px);
+  --table: calc(round(down, 100% - var(--rail) - 12px, var(--pocket)) + 12px);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-top: 1px solid var(--hl);
+  background: var(--bg);
+}
+.mx-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr var(--table);
+  grid-template-rows: 28px calc(16 * var(--s) + 16px) 48px 28px 120px;
+  padding: 24px var(--p) 28px;
+}
+.mx-stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.mx-l {
+  font: 500 13px/20px var(--mono);
+  white-space: nowrap;
+  display: flex;
+  justify-content: space-between;
+}
+.mx-l1 {
+  grid-area: 1 / 1;
+}
+.mx-l2 {
+  grid-area: 1 / 2;
+}
+.mx-q {
+  display: none;
+  color: var(--mu);
+}
+.mx-table {
+  grid-area: 2 / 2;
+}
+.mx-l3 {
+  grid-area: 3 / 1;
+  align-self: center;
+}
+.mx-gauge {
+  grid-area: 3 / 2;
+}
+.mx-l4 {
+  grid-area: 4 / 1;
+}
+.mx-l5 {
+  grid-area: 4 / 2;
+}
+.mx-l6,
+.mx-lanes {
+  margin-inline-start: calc(50% + 8px);
+}
+.mx-l6 {
+  grid-area: 4 / 2;
+}
+.mx-journal {
+  grid-area: 5 / 2;
+  margin-inline-end: calc(50% + 8px);
+}
+.mx-lanes {
+  grid-area: 5 / 2;
+}
+.mx-w {
+  display: none;
+}
+@media (max-width: 719px) {
+  .mx-l1 {
+    grid-column: 1 / 3;
+  }
+  .mx-l2 {
+    justify-content: flex-end;
+  }
+}
+
+.mx-foot {
+  display: flex;
+  border-top: 1px solid var(--hl);
+}
+.mx-foot dl {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+.mx-foot dl div {
+  padding: 12px 0 12px var(--p);
+}
+.mx-foot dl div + div {
+  border-inline-start: 1px solid var(--hl);
+}
+.mx-foot dt {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--mu);
+}
+.mx-foot dd {
+  font: 500 16px/20px var(--mono);
+}
+.cut {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 164px;
+  padding-inline: 16px;
+  background: var(--or);
+  color: #0a0908;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.cut i {
+  width: 8px;
+  height: 20px;
+  border: 1px solid currentColor;
+  background: linear-gradient(currentColor, currentColor) 50% 1px / 4px 8px no-repeat;
+}
+.cut:active {
+  background: #d93a12;
+}
+.cut[aria-disabled="true"] {
+  background: #26221f;
+  color: #a29a91;
+  cursor: default;
+}
+.cut[aria-disabled="true"] i {
+  background-position: 50% calc(100% - 1px);
+}
+.cut:focus-visible {
+  outline-color: var(--fg);
+  outline-offset: -6px;
+}
+@media (hover: hover) {
+  .cut:not([aria-disabled="true"]):hover {
+    background: var(--fg);
+    color: var(--bg);
+  }
+}
+
+/* What happens while the lights are out. */
+.mx-log {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 16px;
+  padding: 16px;
+  font-size: 15px;
+  line-height: 22px;
+  color: #a29a91;
+}
+.mx-log b {
+  display: block;
+  font-weight: 400;
+  color: #f6f3ee;
+}
+.mx-zero {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  font-size: 15px;
+  line-height: 22px;
+}
+.mx-zero b {
+  font-size: 132px;
+  line-height: 0.8;
+  font-weight: 400;
+  letter-spacing: -0.06em;
+  color: var(--or);
+}
+@media (min-width: 720px) {
+  .mx {
+    --s: 20px;
+    --rail: 96px;
+  }
+  .mx-stage {
+    grid-template-rows: 28px 336px 52px 28px 120px;
+    padding-block: 28px 32px;
+  }
+  .mx-q,
+  .mx-w {
+    display: block;
+  }
+  .mx-n {
+    display: none;
+  }
+  .cut {
+    min-width: 188px;
+    padding-inline: 24px;
+  }
+  .mx-log {
+    padding-inline: 40px;
+    gap: 20px;
+    font-size: 18px;
+    line-height: 26px;
+  }
+  .mx-zero {
+    padding-inline: 40px;
+    gap: 40px;
+    font-size: 20px;
+    line-height: 28px;
+  }
+  .mx-zero b {
+    font-size: 260px;
+  }
+}
+@media (min-width: 1100px) {
+  .mx {
+    border-top: 0;
+    border-inline-start: 1px solid var(--hl);
+  }
+}

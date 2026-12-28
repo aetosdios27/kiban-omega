@@ -1,0 +1,77 @@
+---
+import { LINKS } from "../../data/site";
+import Cuts from "../Cuts.astro";
+import Hash from "../Hash";
+import Head from "../Head.astro";
+import Parity from "../Parity";
+
+const kills = [
+  ["#1", "3,090,000", "76.2 ms"],
+  ["#2", "3,660,000", "101.4 ms"],
+  ["#3", "5,630,000", "154.1 ms"],
+];
+const promises = [
+  ["wait_durable(token)", "Returns once that write is on disk."],
+  ["commit(token, Normal)", "Doesn’t wait for the disk. The write survives kill -9, like SQLite’s synchronous=NORMAL."],
+  ["output_gate(&causes, …)", "Holds an agent’s reply until the memories behind it are safe."],
+  ["several logs at once", "Writers don’t queue for one log. If an effect survived a crash, so did its cause."],
+];
+---
+
+<section id="durability" aria-labelledby="h-dur">
+  <div class="wrap">
+    <Head claim="Each square is a power cut." id="h-dur">
+      A virtual machine loses power mid-write, and its drive drops or tears what it hadn’t flushed. A confirmed write that got lost would be
+      orange.
+    </Head>
+    <div class="cuts-cell">
+      <Cuts />
+      <p class="legend"><span>11,000 cuts</span><span>ext4 and btrfs</span><b>0 confirmed writes lost</b></p>
+    </div>
+    <div class="cells two">
+      <div class="cell">
+        <h3>A torn frame heals itself</h3>
+        <p>
+          The log writes a parity frame after every four. If the power tears one, it is worked out again from the rest, in <a
+            href={LINKS.parity}>GF(2⁸)</a
+          >.
+        </p>
+        <Parity client:visible />
+      </div>
+      <div class="cell">
+        <h3>A merge has to add up</h3>
+        <p>
+          <a href={LINKS.lthash}>LtHash</a> is a checksum you can add and subtract. So a flush or a merge proves that nothing went missing, before
+          the old files go.
+        </p>
+        <Hash client:visible />
+      </div>
+      <div class="cell">
+        <h3>Kill it yourself</h3>
+        <p>This starts a writer, kills it at a random moment, reopens the store and checks every write it had confirmed.</p>
+        <div class="code">
+          <pre
+            class="kill"><code><i>$</i> cargo run --release --example kill_me
+{kills.map(([k, n, ms]) => <span><i class="w">kill -9 </i><i>{k}</i>  {n} <i>confirmed</i>  <i class="w">back in </i>{ms.padStart(8)}  <b>0 lost</b>{"\n"}</span>)}</code></pre>
+          <button type="button" class="code-cp" data-copy="cargo run --release --example kill_me">
+            <span class="cp" aria-hidden="true"><scritto-text>Copy</scritto-text></span><span class="sr">Copy the command</span>
+          </button>
+        </div>
+      </div>
+      <div class="cell">
+        <h3>You choose what to wait for</h3>
+        <p>A write is visible to every thread at once, and safe one 5 ms epoch and one disk sync later.</p>
+        <dl class="promises">
+          {
+            promises.map(([k, v]) => (
+              <div>
+                <dt>{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))
+          }
+        </dl>
+      </div>
+    </div>
+  </div>
+</section>

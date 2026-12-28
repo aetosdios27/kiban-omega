@@ -1,0 +1,16 @@
+---
+import { Code } from "astro:components";
+interface Props {
+  code: string;
+  lang: "rust" | "python" | "shellsession" | "sh";
+  copy?: string;
+}
+const { code, lang, copy = code } = Astro.props;
+---
+
+<div class="code">
+  <Code code={code} lang={lang} theme="css-variables" />
+  <button type="button" class="code-cp" data-copy={copy}>
+    <span class="cp" aria-hidden="true"><scritto-text>Copy</scritto-text></span><span class="sr">Copy this code</span>
+  </button>
+</div>

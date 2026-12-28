@@ -1,0 +1,154 @@
+---
+import { DISK, LATENCY, lead } from "../../data/bench";
+import { LINKS } from "../../data/site";
+import Code from "../Code.astro";
+import Head from "../Head.astro";
+import Race from "../Race";
+
+const SPAN = Math.log2(181 / 15); // the longest bar, on either side
+const rows = DISK.map((r) => {
+  const k = lead(r);
+  return { ...r, k, best: r.less ? Math.min(...r.rocks) : Math.max(...r.rocks), bar: Math.abs(Math.log2(k)) / SPAN };
+});
+const fmt = (v: number) => (v < 100 && v % 1 ? v.toFixed(1) : v === 5 ? "5.0" : v.toLocaleString("en-US"));
+const wins = rows.filter((r) => r.k > 1).length;
+const words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven"];
+
+const races = [
+  {
+    name: "hotrace",
+    what: "FASTER and Tsavorite, in memory and while saving.",
+    needs: "Rust, g++, Docker",
+    href: LINKS.hotrace,
+    code: "$ cd tools/hotrace\n$ ./build.sh\n$ ./race.sh 8",
+  },
+  {
+    name: "diskrace",
+    what: "RocksDB, with 4.3 GB of data in 1 GB of memory.",
+    needs: "Rust, Docker",
+    href: LINKS.diskrace,
+    code: "$ cd tools/diskrace\n$ cargo build --release\n$ ./run.sh kiban ./a --memory 1g\n$ ./run.sh rocksdb ./b --memory 1g",
+  },
+  {
+    name: "powercut",
+    what: "Cuts the power of a virtual machine, and checks what is left.",
+    needs: "Rust, Docker, /dev/kvm",
+    href: LINKS.powercut,
+    code: "$ tools/powercut/run.sh --fs ext4\n$ tools/powercut/run.sh --fs btrfs",
+  },
+];
+const typed = (code: string) => code.replaceAll("$ ", "");
+---
+
+<section id="benchmarks" aria-labelledby="h-speed">
+  <div class="wrap">
+    <Head claim="Change a key a thousand times." id="h-speed">
+      It saves the last value once, every 5 ms. That is why saving barely slows it down.
+    </Head>
+    <Race client:visible />
+
+    <div class="lat">
+      <div class="lat-t">
+        <h3>And it stays quick at full load</h3>
+        <p>64-byte values, half of them writes, all of it saved.</p>
+      </div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Latency table">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th scope="col" rowspan="2"><span class="sr">Engine</span></th><th scope="colgroup" colspan="3">Read</th>
+              <th scope="colgroup" colspan="3">Write</th>
+            </tr>
+            <tr>
+              {[0, 1].map(() => ["p50", "p99", "p99.9"].map((p) => <th scope="col">{p}</th>))}
+            </tr>
+          </thead>
+          <tbody>
+            {
+              LATENCY.map(([name, read, write], i) => (
+                <tr class:list={{ us: !i }}>
+                  <th scope="row">{name}</th>
+                  {[...read, ...write].map((v) => <td>{v}</td>)}
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="h-disk">
+  <div class="wrap">
+    <Head claim="Four times more data than RAM? Fine." id="h-disk">
+      It beats a tuned RocksDB in {words[wins]} of {words[rows.length]} tests. RocksDB wins the other {words[rows.length - wins]}, and they
+      are here too.
+    </Head>
+    <table class="tug">
+      <caption class="sr">kiban-omega against the better of two RocksDB tunings, 4.3 GB of data in 1 GB of memory</caption>
+      <thead>
+        <tr>
+          <th scope="col">40 million entries, 1 GB of RAM</th>
+          <th scope="col" class="num">RocksDB</th>
+          <th scope="col" class="mid"><span>RocksDB ahead</span><span>kiban-omega ahead</span></th>
+          <th scope="col" class="num">kiban-omega</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          rows.map((r) => (
+            <tr class:list={[r.k > 1 ? "win" : "loss"]}>
+              <th scope="row">
+                {r.what}
+                <small>{r.how}</small>
+              </th>
+              <td class="num" data-l="RocksDB">
+                {fmt(r.best)}
+                <small>{r.unit}</small>
+              </td>
+              <td class="mid" style={`--b:${r.bar.toFixed(4)}`}>
+                <i />
+                <span>{(r.k > 1 ? r.k : 1 / r.k).toFixed(2)}×</span>
+              </td>
+              <td class="num" data-l="kiban-omega">
+                {fmt(r.kiban)}
+                <small>{r.unit}</small>
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+    <p class="note">
+      Both sync every 5 ms. RocksDB ran twice, tuned for reads and for writes, and each row shows the better one. Bars are on a log scale.
+      Median of 3 runs.
+    </p>
+  </div>
+</section>
+
+<section id="rerun" aria-labelledby="h-rerun">
+  <div class="wrap">
+    <Head claim="Don’t take my word for it." id="h-rerun">
+      Every race is in the repository. Run it, and open an issue with what you get, whoever wins.
+    </Head>
+    <div class="cells three">
+      {
+        races.map((r) => (
+          <div class="cell">
+            <h3>
+              <a href={r.href}>{r.name}</a>
+            </h3>
+            <p>{r.what}</p>
+            <Code code={r.code} lang="shellsession" copy={typed(r.code)} />
+            <p class="needs">Needs {r.needs}</p>
+          </div>
+        ))
+      }
+    </div>
+    <p class="note rig">
+      <span>Measured on a laptop</span><span>Intel Core Ultra 9 185H</span><span>WD SN740 NVMe</span><span>btrfs on dm-crypt</span>
+      <a href={LINKS.benchmarks}>All results</a>
+    </p>
+  </div>
+</section>

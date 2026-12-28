@@ -1,0 +1,141 @@
+<div class="disk">
+  <canvas tabindex="0" role="img" aria-label="A map drawn inside a circle. Every tile has the same size, and they shrink towards the edge without end. Drag it or use the arrow keys."></canvas>
+  <p><span>Every tile is the same size. Drag, and walk outwards.</span><b>0 steps out</b></p>
+</div>
+<script>
+  import { mount } from "../lib/canvas";
+
+  // The {7,3} tiling of the hyperbolic plane. A view is an isometry (a, b): z -> (az + b) / (b* z + a*).
+  type Move = readonly [number, number, number, number];
+  const mul = (p: Move, q: Move): Move => [
+    p[0] * q[0] - p[1] * q[1] + p[2] * q[2] + p[3] * q[3],
+    p[0] * q[1] + p[1] * q[0] - p[2] * q[3] + p[3] * q[2],
+    p[0] * q[2] - p[1] * q[3] + p[2] * q[0] + p[3] * q[1],
+    p[0] * q[3] + p[1] * q[2] - p[2] * q[1] + p[3] * q[0],
+  ];
+  const apply = (m: Move, x: number, y: number): [number, number] => {
+    const nx = m[0] * x - m[1] * y + m[2];
+    const ny = m[0] * y + m[1] * x + m[3];
+    const dx = m[2] * x + m[3] * y + m[0];
+    const dy = m[2] * y - m[3] * x - m[1];
+    const q = dx * dx + dy * dy;
+    return [(nx * dx + ny * dy) / q, (ny * dx - nx * dy) / q];
+  };
+  const turn = (t: number): Move => [Math.cos(t / 2), Math.sin(t / 2), 0, 0];
+  const go = (d: number, t: number): Move => [Math.cosh(d / 2), 0, Math.sinh(d / 2) * Math.cos(t), Math.sinh(d / 2) * Math.sin(t)];
+  const norm = (m: Move): Move => {
+    const k = 1 / Math.sqrt(m[0] ** 2 + m[1] ** 2 - m[2] ** 2 - m[3] ** 2);
+    return [m[0] * k, m[1] * k, m[2] * k, m[3] * k];
+  };
+  const HOME: Move = [1, 0, 0, 0];
+  const S = Math.PI / 7;
+  const inner = Math.acosh(Math.cos(Math.PI / 3) / Math.sin(S));
+  const outer = Math.acosh(1 / Math.tan(S) / Math.tan(Math.PI / 3));
+  const next = Array.from({ length: 7 }, (_, k) => mul(mul(turn(2 * k * S), go(2 * inner, 0)), turn(Math.PI)));
+  const tiles: Move[] = [HOME];
+  const seen = new Set(["0,0"]);
+  for (let i = 0; i < tiles.length && tiles.length < 900; i++) {
+    for (const n of next) {
+      const m = norm(mul(tiles[i], n));
+      const key = apply(m, 0, 0)
+        .map((v) => Math.round(v * 4e3) / 4e3 + 0)
+        .join();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tiles.push(m);
+    }
+  }
+  const ring = Array.from({ length: 14 }, (_, i) => {
+    const r = Math.tanh((i % 2 ? inner : outer) / 2);
+    return [r * Math.cos((i + 1) * S), r * Math.sin((i + 1) * S)] as const;
+  });
+
+  for (const box of document.querySelectorAll<HTMLElement>(".disk")) {
+    const c = box.querySelector("canvas") as HTMLCanvasElement;
+    const out = box.querySelector("b") as HTMLElement;
+    let view = HOME; // where we look, always near a tile that is drawn
+    let walked = HOME; // how far that is from where we began
+    let radius = 1;
+    let held = false;
+    let idle = -1e9;
+
+    const walk = (d: number, t: number) => {
+      const g = go(d, t);
+      view = norm(mul(g, view));
+      walked = norm(mul(g, walked));
+      // Every tile looks the same, so step over to the one closest to the middle.
+      let best = view;
+      let least = Math.hypot(...apply(view, 0, 0));
+      for (const n of next) {
+        const m = mul(view, n);
+        const r = Math.hypot(...apply(m, 0, 0));
+        if (r < least - 1e-6) [best, least] = [m, r];
+      }
+      view = norm(best);
+      const far = 2 * Math.acosh(Math.max(1, Math.hypot(walked[0], walked[1])));
+      out.textContent = `${far.toFixed(1)} steps out`;
+    };
+
+    const view2d = mount(c, ({ g, w, h, dt, color, calm }) => {
+      const now = performance.now();
+      if (!calm && !held && now - idle > 1200) walk(dt * 0.00022, 2.75);
+      radius = Math.min(w, h) / 2 - 1;
+      const [cx, cy] = [w / 2, h / 2];
+      const [fg, or, bg] = [color("--fg"), color("--or"), color("--bg")];
+      g.clearRect(0, 0, w, h);
+      g.fillStyle = or;
+      g.beginPath();
+      g.arc(cx, cy, radius, 0, 6.2832);
+      g.fill();
+      g.fillStyle = bg;
+      for (const tile of tiles) {
+        const m = mul(view, tile);
+        const o = apply(m, 0, 0);
+        const near = 1 - o[0] ** 2 - o[1] ** 2;
+        if (near < 0.006) continue;
+        // Each tile a little smaller than its place, so that the orange shows between them.
+        g.beginPath();
+        ring.forEach(([x, y], i) => {
+          const z = apply(m, x * 0.93, y * 0.93);
+          g[i ? "lineTo" : "moveTo"](cx + z[0] * radius, cy + z[1] * radius);
+        });
+        g.fill();
+      }
+      g.fillStyle = fg;
+      for (const tile of tiles) {
+        const o = apply(mul(view, tile), 0, 0);
+        const near = 1 - o[0] ** 2 - o[1] ** 2;
+        if (near < 0.02) continue;
+        const s = Math.max(1, near * radius * 0.055);
+        g.fillRect(cx + o[0] * radius - s / 2, cy + o[1] * radius - s / 2, s, s);
+      }
+    });
+    c.addEventListener("pointerdown", (e) => {
+      held = true;
+      c.setPointerCapture(e.pointerId);
+    });
+    for (const type of ["pointerup", "pointercancel"]) {
+      c.addEventListener(type, () => {
+        held = false;
+        idle = performance.now();
+      });
+    }
+    let [px, py] = [0, 0];
+    c.addEventListener("pointermove", (e) => {
+      const [dx, dy] = [e.clientX - px, e.clientY - py];
+      [px, py] = [e.clientX, e.clientY];
+      if (!held) return;
+      const d = Math.hypot(dx, dy) / radius;
+      if (d) walk(Math.min(1, 2 * d), Math.atan2(dy, dx));
+      view2d.repaint();
+    });
+    c.addEventListener("keydown", (e) => {
+      const t = { ArrowLeft: 0, ArrowRight: Math.PI, ArrowUp: Math.PI / 2, ArrowDown: -Math.PI / 2 }[e.key];
+      if (t === undefined) return;
+      e.preventDefault();
+      idle = performance.now();
+      walk(0.25, t);
+      view2d.repaint();
+    });
+  }
+</script>

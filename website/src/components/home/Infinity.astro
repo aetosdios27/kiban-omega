@@ -1,0 +1,35 @@
+---
+import { LINKS } from "../../data/site";
+import Collapse from "../Collapse";
+import Mobius from "../Mobius.astro";
+---
+
+<section id="infinity" class="orange" aria-labelledby="h-inf">
+  <div class="wrap">
+    <div class="inf-t">
+      <h2 id="h-inf">Cheating infinity.</h2>
+      <p>
+        Memories form a tree, and a tree fits in curved space. But far from the middle, 32-bit numbers run out of digits and search goes
+        blind. So <a href={LINKS.mobius}>MobiusConeIndex</a> moves each group of memories to the middle first.
+      </p>
+      <p><a class="btn ink" href="/infinity">Read how it works</a></p>
+    </div>
+    <Mobius />
+    <dl class="inf-n">
+      <div>
+        <dt>Found, of the 10 nearest</dt>
+        <dd><s>9–13%</s><b>99.9–100%</b></dd>
+      </div>
+      <div>
+        <dt>Time per search</dt>
+        <dd><s>443–485 µs</s><b>7.5–8.1 µs</b></dd>
+      </div>
+      <div>
+        <dt>So it is</dt>
+        <dd><b>56–63× faster</b></dd>
+      </div>
+      <div class="fine">100,000 × 128 dimensions in clusters, at distances of 2 to 12 from the middle. Before: one 2-bit index of everything.</div>
+    </dl>
+    <Collapse client:visible />
+  </div>
+</section>

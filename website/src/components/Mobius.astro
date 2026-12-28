@@ -1,0 +1,59 @@
+<canvas class="mobius" aria-hidden="true"></canvas>
+<script>
+  import { halftone, HEX, mount } from "../lib/canvas";
+
+  /** A Möbius strip lit from the upper left, as brightness on a lattice. */
+  function strip(cols: number, rows: number, turn: number): Float32Array {
+    const L = new Float32Array(cols * rows);
+    const Z = new Float32Array(cols * rows).fill(-9);
+    const s = Math.min(cols * 0.3, rows * 0.38);
+    const [ca, sa, ct, st] = [Math.cos(turn), Math.sin(turn), Math.cos(1.02), Math.sin(1.02)];
+    const N = s > 46 ? 32 : 22;
+    const nu = Math.ceil(s * 13);
+    const nv = Math.ceil(s * 1.9);
+    for (let i = 0; i < nu; i++) {
+      const u = (i / nu) * 2 * Math.PI;
+      const [cu, su, ch, sh] = [Math.cos(u), Math.sin(u), Math.cos(u / 2), Math.sin(u / 2)];
+      for (let j = 0; j < nv; j++) {
+        const v = ((j / nv) * 2 - 1) * 0.47;
+        const q = 1 + v * ch;
+        const [x0, y0, z] = [q * cu, q * su, v * sh];
+        const [tx, ty, tz] = [-su * q - (cu * v * sh) / 2, cu * q - (su * v * sh) / 2, (v * ch) / 2];
+        const [vx, vy, vz] = [ch * cu, ch * su, sh];
+        const [mx, my, nz] = [ty * vz - tz * vy, tz * vx - tx * vz, tx * vy - ty * vx];
+        const [x, y] = [x0 * ca - y0 * sa, x0 * sa + y0 * ca];
+        const [nx, ny] = [mx * ca - my * sa, mx * sa + my * ca];
+        const depth = y * st + z * ct;
+        const near = 3.6 / (3.6 - depth);
+        const X = Math.round(cols / 2 + x * s * near);
+        const Y = Math.round(rows / 2 + ((y * ct - z * st) * s * near) / HEX);
+        if (X < 0 || Y < 0 || X >= cols || Y >= rows) continue;
+        const o = Y * cols + X;
+        if (depth <= Z[o]) continue;
+        Z[o] = depth;
+        const NY = ny * ct - nz * st;
+        const ND = ny * st + nz * ct;
+        const f = Math.abs(nx * 0.45 - NY * 0.7 + ND * 0.55) / (Math.hypot(nx, NY, ND) || 1);
+        const gu = ((u / (2 * Math.PI)) * N) % 1;
+        const gv = (((v + 0.47) / 0.94) * 4) % 1;
+        const line = Math.min(gu, 1 - gu) < (N * 0.95) / (2 * Math.PI * s * q) || Math.min(gv, 1 - gv) < (4 * 0.8) / (0.94 * s);
+        L[o] = line ? 0 : 0.16 + 0.9 * f * f;
+      }
+    }
+    return L;
+  }
+
+  for (const c of document.querySelectorAll<HTMLCanvasElement>("canvas.mobius")) {
+    mount(
+      c,
+      ({ g, w, h, t, calm }) => {
+        const p = Math.max(4, Math.min(7, w / 100));
+        const cols = Math.ceil(w / p);
+        const rows = Math.ceil(h / (p * HEX));
+        g.clearRect(0, 0, w, h);
+        halftone(g, strip(cols, rows, calm ? 1 : 1 + t * 0.2), cols, rows, p, "#0a0908");
+      },
+      30,
+    );
+  }
+</script>

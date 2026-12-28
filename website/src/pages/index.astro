@@ -1,0 +1,25 @@
+---
+import Durability from "../components/home/Durability.astro";
+import Hero from "../components/home/Hero.astro";
+import Infinity from "../components/home/Infinity.astro";
+import Memory from "../components/home/Memory.astro";
+import Speed from "../components/home/Speed.astro";
+import Start from "../components/home/Start.astro";
+import Base from "../layouts/Base.astro";
+import "../styles/home.css";
+---
+
+<Base
+  title="kiban-omega: faster than FASTER, with a memory for AI agents"
+  description="An embedded database in Rust. 259 million operations a second, synced to disk every 5 ms, and long-term memory for AI agents: vectors, words, a graph and time in one search."
+  imageAlt="Faster than FASTER. 259 million operations a second, synced to disk every 5 ms."
+>
+  <Hero />
+  <div class="dims">
+    <Speed />
+    <Durability />
+    <Memory />
+    <Infinity />
+    <Start />
+  </div>
+</Base>

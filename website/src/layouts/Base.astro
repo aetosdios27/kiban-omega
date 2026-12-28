@@ -1,0 +1,166 @@
+---
+import { Font } from "astro:assets";
+import Footer from "../components/Footer.astro";
+import Header from "../components/Header.astro";
+import { LINKS, VERSION } from "../data/site";
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  description: string;
+  type?: "website" | "article";
+  image?: string;
+  imageAlt: string;
+}
+const { title, description, type = "website", image = "/og.png", imageAlt } = Astro.props;
+const path = Astro.url.pathname.replace(/\.html$/, "").replace(/^\/index$/, "/");
+const canonical = new URL(path, Astro.site);
+const card = new URL(image, Astro.site);
+const about = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  name: "kiban-omega",
+  description: "Embedded key-value store that syncs to disk every 5 ms, with long-term memory for AI agents built in",
+  version: VERSION,
+  programmingLanguage: "Rust",
+  codeRepository: LINKS.repo,
+  license: "https://opensource.org/licenses/MIT",
+};
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="sitemap" href="/sitemap-index.xml" />
+    <meta name="theme-color" content="#0a0908" />
+    <meta property="og:type" content={type} />
+    <meta property="og:site_name" content="kiban-omega" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={card} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={imageAlt} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <Font cssVariable="--sans" preload />
+    <Font cssVariable="--mono" preload />
+    <script is:inline>
+      try {
+        if (localStorage.theme === "light") document.documentElement.dataset.theme = "light";
+      } catch {}
+    </script>
+    <script is:inline type="application/ld+json" set:html={JSON.stringify(about)} />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to the content</a>
+    <Header />
+    <main id="main"><slot /></main>
+    <Footer />
+    <p class="sr" role="status" id="say"></p>
+    <script>
+      import "@scritto/core";
+
+      const root = document.documentElement;
+      const say = document.querySelector("#say") as HTMLElement;
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+      const tint = () => meta && (meta.content = root.dataset.theme === "light" ? "#fcfbf8" : "#0a0908");
+      tint();
+
+      document.querySelector("#theme")?.addEventListener("click", () => {
+        const theme = root.dataset.theme === "light" ? "dark" : "light";
+        root.dataset.theme = theme;
+        tint();
+        say.textContent = `${theme} theme`;
+        try {
+          localStorage.theme = theme;
+        } catch {
+          // Not remembered, then.
+        }
+      });
+
+      const menu = document.querySelector("#menu") as HTMLButtonElement;
+      const sheet = document.querySelector("#sheet") as HTMLElement;
+      const open = (on: boolean) => {
+        sheet.hidden = !on;
+        menu.ariaExpanded = String(on);
+      };
+      menu.addEventListener("click", () => open(sheet.hidden !== false));
+      sheet.addEventListener("click", (e) => (e.target as Element).closest("a") && open(false));
+      addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || sheet.hidden) return;
+        open(false);
+        menu.focus();
+      });
+
+      // It rolls from the value it was given, not from the text it came with.
+      for (const cp of document.querySelectorAll(".cp")) {
+        const el = cp.querySelector("scritto-text");
+        const text = el?.firstChild as Text | null;
+        if (!el || !text) continue;
+        el.value = text.data;
+        text.remove();
+      }
+      const label = (b: Element, text: string) => b.querySelector("scritto-text")?.update(text);
+      const timers = new WeakMap<Element, number>();
+      document.addEventListener("click", async (e) => {
+        const b = (e.target as Element).closest<HTMLElement>("[data-copy]");
+        const text = b?.dataset.copy;
+        if (!b || !text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          b.dataset.done = "";
+          label(b, "Copied");
+          say.textContent = "Copied";
+        } catch {
+          // No clipboard (http, or not allowed): select it, so that Ctrl+C works.
+          const code = b.querySelector("code") ?? b.parentElement?.querySelector("code");
+          if (code) getSelection()?.selectAllChildren(code);
+          say.textContent = "Selected, press Ctrl C to copy";
+        }
+        clearTimeout(timers.get(b));
+        timers.set(
+          b,
+          window.setTimeout(() => {
+            delete b.dataset.done;
+            label(b, "Copy");
+            say.textContent = "";
+          }, 1600),
+        );
+      });
+
+      // Tabs: one tablist, and the panels its tabs name.
+      for (const list of document.querySelectorAll<HTMLElement>('[role="tablist"]')) {
+        const tabs = [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
+        const show = (tab: HTMLElement) => {
+          for (const t of tabs) {
+            const on = t === tab;
+            t.ariaSelected = String(on);
+            t.tabIndex = on ? 0 : -1;
+            (document.getElementById(t.getAttribute("aria-controls") ?? "") as HTMLElement).hidden = !on;
+          }
+        };
+        list.addEventListener("click", (e) => {
+          const t = (e.target as Element).closest<HTMLElement>('[role="tab"]');
+          if (t) show(t);
+        });
+        list.addEventListener("keydown", (e) => {
+          const by = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+          if (!by) return;
+          e.preventDefault();
+          const t = tabs[(tabs.indexOf(document.activeElement as HTMLElement) + by + tabs.length) % tabs.length];
+          show(t);
+          t.focus();
+        });
+      }
+    </script>
+  </body>
+</html>

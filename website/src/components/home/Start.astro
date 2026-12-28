@@ -1,0 +1,164 @@
+---
+import { LINKS } from "../../data/site";
+import Code from "../Code.astro";
+import Head from "../Head.astro";
+
+const tabs = [
+  {
+    id: "rust",
+    name: "Rust, key-value",
+    lang: "rust",
+    href: LINKS.docs,
+    more: "API on docs.rs",
+    add: "cargo add kiban-omega",
+    code: `use kiban_omega::db::{KibanOmega, KibanOmegaOptions, PocketL0Config};
+
+fn main() -> std::io::Result<()> {
+    let db = KibanOmega::open("./data".as_ref(), KibanOmegaOptions {
+        pocket_l0: Some(PocketL0Config::default()), // the hot tier, off by default
+        ..Default::default()
+    })?;
+
+    let token = db.put(b"user:42", b"hello")?; // visible to every thread now
+    db.wait_durable(token)?;                   // returns once it is on disk
+
+    assert_eq!(db.get(b"user:42").unwrap(), b"hello");
+    Ok(())
+}`,
+  },
+  {
+    id: "agents",
+    name: "Rust, agent memory",
+    lang: "rust",
+    href: LINKS.agentMemory,
+    more: "The whole program",
+    add: "cargo add kiban-omega",
+    code: `// agent, text, vector, entities, decay per second, importance, time, what the fact is about
+db.put_memory_cognitive(42, "Ana lives in Lisbon", &v1, &["Ana", "Lisbon"], 1e-9, 1.0, january, Some("home city"))?;
+db.put_memory_cognitive(42, "Ana moved to Oslo", &v2, &["Ana", "Oslo"], 1e-9, 1.0, june, Some("home city"))?;
+
+// "Ana moved to Oslo" comes first, and Lisbon is marked as superseded.
+let hits = db.search_cognitive(42, "where does Ana live?", &q, now, 5, HybridWeights::default());
+
+// What was true in March? Lisbon.
+let march = TimeTravel { as_of_valid: Some(march), ..Default::default() };
+let hits = db.search_cognitive_time_travel(42, "where does Ana live?", &q, now, 5, HybridWeights::default(), march);
+
+// What changed? Lisbon before, Oslo after, in June.
+let moves = db.search_cognitive_changes(42, "when did Ana move?", &q, now, 5, HybridWeights::default(), None);`,
+  },
+  {
+    id: "python",
+    name: "Python",
+    lang: "python",
+    href: LINKS.pypi,
+    more: "On PyPI",
+    add: "pip install kiban-omega",
+    code: `from kiban_omega import KibanOmega
+
+with KibanOmega("./data") as db:
+    db.put_memory_cognitive(42, "Ana lives in Lisbon", v1, ["Ana", "Lisbon"], ts_secs=january, fact_key="home city")
+    db.put_memory_cognitive(42, "Ana moved to Oslo", v2, ["Ana", "Oslo"], ts_secs=june, fact_key="home city")
+
+    db.search_cognitive(42, "where does Ana live?", q)                     # Oslo
+    db.search_cognitive(42, "where does Ana live?", q, as_of_valid=march)  # Lisbon`,
+  },
+  {
+    id: "mcp",
+    name: "Claude Code, or any MCP client",
+    lang: "shellsession",
+    href: LINKS.readme,
+    more: "All settings",
+    add: "uvx kiban-omega",
+    code: `$ claude mcp add memory --scope user -- uvx kiban-omega
+
+# To search by meaning as well, add a model that runs on your machine:
+$ ollama pull nomic-embed-text
+$ claude mcp add memory --scope user -e KIBAN_OMEGA_EMBED_MODEL=nomic-embed-text -- uvx kiban-omega`,
+  },
+  {
+    id: "pocket",
+    name: "kiban-pocket alone",
+    lang: "rust",
+    href: LINKS.pocketDocs,
+    more: "API on docs.rs",
+    add: "cargo add kiban-pocket",
+    code: `let eng = Engine::open(Config { path: Some(dir.into()), ..Config::default() })?;
+let mut s = eng.session();         // one per thread
+
+s.put(b"user/42", b"any bytes")?;  // one 128-bit compare-and-swap
+s.sync()?;                         // wait until this session's writes are on disk`,
+  },
+] as const;
+const typed = (t: (typeof tabs)[number]) => (t.id === "mcp" ? "claude mcp add memory --scope user -- uvx kiban-omega" : t.code);
+
+const where = [
+  ["Agent memory, MCP, Python", ["yes", "yes", "yes", "in WSL"]],
+  ["Key-value store", ["yes", "yes", "yes", "in WSL"]],
+  ["Hot tier, with the speeds above", ["yes, with AVX2", "no", "no", "in WSL"]],
+] as const;
+---
+
+<section id="start" aria-labelledby="h-start">
+  <div class="wrap">
+    <Head claim="Start with one line." id="h-start">It is a library. It runs inside your program, and there is nothing to host.</Head>
+    <div class="start">
+      <div class="tabs" role="tablist" aria-label="Language">
+        {
+          tabs.map((t, i) => (
+            <button
+              type="button"
+              role="tab"
+              id={`tab-${t.id}`}
+              aria-controls={`p-${t.id}`}
+              aria-selected={i ? "false" : "true"}
+              tabindex={i ? -1 : 0}
+            >
+              {t.name}
+            </button>
+          ))
+        }
+      </div>
+      <div class="panels">
+        {
+          tabs.map((t, i) => (
+            <div role="tabpanel" id={`p-${t.id}`} aria-labelledby={`tab-${t.id}`} hidden={i > 0}>
+              <div class="p-top">
+                <button type="button" class="cmd line" data-copy={t.add}>
+                  <code>{t.add}</code>
+                  <span class="cp" aria-hidden="true">
+                    <scritto-text>Copy</scritto-text>
+                  </span>
+                </button>
+                <a href={t.href}>{t.more}</a>
+              </div>
+              <Code code={t.code} lang={t.lang} copy={typed(t)} />
+            </div>
+          ))
+        }
+      </div>
+    </div>
+    <div class="scroll" tabindex="0" role="region" aria-label="What runs where">
+      <table class="grid where">
+        <thead>
+          <tr>
+            <th scope="col">What runs where</th>
+            {["Linux, x86-64", "Linux, ARM", "macOS", "Windows"].map((h) => <th scope="col">{h}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {
+            where.map(([what, cells]) => (
+              <tr>
+                <th scope="row">{what}</th>
+                {cells.map((c) => (
+                  <td class:list={{ no: c === "no" }}>{c}</td>
+                ))}
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
