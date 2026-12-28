@@ -67,12 +67,14 @@ export default function Race() {
             <tr key={NAMES[i]} className={i ? undefined : "us"}>
               <th scope="row">
                 <Roll>{names[i]}</Roll>
-                <small>
-                  <Roll>{how[i]}</Roll>
+                <small key={how[i]} className="fresh">
+                  {how[i]}
                 </small>
               </th>
               <td className="track" aria-hidden="true">
-                <i style={{ "--v": v / BLOCK, "--of": saving === "saving" ? 65 : 80 } as React.CSSProperties} />
+                <i style={{ "--v": v / BLOCK } as React.CSSProperties}>
+                  <b />
+                </i>
               </td>
               <td className="num">
                 <Roll>{v.toFixed(1)}</Roll>

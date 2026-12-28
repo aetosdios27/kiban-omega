@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { Roll } from "./Roll.tsx";
 import { add, type Digest, equal, ofRecord, ofRun, sub } from "../lib/lthash.ts";
 
 const OLD = [["ana", "Lisbon"], ["bo", "14C"]] as const;
@@ -15,12 +14,11 @@ const want = sub(add(a, b), gone);
 /** A digest as a row of bars, one for each 16-bit lane. */
 function Bars({ of, bad }: { of: Digest; bad?: Digest }) {
   return (
-    <svg viewBox="0 0 96 32" preserveAspectRatio="none" aria-hidden="true" shapeRendering="crispEdges">
-      {Array.from(of, (v, i) => {
-        const h = 2 + Math.round((v / 65535) * 30);
-        return <rect key={i} x={i * 4} y={32 - h} width={2} height={h} className={bad && bad[i] !== v ? "bad" : undefined} />;
-      })}
-    </svg>
+    <span className="lanes" aria-hidden="true">
+      {Array.from(of, (v, i) => (
+        <i key={i} className={bad && bad[i] !== v ? "bad" : undefined} style={{ scale: `1 ${(2 + Math.round((v / 65535) * 30)) / 32}` }} />
+      ))}
+    </span>
   );
 }
 
@@ -49,7 +47,11 @@ export default function Hash() {
         ))}
       </div>
       <p className="say">
-        <span role="status"><Roll>{same ? "The sums match. The merge is kept." : "The sums differ. The merge is refused."}</Roll></span>
+        <span role="status">
+          <span key={String(same)} className="fresh">
+            {same ? "The sums match. The merge is kept." : "The sums differ. The merge is refused."}
+          </span>
+        </span>
         <button type="button" className="mini" onClick={() => setFlipped(!flipped)}>
           {flipped ? "Undo" : "Corrupt a letter"}
         </button>

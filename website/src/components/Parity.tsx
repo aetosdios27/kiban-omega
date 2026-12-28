@@ -5,11 +5,14 @@ const TEXT = ["Ana lives in Lis", "bon. In June Ana", " moved to Oslo. ", "Seat 
 const FRAMES = TEXT.map((s) => Uint8Array.from(s, (c) => c.charCodeAt(0)));
 const PARITY = encode(FRAMES);
 const WIDTH = 16;
+const WAIT = 900; // before the first byte is back
+const EACH = 45; // and from one byte to the next
 const hex = (b: number) => b.toString(16).padStart(2, "0");
 
 export default function Parity() {
   const [torn, setTorn] = useState(-1);
-  const [done, setDone] = useState(WIDTH);
+  const [turn, setTurn] = useState(0);
+  const [done, setDone] = useState(true);
   // What comes back is computed from the three other frames and the parity, not remembered.
   const back = useMemo(() => {
     if (torn < 0) return undefined;
@@ -18,15 +21,16 @@ export default function Parity() {
   }, [torn]);
 
   useEffect(() => {
-    if (done >= WIDTH) return;
+    if (!turn) return;
     const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const id = setTimeout(() => setDone(still ? WIDTH : done + 1), done ? 45 : 900);
+    const id = setTimeout(() => setDone(true), still ? 0 : WAIT + WIDTH * EACH + 120);
     return () => clearTimeout(id);
-  }, [done]);
+  }, [turn]);
 
   const tear = (i: number) => {
     setTorn(i);
-    setDone(0);
+    setTurn(turn + 1);
+    setDone(false);
   };
   const right = back ? back.filter((b, i) => b === FRAMES[torn][i]).length : 0;
 
@@ -36,16 +40,17 @@ export default function Parity() {
         {FRAMES.map((frame, i) => (
           <button key={i} type="button" onClick={() => tear(i)} aria-label={`Tear frame ${i + 1}: “${TEXT[i].trim()}”`}>
             <span className="fr-n">{i + 1}</span>
-            {Array.from(frame, (byte, c) => {
-              const gone = i === torn && c >= done;
-              const healed = i === torn && c < done;
-              const shown = healed && back ? back[c] : byte;
-              return (
-                <span key={c} className={gone ? "b gone" : healed ? "b new" : "b"}>
-                  {gone ? "" : String.fromCharCode(shown)}
+            {Array.from(frame, (byte, c) =>
+              i === torn && back ? (
+                <span key={`${turn} ${c}`} className="b torn" style={{ "--at": `${WAIT + c * EACH}ms` } as React.CSSProperties}>
+                  <i>{String.fromCharCode(back[c])}</i>
                 </span>
-              );
-            })}
+              ) : (
+                <span key={c} className="b">
+                  {String.fromCharCode(byte)}
+                </span>
+              ),
+            )}
           </button>
         ))}
         <div className="par">
@@ -60,7 +65,7 @@ export default function Parity() {
       <p className="say" role="status">
         {torn < 0 ? (
           "Click a frame to tear it."
-        ) : done < WIDTH ? (
+        ) : !done ? (
           <>Frame {torn + 1} fails its checksum.</>
         ) : (
           <>

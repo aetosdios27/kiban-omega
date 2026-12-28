@@ -411,9 +411,6 @@ scritto-text:not(:defined) {
   }
 }
 @media (pointer: coarse) {
-  input[type="range"] {
-    height: 44px !important;
-  }
   .mini {
     min-height: 44px;
   }
@@ -708,7 +705,18 @@ h2 span {
 }
 .switch :checked + span {
   color: var(--fg);
-  box-shadow: inset 0 -2px var(--or);
+}
+.switch label > span::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: var(--or);
+  scale: 0 1;
+  transition: scale 0.24s var(--ease);
+}
+.switch :checked + span::after {
+  scale: 1 1;
 }
 .switch :focus-visible + span {
   outline: 2px solid var(--or);
@@ -724,8 +732,13 @@ h2 span {
   }
 }
 
-/* A slider: a rule, and a square that runs on it. */
-input[type="range"] {
+/* A slider: a rule, and a block that runs on it. */
+.slide {
+  display: block;
+  position: relative;
+  container-type: inline-size;
+}
+.slide input {
   appearance: none;
   display: block;
   width: 100%;
@@ -733,20 +746,42 @@ input[type="range"] {
   background: linear-gradient(var(--mu), var(--mu)) center / 100% 1px no-repeat;
   cursor: ew-resize;
 }
-input[type="range"]::-webkit-slider-thumb {
+.slide input::-webkit-slider-thumb {
   appearance: none;
   width: 14px;
   height: 24px;
-  background: var(--thumb, var(--or));
-  border: 0;
-  border-radius: 0;
+  opacity: 0;
 }
-input[type="range"]::-moz-range-thumb {
+.slide input::-moz-range-thumb {
+  width: 14px;
+  height: 24px;
+  opacity: 0;
+}
+.slide i {
+  position: absolute;
+  top: calc(50% - 12px);
+  left: 0;
   width: 14px;
   height: 24px;
   background: var(--thumb, var(--or));
-  border: 0;
-  border-radius: 0;
+  translate: calc(var(--at) * (100cqw - 14px));
+  pointer-events: none;
+  transition: translate 0.24s var(--ease);
+}
+.slide[data-held] i {
+  transition: none;
+}
+
+/* A sentence that has just taken the place of another. */
+@media (prefers-reduced-motion: no-preference) {
+  .fresh {
+    animation: fresh 0.3s var(--ease);
+  }
+}
+@keyframes fresh {
+  from {
+    opacity: 0;
+  }
 }
 
 /* The power is out. Only the machine is left. */
@@ -925,8 +960,8 @@ input[type="range"]::-moz-range-thumb {
   }
 }
 @media (pointer: coarse) {
-  input[type="range"] {
-    height: 44px !important;
+  .slide input {
+    height: 44px;
   }
   .index a {
     padding-block: 10px;
@@ -1050,5 +1085,20 @@ input[type="range"]::-moz-range-thumb {
   }
   .index a {
     font-size: 15px;
+  }
+}
+
+/* The smallest phones */
+@media (max-width: 359px) {
+  .brand small {
+    display: none;
+  }
+  .brand span {
+    white-space: nowrap;
+  }
+  .go .btn {
+    padding-inline: 12px;
+    font-size: 14px;
+    white-space: nowrap;
   }
 }

@@ -95,7 +95,8 @@ const index = [
 </footer>
 <script>
   import { OMEGA } from "../data/omega";
-  import { HEX, mount } from "../lib/canvas";
+  import { HEX, loop, type Rgb, rgb } from "../lib/canvas";
+  import { dots as printer } from "../lib/gl";
 
   const COL = 7.32; // the distance between two dots of a row in the logo
   const LIGHT = 1 / 1.6; // passes a second of the light that runs through it
@@ -113,12 +114,14 @@ const index = [
     vx: Float32Array;
     vy: Float32Array;
     wait: Float32Array;
-    dust: HTMLCanvasElement;
+    /** The empty places of the lattice, and the dots, as the printer takes them. */
+    dust: Float32Array;
+    data: Float32Array;
     p: number;
   }
 
   /** Puts the logo and the two words on one lattice, so that every dot of the page sits on it. */
-  function set(canvas: HTMLCanvasElement, w: number, h: number, dust: string): Dots {
+  function set(canvas: HTMLCanvasElement, w: number, h: number): Dots {
     const font = getComputedStyle(canvas).fontFamily;
     const wrap = document.querySelector(".index") as HTMLElement;
     const pad = parseFloat(getComputedStyle(canvas).getPropertyValue("--p"));
@@ -190,13 +193,7 @@ const index = [
     }
 
     const at: number[][] = [];
-    const back = document.createElement("canvas");
-    const scale = canvas.width / w;
-    back.width = canvas.width;
-    back.height = canvas.height;
-    const bg = back.getContext("2d") as CanvasRenderingContext2D;
-    bg.scale(scale, scale);
-    bg.fillStyle = dust;
+    const dust: number[] = [];
     for (let j = 0; j < rows; j++) {
       for (let i = 0; i < cols; i++) {
         const X = x0 + (i + i0 + ((j + j0) & 1) * 0.5) * p;
@@ -217,7 +214,7 @@ const index = [
         }
         const full = count ? sum / count / 255 : 0;
         if (full > 0.12) at.push([X, Y, p * 0.56 * Math.sqrt(full), 0]);
-        else bg.fillRect(X - 0.5, Y - 0.5, 1, 1);
+        else dust.push(X, Y, 0.58, 0);
       }
     }
     const n = at.length;
@@ -235,85 +232,95 @@ const index = [
       vx: new Float32Array(n),
       vy: new Float32Array(n),
       wait: f((d) => 0.15 + (d[0] / w) * 0.7 + Math.random() * 0.25),
-      dust: back,
+      dust: Float32Array.from(dust),
+      data: new Float32Array(n * 4),
     };
   }
 
   const canvas = document.querySelector("#sign") as HTMLCanvasElement;
   let dots: Dots | undefined;
-  let shown = "";
   let healed = false;
-  const mouse = { x: -999, y: -999, vx: 0, vy: 0, burst: false };
+  let [fg, orange, grey]: Rgb[] = [];
+  // Where the pointer is, and how many pixels it moves in 1/60 of a second.
+  const mouse = { x: -999, y: -999, vx: 0, vy: 0, at: 0, burst: false };
 
-  const start = () =>
-    mount(canvas, ({ g, w, h, t, dt, color, calm }) => {
-      const id = `${w} ${h} ${color("--dust")}`;
-      if (!dots || shown !== id) {
-        const settled = healed || calm;
-        dots = set(canvas, w, h, color("--dust"));
-        shown = id;
-        if (settled) for (const v of [dots.dx, dots.dy, dots.wait]) v.fill(0);
-      }
-      const d = dots;
-      const s = Math.min(0.033, dt / 1000);
-      const reach = mouse.burst ? 190 : 64;
-      const push = mouse.burst ? 900 : 60 + Math.min(400, Math.hypot(mouse.vx, mouse.vy) * 26);
-      const paths = [new Path2D(), new Path2D()]; // 0 in the colour of text, 1 in orange
-      const light = ((t * LIGHT) % 2.4) * w - 0.7 * w;
-      let far = 0;
-      for (let i = 0; i < d.n; i++) {
-        let { [i]: dx } = d.dx;
-        let { [i]: dy } = d.dy;
-        if (!calm) {
-          const X = d.x[i] + dx - mouse.x;
-          const Y = d.y[i] + dy - mouse.y;
-          const m = X * X + Y * Y;
-          if (m < reach * reach && m > 0) {
-            const l = Math.sqrt(m);
-            const k = (1 - l / reach) ** 2 * push * (mouse.burst ? 1 : s * 16);
-            d.vx[i] += (X / l) * k + mouse.vx * k * 0.03;
-            d.vy[i] += (Y / l) * k + mouse.vy * k * 0.03;
-          }
-          if (d.wait[i] > 0) d.wait[i] -= s;
-          else {
-            d.vx[i] += (-70 * dx - 11 * d.vx[i]) * s;
-            d.vy[i] += (-70 * dy - 11 * d.vy[i]) * s;
-          }
-          dx = d.dx[i] += d.vx[i] * s;
-          dy = d.dy[i] += d.vy[i] * s;
+  const start = () => {
+    const { fit, paint } = printer(canvas);
+    let size = "";
+    loop(
+      canvas,
+      ({ w, h, t, dt, color, calm, resized }) => {
+        if (resized) [fg, orange, grey] = [rgb(color("--fg")), rgb(color("--or")), rgb(color("--dust"))];
+        if (!dots || size !== `${w} ${h}`) {
+          size = `${w} ${h}`;
+          dots = set(canvas, w, h);
+          if (healed || calm) for (const v of [dots.dx, dots.dy, dots.wait]) v.fill(0);
         }
-        const off = Math.abs(dx) + Math.abs(dy);
-        if (off > 1) far++;
-        const lit = calm ? 1 : 0.86 + 0.24 * Math.exp(-(((d.x[i] + d.y[i] * 0.6 - light) / 110) ** 2));
-        const r = d.r[i] * lit * (off > 3 ? Math.max(0.45, 1 - off / 260) : 1);
-        const path = paths[+(d.omega[i] === 1 !== off > 3)];
-        const x = d.x[i] + dx;
-        const y = d.y[i] + dy;
-        path.moveTo(x + r, y);
-        path.arc(x, y, r, 0, 6.2832);
-      }
-      healed ||= far === 0;
-      mouse.burst = false;
-      mouse.vx *= 0.7;
-      mouse.vy *= 0.7;
-      g.clearRect(0, 0, w, h);
-      g.drawImage(d.dust, 0, 0, w, h);
-      g.fillStyle = color("--fg");
-      g.fill(paths[0]);
-      g.fillStyle = color("--or");
-      g.fill(paths[1]);
-    });
+        const d = dots;
+        const s = Math.min(0.033, dt / 1000);
+        const reach = mouse.burst ? 190 : 64;
+        const push = mouse.burst ? 900 : 60 + Math.min(400, Math.hypot(mouse.vx, mouse.vy) * 26);
+        const light = ((t * LIGHT) % 2.4) * w - 0.7 * w;
+        let far = 0;
+        for (let i = 0; i < d.n; i++) {
+          let dx = d.dx[i];
+          let dy = d.dy[i];
+          if (!calm) {
+            const X = d.x[i] + dx - mouse.x;
+            const Y = d.y[i] + dy - mouse.y;
+            const m = X * X + Y * Y;
+            if (m < reach * reach && m > 0) {
+              const l = Math.sqrt(m);
+              const k = (1 - l / reach) ** 2 * push * (mouse.burst ? 1 : s * 16);
+              d.vx[i] += (X / l) * k + mouse.vx * k * 0.03;
+              d.vy[i] += (Y / l) * k + mouse.vy * k * 0.03;
+            }
+            if (d.wait[i] > 0) d.wait[i] -= s;
+            else {
+              d.vx[i] += (-70 * dx - 11 * d.vx[i]) * s;
+              d.vy[i] += (-70 * dy - 11 * d.vy[i]) * s;
+            }
+            dx = d.dx[i] += d.vx[i] * s;
+            dy = d.dy[i] += d.vy[i] * s;
+          }
+          const off = Math.abs(dx) + Math.abs(dy);
+          if (off > 1) far++;
+          const lit = calm ? 1 : 0.86 + 0.24 * Math.exp(-(((d.x[i] + d.y[i] * 0.6 - light) / 110) ** 2));
+          // Away from its place a dot shrinks and takes the other color.
+          const other = Math.max(0, Math.min(1, (off - 1) / 6));
+          const o = i * 4;
+          d.data[o] = d.x[i] + dx;
+          d.data[o + 1] = d.y[i] + dy;
+          d.data[o + 2] = d.r[i] * lit * (1 - other * Math.min(0.55, off / 260));
+          d.data[o + 3] = d.omega[i] ? 1 - other : other;
+        }
+        healed ||= far === 0;
+        mouse.burst = false;
+        const slow = 0.7 ** (s * 60);
+        mouse.vx *= slow;
+        mouse.vy *= slow;
+        paint(w, h, [
+          { data: d.dust, n: d.dust.length / 4, one: grey, two: grey, same: true },
+          { data: d.data, n: d.n, one: fg, two: orange },
+        ]);
+        return false;
+      },
+      fit,
+    );
+  };
 
   const track = (e: PointerEvent) => {
     const r = canvas.getBoundingClientRect();
     const x = e.clientX - r.left;
     const y = e.clientY - r.top;
+    const per = 16.7 / Math.max(1, e.timeStamp - mouse.at);
     if (mouse.x > -900) {
-      mouse.vx = Math.max(-60, Math.min(60, x - mouse.x));
-      mouse.vy = Math.max(-60, Math.min(60, y - mouse.y));
+      mouse.vx = Math.max(-60, Math.min(60, (x - mouse.x) * per));
+      mouse.vy = Math.max(-60, Math.min(60, (y - mouse.y) * per));
     }
     mouse.x = x;
     mouse.y = y;
+    mouse.at = e.timeStamp;
   };
   canvas.addEventListener("pointermove", track);
   canvas.addEventListener("pointerdown", (e) => {

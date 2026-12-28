@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Roll } from "./Roll.tsx";
-import { type Frame, type Mounted, mount } from "../lib/canvas.ts";
-import { type Cut, DROP_MS, EPOCH_MS, FRAMES, Machine as Model, THREADS } from "../lib/machine.ts";
+import { type Frame, glide, type Mounted, mount } from "../lib/canvas.ts";
+import { type Cut, DROP_MS, EPOCH_MS, FRAMES, Machine as Model, type Stripe, THREADS } from "../lib/machine.ts";
 import "../styles/machine.css";
 
 type Phase = "run" | "dark" | "boot" | "back";
@@ -12,6 +12,8 @@ const BACK = 2600;
 
 const n = (v: number) => v.toLocaleString("en-US");
 const ease = (k: number) => 1 - (1 - k) ** 3;
+const unit = (v: number) => Math.max(0, Math.min(1, v));
+const place = (e: HTMLElement) => ({ x: e.offsetLeft, y: e.offsetTop, w: e.offsetWidth, h: e.offsetHeight });
 
 export default function Machine() {
   const stage = useRef<HTMLDivElement>(null);
@@ -29,8 +31,12 @@ export default function Machine() {
     const box = stage.current;
     if (!el || !box) return;
     const label = box.children[0] as HTMLElement;
-    const [table, gauge, journal, log] = box.querySelectorAll<HTMLElement>("[data-m]");
+    const parts = [label, ...box.querySelectorAll<HTMLElement>("[data-m]")];
+    let places = parts.map(place);
     let told = 0;
+    // What the log shows runs after what it holds.
+    const full = new WeakMap<Stripe, number[]>();
+    let scrolled = -1;
 
     const tell = (m: Model) => {
       if (m.epoch === told) return;
@@ -38,12 +44,17 @@ export default function Machine() {
       setLast({ epoch: m.epoch, writes: m.lastWrites, saved: m.lastSaved });
     };
 
-    const draw = ({ g, w, h, dt, calm, color }: Frame) => {
-      const pitch = (table.offsetHeight - 16) / THREADS;
-      const cols = Math.round((table.offsetWidth - 12) / (pitch * 4 + 4)) * 4;
-      const rows = Math.floor((journal.offsetHeight - 16 + 4) / 12);
+    const draw = ({ g, w, h, dt, calm, color, resized }: Frame) => {
+      if (resized) places = parts.map(place);
+      const [left, table, gauge, journal, log] = places;
+      const pitch = (table.h - 16) / THREADS;
+      const cols = Math.round((table.w - 12) / (pitch * 4 + 4)) * 4;
+      const rows = Math.floor((journal.h - 16 + 4) / 12);
       let m = model.current;
-      if (!m || m.cols !== cols || m.journalRows !== rows) model.current = m = new Model(cols, THREADS, rows);
+      if (!m || m.cols !== cols || m.journalRows !== rows) {
+        model.current = m = new Model(cols, THREADS, rows);
+        scrolled = -1;
+      }
       const { phase } = live.current;
       if (!calm) live.current.since += dt;
       const since = live.current.since;
@@ -56,22 +67,24 @@ export default function Machine() {
       const or = color("--or");
       const hl = color("--hl");
       const dim = color("--dim");
+      // The table lights up again from the left.
+      const lit = phase === "back" && !calm ? (since / 700) * cols : cols + 9;
       const cell = Math.round(pitch * 0.7);
       const inset = Math.floor((pitch - cell) / 2);
       const X = (key: number) => {
         const c = key % cols;
-        return table.offsetLeft + 8 + c * pitch + (c >> 2) * 4 + inset;
+        return table.x + 8 + c * pitch + (c >> 2) * 4 + inset;
       };
-      const Y = (key: number) => table.offsetTop + 8 + Math.floor(key / cols) * pitch + inset;
-      const lane = (i: number) => table.offsetTop + 8 + i * pitch + Math.floor(pitch / 2);
+      const Y = (key: number) => table.y + 8 + Math.floor(key / cols) * pitch + inset;
+      const lane = (i: number) => table.y + 8 + i * pitch + Math.floor(pitch / 2);
       const off = phase === "dark" || phase === "boot";
-      const x0 = label.offsetLeft;
+      const x0 = left.x;
       g.clearRect(0, 0, w, h);
 
       // The threads, each on a line of its own that ends at the table.
       for (let i = 0; i < THREADS; i++) {
         g.fillStyle = hl;
-        g.fillRect(x0 + 16, lane(i), table.offsetLeft - x0 - 16, 1);
+        g.fillRect(x0 + 16, lane(i), table.x - x0 - 16, 1);
         g.fillStyle = off ? hl : fg;
         g.fillRect(x0, lane(i) - 2, 12, 5);
       }
@@ -87,12 +100,14 @@ export default function Machine() {
             continue;
           }
           g.fillStyle = m.dirty[key] ? or : fg;
-          g.fillRect(x, y, cell, cell);
+          const grown = unit((lit - (key % cols)) / 6);
+          const air = ((cell - 2) / 2) * (1 - grown);
+          g.fillRect(x + air, y + air, cell - 2 * air, cell - 2 * air);
           if (m.heat[key] > 0) {
             g.globalAlpha = m.heat[key] * 0.5;
             g.strokeStyle = or;
             g.lineWidth = 1;
-            const o = Math.round(3 * (1 - m.heat[key])) + 0.5;
+            const o = 3 * (1 - m.heat[key]) + 0.5;
             g.strokeRect(x - o, y - o, cell + 2 * o, cell + 2 * o);
             g.globalAlpha = 1;
           }
@@ -116,14 +131,14 @@ export default function Machine() {
           }
           const hx = gone < across ? start + gone : x1;
           const hy = gone < across ? y0 : y0 + Math.sign(y1 - y0) * (gone - across);
-          g.fillRect(Math.round(hx) - 2, Math.round(hy) - 2, 5, 5);
+          g.fillRect(hx - 2, hy - 2, 5, 5);
         }
       }
 
       // The epoch: a ruler of five milliseconds.
-      const gx = gauge.offsetLeft;
-      const gw = gauge.offsetWidth - 1;
-      const gy = gauge.offsetTop + (gauge.offsetHeight >> 1);
+      const gx = gauge.x;
+      const gw = gauge.w - 1;
+      const gy = gauge.y + (gauge.h >> 1);
       const part = off || phase === "back" ? 0 : calm ? 1 : m.clock / EPOCH_MS;
       for (let i = 0; i <= 25; i++) {
         g.fillStyle = i / 25 <= part && part > 0 ? or : hl;
@@ -134,39 +149,44 @@ export default function Machine() {
       g.fillRect(gx, gy, gw + 1, 1);
       if (part > 0) {
         g.fillStyle = or;
-        g.fillRect(gx, gy - 1, Math.round(gw * part), 3);
-        g.fillRect(gx + Math.round(gw * part) - 3, gy - 3, 7, 7);
+        g.fillRect(gx, gy - 1, gw * part, 3);
+        g.fillRect(gx + gw * part - 3, gy - 3, 7, 7);
       }
 
       // The journal: a digest, then one mark for each key saved. The newest record is at the bottom.
-      const jx = journal.offsetLeft + 8;
-      const jy = journal.offsetTop + 8;
-      const jw = journal.offsetWidth - 16;
+      const jx = journal.x + 8;
+      const jy = journal.y + 8;
+      const jw = journal.w - 16;
       const row = m.journal.at(-1);
       const fresh = row && !row.confirmed && !row.torn && !calm;
-      const slide = fresh && phase === "run" ? Math.round(12 * (1 - ease(Math.min(1, m.clock / 220)))) : 0;
+      const above = Math.max(0, m.journal.length - rows);
+      const slide = above && fresh && phase === "run" ? 1 - ease(Math.min(1, m.clock / 320)) : 0;
       const most = Math.floor((jw - 12) / 4);
       g.save();
       g.beginPath();
-      g.rect(jx, journal.offsetTop + 1, jw, journal.offsetHeight - 2);
+      g.rect(jx, journal.y + 1, jw, journal.h - 2);
       g.clip();
       m.journal.forEach((r, i) => {
-        const y = jy + i * 12 + slide;
+        // The row that leaves at the top fades out on its way.
+        const seen = i < above ? slide : 1;
+        if (!seen) return;
+        g.globalAlpha = seen;
+        const y = jy + (i - above + slide) * 12;
         const keys = Math.min(most, r.keys.length);
-        const done = Math.floor(keys * r.written);
+        const done = r.torn ? Math.floor(keys * r.written) : keys * r.written;
         g.fillStyle = r.confirmed ? fg : or;
         if (r.written > 0) g.fillRect(jx, y, 8, 8);
         for (let k = 0; k < done; k++) {
           // A torn record: what had been on its way got there in part.
           if (r.torn && k > done * 0.55 && (k * 7) % 5 < 2) continue;
           const short = r.torn && k > done * 0.55 ? (k * 5) % 5 : 0;
-          g.fillRect(jx + 12 + k * 4, y, 3, 8 - short);
+          g.fillRect(jx + 12 + k * 4, y, 3 * Math.min(1, done - k), 8 - short);
         }
         if (r.torn) {
           g.globalAlpha = 0.45;
           for (let k = done; k < keys; k++) g.fillRect(jx + 12 + k * 4, y + 7, 3, 1);
-          g.globalAlpha = 1;
         }
+        g.globalAlpha = 1;
       });
       g.restore();
       // Keys on their way from memory to the record.
@@ -179,39 +199,50 @@ export default function Machine() {
           const x = X(d.key) + cell / 2;
           const y = Y(d.key) + cell / 2;
           const s = Math.max(3, cell * (1 - e));
-          g.fillRect(Math.round(x + (x1 - x) * e - s / 2), Math.round(y + (y1 - y) * e - s / 2), s, s);
+          g.fillRect(x + (x1 - x) * e - s / 2, y + (y1 - y) * e - s / 2, s, s);
         });
       }
 
       // The log: stripes of four frames and their parity.
-      const lx = log.offsetLeft + 8;
-      const ly = log.offsetTop + 8;
-      const lw = log.offsetWidth - 16;
+      const lx = log.x + 8;
+      const ly = log.y + 8;
+      const lw = log.w - 16;
       const fw = Math.floor((lw - 4 * (FRAMES - 1)) / FRAMES);
       const step = (lw - fw) / (FRAMES - 1);
+      scrolled = scrolled < 0 || calm ? m.striped : glide(scrolled, m.striped, dt, 90);
+      const hidden = Math.max(0, m.stripes.length - rows);
+      const late = Math.min(1, m.striped - scrolled);
       m.stripes.forEach((s, i) => {
-        const y = ly + i * 12;
-        s.frames.forEach((full, k) => {
+        const seen = i < hidden ? late : 1;
+        if (!seen) return;
+        g.globalAlpha = seen;
+        const y = ly + (i - hidden + late) * 12;
+        let have = full.get(s);
+        if (!have) full.set(s, (have = scrolled === m.striped ? [...s.frames] : s.frames.map(() => 0)));
+        s.frames.forEach((want, k) => {
+          const part = (have[k] = calm ? want : glide(have[k], want, dt, 110));
           const x = Math.round(lx + k * step);
           g.fillStyle = hl;
           g.fillRect(x, y + 7, fw, 1);
-          if (full <= 0) return;
+          if (part <= 0) return;
           if (s.torn === k && s.healed < 1) {
             // Half of the frame is missing. It fills up again from the left as it is computed.
             g.fillStyle = or;
             for (let q = 0; q < fw; q += 4) if ((q * 13) % 7 < 3) g.fillRect(x + q, y + ((q * 5) % 3), 3, 6 - ((q * 3) % 4));
-            g.fillRect(x, y, Math.round(fw * s.healed), 8);
+            g.fillRect(x, y, fw * s.healed, 8);
             return;
           }
           g.fillStyle = s.torn === k ? or : fg;
-          if (k < FRAMES - 1) g.fillRect(x, y, Math.round(fw * full), 8);
-          else for (let q = 0; q < fw; q += 4) g.fillRect(x + q, y, 2, 8);
+          if (k < FRAMES - 1) g.fillRect(x, y, fw * part, 8);
+          else for (let q = 0; q < fw * part; q += 4) g.fillRect(x + q, y, 2, 8);
         });
         if (s.torn >= 0 && s.healed > 0 && s.healed < 1 && phase === "boot") {
           g.fillStyle = or;
-          g.fillRect(lx, y + 9, Math.round(lw * Math.min(1, s.healed * 1.4)), 1);
+          g.fillRect(lx, y + 9, lw * Math.min(1, s.healed * 1.4), 1);
         }
       });
+      g.globalAlpha = 1;
+      return false;
     };
 
     const v = mount(el, draw);

@@ -58,8 +58,11 @@ export class Machine {
   readonly onDisk: Uint32Array;
   flights: Flight[] = [];
   drops: { key: number; age: number }[] = [];
+  /** The records on screen, and one more that has just left it at the top. The same goes for `stripes`. */
   journal: Row[] = [];
   stripes: Stripe[] = [];
+  /** How many stripes there have ever been. */
+  striped = 0;
   epoch = 1;
   clock = 0;
   writes = 0;
@@ -158,7 +161,7 @@ export class Machine {
     this.clock = 0;
     this.epoch++;
     this.journal.push({ epoch: this.epoch, keys, written: fall ? 0 : 1, confirmed: false, torn: false });
-    while (this.journal.length > this.journalRows) this.journal.shift();
+    while (this.journal.length > this.journalRows + 1) this.journal.shift();
     if (!fall) this.confirm(this.journal.at(-1) as Row);
     this.drain();
   }
@@ -180,7 +183,8 @@ export class Machine {
       if (!s || s.frames[FRAMES - 1] === 1) {
         s = { frames: [0, 0, 0, 0, 0], torn: -1, healed: 1 };
         this.stripes.push(s);
-        while (this.stripes.length > this.journalRows) this.stripes.shift();
+        this.striped++;
+        while (this.stripes.length > this.journalRows + 1) this.stripes.shift();
       }
       const i = s.frames.findIndex((f) => f < 1);
       const put = Math.min(left, 1 - s.frames[i]);
@@ -198,7 +202,7 @@ export class Machine {
       this.dirty.forEach((d, key) => d && keys.push({ key, version: this.memory[key] }));
       row = { epoch: ++this.epoch, keys, written: 0, confirmed: false, torn: false };
       this.journal.push(row);
-      while (this.journal.length > this.journalRows) this.journal.shift();
+      while (this.journal.length > this.journalRows + 1) this.journal.shift();
     }
     row.torn = true;
     row.written = Math.min(0.7, Math.max(0.35, row.written));
@@ -236,9 +240,11 @@ export class Machine {
     };
   }
 
-  /** Cuts the torn record off. */
+  /** Cuts the torn record off. The rows above it stay where they are. */
   trim() {
-    if (this.journal.at(-1)?.torn) this.journal.pop();
+    if (!this.journal.at(-1)?.torn) return;
+    this.journal.pop();
+    if (this.journal.length === this.journalRows) this.journal.shift();
   }
 
   heal(part: number) {

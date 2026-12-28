@@ -35,7 +35,8 @@ test("a merge keeps the sum, and one changed letter does not", () => {
 });
 
 test("f32 finds everything near the middle and nothing far out, the local frame always does", () => {
-  for (let depth = 0; depth <= 12; depth += 0.5) {
+  for (let i = 0; i <= 120; i++) {
+    const depth = i / 10; // every step of the slider
     const l = look(depth);
     assert.ok(l.moved.every(Boolean), `moved at ${depth}`);
     if (depth <= 5) assert.ok(l.plain.every(Boolean), `plain at ${depth}`);

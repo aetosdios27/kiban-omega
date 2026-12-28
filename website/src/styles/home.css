@@ -44,16 +44,28 @@
 }
 .race .track {
   grid-area: 2 / 1 / 3 / 3;
+  overflow: clip;
 }
+/* A bar slides out from the left while its blocks stay where they are, so nothing is painted again. */
 .race .track i {
-  --k: round(down, 100cqw / var(--of), var(--px, 1px));
+  --k: round(down, 100cqw / 80, var(--px, 1px));
+  --hid: calc((80 - var(--v)) * var(--k));
   display: block;
+  width: calc(80 * var(--k));
   height: 32px;
-  width: calc(var(--v) * var(--k));
-  background: repeating-linear-gradient(90deg, var(--block) 0 calc(var(--k) - var(--gap, 1px)), transparent 0 var(--k));
-  transition: width 0.5s var(--ease);
+  overflow: clip;
+  translate: calc(-1 * var(--hid));
 }
-.race .us .track i {
+.race .track b {
+  display: block;
+  height: 100%;
+  background: repeating-linear-gradient(90deg, var(--block) 0 calc(var(--k) - var(--gap, 1px)), transparent 0 var(--k));
+  translate: var(--hid);
+}
+.race .track :is(i, b) {
+  transition: translate 0.6s var(--ease);
+}
+.race .us .track b {
   background: repeating-linear-gradient(90deg, var(--or) 0 calc(var(--k) - var(--gap, 1px)), transparent 0 var(--k));
 }
 @media (min-resolution: 2dppx) {
@@ -223,6 +235,11 @@
   font-size: 15px;
   white-space: nowrap;
 }
+@media (max-width: 359px) {
+  .tug tbody .num::before {
+    display: block;
+  }
+}
 .tug .num[data-l="kiban-omega"] {
   text-align: end;
 }
@@ -343,6 +360,16 @@
   width: 100%;
   touch-action: pan-y;
 }
+.cuts-on {
+  position: absolute;
+  top: var(--p);
+  left: var(--p);
+  background: var(--fg);
+  box-shadow: 0 0 0 2px var(--bg);
+  transition:
+    translate 0.12s var(--ease),
+    opacity 0.12s;
+}
 .cuts-say {
   position: absolute;
   top: calc(var(--p) - 48px);
@@ -352,10 +379,16 @@
   font: 500 13px/28px var(--mono);
   background: var(--fg);
   color: var(--bg);
+  contain: strict;
+  height: 28px;
+  transition: opacity 0.12s;
+}
+.cuts > :not(canvas) {
+  opacity: 0;
   pointer-events: none;
 }
-.cuts-say:empty {
-  display: none;
+.cuts[data-on] > :not(canvas) {
+  opacity: 1;
 }
 .legend {
   display: flex;
@@ -415,12 +448,49 @@
 .stripe .b:last-child {
   border-inline-end: 1px solid var(--hl);
 }
-.gone {
+/* The hatch of a torn byte, and over it the byte that comes back after --at. */
+.torn {
+  position: relative;
+}
+.torn i {
+  position: relative;
+  z-index: 1;
+  font-style: normal;
+  color: #0a0908;
+}
+.torn::before,
+.torn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.torn::before {
   background: repeating-linear-gradient(135deg, var(--or) 0 2px, transparent 2px 6px);
 }
-.new {
+.torn::after {
   background: var(--or);
-  color: #0a0908;
+  transform-origin: left;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .torn::before {
+    animation: show 0.16s;
+  }
+  .torn::after {
+    animation: wipe 0.16s linear var(--at) backwards;
+  }
+  .torn i {
+    animation: show 0.16s linear var(--at) backwards;
+  }
+}
+@keyframes show {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes wipe {
+  from {
+    scale: 0 1;
+  }
 }
 .par {
   background: var(--hi);
@@ -471,16 +541,25 @@
 .run small {
   display: none;
 }
-.sum svg {
+.lanes {
+  display: grid;
+  grid-template-columns: repeat(24, 1fr);
+  column-gap: 3px;
   width: 144px;
   height: 32px;
-  fill: var(--mu);
 }
-.sum .total svg {
-  fill: var(--fg);
+.lanes i {
+  background: var(--mu);
+  transform-origin: bottom;
+  transition:
+    scale 0.4s var(--ease),
+    background-color 0.2s;
 }
-.sum .bad {
-  fill: var(--or);
+.total .lanes i {
+  background: var(--fg);
+}
+.total .lanes .bad {
+  background: var(--or);
 }
 @media (min-width: 1100px) {
   .run {
@@ -496,7 +575,8 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .sum svg {
+  .lanes {
+    column-gap: 4px;
     width: 192px;
   }
 }
@@ -576,20 +656,11 @@
   padding: 24px var(--p);
   background: var(--pn);
 }
-.plane svg {
+.plane canvas {
   width: 100%;
   aspect-ratio: 1;
   cursor: crosshair;
   touch-action: none;
-}
-.plane .li {
-  fill: var(--dim);
-}
-.plane .li.on {
-  fill: var(--fg);
-}
-.plane .os {
-  fill: var(--or);
 }
 .plane-y {
   margin-bottom: 16px;
@@ -635,6 +706,9 @@
   display: grid;
   grid-template-columns: repeat(12, 1fr);
   margin-top: 8px;
+}
+:is(.plane-x, .plane-m) span {
+  transition: color 0.18s;
 }
 :is(.plane-x, .plane-m) .on {
   color: var(--fg);
@@ -694,7 +768,7 @@
   font-size: 15px;
   color: var(--mu);
 }
-.dials input {
+.dials .slide {
   --thumb: var(--fg);
 }
 .presets {
@@ -935,7 +1009,7 @@
 .depth b {
   font: 500 20px/28px var(--mono);
 }
-.depth input {
+.depth .slide {
   margin-top: 12px;
 }
 .ticks {
@@ -960,8 +1034,17 @@
   border: 1px solid var(--fg);
   background: linear-gradient(to top right, transparent calc(50% - 0.5px), var(--fg) 50%, transparent calc(50% + 0.5px));
 }
-.ten i.ok {
+.ten i::after {
+  content: "";
+  display: block;
+  height: 100%;
   background: var(--fg);
+  scale: 1 0;
+  transform-origin: bottom;
+  transition: scale 0.24s var(--ease);
+}
+.ten .ok::after {
+  scale: 1 1;
 }
 .res {
   font-size: 15px;

@@ -1,15 +1,24 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Roll } from "./Roll.tsx";
-import { look, POINTS } from "../lib/hyperbolic.ts";
+import { Slider } from "./Slider.tsx";
+import { type Look, look, POINTS } from "../lib/hyperbolic.ts";
 
 function answer(v: number) {
   if (Math.abs(v) >= 100 || Number.isInteger(v)) return Math.round(v).toLocaleString("en-US").replace("-", "−");
   return v.toFixed(2);
 }
 
+// A drag passes the same depths again and again.
+const seen = new Map<number, Look>();
+function at(depth: number): Look {
+  let l = seen.get(depth);
+  if (!l) seen.set(depth, (l = look(depth)));
+  return l;
+}
+
 export default function Collapse() {
   const [depth, setDepth] = useState(10);
-  const l = useMemo(() => look(depth), [depth]);
+  const l = at(depth);
   const sides = [
     ["32-bit floats, as they are", l.plain, l.plainAnswer],
     ["Moved to the middle first", l.moved, l.movedAnswer],
@@ -20,7 +29,7 @@ export default function Collapse() {
         <span>
           How far from the middle <b><Roll ms={240}>{depth.toFixed(1)}</Roll></b>
         </span>
-        <input type="range" min={0} max={12} step={0.5} value={depth} onChange={(e) => setDepth(+e.target.value)} />
+        <Slider max={12} step={0.1} value={depth} onChange={setDepth} />
         <span className="ticks" aria-hidden="true">
           {[0, 2, 4, 6, 8, 10, 12].map((t) => (
             <i key={t}>{t}</i>
