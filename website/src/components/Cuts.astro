@@ -1,0 +1,58 @@
+<div class="cuts">
+  <canvas aria-hidden="true"></canvas>
+  <i class="cuts-on" aria-hidden="true"></i>
+  <p class="cuts-say" aria-hidden="true"></p>
+</div>
+<script>
+  import { mount } from "../lib/canvas";
+
+  const CUTS = 11_000;
+  for (const box of document.querySelectorAll<HTMLElement>(".cuts")) {
+    const c = box.querySelector("canvas") as HTMLCanvasElement;
+    const say = box.querySelector(".cuts-say") as HTMLElement;
+    const on = box.querySelector(".cuts-on") as HTMLElement;
+    let at = -1;
+    let cols = 0;
+    let p = 6;
+    let done = 0;
+    // As many columns as fit exactly, so that the field ends where the grid does.
+    const shape = () => {
+      p = c.clientWidth >= 1000 ? 6 : c.clientWidth >= 600 ? 5 : 4;
+      cols = Math.floor((c.clientWidth + 2) / p);
+      c.style.height = `${Math.ceil(CUTS / cols) * p - 2}px`;
+      on.style.width = on.style.height = `${p + 6}px`;
+    };
+    shape();
+    new ResizeObserver(shape).observe(box);
+    mount(c, ({ g, dt, color, calm, resized }) => {
+      const from = resized ? 0 : Math.floor(done);
+      done = calm ? CUTS : Math.min(CUTS, done + dt * 9);
+      if (resized) g.clearRect(0, 0, c.width, c.height);
+      g.fillStyle = color("--fg");
+      for (let i = from; i < Math.floor(done); i++) g.fillRect((i % cols) * p, Math.floor(i / cols) * p, p - 2, p - 2);
+      return done >= CUTS;
+    });
+    const move = (e: PointerEvent) => {
+      const r = c.getBoundingClientRect();
+      const [x, y] = [e.clientX - r.left, e.clientY - r.top];
+      const i = Math.floor(y / p) * cols + Math.max(0, Math.min(cols - 1, Math.floor(x / p)));
+      const next = i >= 0 && i < CUTS ? i : -1;
+      say.style.translate = `${Math.max(0, Math.min(r.width - 150, x - 75))}px ${y}px`;
+      if (next === at) return;
+      box.toggleAttribute("data-on", next >= 0);
+      // It glides from square to square, but does not fly in from where it was left.
+      on.style.transitionProperty = at < 0 ? "none" : "";
+      at = next;
+      if (at < 0) return;
+      on.style.translate = `${(at % cols) * p - 4}px ${Math.floor(at / cols) * p - 4}px`;
+      say.textContent = `cut ${(at + 1).toLocaleString("en-US")}: 0 lost`;
+    };
+    c.addEventListener("pointermove", move);
+    c.addEventListener("pointerdown", move);
+    c.addEventListener("pointerleave", () => {
+      at = -1;
+      on.style.transitionProperty = "";
+      box.removeAttribute("data-on");
+    });
+  }
+</script>

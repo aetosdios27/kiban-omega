@@ -1,0 +1,334 @@
+---
+import { OMEGA_DOTS } from "../data/omega";
+import { LINKS, VERSION } from "../data/site";
+import Copy from "./Copy.astro";
+
+const take = [
+  ["Rust", "The database", "cargo add kiban-omega"],
+  ["Rust", "The hot tier alone", "cargo add kiban-pocket"],
+  ["Python", "The bindings", "pip install kiban-omega"],
+  ["MCP", "Memory for your agent", "uvx kiban-omega"],
+] as const;
+const index = [
+  [
+    "Get it",
+    [
+      ["crates.io", "kiban-omega", LINKS.crate],
+      ["crates.io", "kiban-pocket", LINKS.pocketCrate],
+      ["PyPI", "kiban-omega", LINKS.pypi],
+      ["Release", `v${VERSION}`, LINKS.release],
+    ],
+  ],
+  [
+    "Read it",
+    [
+      ["docs.rs", "kiban-omega", LINKS.docs],
+      ["docs.rs", "kiban-pocket", LINKS.pocketDocs],
+      ["Architecture", "ARCHITECTURE.md", LINKS.architecture],
+      ["Benchmarks", "BENCHMARKS.md", LINKS.benchmarks],
+    ],
+  ],
+  [
+    "Take it apart",
+    [
+      ["GitHub", "aetosdios27/kiban-omega", LINKS.repo],
+      ["Issues", "tell me what broke", LINKS.issues],
+      ["C header", "kiban_omega.h", LINKS.header],
+      ["License", "MIT", LINKS.license],
+    ],
+  ],
+] as const;
+---
+
+<footer class="end dims">
+  <div class="wrap take">
+    <div class="take-t">
+      <h2>Take it.</h2>
+      <p>Free, MIT licensed, and nothing to host.</p>
+    </div>
+    <ul>
+      {
+        take.map(([lang, what, text]) => (
+          <li>
+            <Copy text={text} class="row">
+              <span class="row-l">
+                {lang}
+                <small>{what}</small>
+              </span>
+              <code>{text}</code>
+            </Copy>
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+  <div class="wrap index">
+    {
+      index.map(([title, links]) => (
+        <nav aria-label={title}>
+          <h3>{title}</h3>
+          <ul>
+            {links.map(([where, what, href]) => (
+              <li>
+                <a href={href}>
+                  <span>{where}</span>
+                  <i />
+                  <span>{what}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      ))
+    }
+  </div>
+  <div class="name">
+    <canvas id="sign" role="img" aria-label="kiban Ω omega, printed in dots"></canvas>
+    <p class="wrap hint" aria-hidden="true"><span>Tear it. It heals.</span></p>
+  </div>
+  <div class="wrap last">
+    <span>kiban-omega {VERSION}</span>
+    <span>Built by <a href="https://github.com/aetosdios27">aetosdios27</a></span>
+    <span class="dots">The Ω is {OMEGA_DOTS} dots</span>
+    <a href="#main" class="up">Back to the top</a>
+  </div>
+</footer>
+<script>
+  import { OMEGA } from "../data/omega";
+  import { HEX, loop, type Rgb, rgb } from "../lib/canvas";
+  import { dots as printer } from "../lib/gl";
+
+  const COL = 7.32; // the distance between two dots of a row in the logo
+  const LIGHT = 1 / 1.6; // passes a second of the light that runs through it
+
+  interface Dots {
+    n: number;
+    /** Where each dot belongs, how big it is, and if it is part of the Ω. */
+    x: Float32Array;
+    y: Float32Array;
+    r: Float32Array;
+    omega: Uint8Array;
+    /** How far it is from there, how fast it moves, and how long it still waits. */
+    dx: Float32Array;
+    dy: Float32Array;
+    vx: Float32Array;
+    vy: Float32Array;
+    wait: Float32Array;
+    /** The empty places of the lattice, and the dots, as the printer takes them. */
+    dust: Float32Array;
+    data: Float32Array;
+    p: number;
+  }
+
+  /** Puts the logo and the two words on one lattice, so that every dot of the page sits on it. */
+  function set(canvas: HTMLCanvasElement, w: number, h: number): Dots {
+    const font = getComputedStyle(canvas).fontFamily;
+    const wrap = document.querySelector(".index") as HTMLElement;
+    const pad = parseFloat(getComputedStyle(canvas).getPropertyValue("--p"));
+    const left = Math.round(wrap.getBoundingClientRect().left) + pad;
+    const width = wrap.clientWidth - 2 * pad;
+    const tall = w < 720;
+
+    const page = document.createElement("canvas");
+    page.width = w;
+    page.height = h;
+    const g = page.getContext("2d", { willReadFrequently: true }) as CanvasRenderingContext2D;
+    const face = (size: number) => {
+      g.font = `600 ${size}px ${font}`;
+      g.letterSpacing = `${-0.045 * size}px`;
+    };
+    const ink = (word: string) => {
+      const m = g.measureText(word);
+      return { from: -m.actualBoundingBoxLeft, wide: m.actualBoundingBoxRight + m.actualBoundingBoxLeft };
+    };
+    face(100);
+    const a = ink("kiban").wide / 100;
+    const b = ink("omega").wide / 100;
+    // The dots of the logo span 17.8 to 239.8 of its 256 units across, and 12.6 to 243.4 down.
+    let box: number;
+    let size: number;
+    let ox: number;
+    let base: number;
+    if (tall) {
+      size = width / Math.max(a, b);
+      box = width * 0.62;
+      const total = size * 0.73 + box * 0.9 + size * 0.75 + 56;
+      const top = (h - total) / 2;
+      base = top + size * 0.73;
+      ox = left + (width - box) / 2;
+      face(size);
+      g.fillText("kiban", left - ink("kiban").from, base);
+      const oy = base + 28 - box * 0.05;
+      const low = oy + box * 0.95 + 28 + size * 0.54;
+      g.fillText("omega", left + width - ink("omega").wide - ink("omega").from, low);
+      base = oy + (box * 243.4) / 256;
+    } else {
+      const gap = 0.1;
+      size = width / (a + b + (0.9 * 222) / 256 + 2 * gap);
+      box = size * 0.9;
+      base = Math.round(h / 2 + size * 0.26);
+      face(size);
+      g.fillText("kiban", left - ink("kiban").from, base);
+      g.fillText("omega", left + width - ink("omega").wide - ink("omega").from, base);
+      ox = left + (a + gap) * size - (17.8 * box) / 256;
+    }
+    const k = box / 256;
+    const oy = base - 243.4 * k;
+    const p = COL * k;
+    const q = p * HEX;
+    const alpha = g.getImageData(0, 0, w, h).data;
+
+    // The lattice goes through the dots of the logo.
+    const x0 = ox + 95.55 * k;
+    const y0 = oy + 12.6 * k;
+    const j0 = -Math.ceil(y0 / q);
+    const i0 = -Math.ceil(x0 / p) - 1;
+    const cols = Math.ceil(w / p) + 3;
+    const rows = Math.ceil(h / q) + 1;
+    const logo = new Map<number, number>();
+    for (let i = 0; i < OMEGA.length; i += 3) {
+      const j = Math.round((OMEGA[i + 1] - 12.6) / (COL * HEX));
+      const c = Math.round((OMEGA[i] - 95.55) / COL - (j & 1) * 0.5);
+      logo.set((j - j0) * cols + c - i0, OMEGA[i + 2] * k);
+    }
+
+    const at: number[][] = [];
+    const dust: number[] = [];
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < cols; i++) {
+        const X = x0 + (i + i0 + ((j + j0) & 1) * 0.5) * p;
+        const Y = y0 + (j + j0) * q;
+        const own = logo.get(j * cols + i);
+        if (own) {
+          at.push([X, Y, own * 1.05, 1]);
+          continue;
+        }
+        let sum = 0;
+        let count = 0;
+        for (let v = Math.round(Y - q / 2); v < Y + q / 2; v++) {
+          for (let u = Math.round(X - p / 2); u < X + p / 2; u++) {
+            if (u < 0 || v < 0 || u >= w || v >= h) continue;
+            sum += alpha[(v * w + u) * 4 + 3];
+            count++;
+          }
+        }
+        const full = count ? sum / count / 255 : 0;
+        if (full > 0.12) at.push([X, Y, p * 0.56 * Math.sqrt(full), 0]);
+        else dust.push(X, Y, 0.58, 0);
+      }
+    }
+    const n = at.length;
+    const f = (get: (d: number[]) => number) => Float32Array.from(at, get);
+    // At first the dots lie scattered. They find their places from the left to the right.
+    return {
+      n,
+      p,
+      x: f((d) => d[0]),
+      y: f((d) => d[1]),
+      r: f((d) => d[2]),
+      omega: Uint8Array.from(at, (d) => d[3]),
+      dx: f(() => (Math.random() - 0.5) * 260),
+      dy: f(() => (Math.random() - 0.5) * 260),
+      vx: new Float32Array(n),
+      vy: new Float32Array(n),
+      wait: f((d) => 0.15 + (d[0] / w) * 0.7 + Math.random() * 0.25),
+      dust: Float32Array.from(dust),
+      data: new Float32Array(n * 4),
+    };
+  }
+
+  const canvas = document.querySelector("#sign") as HTMLCanvasElement;
+  let dots: Dots | undefined;
+  let healed = false;
+  let [fg, orange, grey]: Rgb[] = [];
+  // Where the pointer is, and how many pixels it moves in 1/60 of a second.
+  const mouse = { x: -999, y: -999, vx: 0, vy: 0, at: 0, burst: false };
+
+  const start = () => {
+    const { fit, paint } = printer(canvas);
+    let size = "";
+    loop(
+      canvas,
+      ({ w, h, t, dt, color, calm, resized }) => {
+        if (resized) [fg, orange, grey] = [rgb(color("--fg")), rgb(color("--or")), rgb(color("--dust"))];
+        if (!dots || size !== `${w} ${h}`) {
+          size = `${w} ${h}`;
+          dots = set(canvas, w, h);
+          if (healed || calm) for (const v of [dots.dx, dots.dy, dots.wait]) v.fill(0);
+        }
+        const d = dots;
+        const s = Math.min(0.033, dt / 1000);
+        const reach = mouse.burst ? 190 : 64;
+        const push = mouse.burst ? 900 : 60 + Math.min(400, Math.hypot(mouse.vx, mouse.vy) * 26);
+        const light = ((t * LIGHT) % 2.4) * w - 0.7 * w;
+        let far = 0;
+        for (let i = 0; i < d.n; i++) {
+          let dx = d.dx[i];
+          let dy = d.dy[i];
+          if (!calm) {
+            const X = d.x[i] + dx - mouse.x;
+            const Y = d.y[i] + dy - mouse.y;
+            const m = X * X + Y * Y;
+            if (m < reach * reach && m > 0) {
+              const l = Math.sqrt(m);
+              const k = (1 - l / reach) ** 2 * push * (mouse.burst ? 1 : s * 16);
+              d.vx[i] += (X / l) * k + mouse.vx * k * 0.03;
+              d.vy[i] += (Y / l) * k + mouse.vy * k * 0.03;
+            }
+            if (d.wait[i] > 0) d.wait[i] -= s;
+            else {
+              d.vx[i] += (-70 * dx - 11 * d.vx[i]) * s;
+              d.vy[i] += (-70 * dy - 11 * d.vy[i]) * s;
+            }
+            dx = d.dx[i] += d.vx[i] * s;
+            dy = d.dy[i] += d.vy[i] * s;
+          }
+          const off = Math.abs(dx) + Math.abs(dy);
+          if (off > 1) far++;
+          const lit = calm ? 1 : 0.86 + 0.24 * Math.exp(-(((d.x[i] + d.y[i] * 0.6 - light) / 110) ** 2));
+          // Away from its place a dot shrinks and takes the other color.
+          const other = Math.max(0, Math.min(1, (off - 1) / 6));
+          const o = i * 4;
+          d.data[o] = d.x[i] + dx;
+          d.data[o + 1] = d.y[i] + dy;
+          d.data[o + 2] = d.r[i] * lit * (1 - other * Math.min(0.55, off / 260));
+          d.data[o + 3] = d.omega[i] ? 1 - other : other;
+        }
+        healed ||= far === 0;
+        mouse.burst = false;
+        const slow = 0.7 ** (s * 60);
+        mouse.vx *= slow;
+        mouse.vy *= slow;
+        paint(w, h, [
+          { data: d.dust, n: d.dust.length / 4, one: grey, two: grey, same: true },
+          { data: d.data, n: d.n, one: fg, two: orange },
+        ]);
+        return false;
+      },
+      fit,
+    );
+  };
+
+  const track = (e: PointerEvent) => {
+    const r = canvas.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+    const per = 16.7 / Math.max(1, e.timeStamp - mouse.at);
+    if (mouse.x > -900) {
+      mouse.vx = Math.max(-60, Math.min(60, (x - mouse.x) * per));
+      mouse.vy = Math.max(-60, Math.min(60, (y - mouse.y) * per));
+    }
+    mouse.x = x;
+    mouse.y = y;
+    mouse.at = e.timeStamp;
+  };
+  canvas.addEventListener("pointermove", track);
+  canvas.addEventListener("pointerdown", (e) => {
+    track(e);
+    mouse.burst = true;
+  });
+  for (const type of ["pointerleave", "pointercancel"]) canvas.addEventListener(type, () => (mouse.x = mouse.y = -999));
+
+  const font = `600 100px ${getComputedStyle(canvas).fontFamily}`;
+  void document.fonts.load(font, "kiban omega").finally(start);
+</script>

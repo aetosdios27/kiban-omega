@@ -1,0 +1,141 @@
+<canvas class="mobius" aria-hidden="true"></canvas>
+<script>
+  import { HEX, loop, rgb } from "../lib/canvas";
+  import { dots } from "../lib/gl";
+
+  const TILT = 1.02;
+  const EYE = 3.6;
+  const HALF = 0.47; // of the width of the strip, whose middle is a circle of radius 1
+  const [CT, ST] = [Math.cos(TILT), Math.sin(TILT)];
+
+  // The room it takes over a whole turn. What is close looks larger, so it hangs lower than its middle.
+  const room = { x: 0, top: 0, bottom: 0 };
+  for (let i = 0; i < 96; i++) {
+    const u = (i / 96) * 2 * Math.PI;
+    for (const v of [-HALF, HALF]) {
+      const q = 1 + v * Math.cos(u / 2);
+      const z = v * Math.sin(u / 2);
+      for (let a = 0; a < 2 * Math.PI; a += 0.05) {
+        const y = q * Math.sin(a);
+        const near = EYE / (EYE - y * ST - z * CT);
+        const Y = (y * CT - z * ST) * near;
+        room.x = Math.max(room.x, Math.abs(q * Math.cos(a) * near));
+        room.top = Math.min(room.top, Y);
+        room.bottom = Math.max(room.bottom, Y);
+      }
+    }
+  }
+
+  interface Tile {
+    depth: number;
+    light: number;
+    /** The outline of its place, and of the tile itself, which is a little smaller. */
+    place: Path2D;
+    tile: Path2D;
+  }
+
+  for (const c of document.querySelectorAll<HTMLCanvasElement>("canvas.mobius")) {
+    // The strip is drawn small, one pixel to a dot. How much of a pixel it covers is the size of the dot,
+    // so the dots swell and shrink as it passes instead of blinking.
+    const small = document.createElement("canvas");
+    const g = small.getContext("2d", { willReadFrequently: true }) as CanvasRenderingContext2D;
+    const { fit, paint } = dots(c);
+    const ink = rgb("#0a0908");
+    let data = new Float32Array(0);
+
+    loop(
+      c,
+      ({ w, h, t, calm, resized }) => {
+        const p = Math.max(4, Math.min(7, w / 100));
+        const cols = Math.ceil(w / p);
+        const rows = Math.ceil(h / (p * HEX));
+        if (resized) {
+          small.width = 2 * cols + 2;
+          small.height = 2 * rows;
+          data = new Float32Array(cols * rows * 4);
+        }
+        // Three dots of air on every side.
+        const s = Math.min((cols / 2 - 3) / room.x, ((rows - 6) * HEX) / (room.bottom - room.top));
+        const middle = rows / 2 - (((room.top + room.bottom) / 2) * s) / HEX;
+        const turn = calm ? 1 : 1 + t * 0.2;
+        const [ca, sa] = [Math.cos(turn), Math.sin(turn)];
+        const N = s > 46 ? 32 : 22;
+
+        const point = (u: number, v: number) => {
+          const [cu, su, ch, sh] = [Math.cos(u), Math.sin(u), Math.cos(u / 2), Math.sin(u / 2)];
+          const q = 1 + v * ch;
+          const x = q * (cu * ca - su * sa);
+          const y = q * (cu * sa + su * ca);
+          const z = v * sh;
+          const depth = y * ST + z * CT;
+          const near = EYE / (EYE - depth);
+          return [cols + 1 + 2 * x * s * near, 2 * (middle + ((y * CT - z * ST) * s * near) / HEX) + 1, depth];
+        };
+        const outline = (u0: number, u1: number, v0: number, v1: number) => {
+          const path = new Path2D();
+          for (let k = 0; k <= 3; k++) {
+            const [x, y] = point(u0 + ((u1 - u0) * k) / 3, v0);
+            if (k) path.lineTo(x, y);
+            else path.moveTo(x, y);
+          }
+          for (let k = 3; k >= 0; k--) {
+            const [x, y] = point(u0 + ((u1 - u0) * k) / 3, v1);
+            path.lineTo(x, y);
+          }
+          path.closePath();
+          return path;
+        };
+
+        const tiles: Tile[] = [];
+        const [du, dv] = [(2 * Math.PI) / N, HALF / 2];
+        for (let i = 0; i < N; i++) {
+          for (let j = 0; j < 4; j++) {
+            const [u, v] = [(i + 0.5) * du, (j - 1.5) * dv];
+            const [cu, su, ch, sh] = [Math.cos(u), Math.sin(u), Math.cos(u / 2), Math.sin(u / 2)];
+            const q = 1 + v * ch;
+            const [tx, ty, tz] = [-su * q - (cu * v * sh) / 2, cu * q - (su * v * sh) / 2, (v * ch) / 2];
+            const [mx, my, nz] = [ty * sh - tz * ch * su, tz * ch * cu - tx * sh, tx * ch * su - ty * ch * cu];
+            const [nx, ny] = [mx * ca - my * sa, mx * sa + my * ca];
+            const [NY, ND] = [ny * CT - nz * ST, ny * ST + nz * CT];
+            // Lit from the upper left.
+            const f = Math.abs(nx * 0.45 - NY * 0.7 + ND * 0.55) / (Math.hypot(nx, NY, ND) || 1);
+            const [gu, gv] = [0.95 / (s * q), 0.8 / s];
+            tiles.push({
+              depth: point(u, v)[2],
+              light: 0.16 + 0.84 * Math.min(1, f * f * 1.07),
+              place: outline(u - du / 2, u + du / 2, v - dv / 2, v + dv / 2),
+              tile: outline(u - du / 2 + gu, u + du / 2 - gu, v - dv / 2 + gv, v + dv / 2 - gv),
+            });
+          }
+        }
+        tiles.sort((a, b) => a.depth - b.depth);
+        g.fillStyle = "#000";
+        g.fillRect(0, 0, small.width, small.height);
+        for (const { light, place, tile } of tiles) {
+          g.fillStyle = "#000";
+          g.fill(place);
+          g.fillStyle = `rgb(${(light * 255) | 0} 0 0)`;
+          g.fill(tile);
+        }
+
+        const px = g.getImageData(0, 0, small.width, small.height).data;
+        const line = small.width * 4;
+        let n = 0;
+        for (let y = 0; y < rows; y++) {
+          for (let x = 0; x < cols; x++) {
+            const o = 2 * y * line + (2 * x + (y & 1)) * 4;
+            const sum = px[o] + px[o + 4] + px[o + line] + px[o + line + 4];
+            if (sum < 8) continue;
+            data[n++] = (x + (y & 1) * 0.5) * p;
+            data[n++] = y * p * HEX;
+            data[n++] = p * 0.6 * Math.sqrt(sum / 1020);
+            data[n++] = 0;
+          }
+        }
+        paint(w, h, [{ data, n: n / 4, one: ink, two: ink }]);
+        return false;
+      },
+      fit,
+    );
+  }
+</script>

@@ -1,0 +1,17 @@
+---
+/** The mark: the logo's dots as one path. */
+import { OMEGA } from "../data/omega";
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+let d = "";
+for (let i = 0; i < OMEGA.length; i += 3) {
+  const [x, y, r] = OMEGA.slice(i, i + 3);
+  // At this size the dots run together, so the shape is drawn a little bolder than the logo.
+  const k = +(r * 1.12).toFixed(1);
+  d += `M${+(x - k).toFixed(1)} ${y}a${k} ${k} 0 1 0 ${+(2 * k).toFixed(1)} 0a${k} ${k} 0 1 0 ${-(2 * k).toFixed(1)} 0`;
+}
+---
+
+<svg width={size} height={size} viewBox="0 0 256 256" aria-hidden="true"><path fill="var(--or)" d={d}></path></svg>

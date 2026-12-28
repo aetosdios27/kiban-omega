@@ -1,0 +1,39 @@
+---
+import Copy from "../Copy.astro";
+import Track from "../Track";
+
+const stats = [
+  ["259M", "operations a second, synced to disk every 5 ms", "#benchmarks"],
+  ["317M", "operations a second in memory, with kiban-pocket alone", "#benchmarks"],
+  ["11,000+", "power cuts on a virtual machine, and no confirmed write lost", "#durability"],
+  ["0.55 ms", "to search 100,000 memories, 8 workers at once", "#memory"],
+] as const;
+---
+
+<section class="hero">
+  <div class="wrap">
+    <div class="pitch dims">
+      <h1>Faster than FASTER.</h1>
+      <p>
+        Microsoft’s database does 75 million operations a second while saving. This one does 259 million, and gives your AI agents a
+        memory that lasts.
+      </p>
+      <div class="go">
+        <a class="btn solid" href="#start">Get started</a>
+        <a class="btn" href="#rerun">Rerun the benchmark</a>
+      </div>
+      <Copy text="cargo add kiban-omega" class="cmd line" />
+    </div>
+    <Track client:load />
+  </div>
+  <div class="wrap stats dims">
+    {
+      stats.map(([n, text, href]) => (
+        <a href={href}>
+          <b>{n}</b>
+          <span>{text}</span>
+        </a>
+      ))
+    }
+  </div>
+</section>

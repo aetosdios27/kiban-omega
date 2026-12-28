@@ -1,0 +1,14 @@
+---
+/** A command that copies itself. The script in Base.astro does the work. */
+interface Props {
+  text: string;
+  class?: string;
+}
+const { text, class: name = "cmd" } = Astro.props;
+---
+
+<button type="button" class={name} data-copy={text}>
+  <slot><code>{text.split(" ").map((word, i) => [i > 0 && " ", <span>{word}</span>])}</code></slot>
+  <span class="cp" aria-hidden="true"><scritto-text>Copy</scritto-text></span>
+  <span class="sr">, copy</span>
+</button>

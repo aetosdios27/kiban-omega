@@ -1,0 +1,160 @@
+---
+import Collapse from "../components/Collapse";
+import Disk from "../components/Disk.astro";
+import Mobius from "../components/Mobius.astro";
+import { MOBIUS } from "../data/bench";
+import { LINKS } from "../data/site";
+import Base from "../layouts/Base.astro";
+import "../styles/home.css";
+import "../styles/infinity.css";
+
+// The length of the rim of a circle: 2πr on paper, 2π sinh r on the stretchy map.
+const room = [1, 2, 3, 4].map((r) => [r, Math.round(2 * Math.PI * r), Math.round(2 * Math.PI * Math.sinh(r))]);
+const most = room[3][2];
+---
+
+<Base
+  type="article"
+  title="Cheating infinity, by kiban-omega"
+  description="How a map that never runs out of room breaks 32-bit numbers, and the one move that fixes it: from 9–13% to 99.9–100% recall, 56 to 63 times faster."
+  imageAlt="Cheating infinity. A Möbius strip printed in black dots on orange."
+>
+  <article class="story">
+    <header class="orange">
+      <div class="wrap">
+        <h1>Cheating infinity.</h1>
+        <div class="lede">
+          <p>
+            An agent’s memories grow like a tree, and a tree runs out of room on anything flat. Here is the map that never does, how it broke
+            our numbers, and the one move that made search 56 to 63 times faster.
+          </p>
+          <a class="btn ink" href="#map">Drag the map</a>
+        </div>
+        <Mobius />
+      </div>
+    </header>
+
+    <section>
+      <div class="wrap">
+        <div class="step">
+          <div class="txt">
+            <h2>Try to draw a family tree.</h2>
+            <p>Everyone has 8 kids. You are one dot, your kids are 8, your great-great-grandkids are 4,096. Now fit those names around the rim of one sheet of paper.</p>
+            <p>You can’t. Draw a circle twice as wide and its rim is only twice as long. The tree got 8 times bigger with every row.</p>
+            <p>An agent’s memory has the same shape: a few big rules in the middle, thousands of small notes around them.</p>
+          </div>
+          <div class="rim"><table class="room">
+            <caption>Room on the rim</caption>
+            <thead>
+              <tr><th scope="col">Steps out</th><th scope="col">Paper</th><th scope="col">Stretchy map</th></tr>
+            </thead>
+            <tbody>
+              {
+                room.map(([r, flat, curved]) => (
+                  <tr>
+                    <th scope="row">{r}</th>
+                    <td>
+                      <i style={`--w:${flat / most}`} />
+                      <b>{flat}</b>
+                    </td>
+                    <td>
+                      <i style={`--w:${curved / most}`} />
+                      <b>{curved}</b>
+                    </td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table></div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="wrap">
+        <div class="step">
+          <div class="txt">
+            <h2 id="map">So use a map that stretches.</h2>
+            <p>
+              Gojo, in Jujutsu Kaisen, never blocks a punch. He puts infinity in front of it: halfway there, then half of the rest, then half of that, and each half costs as much as the
+              one before.
+            </p>
+            <p>This circle works like that. You can walk towards the edge forever and never touch it. With every step out there is almost three times as much room, so the tree fits.</p>
+            <p>Mathematicians call it hyperbolic space. Searching it takes one extra number for each memory: how far from the middle it is.</p>
+          </div>
+          <Disk />
+        </div>
+      </div>
+    </section>
+
+    <section class="orange">
+      <div class="wrap">
+        <div class="txt wide">
+          <h2>Then the computer runs out of digits.</h2>
+          <p>
+            The distance between two memories is one number minus another. At 12 steps out both are about 6.6 billion, and the answer is about 1. A <span class="nb">32-bit</span> float that big moves in steps of 512, so the answer drowns.
+          </p>
+          <p>
+            Here is the trick. No place on this map is special, so you may slide the whole map until the group you are looking at sits in the middle. All distances stay the same, and all the numbers get small. Do that first, and even 2 bits per number are enough.
+          </p>
+        </div>
+        <Collapse client:visible />
+      </div>
+    </section>
+
+    <section>
+      <div class="wrap">
+        <div class="txt wide">
+          <h2>What it buys.</h2>
+          <p>
+            <a href={LINKS.mobius}>MobiusConeIndex</a> does this for every group of memories, and skips the groups that are too far away to matter. The 2-bit index before it kept everything in one frame.
+          </p>
+        </div>
+        <div class="scroll" tabindex="0" role="region" aria-label="Benchmark results">
+          <table class="grid res-t">
+            <thead>
+              <tr>
+                <th scope="col" rowspan="2">Data</th><th scope="colgroup" colspan="2">One 2-bit index</th><th scope="colgroup" colspan="2">Moved to the middle</th>
+                <th scope="col" rowspan="2">Faster</th>
+              </tr>
+              <tr>{[0, 1].map(() => ["recall@10", "µs"].map((t) => <th scope="col">{t}</th>))}</tr>
+            </thead>
+            <tbody>
+              {
+                MOBIUS.map(([shape, size, ...cells]) => (
+                  <tr>
+                    <th scope="row">
+                      {shape} <small>{size}</small>
+                    </th>
+                    {cells.map((c) => <td>{c}</td>)}
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+        <p class="note">
+          One core, 200 queries that are not in the index, distances of 2 to 12 from the middle, synthetic data. Most of the speed comes from skipping groups, so data without any gains the least.
+          At 12 steps out, plain <span class="nb">32-bit</span> brute force over 8,000 points finds 0.3%.
+        </p>
+      </div>
+    </section>
+
+    <section>
+      <div class="wrap">
+        <div class="txt wide">
+          <h2>When to use it.</h2>
+          <p>
+            Off-the-shelf embedding models put every text at the same distance from the middle. Then the stretchy map is a flat one, and you should use the normal search. Turn this on when you know how general or specific each memory is. You can also zoom: search only the big rules, or only the small notes.
+          </p>
+          <p>It is off by default, and costs nothing until you pass a depth.</p>
+        </div>
+        <div class="cells three ends">
+          <a class="cell" href={LINKS.mobius}><h3>Read the code</h3><p>src/vector/mobius.rs</p></a>
+          <a class="cell" href={LINKS.draft}><h3>Read the first version</h3><p>How it broke, three times</p></a>
+          <a class="cell" href="/#memory"><h3>See the memory</h3><p>What it is part of</p></a>
+        </div>
+      </div>
+    </section>
+  </article>
+</Base>

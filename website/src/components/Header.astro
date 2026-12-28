@@ -1,0 +1,40 @@
+---
+import { LINKS, VERSION } from "../data/site";
+import Omega from "./Omega.astro";
+const links = [
+  ["Benchmarks", "/#benchmarks"],
+  ["Durability", "/#durability"],
+  ["Memory", "/#memory"],
+  ["Infinity", "/infinity"],
+  ["Docs", LINKS.docs],
+] as const;
+const here = Astro.url.pathname.replace(/\.html$/, "");
+---
+
+<header class="top dims">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="kiban-omega, home">
+      <Omega size={28} />
+      <span>kiban-omega</span>
+      <small>{VERSION}</small>
+    </a>
+    <nav aria-label="Main">
+      {links.map(([text, href]) => <a href={href} aria-current={href === here ? "page" : undefined}>{text}</a>)}
+    </nav>
+    <button type="button" class="sq" id="theme" aria-label="Switch between dark and light">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <path d="M1.5 1.5h15v15h-15z" fill="none" stroke="currentColor"></path><path d="M9 1.5h7.5v15H9z" fill="currentColor"></path>
+      </svg>
+    </button>
+    <a class="gh" href={LINKS.repo}>GitHub</a>
+    <button type="button" class="sq burger" id="menu" aria-expanded="false" aria-controls="sheet" aria-label="Menu">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"
+        ><path d="M1 5.5h16M1 12.5h16" stroke="currentColor"></path></svg
+      >
+    </button>
+  </div>
+  <div class="sheet" id="sheet" hidden>
+    {links.map(([text, href]) => <a href={href}>{text}</a>)}
+    <a href={LINKS.repo}>GitHub</a>
+  </div>
+</header>

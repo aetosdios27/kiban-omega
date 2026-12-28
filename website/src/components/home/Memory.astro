@@ -1,0 +1,102 @@
+---
+import { HERB, LONGMEM } from "../../data/bench";
+import { LINKS } from "../../data/site";
+import Copy from "../Copy.astro";
+import Head from "../Head.astro";
+import Then from "../Then";
+
+const parts = [
+  ["Vector database", "Search by meaning", "2-bit codes, 16× smaller than f32, 97.0% recall@10. No rebuild pauses."],
+  ["Search index", "Search by words", "Exact BM25. “benchmarks” finds “benchmark”."],
+  ["Graph database", "Search by connection", "The people and things a memory names, walked with PageRank."],
+  ["Audit log", "Search in time", "When it was true, and when it was learned. Nothing is overwritten."],
+];
+---
+
+<section id="memory" aria-labelledby="h-mem">
+  <div class="wrap">
+    <Head claim="Tell your agent once." id="h-mem">
+      It finds the right memory out of 100,000, notices when a fact changes, and still knows what was true before.
+    </Head>
+    <Then client:visible />
+    <div class="cells four parts">
+      {
+        parts.map(([old, now, how]) => (
+          <div class="cell">
+            <p class="old">
+              <s>{old}</s>
+            </p>
+            <h3>{now}</h3>
+            <p>{how}</p>
+          </div>
+        ))
+      }
+    </div>
+    <p class="one">
+      One search ranks all four together, inside your agent’s own process. <span>No server, no network.</span>
+    </p>
+    <div class="cells three proof">
+      <div class="cell">
+        <h3>142× faster than SQLite</h3>
+        <p>Median search, 100,000 memories, 6 workers searching while 2 write.</p>
+        <table class="bars">
+          <tr class="us">
+            <th scope="row">kiban-omega</th><td class="num">0.55 ms</td><td class="track"><i style={`--w:${0.547 / 77.99}`}></i></td>
+          </tr>
+          <tr>
+            <th scope="row">SQLite</th><td class="num">78 ms</td><td class="track"><i style="--w:1"></i></td>
+          </tr>
+        </table>
+        <p class="note">
+          0 misses in 91,119 searches. Down to 88 MiB of RAM with <code>low_memory</code>. SQLite has no vector index and compares every
+          embedding.
+        </p>
+      </div>
+      <div class="cell">
+        <h3>Finds more of the answer</h3>
+        <p>Share of the answer in the top 20 results, on 24 products held out from tuning.</p>
+        <table class="bars">
+          {
+            HERB.map(([name, v], i) => (
+              <tr class:list={{ us: !i }}>
+                <th scope="row">{name}</th>
+                <td class="num">{v}%</td>
+                <td class="track">
+                  <i style={`--w:${v / 100}`} />
+                </td>
+              </tr>
+            ))
+          }
+        </table>
+        <p class="note"><a href={LINKS.herb}>HERB</a> by Salesforce: 38,600 messages, pull requests, meetings and documents. All three got the same vectors.</p>
+      </div>
+      <div class="cell">
+        <h3>Right more often, in less RAM</h3>
+        <p>100 questions about long chats, scored on the top 5 results.</p>
+        <table class="bars">
+          {
+            LONGMEM.map(([name, v, ram], i) => (
+              <tr class:list={{ us: !i }}>
+                <th scope="row">{name}</th>
+                <td class="num">
+                  {v}% <small>{ram} MiB</small>
+                </td>
+                <td class="track">
+                  <i style={`--w:${v / 100}`} />
+                </td>
+              </tr>
+            ))
+          }
+        </table>
+        <p class="note">
+          <a href={LINKS.longmemeval}>LongMemEval format</a>, 2,640 memories, the same embeddings for all. On facts that changed: 100% against
+          20%.
+        </p>
+      </div>
+    </div>
+    <div class="claude">
+      <p><b>Give Claude Code a memory.</b> <span>One line, nothing to compile.</span></p>
+      <Copy text="claude mcp add memory --scope user -- uvx kiban-omega" />
+    </div>
+  </div>
+</section>
