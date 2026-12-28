@@ -2,12 +2,36 @@
 <script>
   import { halftone, HEX, mount } from "../lib/canvas";
 
+  const TILT = 1.02;
+  const EYE = 3.6;
+  const HALF = 0.47; // of the width of the strip, whose middle is a circle of radius 1
+
+  // The room it takes over a whole turn. What is close looks larger, so it hangs lower than its middle.
+  const room = { x: 0, top: 0, bottom: 0 };
+  for (let i = 0; i < 96; i++) {
+    const u = (i / 96) * 2 * Math.PI;
+    for (const v of [-HALF, HALF]) {
+      const q = 1 + v * Math.cos(u / 2);
+      const z = v * Math.sin(u / 2);
+      for (let a = 0; a < 2 * Math.PI; a += 0.05) {
+        const y = q * Math.sin(a);
+        const near = EYE / (EYE - y * Math.sin(TILT) - z * Math.cos(TILT));
+        const Y = (y * Math.cos(TILT) - z * Math.sin(TILT)) * near;
+        room.x = Math.max(room.x, Math.abs(q * Math.cos(a) * near));
+        room.top = Math.min(room.top, Y);
+        room.bottom = Math.max(room.bottom, Y);
+      }
+    }
+  }
+
   /** A Möbius strip lit from the upper left, as brightness on a lattice. */
   function strip(cols: number, rows: number, turn: number): Float32Array {
     const L = new Float32Array(cols * rows);
     const Z = new Float32Array(cols * rows).fill(-9);
-    const s = Math.min(cols * 0.3, rows * 0.38);
-    const [ca, sa, ct, st] = [Math.cos(turn), Math.sin(turn), Math.cos(1.02), Math.sin(1.02)];
+    // Three dots of air on every side.
+    const s = Math.min((cols / 2 - 3) / room.x, ((rows - 6) * HEX) / (room.bottom - room.top));
+    const middle = rows / 2 - (((room.top + room.bottom) / 2) * s) / HEX;
+    const [ca, sa, ct, st] = [Math.cos(turn), Math.sin(turn), Math.cos(TILT), Math.sin(TILT)];
     const N = s > 46 ? 32 : 22;
     const nu = Math.ceil(s * 13);
     const nv = Math.ceil(s * 1.9);
@@ -15,7 +39,7 @@
       const u = (i / nu) * 2 * Math.PI;
       const [cu, su, ch, sh] = [Math.cos(u), Math.sin(u), Math.cos(u / 2), Math.sin(u / 2)];
       for (let j = 0; j < nv; j++) {
-        const v = ((j / nv) * 2 - 1) * 0.47;
+        const v = ((j / nv) * 2 - 1) * HALF;
         const q = 1 + v * ch;
         const [x0, y0, z] = [q * cu, q * su, v * sh];
         const [tx, ty, tz] = [-su * q - (cu * v * sh) / 2, cu * q - (su * v * sh) / 2, (v * ch) / 2];
@@ -24,9 +48,9 @@
         const [x, y] = [x0 * ca - y0 * sa, x0 * sa + y0 * ca];
         const [nx, ny] = [mx * ca - my * sa, mx * sa + my * ca];
         const depth = y * st + z * ct;
-        const near = 3.6 / (3.6 - depth);
+        const near = EYE / (EYE - depth);
         const X = Math.round(cols / 2 + x * s * near);
-        const Y = Math.round(rows / 2 + ((y * ct - z * st) * s * near) / HEX);
+        const Y = Math.round(middle + ((y * ct - z * st) * s * near) / HEX);
         if (X < 0 || Y < 0 || X >= cols || Y >= rows) continue;
         const o = Y * cols + X;
         if (depth <= Z[o]) continue;
@@ -35,8 +59,8 @@
         const ND = ny * st + nz * ct;
         const f = Math.abs(nx * 0.45 - NY * 0.7 + ND * 0.55) / (Math.hypot(nx, NY, ND) || 1);
         const gu = ((u / (2 * Math.PI)) * N) % 1;
-        const gv = (((v + 0.47) / 0.94) * 4) % 1;
-        const line = Math.min(gu, 1 - gu) < (N * 0.95) / (2 * Math.PI * s * q) || Math.min(gv, 1 - gv) < (4 * 0.8) / (0.94 * s);
+        const gv = (((v + HALF) / (2 * HALF)) * 4) % 1;
+        const line = Math.min(gu, 1 - gu) < (N * 0.95) / (2 * Math.PI * s * q) || Math.min(gv, 1 - gv) < (4 * 0.8) / (2 * HALF * s);
         L[o] = line ? 0 : 0.16 + 0.9 * f * f;
       }
     }
