@@ -9,6 +9,23 @@
 .story > header .mobius {
   height: clamp(320px, 56vw, 440px);
 }
+.lede {
+  position: relative;
+  z-index: 1;
+  padding: 28px var(--p) 0;
+}
+.lede p {
+  max-width: 25em;
+  font-size: 18px;
+  line-height: 26px;
+  letter-spacing: -0.014em;
+}
+.lede .btn {
+  margin-top: 24px;
+}
+.txt h2[id] {
+  scroll-margin-top: 48px;
+}
 .step {
   display: grid;
 }
@@ -134,10 +151,12 @@
 }
 @media (min-width: 1100px) {
   .story > header .wrap {
-    display: block;
-    height: 640px;
+    display: flex;
+    flex-direction: column;
+    height: 712px;
   }
   .story > header h1 {
+    font-size: clamp(60px, 12.2vw, 176px);
     padding-top: 48px;
     max-width: 5em;
   }
@@ -145,8 +164,17 @@
     position: absolute;
     right: 0;
     top: 0;
-    width: 50%;
-    height: 640px;
+    width: 54%;
+    height: 712px;
+  }
+  .lede {
+    margin-top: auto;
+    padding-bottom: 48px;
+  }
+  .lede p {
+    font-size: 20px;
+    line-height: 30px;
+    max-width: 24em;
   }
   .step {
     grid-template-columns: 1fr 1fr;

@@ -420,28 +420,6 @@ scritto-text:not(:defined) {
   color: var(--or-t);
 }
 
-/* A plate: something that runs. Its corners are marked in orange. */
-.plate {
-  position: relative;
-  border: 1px solid var(--hl);
-}
-.plate::before,
-.plate::after {
-  content: "";
-  position: absolute;
-  width: 7px;
-  height: 7px;
-  background: var(--or);
-}
-.plate::before {
-  left: -4px;
-  top: -4px;
-}
-.plate::after {
-  right: -4px;
-  bottom: -4px;
-}
-
 /* Hero */
 .pitch {
   padding: 56px var(--p) 40px;

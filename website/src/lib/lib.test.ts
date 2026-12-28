@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { encode, inv, mul, rebuild } from "./gf256.ts";
 import { look } from "./hyperbolic.ts";
 import { add, equal, ofRecord, ofRun, sub } from "./lthash.ts";
-import { EPOCH_MS, Machine } from "./machine.ts";
+import { DOTS, LAP, passed, saved, SAVES, track, unsaved } from "./track.ts";
 
 function seeded(seed: number) {
   let s = seed;
@@ -44,19 +44,20 @@ test("f32 finds everything near the middle and nothing far out, the local frame 
   }
 });
 
-test("a power cut at any moment loses no confirmed write", () => {
-  for (let seed = 1; seed <= 300; seed++) {
-    const r = seeded(seed * 7919);
-    const m = new Machine(28, 16, 10, r);
-    const until = r() * EPOCH_MS * 5;
-    for (let t = 0; t < until; t += 16) m.step(16);
-    const told = m.promised.slice();
-    const cut = m.cut();
-    assert.equal(cut.lost, 0);
-    assert.equal(cut.recovered, cut.confirmed);
-    m.trim();
-    m.resume();
-    told.forEach((v, key) => assert.ok(m.memory[key] >= v, `key ${key}, seed ${seed}`));
-    assert.ok(m.journal.every((row) => row.confirmed && !row.torn));
+test("the race goes once around the Ω, and a crash costs at most what came since the last save", () => {
+  const line = track();
+  assert.equal(new Set(line).size, DOTS);
+  assert.ok(line[0].x < 24 && line[DOTS - 1].x > 230);
+  // No jumps: after the seven rows of the start, every dot touches one passed before it or in the same moment.
+  for (let i = 14; i < DOTS; i++) {
+    assert.ok(line.slice(0, i + 8).some((d) => d !== line[i] && Math.hypot(d.x - line[i].x, d.y - line[i].y) < 8), `dot ${i}`);
+  }
+  assert.equal(Math.round(passed(0, LAP)), DOTS);
+  for (let t = 0; t <= LAP; t += 0.0013) {
+    for (const who of [0, 1, 2]) {
+      const gone = passed(who, t) - saved(who, t);
+      assert.ok(gone >= -1e-6 && gone <= passed(who, SAVES[who]) + 1e-6);
+      assert.ok(Math.abs(unsaved(who, t) - gone * 0.05) < 1e-9);
+    }
   }
 });

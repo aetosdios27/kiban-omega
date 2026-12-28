@@ -1,6 +1,6 @@
 ---
 import Copy from "../Copy.astro";
-import Machine from "../Machine";
+import Track from "../Track";
 
 const stats = [
   ["259M", "operations a second, synced to disk every 5 ms", "#benchmarks"],
@@ -24,7 +24,7 @@ const stats = [
       </div>
       <Copy text="cargo add kiban-omega" class="cmd line" />
     </div>
-    <Machine client:load />
+    <Track client:load />
   </div>
   <div class="wrap stats dims">
     {

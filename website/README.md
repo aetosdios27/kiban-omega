@@ -14,7 +14,7 @@ npm run verify   # types, lint, tests and the production build
 |---|---|
 | `src/data/bench.ts` | Every number on the site, copied from `BENCHMARKS.md`. Change them there first |
 | `src/data/site.ts` | The version and every link |
-| `src/lib/` | What the demos compute: GF(2⁸) parity, LtHash, hyperbolic distance, and the machine you can cut the power of. Tested by `lib.test.ts` |
+| `src/lib/` | What the demos compute: GF(2⁸) parity, LtHash, hyperbolic distance, and the race around the Ω. Tested by `lib.test.ts` |
 | `src/components/home/` | The sections of the front page |
 | `src/pages/infinity.astro` | The article |
 | `src/styles/global.css` | Colors, the grid, and everything shared |
