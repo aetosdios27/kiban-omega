@@ -444,7 +444,7 @@ class KibanOmegaMcpServer:
             result: Dict[str, Any] = {
                 "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "kiban-omega-mcp", "version": "0.3.0"},
+                "serverInfo": {"name": "kiban-omega-mcp", "version": "0.4.0"},
                 "instructions": INSTRUCTIONS,
             }
         elif method == "ping":

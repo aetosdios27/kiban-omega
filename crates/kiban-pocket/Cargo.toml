@@ -1,6 +1,6 @@
 [package]
 name = "kiban-pocket"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Hot L0 engine: one-cacheline quotiented pockets with epoch-journalled group commit"

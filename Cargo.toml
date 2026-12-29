@@ -1,6 +1,6 @@
 [package]
 name = "kiban-omega"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Embedded Rust storage engine with durable hot tier, CoW memory branches, and hybrid agent memory"
@@ -23,7 +23,7 @@ libc = "0.2"
 io-uring = "0.7"
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-kiban-pocket = { path = "crates/kiban-pocket", version = "0.3.0" }
+kiban-pocket = { path = "crates/kiban-pocket", version = "0.4.0" }
 
 [dev-dependencies]
 proptest = "1"
