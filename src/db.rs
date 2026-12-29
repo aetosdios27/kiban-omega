@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::Duration;
 
 use crate::algebra::{SeqlockTable, CoreHlc, HlcStamp, ValueLocator};
+use crate::branch::{
+    AgentBranches, BranchDiff, BranchId, BranchInfo, BranchKind, BranchManager, BranchMergeOutcome,
+    BranchRecord, MAIN_BRANCH_ID, QuarantinedWrite, agent_of,
+};
 use crate::cognitive::{
     AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveChange, CognitiveHit,
     CognitiveHyperbolicHit, CognitiveRecord, CognitiveSearchOutcome, Extras, HybridWeights, TimeTravel,
@@ -38,6 +42,10 @@ use crate::manifold::scratch::Scratch;
 use crate::manifold::{DedupManifold, ManifoldError, MemoryId, ValueManifold, fast_crc32};
 use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
 use crate::sched::PkIoScheduler;
+use crate::security::{
+    BlameReport, KnownSecret, Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier,
+    scrub_text_with_known, strip_terminal_escapes,
+};
 use crate::transport::TransportIndex;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod disk;
@@ -115,6 +123,13 @@ pub struct KibanOmegaOptions {
     ///
     /// Can be changed with every open. Has no effect on a backend without a directory.
     pub low_memory: bool,
+    /// Pre-WAL secret/credential guard applied to cognitive memory text before WAL/index writes.
+    /// Defaults to [`SecretGuardMode::Redact`] so credentials never hit disk raw.
+    pub secret_guard: SecretGuardMode,
+    /// Caller-registered secret values scrubbed across raw, URL, JSON, Base64, and masked forms.
+    pub known_secrets: Vec<KnownSecret>,
+    /// Optional 32-byte signing key for keyed BLAKE3 provenance commitments (`KPR1` / `blame_memory`).
+    pub signing_key: Option<SigningKey>,
 }
 
 impl Default for KibanOmegaOptions {
@@ -134,6 +149,9 @@ impl Default for KibanOmegaOptions {
             checkpoint_on_close: true,
             pocket_l0: None,
             low_memory: false,
+            secret_guard: SecretGuardMode::default(),
+            known_secrets: Vec::new(),
+            signing_key: None,
         }
     }
 }
@@ -2162,6 +2180,7 @@ pub struct KibanOmega<B: StorageBackend> {
     cold_sieve_cache: RwLock<SieveCache<MemoryId, Vec<u8>>>,
     /// Phase V3 per-agent cognitive retrieval indexes (lazily populated on `put_memory_cognitive`).
     cognitive: AgentIndexes,
+    branches: BranchManager,
     ordered: Arc<[OrderedShardSlot]>,
     ordered_mask: usize,
     aux: Arc<Mutex<ColdAuxiliaryState>>,
@@ -2362,6 +2381,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot_shards,
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
+            branches: BranchManager::default(),
             cognitive: AgentIndexes { scratch, ..Default::default() },
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
@@ -2455,6 +2475,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                             "missing or invalid cognitive text",
                         )
                     })?;
+                db.branches.agent(rec.agent_id).write().unwrap().mirror(
+                    &rec, &text, &rec.encode_with(&extras),
+                );
                 let ent_refs: Vec<&str> = rec.entities.iter().map(|s| s.as_str()).collect();
                 let idx = db.cognitive.index_of(&mut cog_map, rec.agent_id);
                 idx.insert_bitemporal(
@@ -2470,6 +2493,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                 );
                 idx.set_revision(rec.memory_id, place.revision);
                 idx.set_scope(rec.memory_id, &extras.scope);
+                if let Some(prov) = extras.provenance {
+                    idx.set_provenance(rec.memory_id, prov);
+                }
                 if let Some(radius) = extras.hyperbolic {
                     idx.place_hyperbolic(rec.memory_id, &rec.embedding, radius);
                 }
@@ -2837,6 +2863,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot_shards,
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
+            branches: BranchManager::default(),
             cognitive: AgentIndexes::default(),
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
@@ -3138,6 +3165,22 @@ impl<B: StorageBackend> KibanOmega<B> {
         agent_id: u32,
         id: MemoryId,
     ) -> io::Result<Option<DurabilityToken>> {
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
+        let token = self.delete_memory_inner(agent_id, id)?;
+        if token.is_some() {
+            branches.forget(id);
+        }
+        Ok(token)
+    }
+
+    // Called with the agent's branch write lock held. During a merge the
+    // lattice join itself takes care of updating the main mirror.
+    fn delete_memory_inner(
+        &self,
+        agent_id: u32,
+        id: MemoryId,
+    ) -> io::Result<Option<DurabilityToken>> {
         let lane = agent_id as usize % self.opts.num_lanes;
         if id.arena_id() as usize % self.opts.num_lanes != lane {
             return Ok(None);
@@ -3189,6 +3232,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         agent_id: u32,
         embeddings: &[(MemoryId, &[f32])],
     ) -> io::Result<usize> {
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
         let lane = agent_id as usize % self.opts.num_lanes;
         // Keeps deletes out, as well as merges.
         let aux = self.aux.lock().unwrap();
@@ -3217,6 +3262,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             if extras.hyperbolic.is_some() {
                 self.sort_in_hyperbolic(agent_id);
             }
+            branches.set_embedding(id, embedding)?;
             changed.push(old_key);
         }
         // Deletes may reach the disk sooner than writes to another lane.
@@ -4131,32 +4177,58 @@ impl<B: StorageBackend> KibanOmega<B> {
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let scope = scope.trim();
         let extras = Extras { scope: scope.to_string(), ..Default::default() };
-        self.put_memory_indexed(
-            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, bt, extras,
-            |idx, id| {
-                idx.insert_bitemporal(id, text, embedding, entities, lambda, s0, t0, fact_key, bt);
+        let (id, tok, _) = self.put_memory_indexed(
+            agent_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            extras,
+            None,
+            |idx, id, scrubbed, _| {
+                idx.insert_bitemporal(
+                    id, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt,
+                );
                 idx.set_scope(id, scope);
             },
-            Some(&|id| {
-                let (text, embedding) = (text.to_owned(), embedding.to_vec());
+            Some(&|id, scrubbed, _| {
+                let embedding = embedding.to_vec();
                 let entities: Vec<String> = entities.iter().map(|&e| e.to_owned()).collect();
                 let (fact_key, scope) = (fact_key.map(str::to_owned), scope.to_owned());
                 Box::new(move |idx| {
                     let entities: Vec<&str> = entities.iter().map(String::as_str).collect();
                     idx.insert_bitemporal(
-                        id, &text, &embedding, &entities, lambda, s0, t0, fact_key.as_deref(), bt,
+                        id,
+                        &scrubbed,
+                        &embedding,
+                        &entities,
+                        lambda,
+                        s0,
+                        t0,
+                        fact_key.as_deref(),
+                        bt,
                     );
                     idx.set_scope(id, &scope);
                 })
             }),
-        )
+        )?;
+        Ok((id, tok))
     }
 
-    /// Writes a memory and its search record, then has `index` add it to the agent's index.
+    /// Stores a scoped, bitemporal cognitive memory with tamper-evident `KPR1` cryptographic
+    /// provenance sealed over the exact persisted (post-secret-guard) bytes.
+    ///
+    /// If `provenance.parent_hash` is all zeros, it automatically chains from the previous
+    /// provenance commitment on `(agent_id, provenance.branch_id)`.
     #[allow(clippy::too_many_arguments)]
-    fn put_memory_indexed(
+    pub fn put_memory_with_provenance(
         &self,
         agent_id: u32,
+        scope: &str,
         text: &str,
         embedding: &[f32],
         entities: &[&str],
@@ -4165,10 +4237,142 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
-        extras: Extras,
-        index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId),
-        later: Option<&dyn Fn(MemoryId) -> LateInsert>,
-    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        provenance: ProvenanceDraft,
+    ) -> io::Result<(MemoryId, DurabilityToken, Provenance)> {
+        let scope = scope.trim();
+        let extras = Extras { scope: scope.to_string(), ..Default::default() };
+        let (id, tok, sealed) = self.put_memory_indexed(
+            agent_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            extras,
+            Some(provenance),
+            |idx, id, scrubbed, prov| {
+                idx.insert_bitemporal(
+                    id, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt,
+                );
+                idx.set_scope(id, scope);
+                if let Some(p) = prov {
+                    idx.set_provenance(id, p);
+                }
+            },
+            Some(&|id, scrubbed, prov| {
+                let embedding = embedding.to_vec();
+                let entities: Vec<String> = entities.iter().map(|&e| e.to_owned()).collect();
+                let (fact_key, scope) = (fact_key.map(str::to_owned), scope.to_owned());
+                Box::new(move |idx| {
+                    let entities: Vec<&str> = entities.iter().map(String::as_str).collect();
+                    idx.insert_bitemporal(
+                        id,
+                        &scrubbed,
+                        &embedding,
+                        &entities,
+                        lambda,
+                        s0,
+                        t0,
+                        fact_key.as_deref(),
+                        bt,
+                    );
+                    idx.set_scope(id, &scope);
+                    if let Some(p) = prov {
+                        idx.set_provenance(id, p);
+                    }
+                })
+            }),
+        )?;
+        Ok((id, tok, sealed.expect("provenance draft always produces sealed provenance")))
+    }
+
+    /// `kiban why`: inspects a memory's full provenance chain, trust tier, terminal-sanitized
+    /// text, and verifies its `KPR1` commitment against the persisted bytes in the store using
+    /// `self.opts.signing_key`.
+    pub fn blame_memory(&self, agent_id: u32, id: MemoryId) -> Option<BlameReport> {
+        self.blame_memory_with_key(agent_id, id, self.opts.signing_key.as_ref())
+    }
+
+    /// Same as [`Self::blame_memory`], verifying signed `KPR1` commitments against an explicit
+    /// caller-provided [`SigningKey`].
+    pub fn blame_memory_with_key(
+        &self,
+        agent_id: u32,
+        id: MemoryId,
+        key: Option<&SigningKey>,
+    ) -> Option<BlameReport> {
+        let (indexed_text, scope, fact_key, bitemporal, superseded, provenance) = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)?.inspect_for_blame(id)?
+        };
+        let persisted_bytes = self
+            .get_id(id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| indexed_text.as_bytes().to_vec());
+        let commitment_valid = provenance
+            .as_ref()
+            .map(|p| p.verify(agent_id, id, &persisted_bytes, key));
+        let display_source = String::from_utf8_lossy(&persisted_bytes);
+        let safe_text = strip_terminal_escapes(&display_source);
+        Some(BlameReport {
+            agent_id,
+            memory_id: id,
+            safe_text,
+            scope,
+            fact_key,
+            bitemporal,
+            superseded,
+            provenance,
+            commitment_valid,
+        })
+    }
+
+    fn guard_memory_text<'a>(&self, text: &'a str) -> io::Result<std::borrow::Cow<'a, str>> {
+        match self.opts.secret_guard {
+            SecretGuardMode::Off => Ok(std::borrow::Cow::Borrowed(text)),
+            SecretGuardMode::Redact => {
+                let out = scrub_text_with_known(text, &self.opts.known_secrets);
+                if out.had_secrets() {
+                    Ok(std::borrow::Cow::Owned(out.text))
+                } else {
+                    Ok(std::borrow::Cow::Borrowed(text))
+                }
+            }
+            SecretGuardMode::Reject => {
+                let out = scrub_text_with_known(text, &self.opts.known_secrets);
+                if out.had_secrets() {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "secret guard rejected memory write ({} secret(s) detected before WAL)",
+                            out.findings.len()
+                        ),
+                    ))
+                } else {
+                    Ok(std::borrow::Cow::Borrowed(text))
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_cognitive(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        extras: &Extras,
+        provenance_draft: Option<&ProvenanceDraft>,
+    ) -> io::Result<()> {
         if bt.valid_from.is_nan()
             || bt.valid_to.is_nan()
             || bt.tx_time.is_nan()
@@ -4179,6 +4383,21 @@ impl<B: StorageBackend> KibanOmega<B> {
                 "invalid bitemporal interval",
             ));
         }
+        let signer_id_len = self.opts.signing_key.as_ref().map_or(0, |k| k.id().len());
+        let prov_wire_len = if let Some(draft) = provenance_draft {
+            if draft.source.len() > u16::MAX as usize || signer_id_len > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "provenance source or signer id exceeds u16 wire limit",
+                ));
+            }
+            // KPR1(4) + ver(1) + trust(1) + branch(8) + src_len(2) + src + src_hash(32)
+            // + parent_hash(32) + signer_len(2) + signer + commitment(32)
+            4 + 1 + 1 + 8 + 2 + draft.source.len() + 32 + 32 + 2 + signer_id_len + 32
+        } else {
+            0
+        };
+
         // Validate BOTH the text record and the cognitive sidecar record BEFORE mutating state.
         let prefix = format_agent_prefix(agent_id);
         WalRecord::validate_slices(
@@ -4204,13 +4423,17 @@ impl<B: StorageBackend> KibanOmega<B> {
             .saturating_add(2)
             .saturating_add(embedding.len().saturating_mul(4))
             .saturating_add(24)
-            .saturating_add(extras.len());
+            .saturating_add(extras.len())
+            .saturating_add(prov_wire_len);
         let dummy_wal_key = CognitiveRecord::wal_key(agent_id, MemoryId::from_le_bytes([0u8; 16]));
         let cog_wal_len = 44usize
             .saturating_add(b"kv:".len())
             .saturating_add(dummy_wal_key.len())
             .saturating_add(cog_encoded_len);
         if cog_wal_len > MAX_RECORD_BYTES
+            || fact_key.is_some_and(|s| s.len() > u16::MAX as usize)
+            || entities.len() > u16::MAX as usize
+            || entities.iter().any(|s| s.len() > u16::MAX as usize)
             || embedding.len() > u16::MAX as usize
             || extras.scope.len() > u16::MAX as usize
         {
@@ -4222,7 +4445,88 @@ impl<B: StorageBackend> KibanOmega<B> {
                 ),
             ));
         }
+
+        Ok(())
+    }
+
+    /// Writes a memory and its search record, then has `index` add it to the agent's index.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn put_memory_indexed(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        extras: Extras,
+        provenance_draft: Option<ProvenanceDraft>,
+        index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId, &str, Option<Provenance>),
+        later: Option<&dyn Fn(MemoryId, String, Option<Provenance>) -> LateInsert>,
+    ) -> io::Result<(MemoryId, DurabilityToken, Option<Provenance>)> {
+        // Pre-WAL secret guard: scrub or fail closed BEFORE any WAL, manifold, or index mutation.
+        let scrubbed = self.guard_memory_text(text)?;
+        let text = scrubbed.as_ref();
+
+        self.validate_cognitive(
+            agent_id, text, embedding, entities, s0, t0, fact_key, bt, &extras, provenance_draft.as_ref(),
+        )?;
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
+        let provenance_draft = provenance_draft.map(|mut draft| {
+            if draft.parent_hash == [0u8; 32] {
+                let parent = self
+                    .cognitive
+                    .read()
+                    .get(&agent_id)
+                    .map_or([0u8; 32], |idx| idx.last_provenance_commitment(draft.branch_id));
+                draft.parent_hash = parent;
+            }
+            draft
+        });
+
+        self.persist_indexed(
+            Some(&mut branches), agent_id, text, embedding, entities, lambda, s0, t0, fact_key,
+            bt, extras, provenance_draft, index, later,
+        )
+    }
+
+    // The caller has already guarded and validated the exact bytes to persist.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn persist_indexed(
+        &self,
+        mirror: Option<&mut AgentBranches>,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        mut extras: Extras,
+        provenance_draft: Option<ProvenanceDraft>,
+        index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId, &str, Option<Provenance>),
+        later: Option<&dyn Fn(MemoryId, String, Option<Provenance>) -> LateInsert>,
+    ) -> io::Result<(MemoryId, DurabilityToken, Option<Provenance>)> {
         let (mem_id, _tok1) = self.put_new(agent_id, s0, t0, text.as_bytes())?;
+        let sealed_prov = provenance_draft.map(|draft| {
+            Provenance::seal(
+                draft,
+                agent_id,
+                mem_id,
+                text.as_bytes(),
+                self.opts.signing_key.as_ref(),
+            )
+        });
+        if let Some(prov) = &sealed_prov {
+            extras.provenance = Some(prov.clone());
+        }
+
         let lane = (agent_id as usize) % self.opts.num_lanes;
         let rec = CognitiveRecord {
             agent_id,
@@ -4242,11 +4546,25 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Somebody may have found it in the recent list and have deleted it already.
         let is_there =
             || self.wal.with_id_shard(mem_id, |st| matches!(st.manifold.get_with_flags(mem_id), Ok(Some(_))));
-        let indexed = self.cognitive.insert(agent_id, mem_id, is_there, index, later);
+        let prov_for_index = sealed_prov.clone();
+        let later_adapter = later.map(|f| {
+            let owned_text = text.to_owned();
+            let owned_prov = sealed_prov.clone();
+            move |id: MemoryId| f(id, owned_text.clone(), owned_prov.clone())
+        });
+        let indexed = self.cognitive.insert(
+            agent_id,
+            mem_id,
+            is_there,
+            |idx, id| index(idx, id, text, prov_for_index),
+            later_adapter.as_ref().map(|f| f as &dyn Fn(MemoryId) -> LateInsert),
+        );
         if !indexed {
             self.erase_sidecar(&self.aux.lock().unwrap(), &wal_key)?;
+        } else if let Some(branches) = mirror {
+            branches.mirror(&rec, text, &payload);
         }
-        Ok((mem_id, tok2))
+        Ok((mem_id, tok2, sealed_prov))
     }
 
     /// Phase V3 — Hybrid cognitive search fusing 2-bit TurboQuant + `f16` rerank (semantic) + Seismic (lexical)
@@ -4353,17 +4671,38 @@ impl<B: StorageBackend> KibanOmega<B> {
         speakers: Vec<String>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         // In one step: context attached later throws away the caches that searches rely on.
-        self.put_memory_indexed(
-            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, Bitemporal::point(t0),
+        let (id, tok, _) = self.put_memory_indexed(
+            agent_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            Bitemporal::point(t0),
             Extras::default(),
-            |idx, id| {
+            None,
+            |idx, id, scrubbed, _| {
                 idx.insert_with_context(
-                    id, text, embedding, entities, lambda, s0, t0, fact_key, channel, kind,
-                    is_external, typed_entities, speakers,
+                    id,
+                    scrubbed,
+                    embedding,
+                    entities,
+                    lambda,
+                    s0,
+                    t0,
+                    fact_key,
+                    channel,
+                    kind,
+                    is_external,
+                    typed_entities,
+                    speakers,
                 );
             },
             None,
-        )
+        )?;
+        Ok((id, tok))
     }
 
     /// Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
@@ -4467,16 +4806,28 @@ impl<B: StorageBackend> KibanOmega<B> {
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let radius = abstraction_radius.map(|r| r.max(0.0));
         let extras = Extras { hyperbolic: Some(radius), ..Default::default() };
-        let done = self.put_memory_indexed(
-            agent_id, text, tangent_embedding, entities, lambda, s0, t0, fact_key, bt, extras,
-            |idx, id| {
-                idx.insert_bitemporal(id, text, tangent_embedding, entities, lambda, s0, t0, fact_key, bt);
+        let (id, tok, _) = self.put_memory_indexed(
+            agent_id,
+            text,
+            tangent_embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            extras,
+            None,
+            |idx, id, scrubbed, _| {
+                idx.insert_bitemporal(
+                    id, scrubbed, tangent_embedding, entities, lambda, s0, t0, fact_key, bt,
+                );
                 idx.place_hyperbolic(id, tangent_embedding, radius);
             },
             None,
         )?;
         self.sort_in_hyperbolic(agent_id);
-        Ok(done)
+        Ok((id, tok))
     }
 
     /// Does the upkeep of the agent's hyperbolic index that is due after a write to it.
@@ -4515,6 +4866,476 @@ impl<B: StorageBackend> KibanOmega<B> {
             ),
             None => Vec::new(),
         }
+    }
+}
+
+impl<B: StorageBackend> KibanOmega<B> {
+    /// Fork an empty speculative overlay in O(1) without copying the search
+    /// index or writing to the WAL. Unmerged branches end when this handle closes.
+    pub fn fork_memory_branch(&self, agent_id: u32, name: &str) -> BranchId {
+        self.branches
+            .agent(agent_id)
+            .write()
+            .unwrap()
+            .fork(agent_id, name, BranchKind::Speculative)
+    }
+
+    /// Fork a quarantine which can only be published by explicit promotion.
+    pub fn fork_tainted_branch(
+        &self,
+        agent_id: u32,
+        name: &str,
+        trust: TrustTier,
+        source: &str,
+    ) -> io::Result<BranchId> {
+        if !trust.is_tainted() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a tainted trust tier",
+            ));
+        }
+        let kind = BranchKind::Tainted {
+            source: source.to_owned(),
+            trust,
+        };
+        Ok(self
+            .branches
+            .agent(agent_id)
+            .write()
+            .unwrap()
+            .fork(agent_id, name, kind))
+    }
+
+    /// Guard, seal and index a private memory. The returned ID is local to the
+    /// overlay. Use the merge outcome for the corresponding durable IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_on_branch(
+        &self,
+        branch_id: BranchId,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        provenance: ProvenanceDraft,
+    ) -> io::Result<(MemoryId, Provenance)> {
+        let agent = agent_of(branch_id);
+        let state = self.branches.locate(branch_id)?;
+        let record = self.prepare_branch_record(
+            agent,
+            scope,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            &provenance,
+        )?;
+        state
+            .write()
+            .unwrap()
+            .put(branch_id, record, provenance, self.opts.signing_key.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_branch_record(
+        &self,
+        agent_id: u32,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        draft: &ProvenanceDraft,
+    ) -> io::Result<BranchRecord> {
+        let text = self.guard_memory_text(text)?;
+        let extras = Extras {
+            scope: scope.trim().to_owned(),
+            ..Default::default()
+        };
+        self.validate_cognitive(
+            agent_id,
+            &text,
+            embedding,
+            entities,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            &extras,
+            Some(draft),
+        )?;
+        Ok(BranchRecord {
+            agent_id,
+            memory_id: MemoryId::default(),
+            scope: extras.scope,
+            text: text.into_owned(),
+            embedding: embedding.to_vec(),
+            entities: entities.iter().map(|s| s.to_string()).collect(),
+            lambda,
+            s0,
+            t0,
+            fact_key: fact_key.map(str::to_owned),
+            bitemporal: bt,
+            provenance: None,
+        })
+    }
+
+    /// Route trusted input to main. Tainted input uses the draft's explicit
+    /// quarantine, or a session shared by this agent, source and trust tier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_quarantined(
+        &self,
+        agent_id: u32,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        provenance: ProvenanceDraft,
+    ) -> io::Result<QuarantinedWrite> {
+        if !provenance.trust.is_tainted() {
+            let (memory_id, token, provenance) = self.put_memory_with_provenance(
+                agent_id,
+                scope,
+                text,
+                embedding,
+                entities,
+                lambda,
+                s0,
+                t0,
+                fact_key,
+                bt,
+                provenance.with_branch(MAIN_BRANCH_ID),
+            )?;
+            return Ok(QuarantinedWrite::Committed {
+                memory_id,
+                token,
+                provenance,
+            });
+        }
+        let record = self.prepare_branch_record(
+            agent_id,
+            scope,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            &provenance,
+        )?;
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
+        let branch_id = branches.quarantine(agent_id, &provenance)?;
+        let (memory_id, provenance) =
+            branches.put(branch_id, record, provenance, self.opts.signing_key.as_ref())?;
+        Ok(QuarantinedWrite::Quarantined {
+            branch_id,
+            memory_id,
+            provenance,
+        })
+    }
+
+    /// Mask a visible memory until discard or publication of the tombstone.
+    pub fn delete_memory_on_branch(&self, branch_id: BranchId, memory_id: MemoryId) -> io::Result<()> {
+        self.branches
+            .locate(branch_id)?
+            .write()
+            .unwrap()
+            .delete(branch_id, memory_id)
+    }
+
+    /// Rank the live main view and this branch's private memories together.
+    pub fn search_memory_branch(
+        &self,
+        branch_id: BranchId,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+    ) -> io::Result<Vec<CognitiveHit>> {
+        let state = self.branches.locate(branch_id)?;
+        let branches = state.read().unwrap();
+        let main = self.cognitive.read();
+        branches.search(
+            branch_id,
+            main.get(&agent_of(branch_id)),
+            query_text,
+            query_embedding,
+            now_t,
+            k,
+            weights,
+        )
+    }
+
+    /// Changes the branch proposes against current main, sorted by key.
+    pub fn diff_memory_branch(&self, branch_id: BranchId) -> io::Result<BranchDiff> {
+        self.diff_two_memory_branches(branch_id, MAIN_BRANCH_ID)
+    }
+
+    /// Compare two overlays of the same agent using rateless IBLT reconciliation.
+    /// Added entries belong to the left side. The right side may be main.
+    pub fn diff_two_memory_branches(&self, left: BranchId, right: BranchId) -> io::Result<BranchDiff> {
+        let state = self.branches.locate(left)?;
+        if right != MAIN_BRANCH_ID && agent_of(left) != agent_of(right) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "branches belong to different agents",
+            ));
+        }
+        state.read().unwrap().diff(left, right)
+    }
+
+    /// Join a speculative branch into main, persisting only winning changes.
+    /// Tainted branches require [explicit promotion](Self::promote_tainted_branch).
+    pub fn merge_memory_branch(&self, branch_id: BranchId) -> io::Result<BranchMergeOutcome> {
+        self.publish_branch(branch_id, None)
+    }
+
+    /// Promote a reviewed quarantine. The approval must bind the current diff
+    /// and identify the approver. Each promoted commitment links to its original.
+    pub fn promote_tainted_branch(
+        &self,
+        branch_id: BranchId,
+        expected_diff_digest: [u8; 32],
+        promoted_trust: TrustTier,
+        approver: &str,
+    ) -> io::Result<BranchMergeOutcome> {
+        self.publish_branch(branch_id, Some((expected_diff_digest, promoted_trust, approver)))
+    }
+
+    /// Promotes a quarantined tainted branch into `main` using a single-use, non-replayable
+    /// [`crate::security::PromotionGate`] capability token bound to the branch's live
+    /// `diff_digest` (preventing TOCTOU mutation between human review and merge).
+    pub fn promote_tainted_branch_with_gate(
+        &self,
+        gate: &crate::security::PromotionGate,
+        ticket_id: &str,
+        token: &str,
+        approver: &str,
+        now_ms: u64,
+    ) -> io::Result<(BranchMergeOutcome, crate::security::PromotionReceipt)> {
+        let ticket = gate
+            .get_ticket(ticket_id)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown promotion ticket"))?;
+        if ticket.status.is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "promotion ticket already decided",
+            ));
+        }
+        let diff = self.diff_memory_branch(ticket.source_branch_id)?;
+        let receipt = gate
+            .approve_with_token(ticket_id, token, diff.diff_digest, approver, now_ms)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        let outcome = self.promote_tainted_branch(
+            ticket.source_branch_id,
+            diff.diff_digest,
+            receipt.ticket().target_trust,
+            approver,
+        )?;
+        Ok((outcome, receipt))
+    }
+
+    fn publish_branch(
+        &self,
+        branch_id: BranchId,
+        approval: Option<([u8; 32], TrustTier, &str)>,
+    ) -> io::Result<BranchMergeOutcome> {
+        let state = self.branches.locate(branch_id)?;
+        let mut branches = state.write().unwrap();
+        let agent = agent_of(branch_id);
+        let outcome = branches.merge(
+            branch_id,
+            approval,
+            self.opts.signing_key.as_ref(),
+            |rec, draft| {
+                let entities: Vec<_> = rec.entities.iter().map(String::as_str).collect();
+                let extras = Extras {
+                    scope: rec.scope.clone(),
+                    ..Default::default()
+                };
+                self.validate_cognitive(
+                    agent,
+                    &rec.text,
+                    &rec.embedding,
+                    &entities,
+                    rec.s0,
+                    rec.t0,
+                    rec.fact_key.as_deref(),
+                    rec.bitemporal,
+                    &extras,
+                    Some(draft),
+                )
+            },
+            |write, previous| {
+                let mut new = None;
+                if let Some((rec, draft)) = write {
+                    let entities: Vec<_> = rec.entities.iter().map(String::as_str).collect();
+                    let extras = Extras {
+                        scope: rec.scope.clone(),
+                        ..Default::default()
+                    };
+                    let (id, _, _) = self.persist_indexed(
+                        None,
+                        agent,
+                        &rec.text,
+                        &rec.embedding,
+                        &entities,
+                        rec.lambda,
+                        rec.s0,
+                        rec.t0,
+                        rec.fact_key.as_deref(),
+                        rec.bitemporal,
+                        extras,
+                        Some(draft),
+                        |idx, id, _, p| rec.index(idx, id, p),
+                        None,
+                    )?;
+                    new = Some(id);
+                }
+                if let Some(old) = previous {
+                    self.delete_memory_inner(agent, old)?;
+                }
+                Ok(new)
+            },
+        )?;
+        if outcome.keys_applied > 0 {
+            self.sync_all()?;
+        }
+        Ok(outcome)
+    }
+
+    /// Drop an overlay without touching main or its WAL.
+    pub fn discard_memory_branch(&self, branch_id: BranchId) -> io::Result<()> {
+        self.branches
+            .locate(branch_id)?
+            .write()
+            .unwrap()
+            .discard(branch_id)
+    }
+
+    /// Active, unmerged branches in creation order. Main is implicit.
+    pub fn list_memory_branches(&self, agent_id: u32) -> Vec<BranchInfo> {
+        self.branches.agent(agent_id).read().unwrap().list()
+    }
+
+    /// Deletes EVERY version of `fact_key` for `agent_id` and purges their bytes from disk
+    /// (`purge_deleted`) so an older superseded version is never silently resurrected.
+    pub fn forget_fact(&self, agent_id: u32, fact_key: &str) -> io::Result<Vec<MemoryId>> {
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(|idx| idx.fact_chain_ids(fact_key))
+                .unwrap_or_default()
+        };
+        let mut deleted = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.delete_memory(agent_id, id)?.is_some() {
+                deleted.push(id);
+            }
+        }
+        if !deleted.is_empty() {
+            self.purge_deleted()?;
+        }
+        Ok(deleted)
+    }
+
+    /// Returns the complete bitemporal & provenance history of `fact_key` (newest version first).
+    pub fn fact_history(&self, agent_id: u32, fact_key: &str) -> Vec<BlameReport> {
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(|idx| idx.fact_chain_ids(fact_key))
+                .unwrap_or_default()
+        };
+        ids.into_iter()
+            .filter_map(|id| self.blame_memory(agent_id, id))
+            .collect()
+    }
+
+    /// Exports all live cognitive records of `agent_id` with full embeddings, entities, scope,
+    /// bitemporal coordinates, and `KPR1` provenance for `.kbn` archiving and IBLT sync.
+    pub(crate) fn export_agent_records(&self, agent_id: u32) -> io::Result<Vec<BranchRecord>> {
+        let lane = agent_id as usize % self.opts.num_lanes;
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(AgentCognitiveIndex::live_ids_with_revisions)
+                .unwrap_or_default()
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, revision) in ids {
+            let key = CognitiveRecord::wal_key_of(agent_id, id, revision);
+            let Some(raw_sidecar) = self.sidecar(lane, &key)? else {
+                continue;
+            };
+            let Some((rec, extras)) = CognitiveRecord::decode_with(&raw_sidecar) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt cognitive sidecar during export",
+                ));
+            };
+            let Some(raw_text) = self
+                .get_id(id)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?
+            else {
+                continue;
+            };
+            let text = String::from_utf8(raw_text).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-utf8 cognitive text during export",
+                )
+            })?;
+            out.push(BranchRecord {
+                agent_id,
+                memory_id: id,
+                text,
+                scope: extras.scope,
+                fact_key: rec.fact_key,
+                embedding: rec.embedding,
+                entities: rec.entities,
+                lambda: rec.lambda,
+                s0: rec.s0,
+                t0: rec.t0,
+                bitemporal: rec.bitemporal,
+                provenance: extras.provenance,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn signing_key(&self) -> Option<&SigningKey> {
+        self.opts.signing_key.as_ref()
+    }
+
+    pub(crate) fn secret_guard_mode(&self) -> SecretGuardMode {
+        self.opts.secret_guard
+    }
+
+    pub(crate) fn known_secrets(&self) -> &[KnownSecret] {
+        &self.opts.known_secrets
     }
 }
 

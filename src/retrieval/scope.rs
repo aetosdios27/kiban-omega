@@ -25,6 +25,8 @@ const UNSCOPED: u32 = u32::MAX;
 #[derive(Default)]
 pub(crate) struct Scopes {
     ids: HashMap<String, u32>,
+    /// Canonical lowercase scope name per scope id (parallel to `live`).
+    names: Vec<String>,
     /// Memories in each scope that are not deleted.
     live: Vec<u32>,
     /// The scope of each slot. Shorter than the slots while the last ones have none.
@@ -51,6 +53,17 @@ impl Scopes {
         self.of_slot.get(slot).copied().unwrap_or(UNSCOPED)
     }
 
+    /// Returns the normalized scope name for `slot`, or `""` if unscoped.
+    #[inline]
+    pub(crate) fn name_of(&self, slot: usize) -> &str {
+        let id = self.of(slot);
+        if id == UNSCOPED {
+            ""
+        } else {
+            self.names.get(id as usize).map_or("", String::as_str)
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn of_slots(&self) -> &[u32] {
         &self.of_slot
@@ -69,9 +82,10 @@ impl Scopes {
         if key.is_empty() {
             return;
         }
-        let id = *self.ids.entry(key).or_insert(self.live.len() as u32);
+        let id = *self.ids.entry(key.clone()).or_insert(self.live.len() as u32);
         if id as usize == self.live.len() {
             self.live.push(0);
+            self.names.push(key);
         }
         if self.of_slot.len() <= slot {
             self.of_slot.resize(slot + 1, UNSCOPED);

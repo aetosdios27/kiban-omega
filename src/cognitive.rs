@@ -32,6 +32,7 @@ use crate::retrieval::{
         compose_hybrid_result_cached,
     },
 };
+use crate::security::provenance::{PROVENANCE_TAG, Provenance};
 use crate::vector::live_cones::{LiveCones, Regroup};
 use crate::vector::{TurboQuantConfig, TurboQuantIndex};
 
@@ -55,13 +56,17 @@ pub(crate) struct Extras {
     pub(crate) hyperbolic: HyperbolicRadius,
     /// Empty for none.
     pub(crate) scope: String,
+    /// Optional `KPR1` cryptographic provenance commitment.
+    pub(crate) provenance: Option<Provenance>,
 }
 
 impl Extras {
     /// Bytes they add to a record.
     pub(crate) fn len(&self) -> usize {
         let scope = if self.scope.is_empty() { 0 } else { SCOPE_TAG.len() + 2 + self.scope.len() };
-        scope + if self.hyperbolic.is_some() { HYPERBOLIC_TAG.len() + 4 } else { 0 }
+        let hyp = if self.hyperbolic.is_some() { HYPERBOLIC_TAG.len() + 4 } else { 0 };
+        let prov = self.provenance.as_ref().map_or(0, Provenance::wire_len);
+        scope + hyp + prov
     }
 }
 
@@ -311,6 +316,9 @@ impl CognitiveRecord {
             out.extend_from_slice(&(extras.scope.len() as u16).to_le_bytes());
             out.extend_from_slice(extras.scope.as_bytes());
         }
+        if let Some(prov) = &extras.provenance {
+            prov.encode_into(&mut out);
+        }
         out
     }
 
@@ -423,10 +431,21 @@ impl CognitiveRecord {
             rest = after;
         }
         if let Some(scope) = rest.strip_prefix(SCOPE_TAG) {
-            let (len, name) = scope.split_first_chunk()?;
-            let name = name.get(..u16::from_le_bytes(*len) as usize)?;
+            let (len, after_len) = scope.split_first_chunk()?;
+            let len = u16::from_le_bytes(*len) as usize;
+            if after_len.len() < len {
+                return None;
+            }
+            let (name, after) = after_len.split_at(len);
             extras.scope = String::from_utf8(name.to_vec()).ok()?;
+            rest = after;
         }
+        if let Some(prov_body) = rest.strip_prefix(PROVENANCE_TAG) {
+            let (prov, after) = Provenance::decode_body(prov_body)?;
+            extras.provenance = Some(prov);
+            rest = after;
+        }
+        let _ = rest;
 
         let rec = Self {
             agent_id,
@@ -474,6 +493,8 @@ struct Context {
     typed_entities: HashMap<String, Vec<String>>,
     /// Ordered speakers / participants (opener first) for role-constraint verification.
     speakers: Vec<String>,
+    /// Optional `KPR1` cryptographic provenance record for `kiban why` / `blame_memory`.
+    provenance: Option<Provenance>,
 }
 
 impl Context {
@@ -580,6 +601,8 @@ pub struct AgentCognitiveIndex {
     session_cache: RwLock<SessionCacheSlot>,
     /// Opt-in Lorentz-Hyperbolic (`H^d`) hierarchical memory index (lazily initialized on first use).
     hyperbolic: Option<LiveCones>,
+    /// Latest provenance commitment per `branch_id` for automatic tamper-evident hash chaining.
+    last_provenance: HashMap<u64, [u8; 32]>,
 }
 
 struct SessionCacheSlot {
@@ -948,6 +971,7 @@ impl AgentCognitiveIndex {
                 cache: None,
             }),
             hyperbolic: None,
+            last_provenance: HashMap::new(),
         }
     }
 
@@ -1112,6 +1136,7 @@ impl AgentCognitiveIndex {
                 is_external,
                 typed_entities,
                 speakers,
+                provenance: None,
             }
             .boxed(),
             revision: 0,
@@ -1360,6 +1385,7 @@ impl AgentCognitiveIndex {
                 is_external,
                 typed_entities,
                 speakers,
+                provenance: meta.provenance.clone(),
             };
             meta.context = context.boxed();
             self.mark_caches_dirty();
@@ -1369,6 +1395,76 @@ impl AgentCognitiveIndex {
     #[cfg(test)]
     pub(crate) fn scopes_of_slots(&self) -> Vec<u32> {
         self.scopes.of_slots().to_vec()
+    }
+
+    /// Attaches `KPR1` cryptographic provenance to an already-inserted memory and advances the
+    /// branch's latest provenance chain head.
+    pub(crate) fn set_provenance(&mut self, memory_id: MemoryId, prov: Provenance) {
+        self.last_provenance.insert(prov.branch_id, prov.commitment);
+        if let Some(slot) = self.slot_of(memory_id)
+            && let Some(meta) = self.slots.get_mut(slot)
+        {
+            let ctx = meta.context.get_or_insert_with(|| Box::new(Context::default()));
+            ctx.provenance = Some(prov);
+        }
+    }
+
+    /// Returns the `KPR1` provenance attached to `memory_id`, if any.
+    #[allow(dead_code)]
+    pub(crate) fn provenance(&self, memory_id: MemoryId) -> Option<&Provenance> {
+        let slot = self.slot_of(memory_id)?;
+        self.slots[slot].provenance.as_ref()
+    }
+
+    /// Returns the most recent provenance commitment recorded for `branch_id` (or `[0; 32]`).
+    pub(crate) fn last_provenance_commitment(&self, branch_id: u64) -> [u8; 32] {
+        self.last_provenance.get(&branch_id).copied().unwrap_or([0u8; 32])
+    }
+
+    /// Collects the metadata needed to construct a [`crate::security::BlameReport`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn inspect_for_blame(
+        &self,
+        memory_id: MemoryId,
+    ) -> Option<(String, String, Option<String>, Bitemporal, bool, Option<Provenance>)> {
+        let slot = self.slot_of(memory_id)?;
+        let meta = &self.slots[slot];
+        let version = self.versions[slot];
+        Some((
+            meta.text_raw.get().into_owned(),
+            self.scopes.name_of(slot).to_string(),
+            meta.fact_key.clone(),
+            version.bt,
+            version.newer != NONE,
+            meta.provenance.clone(),
+        ))
+    }
+
+    /// Returns `(memory_id, revision)` for every non-deleted memory in insertion order.
+    pub(crate) fn live_ids_with_revisions(&self) -> Vec<(MemoryId, u32)> {
+        self.slots
+            .iter()
+            .filter(|m| !m.deleted)
+            .map(|m| (m.memory_id, m.revision))
+            .collect()
+    }
+
+    /// Walks the version chain of `fact_key` (normalized) from newest to oldest.
+    pub(crate) fn fact_chain_ids(&self, fact_key: &str) -> Vec<MemoryId> {
+        let key = fact_key.trim().to_lowercase();
+        if key.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = self.facts.get(&key).copied().unwrap_or(NONE);
+        while cur != NONE {
+            let meta = &self.slots[cur as usize];
+            if !meta.deleted {
+                out.push(meta.memory_id);
+            }
+            cur = self.versions[cur as usize].older;
+        }
+        out
     }
 
     /// Puts a memory in a scope, usually a project, or takes it out if `scope` is empty. Once an
@@ -2877,16 +2973,33 @@ mod bitemporal_tests {
 
         // The extras come after everything that version 0.2.0 reads.
         assert_eq!(rec.encode_with(&Extras::default()), bytes);
+        let sample_prov = Provenance::seal(
+            crate::security::ProvenanceDraft::new(
+                crate::security::TrustTier::HumanSigned,
+                "user:cli",
+            )
+            .with_branch(3),
+            rec.agent_id,
+            rec.memory_id,
+            b"sample persisted text",
+            None,
+        );
         for hyperbolic in [None, Some(None), Some(Some(0.0)), Some(Some(10.5))] {
             for scope in ["", "Überwald", "HYP1"] {
-                let extras = Extras { hyperbolic, scope: scope.into() };
-                let longer = rec.encode_with(&extras);
-                assert_eq!(longer.len(), bytes.len() + extras.len());
-                assert!(longer.starts_with(&bytes));
-                let (back, found) = CognitiveRecord::decode_with(&longer).unwrap();
-                assert_eq!((back.bitemporal, &found), (rec.bitemporal, &extras));
-                if extras.len() > 0 {
-                    assert!(CognitiveRecord::decode(&longer[..longer.len() - 1]).is_none());
+                for provenance in [None, Some(sample_prov.clone())] {
+                    let extras = Extras {
+                        hyperbolic,
+                        scope: scope.into(),
+                        provenance,
+                    };
+                    let longer = rec.encode_with(&extras);
+                    assert_eq!(longer.len(), bytes.len() + extras.len());
+                    assert!(longer.starts_with(&bytes));
+                    let (back, found) = CognitiveRecord::decode_with(&longer).unwrap();
+                    assert_eq!((back.bitemporal, &found), (rec.bitemporal, &extras));
+                    if extras.len() > 0 {
+                        assert!(CognitiveRecord::decode(&longer[..longer.len() - 1]).is_none());
+                    }
                 }
             }
         }

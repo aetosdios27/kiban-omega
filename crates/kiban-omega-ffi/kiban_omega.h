@@ -4,6 +4,123 @@
 #include <stdint.h>
 #include <stddef.h>
 
+KoStatus ko_put_memory_with_provenance(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *scope,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    double valid_from,
+    double valid_to,
+    double tx_time,
+    uint8_t trust_tier,
+    uint64_t branch_id,
+    const char *source_utf8,
+    KoMemoryId *out_id,
+    KoDurabilityToken *out_token,
+    uint8_t *out_commitment_32
+);
+
+KoStatus ko_blame_memory_json(
+    KoDb *db,
+    uint32_t agent_id,
+    KoMemoryId id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_fork_memory_branch(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *name_utf8,
+    uint64_t *out_branch_id
+);
+
+KoStatus ko_put_memory_on_branch(
+    KoDb *db,
+    uint64_t branch_id,
+    const char *scope,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    double valid_from,
+    double valid_to,
+    double tx_time,
+    uint8_t trust_tier,
+    const char *source_utf8,
+    KoMemoryId *out_id,
+    uint8_t *out_commitment_32
+);
+
+KoStatus ko_search_memory_branch_into(
+    KoDb *db,
+    uint64_t branch_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    KoCognitiveHit *out_buf,
+    size_t cap,
+    size_t *out_len
+);
+
+KoStatus ko_diff_memory_branch_json(
+    KoDb *db,
+    uint64_t branch_id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_merge_memory_branch_json(
+    KoDb *db,
+    uint64_t branch_id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_discard_memory_branch(
+    KoDb *db,
+    uint64_t branch_id
+);
+
+KoStatus ko_list_memory_branches_json(
+    KoDb *db,
+    uint32_t agent_id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_forget_fact_json(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *fact_key_utf8,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_fact_history_json(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *fact_key_utf8,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,6 +133,7 @@ typedef enum KoStatus {
     KO_ERR_INVALID_ARG = -1,
     KO_ERR_IO = -2,
     KO_ERR_CORRUPT = -3,
+    KO_ERR_DENIED = -4,
     KO_ERR_PANIC = -99,
 } KoStatus;
 
@@ -53,7 +171,19 @@ KoStatus ko_open(const char *dir_utf8, uint32_t num_lanes, int enable_parity, Ko
  * than twice the disk while it is open, and opening it takes longer. */
 #define KO_OPEN_PARITY 1u
 #define KO_OPEN_LOW_MEMORY 2u
+#define KO_SECRET_GUARD_OFF 0u
+#define KO_SECRET_GUARD_REDACT 1u
+#define KO_SECRET_GUARD_REJECT 2u
 KoStatus ko_open_flags(const char *dir_utf8, uint32_t num_lanes, uint32_t flags, KoDb **out_db);
+KoStatus ko_open_secure(
+    const char *dir_utf8,
+    uint32_t num_lanes,
+    uint32_t flags,
+    uint32_t secret_guard_mode,
+    const char *signer_id_utf8,
+    const uint8_t *signing_key_32,
+    KoDb **out_db
+);
 void ko_close(KoDb *db);
 
 KoStatus ko_put_new(
@@ -520,6 +650,123 @@ KoStatus ko_search_cognitive_hyperbolic(
     size_t k,
     size_t rerank_candidates,
     KoHyperbolicHit **out_hits,
+    size_t *out_len
+);
+
+KoStatus ko_put_memory_with_provenance(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *scope,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    double valid_from,
+    double valid_to,
+    double tx_time,
+    uint8_t trust_tier,
+    uint64_t branch_id,
+    const char *source_utf8,
+    KoMemoryId *out_id,
+    KoDurabilityToken *out_token,
+    uint8_t *out_commitment_32
+);
+
+KoStatus ko_blame_memory_json(
+    KoDb *db,
+    uint32_t agent_id,
+    KoMemoryId id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_fork_memory_branch(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *name_utf8,
+    uint64_t *out_branch_id
+);
+
+KoStatus ko_put_memory_on_branch(
+    KoDb *db,
+    uint64_t branch_id,
+    const char *scope,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    const char *entities_csv,
+    double lambda,
+    double s0,
+    double t0,
+    const char *fact_key,
+    double valid_from,
+    double valid_to,
+    double tx_time,
+    uint8_t trust_tier,
+    const char *source_utf8,
+    KoMemoryId *out_id,
+    uint8_t *out_commitment_32
+);
+
+KoStatus ko_search_memory_branch_into(
+    KoDb *db,
+    uint64_t branch_id,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    const float *emb_ptr,
+    size_t emb_len,
+    double now_t,
+    size_t k,
+    KoCognitiveHit *out_buf,
+    size_t cap,
+    size_t *out_len
+);
+
+KoStatus ko_diff_memory_branch_json(
+    KoDb *db,
+    uint64_t branch_id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_merge_memory_branch_json(
+    KoDb *db,
+    uint64_t branch_id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_discard_memory_branch(
+    KoDb *db,
+    uint64_t branch_id
+);
+
+KoStatus ko_list_memory_branches_json(
+    KoDb *db,
+    uint32_t agent_id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_forget_fact_json(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *fact_key_utf8,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+KoStatus ko_fact_history_json(
+    KoDb *db,
+    uint32_t agent_id,
+    const char *fact_key_utf8,
+    uint8_t **out_ptr,
     size_t *out_len
 );
 

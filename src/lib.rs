@@ -2,6 +2,7 @@
 //! ordered byte-key/byte-value storage engine.
 
 pub mod algebra;
+pub mod branch;
 pub mod cognitive;
 pub mod compaction;
 pub mod compress;
@@ -16,8 +17,10 @@ pub mod maintenance;
 pub mod manifold;
 pub mod retrieval;
 pub mod sched;
+pub mod security;
 pub mod sim;
 pub mod simd;
+pub mod sync;
 pub mod transport;
 pub mod vector;
 pub mod wal;

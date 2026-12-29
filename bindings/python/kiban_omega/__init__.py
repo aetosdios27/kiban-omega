@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import ctypes
 import itertools
+import json
 import math
 import os
 import struct
@@ -625,6 +626,17 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.ko_open_flags.restype = ctypes.c_int
 
+    lib.ko_open_secure.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.ko_open_secure.restype = ctypes.c_int
+
     lib.ko_close.argtypes = [ctypes.c_void_p]
     lib.ko_close.restype = None
 
@@ -1015,6 +1027,128 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.ko_free_hyperbolic_hits.argtypes = [ctypes.POINTER(_KoHyperbolicHit), ctypes.c_size_t]
     lib.ko_free_hyperbolic_hits.restype = None
 
+    lib.ko_put_memory_with_provenance.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,  # scope
+        ctypes.c_char_p,  # text_ptr
+        ctypes.c_size_t,  # text_len
+        ctypes.c_void_p,  # emb_ptr
+        ctypes.c_size_t,  # emb_len
+        ctypes.c_char_p,  # entities_csv
+        ctypes.c_double,  # lambda
+        ctypes.c_double,  # s0
+        ctypes.c_double,  # t0
+        ctypes.c_char_p,  # fact_key
+        ctypes.c_double,  # valid_from
+        ctypes.c_double,  # valid_to
+        ctypes.c_double,  # tx_time
+        ctypes.c_uint8,   # trust_tier
+        ctypes.c_uint64,  # branch_id
+        ctypes.c_char_p,  # source_utf8
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.POINTER(_KoDurabilityToken),
+        ctypes.c_void_p,  # out_commitment_32
+    ]
+    lib.ko_put_memory_with_provenance.restype = ctypes.c_int
+
+    lib.ko_blame_memory_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        _KoMemoryId,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_blame_memory_json.restype = ctypes.c_int
+
+    lib.ko_fork_memory_branch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.ko_fork_memory_branch.restype = ctypes.c_int
+
+    lib.ko_put_memory_on_branch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_char_p,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_uint8,
+        ctypes.c_char_p,
+        ctypes.POINTER(_KoMemoryId),
+        ctypes.c_void_p,
+    ]
+    lib.ko_put_memory_on_branch.restype = ctypes.c_int
+
+    lib.ko_search_memory_branch_into.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_search_memory_branch_into.restype = ctypes.c_int
+
+    for fn in (
+        lib.ko_diff_memory_branch_json,
+        lib.ko_merge_memory_branch_json,
+    ):
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        fn.restype = ctypes.c_int
+
+    lib.ko_discard_memory_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    lib.ko_discard_memory_branch.restype = ctypes.c_int
+
+    lib.ko_list_memory_branches_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_list_memory_branches_json.restype = ctypes.c_int
+
+    for fn in (lib.ko_forget_fact_json, lib.ko_fact_history_json):
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        fn.restype = ctypes.c_int
+
+
+_SECRET_GUARD_MODES = {"off": 0, "redact": 1, "reject": 2}
+_TRUST_TIERS = {
+    "untrusted_external": 0,
+    "tainted_session": 1,
+    "verified_agent": 2,
+    "human_signed": 3,
+}
+
 
 class KibanOmega:
     """Embedded Kiban-Omega storage engine handle.
@@ -1030,21 +1164,46 @@ class KibanOmega:
         enable_parity: bool = True,
         lib_path: Optional[str] = None,
         low_memory: bool = False,
+        secret_guard: str = "redact",
+        signing_key: Optional[Tuple[str, bytes]] = None,
     ) -> None:
         """``low_memory`` keeps values and embeddings in an unnamed file next to the store instead
-        of in RAM. Searches find the same, the store takes more than twice the disk while it is
-        open, and opening it takes longer."""
+        of in RAM. ``secret_guard`` controls pre-WAL credential protection (``'redact'``,
+        ``'reject'``, or ``'off'``). ``signing_key`` is an optional ``(signer_id, key_32_bytes)``
+        tuple for keyed BLAKE3 ``KPR1`` provenance commitments."""
+        if secret_guard not in _SECRET_GUARD_MODES:
+            raise ValueError(f"secret_guard must be one of {sorted(_SECRET_GUARD_MODES)}")
         lib = _load_lib(lib_path)
         self._lib = lib
         self._ptr = ctypes.c_void_p()
-        rc = lib.ko_open_flags(
-            str(path).encode("utf-8"),
-            num_lanes,
-            (1 if enable_parity else 0) | (2 if low_memory else 0),
-            _BYREF(self._ptr),
-        )
+        flags = (1 if enable_parity else 0) | (2 if low_memory else 0)
+        if secret_guard == "redact" and signing_key is None:
+            rc = lib.ko_open_flags(
+                str(path).encode("utf-8"),
+                num_lanes,
+                flags,
+                _BYREF(self._ptr),
+            )
+        else:
+            signer_id_b: Optional[bytes] = None
+            key_b: Optional[bytes] = None
+            if signing_key is not None:
+                sid, raw_key = signing_key
+                if not sid or len(raw_key) != 32:
+                    raise ValueError("signing_key must be (non_empty_id, 32_bytes)")
+                signer_id_b = sid.encode("utf-8")
+                key_b = bytes(raw_key)
+            rc = lib.ko_open_secure(
+                str(path).encode("utf-8"),
+                num_lanes,
+                flags,
+                _SECRET_GUARD_MODES[secret_guard],
+                signer_id_b,
+                key_b,
+                _BYREF(self._ptr),
+            )
         if rc != 0:
-            raise KibanOmegaError(f"ko_open_flags failed with status {rc}")
+            raise KibanOmegaError(f"ko_open failed with status {rc}")
 
         # Pre-bind hot FFI callables directly on the instance to avoid attribute lookups.
         self._fn_put_new = lib.ko_put_new
@@ -1422,6 +1581,261 @@ class KibanOmega:
         if rc != 0:
             raise KibanOmegaError(f"ko_put_memory_cognitive failed: {rc}")
         return MemoryId(s.out_id.lo, s.out_id.hi), DurabilityToken(s.out_tok.lane_id, s.out_tok.lsn)
+
+    def put_memory_with_provenance(
+        self,
+        agent_id: int,
+        text: str,
+        *,
+        trust: str = "verified_agent",
+        source: str = "agent",
+        branch_id: int = 0,
+        scope: Optional[str] = None,
+        embedding: Any = None,
+        entities: Optional[Sequence[str]] = None,
+        decay_lambda: float = 1e-5,
+        importance: float = 1.0,
+        ts_secs: Optional[float] = None,
+        fact_key: Optional[str] = None,
+        valid_from: Optional[float] = None,
+        valid_to: Optional[float] = None,
+        tx_time: Optional[float] = None,
+    ) -> Tuple[MemoryId, DurabilityToken, str]:
+        """Store a cognitive memory with sealed ``KPR1`` provenance and return
+        ``(memory_id, durability_token, commitment_hex)``."""
+        if trust not in _TRUST_TIERS:
+            raise ValueError(f"trust must be one of {sorted(_TRUST_TIERS)}")
+        ts = time.time() if ts_secs is None else ts_secs
+        text_b = text.encode("utf-8")
+        emb_ptr, emb_len, _emb_keep = _as_f32_buf(embedding)
+        ent_csv = ",".join(entities).encode("utf-8") if entities else None
+        fk_b = fact_key.encode("utf-8") if fact_key else None
+        scope_b = scope.encode("utf-8") if scope else None
+        source_b = source.encode("utf-8") if source else None
+        commit_buf = (ctypes.c_uint8 * 32)()
+        s = _get_scratch()
+        rc = self._lib.ko_put_memory_with_provenance(
+            self._ptr,
+            agent_id,
+            scope_b,
+            text_b,
+            len(text_b),
+            emb_ptr,
+            emb_len,
+            ent_csv,
+            decay_lambda,
+            importance,
+            ts,
+            fk_b,
+            ts if valid_from is None else valid_from,
+            math.inf if valid_to is None else valid_to,
+            ts if tx_time is None else tx_time,
+            _TRUST_TIERS[trust],
+            branch_id,
+            source_b,
+            s.out_id_ref,
+            s.out_tok_ref,
+            _ADDRESSOF(commit_buf),
+        )
+        if rc == -4:
+            raise PermissionError("secret guard rejected memory write before WAL")
+        if rc != 0:
+            raise KibanOmegaError(f"ko_put_memory_with_provenance failed: {rc}")
+        return (
+            MemoryId(s.out_id.lo, s.out_id.hi),
+            DurabilityToken(s.out_tok.lane_id, s.out_tok.lsn),
+            bytes(commit_buf).hex(),
+        )
+
+    def blame_memory(self, agent_id: int, mem_id: MemoryId) -> Optional[dict]:
+        """Verify ``KPR1`` cryptographic provenance for ``mem_id`` (`kiban why`)."""
+        out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_blame_memory_json(
+            self._ptr,
+            agent_id,
+            _KoMemoryId(mem_id.lo, mem_id.hi),
+            _BYREF(out_ptr),
+            _BYREF(out_len),
+        )
+        if rc == 1:
+            return None
+        if rc != 0:
+            raise KibanOmegaError(f"ko_blame_memory_json failed: {rc}")
+        try:
+            raw = ctypes.string_at(out_ptr, out_len.value)
+        finally:
+            self._fn_free_buf(out_ptr, out_len.value)
+        return json.loads(raw.decode("utf-8"))
+
+    def fork_memory_branch(self, agent_id: int, name: str = "fork") -> int:
+        """Fork an O(1) copy-on-write speculative memory branch for ``agent_id``."""
+        out_id = ctypes.c_uint64()
+        rc = self._lib.ko_fork_memory_branch(
+            self._ptr, agent_id, name.encode("utf-8"), _BYREF(out_id)
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_fork_memory_branch failed: {rc}")
+        return int(out_id.value)
+
+    def fork(self, agent_id: int, name: str = "fork") -> "MemoryBranch":
+        """Context-managed O(1) CoW memory branch (auto-discards unless ``.merge()`` is called)."""
+        return MemoryBranch(self, self.fork_memory_branch(agent_id, name))
+
+    def put_memory_on_branch(
+        self,
+        branch_id: int,
+        text: str,
+        *,
+        trust: str = "verified_agent",
+        source: str = "branch",
+        scope: Optional[str] = None,
+        embedding: Any = None,
+        entities: Optional[Sequence[str]] = None,
+        decay_lambda: float = 1e-5,
+        importance: float = 1.0,
+        ts_secs: Optional[float] = None,
+        fact_key: Optional[str] = None,
+        valid_from: Optional[float] = None,
+        valid_to: Optional[float] = None,
+        tx_time: Optional[float] = None,
+    ) -> Tuple[MemoryId, str]:
+        if trust not in _TRUST_TIERS:
+            raise ValueError(f"trust must be one of {sorted(_TRUST_TIERS)}")
+        ts = time.time() if ts_secs is None else ts_secs
+        text_b = text.encode("utf-8")
+        emb_ptr, emb_len, _emb_keep = _as_f32_buf(embedding)
+        ent_csv = ",".join(entities).encode("utf-8") if entities else None
+        fk_b = fact_key.encode("utf-8") if fact_key else None
+        scope_b = scope.encode("utf-8") if scope else None
+        source_b = source.encode("utf-8") if source else None
+        commit_buf = (ctypes.c_uint8 * 32)()
+        s = _get_scratch()
+        rc = self._lib.ko_put_memory_on_branch(
+            self._ptr,
+            branch_id,
+            scope_b,
+            text_b,
+            len(text_b),
+            emb_ptr,
+            emb_len,
+            ent_csv,
+            decay_lambda,
+            importance,
+            ts,
+            fk_b,
+            ts if valid_from is None else valid_from,
+            math.inf if valid_to is None else valid_to,
+            ts if tx_time is None else tx_time,
+            _TRUST_TIERS[trust],
+            source_b,
+            s.out_id_ref,
+            _ADDRESSOF(commit_buf),
+        )
+        if rc == -4:
+            raise PermissionError("secret guard or branch policy rejected write")
+        if rc == 1:
+            raise KeyError(f"unknown branch_id {branch_id}")
+        if rc != 0:
+            raise KibanOmegaError(f"ko_put_memory_on_branch failed: {rc}")
+        return MemoryId(s.out_id.lo, s.out_id.hi), bytes(commit_buf).hex()
+
+    def search_memory_branch(
+        self,
+        branch_id: int,
+        query_text: str,
+        query_embedding: Any = None,
+        now_t: Optional[float] = None,
+        k: int = 10,
+    ) -> list[dict]:
+        if k <= 0:
+            return []
+        ts = time.time() if now_t is None else now_t
+        q_b = query_text.encode("utf-8") if query_text else b""
+        emb_ptr, emb_len, _emb_keep = _as_f32_buf(query_embedding)
+        s = _get_scratch()
+        hit_buf, hit_ptr, hit_cap = s.ensure_hit_buf(k)
+        rc = self._lib.ko_search_memory_branch_into(
+            self._ptr,
+            branch_id,
+            q_b,
+            len(q_b),
+            emb_ptr,
+            emb_len,
+            ts,
+            k,
+            hit_ptr,
+            hit_cap,
+            s.out_len_ref,
+        )
+        if rc == 1:
+            raise KeyError(f"unknown branch_id {branch_id}")
+        if rc != 0:
+            raise KibanOmegaError(f"ko_search_memory_branch_into failed: {rc}")
+        return _unpack_cognitive_hits_buf(hit_buf, s.out_len.value)
+
+    def _read_json_call(self, fn: Any, arg: int) -> Any:
+        out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        out_len = ctypes.c_size_t()
+        rc = fn(self._ptr, arg, _BYREF(out_ptr), _BYREF(out_len))
+        if rc == -4:
+            raise PermissionError("branch operation denied by policy")
+        if rc == 1:
+            raise KeyError(f"unknown branch_id {arg}")
+        if rc != 0:
+            raise KibanOmegaError(f"branch FFI call failed: {rc}")
+        try:
+            raw = ctypes.string_at(out_ptr, out_len.value)
+        finally:
+            self._fn_free_buf(out_ptr, out_len.value)
+        return json.loads(raw.decode("utf-8"))
+
+    def diff_memory_branch(self, branch_id: int) -> dict:
+        return self._read_json_call(self._lib.ko_diff_memory_branch_json, branch_id)
+
+    def merge_memory_branch(self, branch_id: int) -> dict:
+        return self._read_json_call(self._lib.ko_merge_memory_branch_json, branch_id)
+
+    def discard_memory_branch(self, branch_id: int) -> None:
+        rc = self._lib.ko_discard_memory_branch(self._ptr, branch_id)
+        if rc == 1:
+            raise KeyError(f"unknown branch_id {branch_id}")
+        if rc != 0:
+            raise KibanOmegaError(f"ko_discard_memory_branch failed: {rc}")
+
+    def list_memory_branches(self, agent_id: int) -> list[dict]:
+        return self._read_json_call(self._lib.ko_list_memory_branches_json, agent_id)
+
+    def forget_fact(self, agent_id: int, fact_key: str) -> list[MemoryId]:
+        """Delete EVERY version of ``fact_key`` and purge its bytes from disk (no resurrection)."""
+        out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_forget_fact_json(
+            self._ptr, agent_id, fact_key.encode("utf-8"), _BYREF(out_ptr), _BYREF(out_len)
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_forget_fact_json failed: {rc}")
+        try:
+            raw = ctypes.string_at(out_ptr, out_len.value)
+        finally:
+            self._fn_free_buf(out_ptr, out_len.value)
+        data = json.loads(raw.decode("utf-8"))
+        return [MemoryId.from_hex(h) for h in data["deleted"]]
+
+    def fact_history(self, agent_id: int, fact_key: str) -> list[dict]:
+        """Return every bitemporal version of ``fact_key`` (newest first) with KPR1 provenance."""
+        out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_fact_history_json(
+            self._ptr, agent_id, fact_key.encode("utf-8"), _BYREF(out_ptr), _BYREF(out_len)
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_fact_history_json failed: {rc}")
+        try:
+            raw = ctypes.string_at(out_ptr, out_len.value)
+        finally:
+            self._fn_free_buf(out_ptr, out_len.value)
+        return json.loads(raw.decode("utf-8"))
 
     def put_memories_cognitive_batch(
         self,
@@ -2026,11 +2440,51 @@ class KibanOmega:
             self._lib.ko_free_hyperbolic_hits(out_ptr, count)
 
 
+class MemoryBranch:
+    """Context-managed O(1) CoW cognitive branch (`with db.fork(agent_id, 'exp') as b:`).
+
+    Any unmerged exit — including an exception during an agent/RL rollout — automatically
+    discards the branch with zero contamination of ``main``.
+    """
+
+    def __init__(self, db: KibanOmega, branch_id: int) -> None:
+        self._db = db
+        self.branch_id = branch_id
+        self._closed = False
+
+    def __enter__(self) -> "MemoryBranch":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if not self._closed:
+            self.discard()
+
+    def remember(self, text: str, **kwargs: Any) -> Tuple[MemoryId, str]:
+        return self._db.put_memory_on_branch(self.branch_id, text, **kwargs)
+
+    def search(self, query_text: str, **kwargs: Any) -> list[dict]:
+        return self._db.search_memory_branch(self.branch_id, query_text, **kwargs)
+
+    def diff(self) -> dict:
+        return self._db.diff_memory_branch(self.branch_id)
+
+    def merge(self) -> dict:
+        out = self._db.merge_memory_branch(self.branch_id)
+        self._closed = True
+        return out
+
+    def discard(self) -> None:
+        if not self._closed:
+            self._db.discard_memory_branch(self.branch_id)
+            self._closed = True
+
+
 __all__ = [
     "CausalTokenVec",
     "DurabilityToken",
     "KibanOmega",
     "KibanOmegaError",
+    "MemoryBranch",
     "MemoryId",
     "TopEntry",
 ]
