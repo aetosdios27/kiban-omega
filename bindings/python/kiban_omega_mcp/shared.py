@@ -15,12 +15,13 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import re
 import socket
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, BinaryIO, Dict, Iterator, Optional
+from typing import Any, BinaryIO, Dict, Iterator, Mapping, Optional
 
 from .sessions import CLIENT_NOTICE, MAX_LOOK, Roster
 
@@ -32,6 +33,229 @@ START_TIMEOUT_SECS = 60.0
 RETRY_SECS = 15.0  # For a request that no host has carried out.
 _POLL_MIN_SECS = 0.002
 _POLL_MAX_SECS = 0.05
+
+# The canonical resolver. One store, one path, shared by the MCP server and the CLI.
+LEGACY_MCP_DEFAULT = ".kiban-memory"
+LEGACY_CLI_DEFAULT = os.path.join(".local", "share", "kiban-omega")
+CONFIG_STORE_PATH = os.path.join(".config", "kiban", "config.toml")
+SECRET_GUARD_ENV = "KIBAN_OMEGA_SECRET_GUARD"
+SECRET_GUARD_MODES = ("off", "redact", "reject")
+_STORE_LANE = re.compile(r"wal_lane_\d{2}\.log")
+_STORE_MARKERS = frozenset({"kiban_omega.meta", "kiban_omega.ckpt"})
+
+
+class StoreError(Exception):
+    """A store resolution or locking failure with its deterministic CLI exit code."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class StoreLocked(StoreError):
+    def __init__(self, directory: str, detail: str = "") -> None:
+        suffix = f" ({detail})" if detail else ""
+        super().__init__(3, f"store {directory} is locked by another process{suffix}")
+
+
+def has_store(directory: str) -> bool:
+    """Whether `directory` already contains a Kiban store."""
+    if not os.path.isdir(directory):
+        return False
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return False
+    return any(
+        name in _STORE_MARKERS
+        or _STORE_LANE.fullmatch(name)
+        or name.startswith("kiban_omega.ckpt")
+        for name in names
+    )
+
+
+def _expand_path(value: str, home_dir: Optional[str] = None) -> str:
+    if home_dir is not None and (value == "~" or value.startswith("~/")):
+        rest = value[2:] if value.startswith("~/") else ""
+        return os.path.abspath(os.path.join(home_dir, rest))
+    return os.path.abspath(os.path.expanduser(value))
+
+
+def _read_config_store(path: str, home_dir: Optional[str] = None) -> Optional[str]:
+    try:
+        with open(path, "rb") as file:
+            raw = file.read(1 << 20)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise StoreError(4, f"cannot read config {path}: {e}") from None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise StoreError(4, f"config {path} is not UTF-8: {e}") from None
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        data: Any = _parse_simple_toml(text)
+    else:
+        try:
+            data = tomllib.loads(text)
+        except Exception as e:
+            raise StoreError(4, f"invalid config {path}: {e}") from None
+    if not isinstance(data, dict) or "store" not in data:
+        return None
+    value = data["store"]
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise StoreError(2, f"config {path}: store must be a non-empty path without NUL bytes")
+    raw_store = value.strip()
+    if raw_store == "~" or raw_store.startswith("~/"):
+        store = _expand_path(raw_store, home_dir)
+    elif os.path.isabs(os.path.expanduser(raw_store)):
+        store = os.path.abspath(os.path.expanduser(raw_store))
+    else:
+        store = os.path.abspath(os.path.join(os.path.dirname(path), raw_store))
+    return store
+
+
+def _parse_simple_toml(text: str) -> Dict[str, Any]:
+    """Fallback for Python 3.10 without tomllib: top-level string values only."""
+    import ast
+
+    data: Dict[str, Any] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip().strip("\"'")
+        raw_value = raw_value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            raise StoreError(4, "invalid config: unsupported TOML key")
+        try:
+            value = ast.literal_eval(raw_value)
+        except (ValueError, SyntaxError):
+            raise StoreError(4, "invalid config: unsupported TOML value") from None
+        data[key] = value
+    return data
+
+
+def resolve_store(
+    explicit: Optional[str] = None,
+    *,
+    create: bool = False,
+    require_store: bool = True,
+    environ: Optional[Mapping[str, str]] = None,
+    home: Optional[str] = None,
+) -> str:
+    """The one store path resolver, used by both the MCP server and the CLI.
+
+    Order: explicit `--dir`, `KIBAN_OMEGA_DIR`, `store` in
+    `~/.config/kiban/config.toml`, an existing legacy default
+    (`~/.kiban-memory` or `~/.local/share/kiban-omega`), then
+    `~/.kiban-memory`. If both legacy defaults contain a store, resolution fails
+    with code 78 rather than picking one. With `create=False`, the resolved
+    directory must already exist (and, when `require_store=True`, hold a store).
+    """
+    env = os.environ if environ is None else environ
+    if home is None:
+        if environ is not None and env.get("HOME"):
+            home_value = env["HOME"]
+        else:
+            from pathlib import Path
+
+            home_value = str(Path.home())
+        home_dir = os.path.abspath(os.path.expanduser(str(home_value)))
+    else:
+        home_dir = os.path.abspath(os.path.expanduser(str(home)))
+
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip() or "\0" in explicit:
+            raise StoreError(2, "--dir must be a non-empty path without NUL bytes")
+        chosen = _expand_path(explicit, home_dir)
+    else:
+        env_dir = env.get("KIBAN_OMEGA_DIR")
+        if env_dir:
+            if "\0" in env_dir:
+                raise StoreError(2, "KIBAN_OMEGA_DIR contains a NUL byte")
+            chosen = _expand_path(env_dir, home_dir)
+        else:
+            config_path = os.path.join(home_dir, CONFIG_STORE_PATH)
+            configured = _read_config_store(config_path, home_dir)
+            if configured is not None:
+                chosen = configured
+            else:
+                mcp_default = os.path.join(home_dir, LEGACY_MCP_DEFAULT)
+                cli_default = os.path.join(home_dir, LEGACY_CLI_DEFAULT)
+                mcp_has, cli_has = has_store(mcp_default), has_store(cli_default)
+                if mcp_has and cli_has:
+                    raise StoreError(
+                        78,
+                        "ambiguous legacy store configuration: both "
+                        f"{mcp_default} and {cli_default} contain a store; "
+                        "set KIBAN_OMEGA_DIR, --dir, or the store key in "
+                        f"~/.config/kiban/config.toml to choose one",
+                    )
+                if mcp_has:
+                    chosen = mcp_default
+                elif cli_has:
+                    chosen = cli_default
+                else:
+                    chosen = mcp_default
+
+    if create:
+        return chosen
+    if require_store:
+        if not has_store(chosen):
+            if not os.path.isdir(chosen):
+                raise StoreError(3, f"store directory does not exist: {chosen}")
+            raise StoreError(3, f"no Kiban store found in {chosen}")
+        return chosen
+    if not os.path.isdir(chosen):
+        raise StoreError(3, f"store directory does not exist: {chosen}")
+    return chosen
+
+
+def secret_guard_mode(environ: Optional[Mapping[str, str]] = None) -> str:
+    """The secret-guard mode the store is opened with, and that the host reports."""
+    env = os.environ if environ is None else environ
+    raw = env.get(SECRET_GUARD_ENV)
+    if raw is None or not raw.strip():
+        return "redact"
+    mode = raw.strip().lower()
+    if mode not in SECRET_GUARD_MODES:
+        raise StoreError(
+            2, f"{SECRET_GUARD_ENV} must be one of {', '.join(SECRET_GUARD_MODES)}, got {raw!r}"
+        )
+    return mode
+
+
+@contextlib.contextmanager
+def exclusive_lock(directory: str) -> Iterator[None]:
+    """Hold the store lock offline, without opening the database lock-free."""
+    import fcntl
+
+    path = os.path.join(directory, LOCK)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    lock = os.fdopen(fd, "r+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.seek(0)
+            holder = lock.read(32).strip()
+            detail = f"pid {holder}" if holder else ""
+            raise StoreLocked(directory, detail) from None
+        lock.seek(0)
+        lock.truncate()
+        lock.write(f"{os.getpid()}\n")
+        lock.flush()
+        yield
+    finally:
+        lock.close()
 
 
 @contextlib.contextmanager
@@ -56,7 +280,7 @@ def host(directory: str) -> int:
     """Serves the store in `directory` until nobody needs it."""
     import fcntl
     import signal
-    from kiban_omega import KibanOmega
+    from kiban_omega import KibanOmega, KibanOmegaError
     from .activity import ActivityLog
     from .embed import Embedder
     from .inspection import InspectionServer, Inspector
@@ -76,8 +300,9 @@ def host(directory: str) -> int:
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 
+    guard = secret_guard_mode()
     key = signing_key_or_none(directory, create=True)
-    with KibanOmega(directory, signing_key=key) as db, socket.socket(socket.AF_UNIX) as listener:
+    with KibanOmega(directory, signing_key=key, secret_guard=guard) as db, socket.socket(socket.AF_UNIX) as listener:
         busy = threading.Lock()  # Held by whoever uses the store, or anything below.
         clients: Dict[socket.socket, threading.Thread] = {}
         # Held from when a request has been carried out until its reply is sent.
@@ -95,6 +320,14 @@ def host(directory: str) -> int:
                 if closed:
                     raise Stopped
 
+        @contextlib.contextmanager
+        def write_guard() -> Iterator[None]:
+            """Serializes inspection writes with the agent sessions and the store close."""
+            with busy:
+                if closed:
+                    raise KibanOmegaError("the store is closing")
+                yield
+
         activity = ActivityLog(directory, host_session_id=os.urandom(8).hex())
         embedder = Embedder.from_env()
         srv = KibanOmegaMcpServer(db, embedder, aside, activity)
@@ -103,7 +336,7 @@ def host(directory: str) -> int:
             "host_session_id": activity.host_session_id,
             "pid": os.getpid(),
             "started_at": time.time(),
-            "secret_guard": "redact",
+            "secret_guard": guard,
             "signer_id": key[0] if key else None,
             "embedding_model": embedder.model if embedder else None,
         }
@@ -148,7 +381,11 @@ def host(directory: str) -> int:
             try:
                 try:
                     inspector = InspectionServer(
-                        Inspector(db, srv.branches, roster, activity, info), directory, socket_path
+                        Inspector(
+                            db, srv.branches, roster, activity, info, write_guard=write_guard
+                        ),
+                        directory,
+                        socket_path,
                     )
                 except OSError as e:  # The agents can do without.
                     print(f"kiban-omega: no inspection socket: {e}", file=sys.stderr)
