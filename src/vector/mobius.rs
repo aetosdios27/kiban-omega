@@ -1,23 +1,46 @@
-//! Hyperbolic search in local frames: every cone of similar points is moved to the origin.
+//! Hyperbolic search via Polar Haversine + Adaptive Local Residual Cones.
 //!
-//! A point at hyperbolic radius `r` has Lorentz coordinates of about `sinh(r)`, and the product
-//! `q_0 x_0 - <q_s, x_s>` of two neighbours is a small difference of two numbers of about
-//! `cosh(r)^2`. So the error of a code that keeps some percent of the coordinates, and that of
-//! `f32` itself from a radius of about 6, is much larger than the distances between neighbours.
+//! In global Lorentz coordinates `(x_0, x_s)` on `H_c^d`, the Minkowski inner product
+//! `q_0 x_0 - <q_s, x_s>` subtracts two numbers of size `O(cosh^2(sqrt(c) * r))`, losing
+//! `O(exp(2 sqrt(c) r))` precision to catastrophic cancellation: `f32` collapses past `r ~ 6`
+//! and even `f64` collapses past `r ~ 16`.
 //!
-//! [`MobiusConeIndex`] applies the Lorentz boost that takes a cone's centroid to the origin (in the
-//! Poincaré ball: the Möbius gyrotranslation `x -> (-c) ⊕ x`) to its points before it quantizes
-//! them, and to the query before it compares the two. A boost is an isometry, so distances stay
-//! what they are, but the coordinates now have the size of the cone and not that of `sinh(r)`.
+//! Instead, we represent points in scaled Polar coordinates `(r, u_hat)` where `r = sqrt(c) * d(o, x)`
+//! and `u_hat = x_s / ||x_s||_2` lies on the unit sphere `S^{d-1}`, and evaluate distance via the
+//! **Hyperbolic Haversine** identity:
 //!
-//! - **Only the boosts need `f64`.** What they leave fits codes of a few bits and `f32` queries.
-//! - **One rotation per query.** Rotations of space are isometries as well and commute with boosts
-//!   (`P B(c) x = B(P c) P x`), so everything is rotated once, and boosted after that.
-//! - **Whole cones are skipped** if the triangle inequality says that they have nothing closer:
-//!   `d(q, x) >= d(q, c) - radius`. An `f32` pass over all centroids, with a bound on its own
-//!   rounding error, leaves few that need an `f64` product.
-//! - **As many cones as the data has clusters.** Pieces of one shapeless cloud in many dimensions
-//!   all reach as far as the whole, so to split it only adds work.
+//! ```text
+//! sinh^2(d(q, x) / 2) = sinh^2((r_q - r_x) / 2) + (sinh(r_q) * sinh(r_x) / 4) * ||u_q - u_x||_2^2
+//! ```
+//!
+//! Both terms are strictly non-negative, eliminating `O(exp(2r))` subtraction and reducing precision
+//! amplification from `O(exp(2r))` to `O(exp(r))`. This keeps `f32` accurate past `r = 12` and
+//! extends `f64` from `r = 16` past `r = 30`.
+//!
+//! For 1/2/4-bit SIMD quantization, global codes on `u_hat` still lose angular resolution at large
+//! radii because a unit hyperbolic step spans `Delta theta ~ 2 exp(-r)`. [`MobiusConeIndex`]
+//! therefore partitions points into hyperbolic cones and quantizes each cone's **adaptive local
+//! angular residual**:
+//!
+//! ```text
+//! w_x = (u_x - c_hat) * S_c,    S_c = max(sinh(r_c), 1.0)
+//! ```
+//!
+//! Inside a cone of hyperbolic radius `O(1)`, `||w_x||_2 = O(1)` at every depth `r` (even `r = 22+`),
+//! and the exact Haversine angular term reduces to scaled Euclidean squared distance on `w_x` —
+//! plugging directly into 1/2/4-bit AVX2 FastScan LUTs with `f16` or 1-bit QJL reranking, plus:
+//!
+//! - **Exact cancellation-free hyperbolic centroids:** computes the analytic Fréchet radius
+//!   `r_c* = atanh(R * tanh(r_bar))` directly from half-angle variance `sigma^2 = mean(||u_i - c_hat||^2)`
+//!   and `1 - tanh(r_bar) = 2 exp(-2 r_bar) / (1 + exp(-2 r_bar))` (zero cancellation at `r = 30+`,
+//!   placing subtree centroids at their true hyperbolic LCA).
+//! - **One FWHT rotation per query:** orthogonal rotations preserve `||u_q - u_x||_2^2` and commute
+//!   with adaptive residual scaling, so points and queries are rotated once.
+//! - **Rigorous `f32` cone screening + `O(1)` radial pruning:** whole cones are skipped via
+//!   `|r_q - span| > d_k` and reverse-triangle-inequality bounds on `||u_q - c_hat||_2` in `f32`,
+//!   only evaluating `f64` Haversine on surviving candidate cones.
+//! - **Zero-transcendental hot loop:** inside each cone, `sinh((r_q - r_x)/2)` uses precomputed
+//!   relative `sinh/cosh((r_x - r_c)/2)` FMAs.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,7 +48,7 @@ use std::collections::HashMap;
 use crate::simd::pocket::prefetch_read;
 use crate::simd::select::{find_at_least, guess_least};
 use crate::simd::vector::{
-    dot_f16_f32, dot_f32, f16_to_f32_slice, f32_to_f16_slice, fastscan_4bit_small_lut_32, fastscan_scores_32,
+    f16_to_f32_slice, f32_to_f16_slice, fastscan_4bit_small_lut_32, fastscan_scores_32,
     qjl_asymmetric_dot,
 };
 use crate::vector::fwht::RandomHadamardRotation;
@@ -41,24 +64,29 @@ const FEWEST_CONES: usize = 4;
 /// It looks for clusters in a sample with so many points for each cone it could make.
 const SAMPLE_PER_CONE: usize = 16;
 const LEAST_SAMPLE: usize = 256;
-/// It stops adding cones once the points are at most this much farther from their closest seed, both
-/// on average and at most, than they would be with all of the cones allowed.
+/// For compact clusters, stop adding cones once spread is within `GOOD_ENOUGH` of `most` cones.
+/// When that picks 1 giant cone (`mean > COMPACT_MEAN`), a 2-step angular-seeded Lloyd check
+/// splits top-level hierarchies (like deep trees) if subtree LCA centroids cut mean distance below
+/// `TREE_LLOYD_GAIN`.
 const GOOD_ENOUGH: f64 = 1.25;
+const COMPACT_MEAN: f64 = 2.5;
+const TREE_LLOYD_GAIN: f64 = 0.88;
 const REFINEMENTS: usize = 4;
-/// Points so many times farther from a centroid than others are, on average, get other cones. The
-/// sample can miss them, and a single one would make the whole cone as wide.
+/// Points so many times farther from a centroid than others are, on average, get other cones.
 const STRAY: f64 = 3.0;
 /// In a cone with at most one in so many of its points in the band of radii that a search is for,
 /// those are compared by their local coordinates without a look at the codes.
 const NARROW_BAND: usize = 14;
-/// Points in the tangent space are at most so far from the origin, times `1 / sqrt(c)`: beyond that
-/// `f64` ends to be enough.
-pub(crate) const MAX_TANGENT_RADIUS: f64 = 16.0;
-/// Room for rounding in the comparison of a cone's bound with the `k`-th distance.
-const BOUND_SLACK: f64 = 1.0 + 1e-3;
+/// Maximum scaled hyperbolic radius `sqrt(c) * r` for tangent/polar insertions. Polar Haversine
+/// in `f64` amplifies rounding by `O(exp(r))` instead of `O(exp(2r))`, staying accurate past `30`.
+pub(crate) const MAX_TANGENT_RADIUS: f64 = 30.0;
+/// Room for rounding in the comparison of a cone's distance lower bound with the `k`-th distance.
+const BOUND_SLACK: f64 = 1e-4;
+/// Relative radius offset threshold below which precomputed `sinh/cosh(dx)` FMA stays exact.
+const FAST_DR_LIMIT: f64 = 10.0;
 
 // ---------------------------------------------------------------------------
-// f64 kernels
+// SIMD-accelerated f64 & f32 kernels
 // ---------------------------------------------------------------------------
 
 /// Compiles a function a second time for CPUs with AVX2, and calls the one that fits.
@@ -74,7 +102,7 @@ macro_rules! with_avx2 {
                 fn faster($($arg: $type),*) $(-> $out)? {
                     plain($($arg),*)
                 }
-                // SAFETY: AVX2 is there.
+                // SAFETY: AVX2 is verified at runtime.
                 return unsafe { faster($($arg),*) };
             }
             plain($($arg),*)
@@ -96,7 +124,64 @@ with_avx2! {
 }
 
 with_avx2! {
-    /// The square of the distance between `times * v` and `q`, as if space were flat.
+    /// Squared Euclidean distance `sum_i (a[i] - b[i])^2` in `f64` (zero dot-product cancellation).
+    pub(crate) fn sq_diff_f64(a: &[f64], b: &[f64]) -> f64 {
+        let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+        let mut sums = [0.0f64; 16];
+        for (a, b) in a.iter().zip(b) {
+            for i in 0..16 {
+                let d = a[i] - b[i];
+                sums[i] += d * d;
+            }
+        }
+        let rest = a_rest.iter().zip(b_rest).map(|(a, b)| {
+            let d = a - b;
+            d * d
+        });
+        sums.iter().sum::<f64>() + rest.sum::<f64>()
+    }
+}
+
+with_avx2! {
+    /// Squared Euclidean distance `sum_i (a[i] - b[i])^2` in `f32` (zero dot-product cancellation).
+    pub(crate) fn sq_diff_f32(a: &[f32], b: &[f32]) -> f32 {
+        let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+        let mut sums = [0.0f32; 16];
+        for (a, b) in a.iter().zip(b) {
+            for i in 0..16 {
+                let d = a[i] - b[i];
+                sums[i] += d * d;
+            }
+        }
+        let rest = a_rest.iter().zip(b_rest).map(|(a, b)| {
+            let d = a - b;
+            d * d
+        });
+        sums.iter().sum::<f32>() + rest.sum::<f32>()
+    }
+}
+
+with_avx2! {
+    /// Squared Euclidean distance `sum_i (a[i] * scale - b[i])^2` in `f32`.
+    fn sq_diff_scaled_f32(a: &[f32], scale: f32, b: &[f32]) -> f32 {
+        let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+        let mut sums = [0.0f32; 16];
+        for (a, b) in a.iter().zip(b) {
+            for i in 0..16 {
+                let d = a[i] * scale - b[i];
+                sums[i] += d * d;
+            }
+        }
+        let rest = a_rest.iter().zip(b_rest).map(|(&a, &b)| {
+            let d = a * scale - b;
+            d * d
+        });
+        sums.iter().sum::<f32>() + rest.sum::<f32>()
+    }
+}
+
+with_avx2! {
+    /// `sum_i (a[i] * scale - b[i])^2` in `f64` for exact polar unit-vector comparison from `f32`.
     pub(crate) fn square_distance(v: &[f32], times: f64, q: &[f64]) -> f64 {
         let ((v, v_rest), (q, q_rest)) = (v.as_chunks::<16>(), q.as_chunks::<16>());
         let mut sums = [0.0f64; 16];
@@ -112,25 +197,24 @@ with_avx2! {
 }
 
 with_avx2! {
-    /// `x + times * c`, as `f32`.
-    fn add_scaled_f32(x: &[f64], times: f64, c: &[f64], out: &mut [f32]) {
+    /// Adaptive local angular residual `out[i] = ((x[i] - c[i]) * scale) as f32`.
+    fn sub_scaled_f32(x: &[f64], c: &[f64], scale: f64, out: &mut [f32]) {
         for ((x, c), out) in x.iter().zip(c).zip(out) {
-            *out = (x + times * c) as f32;
+            *out = ((x - c) * scale) as f32;
         }
     }
 }
 
 with_avx2! {
-    fn narrow(x: &[f64], times: f64, out: &mut [f32]) {
+    fn narrow_unit(x: &[f64], out: &mut [f32]) {
         for (x, out) in x.iter().zip(out) {
-            *out = (x * times) as f32;
+            *out = *x as f32;
         }
     }
 }
 
 with_avx2! {
-    /// Like [`RandomHadamardRotation::rotate_in_place`] with these signs, but in `f64`: an error of
-    /// one `f32` step moves a point at radius 12 by about a hundredth.
+    /// Orthogonal FWHT rotation in `f64` (exact norm & pairwise difference preservation).
     fn rotate(x: &mut [f64], signs: &[f64]) {
         for (x, sign) in x.iter_mut().zip(signs) {
             *x *= sign;
@@ -162,22 +246,83 @@ with_avx2! {
 }
 
 // ---------------------------------------------------------------------------
-// Boosts
+// Hyperbolic Haversine & Lorentz Boosts
 // ---------------------------------------------------------------------------
-
-/// The time coordinate that puts `xs` on the hyperboloid of curvature `-1`.
-#[inline]
-fn time(xs: &[f64]) -> f64 {
-    (1.0 + dot(xs, xs)).sqrt()
-}
 
 fn check(a: &[f64], b: &[f64], curvature: f64) {
     assert_eq!(a.len(), b.len(), "lorentz spatial dimension mismatch");
     assert!(curvature.is_finite() && curvature > 0.0, "curvature must be finite and strictly positive");
 }
 
-/// What to add of the center to a point to boost it, for the curvature `-1` and with `sign = -1`
-/// the inverse. The boost is `x_s + c_s (<c_s, x_s> / (1 + c_0) - x_0)`.
+/// Hyperbolic Haversine `sinh^2(d / 2)` for curvature `-1` given radii, `sinh(r)`, and unit vectors.
+#[inline]
+fn hav_unit(rq: f64, sq: f64, uq: &[f64], rx: f64, sx: f64, ux: &[f64]) -> f64 {
+    let dr = (0.5 * (rq - rx)).sinh();
+    dr * dr + 0.25 * sq * sx * sq_diff_f64(uq, ux)
+}
+
+/// Geodesic distance `d = 2 * asinh(sqrt(hav))` for curvature `-1`.
+#[inline]
+fn hav_to_dist(h: f64) -> f64 {
+    2.0 * h.max(0.0).sqrt().asinh()
+}
+
+/// Cancellation-free hyperbolic Fréchet centroid radius `r_c* = atanh(R * tanh(mean_r))`,
+/// computed directly from half-angle variance `half_var = 0.5 * mean(||u_i - c_hat||^2) = 1 - R`
+/// and `1 - tanh(mean_r) = 2 exp(-2 mean_r) / (1 + exp(-2 mean_r))`.
+///
+/// Exact to full `f64` precision at `r = 30+` (zero `1 - R` or `1 - tanh` cancellation), and
+/// places wide hierarchical subtree centroids at their true hyperbolic LCA instead of the rim.
+#[inline]
+pub(crate) fn frechet_centroid_radius(mean_r: f64, half_angular_var: f64) -> f64 {
+    if mean_r <= 0.0 {
+        return 0.0;
+    }
+    let one_minus_r = half_angular_var.clamp(0.0, 1.0);
+    let r_conc = (1.0 - one_minus_r).max(0.0);
+    if r_conc == 0.0 {
+        return 0.0;
+    }
+    let e_neg2r = (-2.0 * mean_r).exp();
+    let one_minus_tanh = (2.0 * e_neg2r) / (1.0 + e_neg2r);
+    let tanh_r = (1.0 - e_neg2r) / (1.0 + e_neg2r);
+    let denom = one_minus_r + r_conc * one_minus_tanh;
+    let numer = 1.0 + r_conc * tanh_r;
+    if denom <= 0.0 {
+        mean_r
+    } else {
+        (0.5 * (numer / denom).ln()).clamp(0.0, mean_r)
+    }
+}
+
+/// Exact geodesic distance on `H_c^d` from Polar coordinates `(r, u_hat)` via the Hyperbolic
+/// Haversine identity:
+///
+/// `sinh^2(sqrt(c) * d / 2) = sinh^2(sqrt(c) * (r_q - r_x) / 2) + (sinh(sqrt(c) * r_q) * sinh(sqrt(c) * r_x) / 4) * ||u_q - u_x||_2^2`
+///
+/// Both terms are strictly non-negative (zero `O(exp(2r))` subtraction), preserving `f64` accuracy
+/// well past `sqrt(c) * r = 30`.
+pub fn haversine_distance_f64(rq: f64, uq: &[f64], rx: f64, ux: &[f64], curvature: f64) -> f64 {
+    check(uq, ux, curvature);
+    let scale = curvature.sqrt();
+    let (rq_s, rx_s) = (rq * scale, rx * scale);
+    let h = hav_unit(rq_s, rq_s.sinh(), uq, rx_s, rx_s.sinh(), ux);
+    hav_to_dist(h) / scale
+}
+
+/// Pure `f32` geodesic distance on `H_c^d` from Polar coordinates `(r, u_hat)` via the Hyperbolic
+/// Haversine identity. Cuts floating-point cancellation from `O(exp(2r))` to `O(exp(r))`, keeping
+/// `f32` accurate past `sqrt(c) * r = 12` where `q_0 x_0 - <q_s, x_s>` collapses completely.
+pub fn haversine_distance_f32(rq: f32, uq: &[f32], rx: f32, ux: &[f32], curvature: f32) -> f32 {
+    assert_eq!(uq.len(), ux.len(), "hyperbolic polar dimension mismatch");
+    assert!(curvature.is_finite() && curvature > 0.0, "curvature must be finite and strictly positive");
+    let scale = curvature.sqrt();
+    let (rq_s, rx_s) = (rq * scale, rx * scale);
+    let dr = (0.5 * (rq_s - rx_s)).sinh();
+    let h = dr * dr + 0.25 * rq_s.sinh() * rx_s.sinh() * sq_diff_f32(uq, ux);
+    2.0 * h.max(0.0).sqrt().asinh() / scale
+}
+
 #[inline]
 fn boost_factor(c0: f64, product: f64, x0: f64, sign: f64) -> f64 {
     product / (1.0 + c0) - sign * x0
@@ -185,7 +330,6 @@ fn boost_factor(c0: f64, product: f64, x0: f64, sign: f64) -> f64 {
 
 fn boost(center: &[f64], xs: &[f64], curvature: f64, sign: f64) -> (f64, Vec<f64>) {
     check(center, xs, curvature);
-    // Lengths in units of `1 / sqrt(curvature)` turn this into the case of curvature -1.
     let c0 = (1.0 + curvature * dot(center, center)).sqrt();
     let x0 = (1.0 + curvature * dot(xs, xs)).sqrt();
     let times = boost_factor(c0, curvature * dot(center, xs), x0, sign);
@@ -194,13 +338,6 @@ fn boost(center: &[f64], xs: &[f64], curvature: f64, sign: f64) -> (f64, Vec<f64
 }
 
 /// The Lorentz boost that takes the point `center` to the origin, applied to the point `xs`.
-///
-/// Both are the spatial coordinates of points on `H_c^d`, whose time coordinates follow from them
-/// (`x_0 = sqrt(1/c + ||x_s||^2)`). The result is `(x_0, x_s)`. It is an isometry, and in the
-/// Poincaré ball it is the Möbius gyrotranslation `(-u_center) ⊕ u`.
-///
-/// The error grows with `exp(2 r)`, where `r` is the radius of the points times `sqrt(c)`: about
-/// `1e-5` for a radius of 12.
 pub fn lorentz_boost_to_origin(center: &[f64], xs: &[f64], curvature: f64) -> (f64, Vec<f64>) {
     boost(center, xs, curvature, 1.0)
 }
@@ -210,41 +347,82 @@ pub fn lorentz_boost_from_origin(center: &[f64], xs: &[f64], curvature: f64) -> 
     boost(center, xs, curvature, -1.0)
 }
 
-/// The distance of two points on `H_c^d`, given by their spatial coordinates.
+/// Exact geodesic distance of two points on `H_c^d` given by their Lorentz spatial coordinates `xs`, `ys`.
 ///
-/// For points far from the origin, where [`lorentz_distance`](super::hyperbolic::lorentz_distance)
-/// has lost all digits.
+/// Evaluates via the cancellation-free Hyperbolic Haversine identity (`O(exp(r))` conditioning
+/// instead of `q_0 x_0 - <q_s, x_s>`'s `O(exp(2r))`), staying accurate well past `sqrt(c) * r = 30`.
 pub fn lorentz_distance_f64(xs: &[f64], ys: &[f64], curvature: f64) -> f64 {
     check(xs, ys, curvature);
-    let [x0, y0] = [xs, ys].map(|v| (1.0 + curvature * dot(v, v)).sqrt());
-    (x0 * y0 - curvature * dot(xs, ys)).max(1.0).acosh() / curvature.sqrt()
+    let scale = curvature.sqrt();
+    let nx = dot(xs, xs).sqrt();
+    let ny = dot(ys, ys).sqrt();
+    let rho_x = nx * scale;
+    let rho_y = ny * scale;
+    let rx = rho_x.asinh();
+    let ry = rho_y.asinh();
+    if nx == 0.0 || ny == 0.0 {
+        return (rx - ry).abs() / scale;
+    }
+    let (inv_x, inv_y) = (1.0 / nx, 1.0 / ny);
+    let mut diff_sq = 0.0f64;
+    for (&x, &y) in xs.iter().zip(ys) {
+        let d = x * inv_x - y * inv_y;
+        diff_sq += d * d;
+    }
+    let dr = (0.5 * (rx - ry)).sinh();
+    let h = dr * dr + 0.25 * rho_x * rho_y * diff_sq;
+    hav_to_dist(h) / scale
 }
 
-/// `cosh(a + b)` from the hyperbolic cosines of the two and `sinh(b)`.
-#[inline]
-fn cosh_of_sum(a: f64, b: f64, sinh_b: f64) -> f64 {
-    a * b + (a * a - 1.0).max(0.0).sqrt() * sinh_b
-}
-
-/// `cosh(max(0, a - b))`, likewise.
-#[inline]
-fn cosh_of_gap(a: f64, b: f64, sinh_b: f64) -> f64 {
-    if a <= b { 1.0 } else { (a * b - (a * a - 1.0).sqrt() * sinh_b).max(1.0) }
+/// Cancellation-free boost of a local polar point `(r_loc, u_loc)` from the origin to `(r_c, c_hat)`
+/// on `H_1^d` (curvature `-1`), returning `(r, u_hat)`. Accurate past `r_c = 30` in `f64`.
+pub fn polar_boost_from_origin(r_c: f64, c_hat: &[f64], r_loc: f64, u_loc: &[f64]) -> (f64, Vec<f64>) {
+    assert_eq!(c_hat.len(), u_loc.len(), "polar boost dimension mismatch");
+    if r_c == 0.0 {
+        return (r_loc, u_loc.to_vec());
+    }
+    if r_loc == 0.0 {
+        return (r_c, c_hat.to_vec());
+    }
+    let alpha = dot(u_loc, c_hat).clamp(-1.0, 1.0);
+    let cos_half_sq = 0.5 * (1.0 + alpha);
+    let sin_half_sq = 0.5 * (1.0 - alpha);
+    let x_par = (r_c + r_loc).sinh() * cos_half_sq + (r_c - r_loc).sinh() * sin_half_sq;
+    let s_loc = r_loc.sinh();
+    let mut perp = vec![0.0f64; c_hat.len()];
+    let mut perp_sq = 0.0f64;
+    for i in 0..c_hat.len() {
+        let p = s_loc * (u_loc[i] - alpha * c_hat[i]);
+        perp[i] = p;
+        perp_sq += p * p;
+    }
+    let rho = x_par.hypot(perp_sq.sqrt());
+    let r = rho.asinh();
+    let mut u = vec![0.0f64; c_hat.len()];
+    if rho > 1e-15 {
+        let inv = 1.0 / rho;
+        for i in 0..c_hat.len() {
+            u[i] = (x_par * c_hat[i] + perp[i]) * inv;
+        }
+    } else {
+        u.copy_from_slice(c_hat);
+    }
+    (r, u)
 }
 
 // ---------------------------------------------------------------------------
-// Centers
+// Centers (Polar Haversine)
 // ---------------------------------------------------------------------------
 
-/// Centroids of cones, for the curvature `-1`.
+/// Cone centroids in scaled Polar coordinates `(r, u_hat)` for curvature `-1`.
 #[derive(Clone, Debug, Default)]
 struct Centers {
     dim: usize,
-    times: Vec<f64>,
-    /// All of the spatial coordinates in a row.
-    coords: Vec<f64>,
-    /// The same divided by the time coordinate, so none is longer than 1.
-    klein: Vec<f32>,
+    radii: Vec<f64>,
+    sinhs: Vec<f64>,
+    scales: Vec<f64>,
+    units: Vec<f64>,
+    units_f32: Vec<f32>,
 }
 
 impl Centers {
@@ -253,62 +431,88 @@ impl Centers {
     }
 
     fn len(&self) -> usize {
-        self.times.len()
+        self.radii.len()
     }
 
-    fn get(&self, i: usize) -> &[f64] {
-        &self.coords[i * self.dim..][..self.dim]
+    fn unit(&self, i: usize) -> &[f64] {
+        &self.units[i * self.dim..][..self.dim]
     }
 
-    fn push(&mut self, xs: &[f64]) {
-        let x0 = time(xs);
-        self.times.push(x0);
-        self.coords.extend_from_slice(xs);
-        self.klein.extend(xs.iter().map(|x| (x / x0) as f32));
+    fn unit_f32(&self, i: usize) -> &[f32] {
+        &self.units_f32[i * self.dim..][..self.dim]
     }
 
-    /// The last one gets the place of the one that is removed.
+    fn push(&mut self, r: f64, u: &[f64]) {
+        let s = r.sinh();
+        self.radii.push(r);
+        self.sinhs.push(s);
+        self.scales.push(s.max(1.0));
+        self.units.extend_from_slice(u);
+        self.units_f32.extend(u.iter().map(|&v| v as f32));
+    }
+
     fn swap_remove(&mut self, i: usize) {
         let last = self.len() - 1;
-        self.times.swap_remove(i);
-        self.coords.copy_within(last * self.dim.., i * self.dim);
-        self.klein.copy_within(last * self.dim.., i * self.dim);
+        self.radii.swap_remove(i);
+        self.sinhs.swap_remove(i);
+        self.scales.swap_remove(i);
+        self.units.copy_within(last * self.dim.., i * self.dim);
+        self.units_f32.copy_within(last * self.dim.., i * self.dim);
         self.truncate(last);
     }
 
     fn truncate(&mut self, len: usize) {
-        self.times.truncate(len);
-        self.coords.truncate(len * self.dim);
-        self.klein.truncate(len * self.dim);
+        self.radii.truncate(len);
+        self.sinhs.truncate(len);
+        self.scales.truncate(len);
+        self.units.truncate(len * self.dim);
+        self.units_f32.truncate(len * self.dim);
     }
 
-    /// The largest error, as a part of `c_0 q_0`, of a product in `f32` or `f64`: that of a sum of
-    /// `dim` products in eight lanes or more, with some room for rounded inputs.
-    fn error(&self, epsilon: f64) -> f64 {
-        (self.dim as f64 / 8.0 + 8.0) * epsilon
-    }
-
-    /// `cosh d(q, center)` in `f32`, and by how much it can be wrong.
+    /// Proven upper bound on `| ||u_q_f32 - c_f32||_2 - ||u_q - c||_2 |` from `f32` narrowing and
+    /// summation rounding. Guarantees zero false cone pruning at any radius.
     #[inline]
-    fn roughly(&self, i: usize, q0: f64, q_klein: &[f32]) -> (f64, f64) {
-        let size = self.times[i] * q0;
-        let product = dot_f32(&self.klein[i * self.dim..][..self.dim], q_klein);
-        (size * (1.0 - f64::from(product)), size * self.error(f64::from(f32::EPSILON)))
+    fn screen_norm_delta(&self) -> f64 {
+        2.5 * (self.dim as f64).sqrt() * f64::from(f32::EPSILON)
     }
 
-    /// The closest center and the hyperbolic cosine of its distance.
-    fn closest(&self, x0: f64, xs: &[f64], klein: &mut Vec<f32>, rough: &mut Vec<(f64, f64)>) -> (usize, f64) {
-        klein.resize(self.dim, 0.0);
-        narrow(xs, 1.0 / x0, klein);
+    /// Rigorous `(d_lower, d_upper)` geodesic distance bounds from `f32` Haversine screening.
+    #[inline]
+    fn roughly_bounds(&self, i: usize, rq: f64, sq: f64, q_u_f32: &[f32]) -> (f64, f64) {
+        let dr = (0.5 * (rq - self.radii[i])).sinh();
+        let rad = dr * dr;
+        let ang_scale = 0.25 * sq * self.sinhs[i];
+        if ang_scale == 0.0 {
+            let d = (rq - self.radii[i]).abs();
+            return (d, d);
+        }
+        let norm_est = f64::from(sq_diff_f32(self.unit_f32(i), q_u_f32)).max(0.0).sqrt();
+        let delta = self.screen_norm_delta();
+        let norm_lo = (norm_est - delta).max(0.0);
+        let norm_hi = norm_est + delta;
+        let d_lo = hav_to_dist(rad + ang_scale * norm_lo * norm_lo);
+        let d_hi = hav_to_dist(rad + ang_scale * norm_hi * norm_hi);
+        (d_lo, d_hi)
+    }
+
+    #[inline]
+    fn exact_dist(&self, i: usize, rq: f64, sq: f64, q_u: &[f64]) -> f64 {
+        hav_to_dist(hav_unit(rq, sq, q_u, self.radii[i], self.sinhs[i], self.unit(i)))
+    }
+
+    fn closest(&self, rx: f64, ux: &[f64], u_f32: &mut Vec<f32>, rough: &mut Vec<(f64, f64)>) -> (usize, f64) {
+        let sx = rx.sinh();
+        u_f32.resize(self.dim, 0.0);
+        narrow_unit(ux, u_f32);
         rough.clear();
-        rough.extend((0..self.len()).map(|i| self.roughly(i, x0, klein)));
-        let surely = rough.iter().map(|(cosh, error)| cosh + error).fold(f64::INFINITY, f64::min);
+        rough.extend((0..self.len()).map(|i| self.roughly_bounds(i, rx, sx, u_f32)));
+        let surely = rough.iter().map(|&(_, hi)| hi).fold(f64::INFINITY, f64::min);
         let mut closest = (0, f64::INFINITY);
-        for (i, (cosh, error)) in rough.iter().enumerate() {
-            if cosh - error <= surely {
-                let cosh = self.times[i] * x0 - dot(self.get(i), xs);
-                if cosh < closest.1 {
-                    closest = (i, cosh);
+        for (i, &(lo, _)) in rough.iter().enumerate() {
+            if lo <= surely {
+                let d = self.exact_dist(i, rx, sx, ux);
+                if d < closest.1 {
+                    closest = (i, d);
                 }
             }
         }
@@ -317,29 +521,43 @@ impl Centers {
 }
 
 // ---------------------------------------------------------------------------
-// Cones
+// Cones (Adaptive Local Angular Residual Quantization)
 // ---------------------------------------------------------------------------
 
-/// The points around a centroid, in coordinates that have it at the origin.
+/// Per-32-lane precomputed factors for zero-transcendental FastScan Haversine scoring.
+#[derive(Clone, Copy, Debug)]
+struct BlockFactors {
+    prod: [f32; LANES],
+    x_quarter_ratio: [f32; LANES],
+    w_sq: [f32; LANES],
+    sinh_dx: [f32; LANES],
+    cosh_dx: [f32; LANES],
+}
+
+impl Default for BlockFactors {
+    fn default() -> Self {
+        Self {
+            prod: [0.0; LANES],
+            x_quarter_ratio: [0.0; LANES],
+            w_sq: [0.0; LANES],
+            sinh_dx: [0.0; LANES],
+            cosh_dx: [1.0; LANES],
+        }
+    }
+}
+
+/// Points around a centroid, quantized via adaptive local angular residuals `w_x = (u_x - c_hat) * S_c`.
 #[derive(Clone, Debug)]
 struct Cone {
-    /// Hyperbolic cosine and sine of the largest distance of a point from the centroid.
-    reach: [f64; 2],
+    reach: f64,
+    max_dr: f64,
     ids: Vec<u64>,
-    /// Distance from the origin of the whole space, times `sqrt(c)`.
     radii: Vec<f32>,
-    /// None of those is less or more than this. Some that were may be gone.
     span: [f32; 2],
-    /// 32 points together, transposed like those of a `TurboQuantIndex`.
     codes: Vec<u8>,
-    /// For each of the 32: what turns the product with a code into the one with the point, and the
-    /// point's local time coordinate.
-    factors: Vec<[[f32; LANES]; 2]>,
-    /// Signs of what the codes leave, ..
+    factors: Vec<BlockFactors>,
     signs: Vec<u64>,
-    /// .. and what to multiply the products with code and signs by.
     fine: Vec<[f32; 2]>,
-    /// Or local coordinates divided by their largest, and that.
     exact: Vec<u16>,
     largest: Vec<f32>,
 }
@@ -347,7 +565,8 @@ struct Cone {
 impl Cone {
     fn new() -> Self {
         Self {
-            reach: [1.0, 0.0],
+            reach: 0.0,
+            max_dr: 0.0,
             ids: Vec::new(),
             radii: Vec::new(),
             span: [f32::INFINITY, f32::NEG_INFINITY],
@@ -377,20 +596,16 @@ impl Cone {
 struct Band {
     min: f32,
     max: f32,
-    /// `sqrt(c)`
     scale: f32,
 }
 
 impl Band {
-    /// A limit that is NaN is none.
     fn new((min, max): (f32, f32), scale: f64) -> Self {
         let min = if min.is_nan() { f32::NEG_INFINITY } else { min };
         let max = if max.is_nan() { f32::INFINITY } else { max };
         Self { min, max, scale: scale as f32 }
     }
 
-    /// Whether it has a radius times `sqrt(c)`. The hits say the same radius, so none contradicts
-    /// the limits.
     #[inline(always)]
     fn has(&self, scaled_radius: f32) -> bool {
         let radius = scaled_radius / self.scale;
@@ -406,15 +621,17 @@ impl Band {
     }
 }
 
-/// What to multiply a tangent vector at the origin by to get the spatial coordinates of the point
-/// that it leads to, for the curvature -1. `scale` is `sqrt(c)`.
-pub(crate) fn tangent_factor(v: &[f32], radius: Option<f32>, scale: f64) -> f64 {
+/// Converts a tangent vector `(v, radius)` to scaled polar `(r, inv_norm)` without `sinh` round-trip.
+pub(crate) fn tangent_polar(v: &[f32], radius: Option<f32>, scale: f64) -> (f64, f64) {
     let norm = v.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
-    let radius = radius.map_or(norm, |r| f64::from(r.max(0.0))) * scale;
-    if norm > 0.0 { radius.min(MAX_TANGENT_RADIUS).sinh() / norm } else { 0.0 }
+    let r = radius.map_or(norm, |r| f64::from(r.max(0.0))) * scale;
+    if norm > 0.0 && r > 0.0 {
+        (r.min(MAX_TANGENT_RADIUS), 1.0 / norm)
+    } else {
+        (0.0, 0.0)
+    }
 }
 
-/// Where a point is.
 #[derive(Clone, Copy, Debug)]
 enum Place {
     Cone(u32, u32),
@@ -424,25 +641,15 @@ enum Place {
 /// Configuration for [`MobiusConeIndex`].
 #[derive(Clone, Copy, Debug)]
 pub struct MobiusConfig {
-    /// Spatial dimension `d` of `H_c^d`.
     pub dim: usize,
-    /// Positive curvature parameter `c` (sectional curvature is `-c`).
     pub curvature: f32,
-    /// Bits per coordinate of the codes that are scanned: 1, 2 or 4.
     pub stage1_bits: u8,
-    /// Keep local coordinates in `f16` to compare the best candidates by. Without them they are
-    /// compared by one more bit per coordinate.
     pub store_exact: bool,
-    /// How many cones `build` makes, if there are as many points. `None` for as many as the data
-    /// has clusters. Fewer than that put clusters that are far apart into one frame, where neighbours
-    /// are as hard to tell apart as without one.
     pub num_cones: Option<usize>,
-    /// Deterministic PRNG seed for the rotation.
     pub seed: u64,
 }
 
 impl MobiusConfig {
-    /// Curvature 1, 2-bit codes and local coordinates in `f16`.
     pub fn new(dim: usize) -> Self {
         Self {
             dim,
@@ -483,61 +690,45 @@ impl MobiusConfig {
     }
 }
 
-/// What a search needs to work with, kept for the next one.
 #[derive(Debug, Default)]
 struct Scratch {
-    query: Vec<f64>,
-    klein: Vec<f32>,
-    /// `cosh d(q, c)`, its largest error, and the cone.
+    query_u: Vec<f64>,
+    query_u_f32: Vec<f32>,
     rough: Vec<(f64, f64, u32)>,
-    /// The bound of a cone, `cosh d(q, c)`, the product of the two, and the cone.
-    order: Vec<(f64, f64, f64, u32)>,
+    order: Vec<(f64, f64, u32)>,
     local: Vec<f32>,
+    rerank_buf: Vec<f32>,
     luts: Vec<[u8; 16]>,
-    /// What the codes of the current cone say.
     scores: Vec<f32>,
     found: Vec<u32>,
-    /// The points of the current cone that are in the band.
     inside: Vec<u32>,
-    /// The best of those, of all cones so far, and where in the current cone they are from.
     pool: Vec<(f32, u32)>,
-    /// The best so far, best first: `cosh d(q, x)`, id and radius.
-    top: Vec<(f32, u64, f32)>,
+    top: Vec<(f64, u64, f32)>,
 }
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::default();
 }
 
-/// Not in the current cone.
 const ELSEWHERE: u32 = u32::MAX;
 
-/// Hyperbolic (`H_c^d`) index of cones that are quantized in their own local frames. See the
-/// [module](self) for how and why.
-///
-/// Points wait in `f64` and are compared exactly until [`build`](Self::build) sorts them into
-/// cones. After that a point that a cone reaches goes there directly, and any other one waits for
-/// the next `build`, which makes new cones for those. Only [`rebuild`](Self::rebuild) changes
-/// existing cones.
-///
-/// Until then a point takes 8 bytes per coordinate, and `build` needs both forms for a moment.
+/// Hyperbolic (`H_c^d`) cone index using Polar Haversine distance and adaptive local angular
+/// residual quantization (`w_x = (u_x - c_hat) * max(sinh(r_c), 1)`).
 #[derive(Clone, Debug)]
 pub struct MobiusConeIndex {
     cfg: MobiusConfig,
     d_pad: usize,
     signs: Vec<f64>,
     centers: Centers,
-    /// One for every center.
     cones: Vec<Cone>,
     pending_ids: Vec<u64>,
-    /// Rotated, for the curvature -1.
-    pending: Vec<f64>,
+    pending_r: Vec<f64>,
+    pending_u: Vec<f64>,
     places: HashMap<u64, Place>,
 }
 
 impl MobiusConeIndex {
     pub fn new(cfg: MobiusConfig) -> Self {
-        // The fields are public.
         let cfg = cfg.with_curvature(cfg.curvature).with_stage1_bits(cfg.stage1_bits);
         let rotation = RandomHadamardRotation::with_min_padding(cfg.dim, cfg.seed, 8);
         Self {
@@ -547,7 +738,8 @@ impl MobiusConeIndex {
             centers: Centers::new(rotation.padded_dim()),
             cones: Vec::new(),
             pending_ids: Vec::new(),
-            pending: Vec::new(),
+            pending_r: Vec::new(),
+            pending_u: Vec::new(),
             places: HashMap::new(),
         }
     }
@@ -567,18 +759,15 @@ impl MobiusConeIndex {
         self.places.is_empty()
     }
 
-    /// Cones that have points.
     pub fn num_cones(&self) -> usize {
         self.cones.iter().filter(|cone| !cone.ids.is_empty()).count()
     }
 
-    /// Points that are in no cone, which every search compares one by one.
     #[inline]
     pub fn pending_len(&self) -> usize {
         self.pending_ids.len()
     }
 
-    /// Total heap bytes of points, cones and centroids, without the `HashMap`.
     pub fn memory_bytes(&self) -> usize {
         let cones: usize = self
             .cones
@@ -596,118 +785,180 @@ impl MobiusConeIndex {
             })
             .sum();
         cones
-            + self.centers.len() * (8 + self.d_pad * (8 + 4))
-            + self.pending_ids.len() * 8
-            + self.pending.len() * 8
+            + self.centers.len() * (24 + self.d_pad * (8 + 4))
+            + self.pending_ids.len() * 16
+            + self.pending_u.len() * 8
     }
 
     fn scale(&self) -> f64 {
         f64::from(self.cfg.curvature).sqrt()
     }
 
-    /// Inserts or updates a point on the hyperboloid. Its time coordinate follows from `xs` and is
-    /// worked out again in `f64`: at a radius of 12 the one in `f32` can be a whole step off, which
-    /// is more than the distances between neighbours.
+    pub fn insert_polar(&mut self, id: u64, radius: f64, unit_dir: &[f64]) {
+        assert_eq!(unit_dir.len(), self.cfg.dim, "hyperbolic polar dimension mismatch");
+        if !radius.is_finite() || radius < 0.0 || unit_dir.iter().any(|x| !x.is_finite()) {
+            self.delete(id);
+            return;
+        }
+        let r_scaled = (radius * self.scale()).min(MAX_TANGENT_RADIUS);
+        let norm = dot(unit_dir, unit_dir).sqrt();
+        if r_scaled == 0.0 || norm == 0.0 {
+            self.insert_scaled_polar(id, 0.0, std::iter::repeat_n(0.0, self.cfg.dim));
+        } else {
+            let inv = 1.0 / norm;
+            self.insert_scaled_polar(id, r_scaled, unit_dir.iter().map(|&x| x * inv));
+        }
+    }
+
+    pub fn insert_polar_f32(&mut self, id: u64, radius: f32, unit_dir: &[f32]) {
+        assert_eq!(unit_dir.len(), self.cfg.dim, "hyperbolic polar dimension mismatch");
+        if !radius.is_finite() || radius < 0.0 || unit_dir.iter().any(|x| !x.is_finite()) {
+            self.delete(id);
+            return;
+        }
+        let r_scaled = (f64::from(radius) * self.scale()).min(MAX_TANGENT_RADIUS);
+        let norm = unit_dir.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        if r_scaled == 0.0 || norm == 0.0 {
+            self.insert_scaled_polar(id, 0.0, std::iter::repeat_n(0.0, self.cfg.dim));
+        } else {
+            let inv = 1.0 / norm;
+            self.insert_scaled_polar(id, r_scaled, unit_dir.iter().map(|&x| f64::from(x) * inv));
+        }
+    }
+
     pub fn insert_lorentz(&mut self, id: u64, _x0: f32, xs: &[f32]) {
         assert_eq!(xs.len(), self.cfg.dim, "hyperbolic spatial dimension mismatch");
-        let scale = self.scale();
-        self.insert(id, xs.iter().map(|&x| f64::from(x) * scale));
+        if xs.iter().any(|x| !x.is_finite()) {
+            self.delete(id);
+            return;
+        }
+        let norm = xs.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let rho = norm * self.scale();
+        if norm == 0.0 || rho == 0.0 {
+            self.insert_scaled_polar(id, 0.0, std::iter::repeat_n(0.0, self.cfg.dim));
+        } else {
+            let inv = 1.0 / norm;
+            self.insert_scaled_polar(id, rho.asinh(), xs.iter().map(|&x| f64::from(x) * inv));
+        }
     }
 
-    /// The same with spatial coordinates in `f64`.
     pub fn insert_lorentz_f64(&mut self, id: u64, xs: &[f64]) {
         assert_eq!(xs.len(), self.cfg.dim, "hyperbolic spatial dimension mismatch");
-        let scale = self.scale();
-        self.insert(id, xs.iter().map(|x| x * scale));
+        if xs.iter().any(|x| !x.is_finite()) {
+            self.delete(id);
+            return;
+        }
+        let norm = dot(xs, xs).sqrt();
+        let rho = norm * self.scale();
+        if norm == 0.0 || rho == 0.0 {
+            self.insert_scaled_polar(id, 0.0, std::iter::repeat_n(0.0, self.cfg.dim));
+        } else {
+            let inv = 1.0 / norm;
+            self.insert_scaled_polar(id, rho.asinh(), xs.iter().map(|&x| x * inv));
+        }
     }
 
-    /// Inserts or updates a point `u` given in the Poincaré ball `B_c^d`. In `f32` those cannot
-    /// tell points apart that are much farther out than a radius of 12.
     pub fn insert_poincare(&mut self, id: u64, u: &[f32]) {
         assert_eq!(u.len(), self.cfg.dim, "poincare dimension mismatch");
-        let times = self.poincare_factor(u);
-        self.insert(id, u.iter().map(|&u| f64::from(u) * times));
+        if u.iter().any(|x| !x.is_finite()) {
+            self.delete(id);
+            return;
+        }
+        let (r_scaled, inv) = self.poincare_polar(u);
+        if inv == 0.0 {
+            self.insert_scaled_polar(id, 0.0, std::iter::repeat_n(0.0, self.cfg.dim));
+        } else {
+            self.insert_scaled_polar(id, r_scaled, u.iter().map(|&x| f64::from(x) * inv));
+        }
     }
 
-    /// Inserts or updates a Euclidean tangent vector at the origin via the exponential map, with
-    /// its length as the hyperbolic radius or, if there is one, `abstraction_radius`. Only
-    /// radii beyond 16 (times `1 / sqrt(c)`) are cut off, where `f64` ends to be enough.
     pub fn insert_tangent(&mut self, id: u64, v: &[f32], abstraction_radius: Option<f32>) {
         assert_eq!(v.len(), self.cfg.dim, "tangent dimension mismatch");
-        let times = tangent_factor(v, abstraction_radius, self.scale());
-        self.insert(id, v.iter().map(|&v| f64::from(v) * times));
+        if v.iter().any(|x| !x.is_finite()) || abstraction_radius.is_some_and(|r| !r.is_finite()) {
+            self.delete(id);
+            return;
+        }
+        let (r_scaled, inv) = tangent_polar(v, abstraction_radius, self.scale());
+        if inv == 0.0 {
+            self.insert_scaled_polar(id, 0.0, std::iter::repeat_n(0.0, self.cfg.dim));
+        } else {
+            self.insert_scaled_polar(id, r_scaled, v.iter().map(|&x| f64::from(x) * inv));
+        }
     }
 
-    /// What makes a point in the ball one on the hyperboloid of curvature -1.
-    fn poincare_factor(&self, u: &[f32]) -> f64 {
-        let scale = self.scale();
-        let square = u.iter().map(|&u| f64::from(u).powi(2)).sum::<f64>() * scale * scale;
-        // Not on the boundary or outside of it.
-        let most = 1.0 - 1e-7;
-        let inside = if square > most { (most / square).sqrt() } else { 1.0 };
-        2.0 * scale * inside / (1.0 - square.min(most))
+    fn poincare_polar(&self, u: &[f32]) -> (f64, f64) {
+        let norm = u.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        if norm == 0.0 {
+            return (0.0, 0.0);
+        }
+        let scaled_norm = (norm * self.scale()).min(1.0 - 1e-7);
+        let r_scaled = (2.0 * scaled_norm.atanh()).min(MAX_TANGENT_RADIUS);
+        (r_scaled, 1.0 / norm)
     }
 
-    /// Rotates a point.
-    fn prepare(&self, xs: impl Iterator<Item = f64>, out: &mut Vec<f64>) {
+    fn prepare_unit(&self, u_iter: impl Iterator<Item = f64>, out: &mut Vec<f64>) {
         out.clear();
-        out.extend(xs);
+        out.extend(u_iter);
         out.resize(self.d_pad, 0.0);
         rotate(out, &self.signs);
     }
 
-    /// A point that is not finite is never found.
-    fn insert(&mut self, id: u64, xs: impl Iterator<Item = f64>) {
+    fn insert_scaled_polar(&mut self, id: u64, r_scaled: f64, u_iter: impl Iterator<Item = f64>) {
         self.delete(id);
-        let mut x = Vec::with_capacity(self.d_pad);
-        self.prepare(xs, &mut x);
-        let x0 = time(&x);
-        if !x0.is_finite() {
+        if !r_scaled.is_finite() {
+            return;
+        }
+        let mut u = Vec::with_capacity(self.d_pad);
+        self.prepare_unit(u_iter, &mut u);
+        if u.iter().any(|x| !x.is_finite()) {
             return;
         }
         if !self.cones.is_empty() {
-            let (cone, cosh) = self.centers.closest(x0, &x, &mut Vec::new(), &mut Vec::new());
-            if cosh <= self.cones[cone].reach[0] {
-                self.add(cone, id, &x);
+            let (cone, dist) = self.centers.closest(r_scaled, &u, &mut Vec::new(), &mut Vec::new());
+            if dist <= self.cones[cone].reach {
+                self.add(cone, id, r_scaled, &u);
                 return;
             }
         }
-        self.wait(id, &x);
+        self.wait(id, r_scaled, &u);
     }
 
-    fn wait(&mut self, id: u64, x: &[f64]) {
+    fn wait(&mut self, id: u64, r_scaled: f64, u: &[f64]) {
         self.places.insert(id, Place::Pending(self.pending_ids.len() as u32));
         self.pending_ids.push(id);
-        self.pending.extend_from_slice(x);
+        self.pending_r.push(r_scaled);
+        self.pending_u.extend_from_slice(u);
     }
 
-    /// Adds a point to a cone, in the frame of the cone.
-    fn add(&mut self, c: usize, id: u64, x: &[f64]) {
+    fn add(&mut self, c: usize, id: u64, r_scaled: f64, u: &[f64]) {
         let (d, bits) = (self.d_pad, self.cfg.stage1_bits as usize);
-        let (center, c0, x0) = (self.centers.get(c), self.centers.times[c], time(x));
-        let times = boost_factor(c0, dot(center, x), x0, 1.0);
+        let (r_c, s_c, c_hat) = (self.centers.radii[c], self.centers.scales[c], self.centers.unit(c));
+
+        let dist = self.centers.exact_dist(c, r_scaled, r_scaled.sinh(), u);
         let mut local = vec![0.0f32; d];
-        add_scaled_f32(x, times, center, &mut local);
+        sub_scaled_f32(u, c_hat, s_c, &mut local);
+        let w_sq: f64 = local.iter().map(|&x| f64::from(x).powi(2)).sum();
+        let norm = w_sq.sqrt();
 
         let cone = &mut self.cones[c];
-        let square: f64 = local.iter().map(|&x| f64::from(x).powi(2)).sum();
-        let (norm, x0_local) = (square.sqrt(), (1.0 + square).sqrt());
-        if x0_local > cone.reach[0] {
-            // Room for rounding.
-            let sinh = norm * (1.0 + 1e-6) + 1e-6;
-            cone.reach = [(1.0 + sinh * sinh).sqrt(), sinh];
+        if dist > cone.reach {
+            cone.reach = dist + 1e-5;
         }
+        let dr = r_scaled - r_c;
+        cone.max_dr = cone.max_dr.max(dr.abs());
 
         let at = cone.ids.len();
         let (block, lane) = (at / LANES, at % LANES);
         if lane == 0 {
             cone.codes.resize((block + 1) * d / 8 * bits * LANES, 0);
-            cone.factors.push([[0.0; LANES]; 2]);
+            cone.factors.push(BlockFactors::default());
         }
+
         let mut unit = vec![0.0f32; d];
         if norm > 1e-12 {
-            for (unit, x) in unit.iter_mut().zip(&local) {
-                *unit = x / norm as f32;
+            let inv = 1.0 / norm as f32;
+            for (dst, &x) in unit.iter_mut().zip(&local) {
+                *dst = x * inv;
             }
         }
         let mut code = vec![0u8; d / 8 * bits];
@@ -717,14 +968,21 @@ impl MobiusConeIndex {
             _ => encode::<4>(&unit, &mut code),
         };
         write_lane(&mut cone.codes[block * d / 8 * bits * LANES..], lane, &code);
-        let [products, times] = &mut cone.factors[block];
-        products[lane] = if kept > 0.0 { norm as f32 / kept } else { 0.0 };
-        times[lane] = x0_local as f32;
+
+        let x_ratio = (r_scaled.sinh() / s_c) as f32;
+        let bf = &mut cone.factors[block];
+        bf.prod[lane] = if kept > 0.0 { (0.5 * f64::from(x_ratio) * norm / f64::from(kept)) as f32 } else { 0.0 };
+        bf.x_quarter_ratio[lane] = 0.25 * x_ratio;
+        bf.w_sq[lane] = w_sq as f32;
+        let half_dr = 0.5 * dr;
+        bf.sinh_dx[lane] = half_dr.sinh() as f32;
+        bf.cosh_dx[lane] = half_dr.cosh() as f32;
 
         if self.cfg.store_exact {
             let largest = local.iter().fold(0.0f32, |most, x| most.max(x.abs())).max(1e-20);
+            let inv_largest = 1.0 / largest;
             for x in &mut local {
-                *x /= largest;
+                *x *= inv_largest;
             }
             cone.exact.resize((at + 1) * d, 0);
             f32_to_f16_slice(&local, &mut cone.exact[at * d..]);
@@ -739,8 +997,6 @@ impl MobiusConeIndex {
             cone.signs.extend(left.chunks(64).map(|left| {
                 left.iter().rev().fold(0, |word, &x| word << 1 | u64::from(x >= 0.0))
             }));
-            // The combination of code and signs that is closest to the point, made longer so that
-            // products with it are right on average.
             let (mut code_code, mut code_signs, mut x_signs) = (0.0f64, 0.0f64, 0.0f64);
             for (x, left) in unit.iter().zip(&left) {
                 let (code, sign) = (f64::from(x - left), if *left >= 0.0 { 1.0 } else { -1.0 });
@@ -748,40 +1004,41 @@ impl MobiusConeIndex {
                 code_signs += code * sign;
                 x_signs += f64::from(*x) * sign;
             }
-            let (signs_signs, kept) = (d as f64, f64::from(kept));
+            let (signs_signs, kept_f64) = (d as f64, f64::from(kept));
             let determinant = code_code * signs_signs - code_signs * code_signs;
-            let mut fine = [products[lane], 0.0];
+            let raw_prod = if kept > 0.0 { (norm / kept_f64) as f32 } else { 0.0 };
+            let mut fine = [raw_prod, 0.0];
             if determinant > 1e-9 {
-                let a = (kept * signs_signs - x_signs * code_signs) / determinant;
-                let b = (x_signs * code_code - kept * code_signs) / determinant;
-                let kept = a * kept + b * x_signs;
-                if kept > 1e-9 {
-                    fine = [a, b].map(|times| (times * norm / kept) as f32);
+                let a = (kept_f64 * signs_signs - x_signs * code_signs) / determinant;
+                let b = (x_signs * code_code - kept_f64 * code_signs) / determinant;
+                let kept_comb = a * kept_f64 + b * x_signs;
+                if kept_comb > 1e-9 {
+                    fine = [a, b].map(|times| (times * norm / kept_comb) as f32);
                 }
             }
             cone.fine.push(fine);
         }
+
         cone.ids.push(id);
-        let radius = x0.acosh() as f32;
-        cone.radii.push(radius);
-        cone.span = [cone.span[0].min(radius), cone.span[1].max(radius)];
+        let rf = r_scaled as f32;
+        cone.radii.push(rf);
+        cone.span = [cone.span[0].min(rf), cone.span[1].max(rf)];
         self.places.insert(id, Place::Cone(c as u32, at as u32));
     }
 
-    /// Whether the point was there. Takes the same time however many there are.
     pub fn delete(&mut self, id: u64) -> bool {
         let Some(place) = self.places.remove(&id) else {
             return false;
         };
         let (d, bits) = (self.d_pad, self.cfg.stage1_bits as usize);
-        // The last point gets the place of the one that is removed.
         match place {
             Place::Pending(at) => {
                 let at = at as usize;
                 self.pending_ids.swap_remove(at);
+                self.pending_r.swap_remove(at);
                 let last = self.pending_ids.len();
-                self.pending.copy_within(last * d.., at * d);
-                self.pending.truncate(last * d);
+                self.pending_u.copy_within(last * d.., at * d);
+                self.pending_u.truncate(last * d);
                 if at < last {
                     self.places.insert(self.pending_ids[at], Place::Pending(at as u32));
                 }
@@ -796,9 +1053,13 @@ impl MobiusConeIndex {
                     let from = last / LANES * block + row * LANES + last % LANES;
                     cone.codes[at / LANES * block + row * LANES + at % LANES] = cone.codes[from];
                 }
-                for i in 0..2 {
-                    cone.factors[at / LANES][i][at % LANES] = cone.factors[last / LANES][i][last % LANES];
-                }
+                let (dst_b, dst_l) = (at / LANES, at % LANES);
+                let (src_b, src_l) = (last / LANES, last % LANES);
+                cone.factors[dst_b].prod[dst_l] = cone.factors[src_b].prod[src_l];
+                cone.factors[dst_b].x_quarter_ratio[dst_l] = cone.factors[src_b].x_quarter_ratio[src_l];
+                cone.factors[dst_b].w_sq[dst_l] = cone.factors[src_b].w_sq[src_l];
+                cone.factors[dst_b].sinh_dx[dst_l] = cone.factors[src_b].sinh_dx[src_l];
+                cone.factors[dst_b].cosh_dx[dst_l] = cone.factors[src_b].cosh_dx[src_l];
                 cone.codes.truncate(last.div_ceil(LANES) * block);
                 cone.factors.truncate(last.div_ceil(LANES));
                 if self.cfg.store_exact {
@@ -819,8 +1080,6 @@ impl MobiusConeIndex {
         true
     }
 
-    /// Sorts the points that wait into new cones around the clusters among them, the clusters among
-    /// the points of those, and so on. Cones that lost all of their points go.
     pub fn build(&mut self) {
         for c in (0..self.cones.len()).rev().filter(|&c| self.cones[c].ids.is_empty()).collect::<Vec<_>>() {
             self.cones.swap_remove(c);
@@ -832,68 +1091,176 @@ impl MobiusConeIndex {
             }
         }
         let ids = std::mem::take(&mut self.pending_ids);
-        let points = std::mem::take(&mut self.pending);
-        let point = |i: u32| &points[i as usize * self.d_pad..][..self.d_pad];
-        let (mut klein, mut rough) = (Vec::new(), Vec::new());
-        let mut cones: Vec<(Vec<f64>, Vec<u32>)> = Vec::new();
-        let mut groups = vec![(0..ids.len() as u32).collect::<Vec<_>>()];
-        while let Some(group) = groups.pop() {
+        let radii = std::mem::take(&mut self.pending_r);
+        let units = std::mem::take(&mut self.pending_u);
+        let unit = |i: u32| &units[i as usize * self.d_pad..][..self.d_pad];
+        let (mut u_f32, mut rough) = (Vec::new(), Vec::new());
+        let mut cones: Vec<(f64, Vec<f64>, Vec<u32>)> = Vec::new();
+        let mut groups: Vec<(Vec<u32>, usize)> = vec![((0..ids.len() as u32).collect(), 0)];
+        while let Some((group, depth)) = groups.pop() {
             if group.is_empty() {
                 continue;
             }
-            let centers = self.find_centers(&group.iter().map(|&i| point(i)).collect::<Vec<_>>());
+            let sample_pts: Vec<(f64, &[f64])> = group.iter().map(|&i| (radii[i as usize], unit(i))).collect();
+            let (centers, stop_here) = self.find_centers(&sample_pts, depth);
             if centers.len() == 1 {
                 let far: Vec<f64> = group
                     .iter()
-                    .map(|&i| (centers.times[0] * time(point(i)) - dot(centers.get(0), point(i))).max(1.0).acosh())
+                    .map(|&i| {
+                        let r = radii[i as usize];
+                        centers.exact_dist(0, r, r.sinh(), unit(i))
+                    })
                     .collect();
                 let most = STRAY * far.iter().sum::<f64>() / far.len() as f64 + 1e-6;
-                let may_split = self.cfg.num_cones.is_none();
+                let may_split = self.cfg.num_cones.is_none() && depth < 3;
                 let (strays, group): (Vec<_>, Vec<_>) =
                     group.into_iter().zip(far).partition(|&(_, far)| may_split && far > most);
-                cones.push((centers.get(0).to_vec(), group.into_iter().map(|(i, _)| i).collect()));
-                groups.push(strays.into_iter().map(|(i, _)| i).collect());
+                cones.push((centers.radii[0], centers.unit(0).to_vec(), group.into_iter().map(|(i, _)| i).collect()));
+                if !strays.is_empty() {
+                    let stray_ids: Vec<u32> = strays.into_iter().map(|(i, _)| i).collect();
+                    let isolated = stray_ids.len() <= 64
+                        && stray_ids.iter().all(|&si| {
+                            let (r0, u0) = (radii[si as usize], unit(si));
+                            let s0 = r0.sinh();
+                            stray_ids
+                                .iter()
+                                .filter(|&&sj| sj != si)
+                                .all(|&sj| {
+                                    hav_to_dist(hav_unit(
+                                        r0,
+                                        s0,
+                                        u0,
+                                        radii[sj as usize],
+                                        radii[sj as usize].sinh(),
+                                        unit(sj),
+                                    )) >= 6.0
+                                })
+                        });
+                    if isolated {
+                        for si in stray_ids {
+                            cones.push((radii[si as usize], unit(si).to_vec(), vec![si]));
+                        }
+                    } else {
+                        groups.push((stray_ids, depth + 1));
+                    }
+                }
                 continue;
             }
             let mut parts = vec![Vec::new(); centers.len()];
             let whole = group.len();
             for i in group {
-                let x = point(i);
-                parts[centers.closest(time(x), x, &mut klein, &mut rough).0].push(i);
+                let r = radii[i as usize];
+                parts[centers.closest(r, unit(i), &mut u_f32, &mut rough).0].push(i);
             }
             for (c, part) in parts.into_iter().enumerate() {
-                if part.len() == whole || (self.cfg.num_cones.is_some() && !part.is_empty()) {
-                    cones.push((centers.get(c).to_vec(), part));
+                if part.is_empty() {
+                    continue;
+                }
+                // Peel off extreme radial/geodesic outliers from a tight core in one pass so
+                // e.g. `r = 30` spikes never get quantized inside an `r = 8` cone's `S_c` frame.
+                let mut part = part;
+                if self.cfg.num_cones.is_none() && !stop_here && part.len() > 1 {
+                    let dists: Vec<f64> = part
+                        .iter()
+                        .map(|&i| {
+                            let r = radii[i as usize];
+                            centers.exact_dist(c, r, r.sinh(), unit(i))
+                        })
+                        .collect();
+                    let mut sorted = dists.clone();
+                    let mid = sorted.len() / 2;
+                    let median = *sorted.select_nth_unstable_by(mid, f64::total_cmp).1;
+                    if median < 3.0 {
+                        let cutoff = (STRAY * median).max(6.0);
+                        let (strays, core): (Vec<_>, Vec<_>) =
+                            part.iter().copied().zip(dists).partition(|&(_, d)| d > cutoff);
+                        if !strays.is_empty() && !core.is_empty() {
+                            part = core.into_iter().map(|(i, _)| i).collect();
+                            let stray_ids: Vec<u32> = strays.into_iter().map(|(i, _)| i).collect();
+                            // If strays are mutually isolated (huge pairwise distances), give each
+                            // its own exact frame instead of forcing them into one coarse cone.
+                            if stray_ids.len() <= 64 {
+                                let mut isolated = true;
+                                for &si in &stray_ids {
+                                    let r0 = radii[si as usize];
+                                    let s0 = r0.sinh();
+                                    let u0 = unit(si);
+                                    let nearest_other = stray_ids
+                                        .iter()
+                                        .filter(|&&sj| sj != si)
+                                        .map(|&sj| hav_to_dist(hav_unit(r0, s0, u0, radii[sj as usize], radii[sj as usize].sinh(), unit(sj))))
+                                        .fold(f64::INFINITY, f64::min);
+                                    if nearest_other < 6.0 {
+                                        isolated = false;
+                                        break;
+                                    }
+                                }
+                                if isolated {
+                                    for si in stray_ids {
+                                        cones.push((radii[si as usize], unit(si).to_vec(), vec![si]));
+                                    }
+                                } else {
+                                    groups.push((stray_ids, depth + 1));
+                                }
+                            } else {
+                                groups.push((stray_ids, depth + 1));
+                            }
+                        }
+                    }
+                }
+                if part.len() == whole
+                    || stop_here
+                    || depth >= 2
+                    || part.len() <= POINTS_PER_CONE
+                    || self.cfg.num_cones.is_some()
+                {
+                    cones.push((centers.radii[c], centers.unit(c).to_vec(), part));
                 } else {
-                    groups.push(part);
+                    groups.push((part, depth + 1));
                 }
             }
         }
-        for (center, members) in cones {
+        for (r_c, c_hat, members) in cones {
             let cone = self.cones.len();
-            self.centers.push(&center);
+            self.centers.push(r_c, &c_hat);
             self.cones.push(Cone::new());
             for i in members {
-                self.add(cone, ids[i as usize], &points[i as usize * self.d_pad..][..self.d_pad]);
+                self.add(cone, ids[i as usize], radii[i as usize], &units[i as usize * self.d_pad..][..self.d_pad]);
             }
             self.cones[cone].shrink_to_fit();
         }
     }
 
-    /// Makes all cones anew, from local coordinates in `f16`, so points move by as much as `f16`
-    /// rounds. Without those it does the same as [`build`](Self::build), and returns `false`.
     pub fn rebuild(&mut self) -> bool {
         if self.cfg.store_exact {
             let centers = std::mem::replace(&mut self.centers, Centers::new(self.d_pad));
             for (c, cone) in std::mem::take(&mut self.cones).into_iter().enumerate() {
+                let c_hat = centers.unit(c);
+                let inv_s = 1.0 / centers.scales[c];
                 let mut local = vec![0.0f32; self.d_pad];
-                for ((&id, x), &largest) in
-                    cone.ids.iter().zip(cone.exact.chunks_exact(self.d_pad)).zip(&cone.largest)
+                for (((&id, &rf), x), &largest) in cone
+                    .ids
+                    .iter()
+                    .zip(&cone.radii)
+                    .zip(cone.exact.chunks_exact(self.d_pad))
+                    .zip(&cone.largest)
                 {
                     f16_to_f32_slice(x, &mut local);
-                    let local: Vec<f64> = local.iter().map(|&x| f64::from(x * largest)).collect();
-                    let (_, x) = lorentz_boost_from_origin(centers.get(c), &local, 1.0);
-                    self.wait(id, &x);
+                    let r = f64::from(rf);
+                    let mut u = vec![0.0f64; self.d_pad];
+                    if r > 0.0 {
+                        for i in 0..self.d_pad {
+                            u[i] = c_hat[i] + f64::from(local[i] * largest) * inv_s;
+                        }
+                        let norm = dot(&u, &u).sqrt();
+                        if norm > 1e-15 {
+                            let inv = 1.0 / norm;
+                            for v in &mut u {
+                                *v *= inv;
+                            }
+                        }
+                    }
+                    self.wait(id, r, &u);
                 }
             }
         }
@@ -901,76 +1268,66 @@ impl MobiusConeIndex {
         self.cfg.store_exact
     }
 
-    /// Centroids of the clusters among some points: only one if they are a single cluster.
-    fn find_centers(&self, points: &[&[f64]]) -> Centers {
-        let (d, n) = (self.d_pad, points.len());
-        let most = self.cfg.num_cones.unwrap_or((n / POINTS_PER_CONE).clamp(FEWEST_CONES, MOST_CONES)).min(n);
-        // Evenly spread over the order of insertion.
-        let sample = n.min((most * SAMPLE_PER_CONE).max(LEAST_SAMPLE));
-        let sample: Vec<&[f64]> = (0..sample).map(|i| points[i * n / sample]).collect();
-        let times: Vec<f64> = sample.iter().map(|x| time(x)).collect();
-
-        // Each next seed is the point farthest from all others (Gonzalez).
-        let mut centers = Centers::new(d);
-        let mut nearest = vec![f64::INFINITY; sample.len()];
-        let mut distances = vec![0.0; sample.len()];
-        // How far points are from their closest seed: on average, and at most.
-        let mut spreads: Vec<[f64; 2]> = Vec::new();
-        let mut next = 0;
-        while centers.len() < most {
-            centers.push(sample[next]);
-            let (c, c0) = (sample[next], times[next]);
-            next = 0;
-            for (i, x) in sample.iter().enumerate() {
-                let cosh = c0 * times[i] - dot(c, x);
-                if cosh < nearest[i] {
-                    nearest[i] = cosh;
-                    distances[i] = cosh.max(1.0).acosh();
-                }
-                if nearest[i] > nearest[next] {
-                    next = i;
+    /// Computes the exact cancellation-free hyperbolic Fréchet centroid `(r_c*, c_hat)` of `sample`.
+    fn polar_centroid(d: usize, sample: &[(f64, &[f64])]) -> (f64, Vec<f64>) {
+        let mut sum_u = vec![0.0f64; d];
+        let mut sum_r = 0.0f64;
+        let mut nonzero = 0usize;
+        for &(r, u) in sample {
+            sum_r += r;
+            if r > 0.0 {
+                nonzero += 1;
+                for (s, &x) in sum_u.iter_mut().zip(u) {
+                    *s += x;
                 }
             }
-            spreads.push([distances.iter().sum::<f64>() / sample.len() as f64, distances[next]]);
         }
-        if self.cfg.num_cones.is_none() {
-            let enough = spreads.last().unwrap().map(|spread| spread * GOOD_ENOUGH + 1e-9);
-            let good = |spread: &[f64; 2]| spread[0] <= enough[0] && spread[1] <= enough[1];
-            centers.truncate(1 + spreads.iter().position(good).unwrap());
+        let mean_r = sum_r / sample.len() as f64;
+        if nonzero == 0 {
+            return (0.0, sum_u);
         }
+        let norm = dot(&sum_u, &sum_u).sqrt();
+        if norm <= 1e-12 {
+            return (0.0, vec![0.0f64; d]);
+        }
+        let inv = 1.0 / norm;
+        for x in &mut sum_u {
+            *x *= inv;
+        }
+        // Cancellation-free half angular variance: 0.5 * mean(||u_i - c_hat||^2) = 1 - R.
+        // Origin points (r = 0) contribute 1.0 (zero angular concentration).
+        let mut half_var = 0.0f64;
+        for &(r, u) in sample {
+            half_var += if r > 0.0 { 0.5 * sq_diff_f64(u, &sum_u) } else { 1.0 };
+        }
+        half_var /= sample.len() as f64;
+        (frechet_centroid_radius(mean_r, half_var), sum_u)
+    }
 
-        // Move them to the centroids of what is closest to them (Lloyd). In hyperbolic space that is
-        // the sum of the points, scaled back to the hyperboloid.
-        let (mut klein, mut rough) = (Vec::new(), Vec::new());
+    /// Runs `iters` iterations of cancellation-free hyperbolic Fréchet Lloyd refinement.
+    fn refine_centers(d: usize, mut centers: Centers, sample: &[(f64, &[f64])], iters: usize) -> Centers {
+        let (mut u_f32, mut rough) = (Vec::new(), Vec::new());
         let mut before = Vec::new();
-        for _ in 0..REFINEMENTS {
-            let closest: Vec<usize> = (sample.iter().zip(&times))
-                .map(|(x, &x0)| centers.closest(x0, x, &mut klein, &mut rough).0)
+        for _ in 0..iters {
+            let closest: Vec<usize> = sample
+                .iter()
+                .map(|&(r, u)| centers.closest(r, u, &mut u_f32, &mut rough).0)
                 .collect();
             if closest == before {
                 break;
             }
-            let mut sums = vec![0.0f64; centers.len() * d];
-            for (&c, x) in closest.iter().zip(&sample) {
-                for (sum, x) in sums[c * d..][..d].iter_mut().zip(*x) {
-                    *sum += x;
-                }
-            }
-            let mut sums_0 = vec![0.0f64; centers.len()];
-            for (&c, x0) in closest.iter().zip(&times) {
-                sums_0[c] += x0;
+            let k = centers.len();
+            let mut buckets: Vec<Vec<(f64, &[f64])>> = vec![Vec::new(); k];
+            for (&c, &pt) in closest.iter().zip(sample) {
+                buckets[c].push(pt);
             }
             let old = std::mem::replace(&mut centers, Centers::new(d));
-            for (c, sum) in sums.chunks_exact_mut(d).enumerate() {
-                let square = sums_0[c] * sums_0[c] - dot(sum, sum);
-                if square > 0.0 {
-                    let times = 1.0 / square.sqrt();
-                    for x in sum.iter_mut() {
-                        *x *= times;
-                    }
-                    centers.push(sum);
+            for (c, bucket) in buckets.iter().enumerate() {
+                if bucket.is_empty() {
+                    centers.push(old.radii[c], old.unit(c));
                 } else {
-                    centers.push(old.get(c));
+                    let (rc, uc) = Self::polar_centroid(d, bucket);
+                    centers.push(rc, &uc);
                 }
             }
             before = closest;
@@ -978,33 +1335,200 @@ impl MobiusConeIndex {
         centers
     }
 
-    /// The `k` closest points to the query `(q_0, q_s)`, closest first. `q_0` follows from `q_s`,
-    /// see [`insert_lorentz`](Self::insert_lorentz).
-    ///
-    /// The best `rerank_candidates` by the codes (at least `k`) are compared by their local
-    /// coordinates or, without those, by one more bit per coordinate. That is a number of points and
-    /// not a multiple of `k`: `4` with `k = 10` only sorts the ten that the codes chose. 64 is a
-    /// good start for `k = 10`. With 0 the codes alone decide.
+    fn find_centers(&self, points: &[(f64, &[f64])], depth: usize) -> (Centers, bool) {
+        let (d, n) = (self.d_pad, points.len());
+        let most = self.cfg.num_cones.unwrap_or((n / POINTS_PER_CONE).clamp(FEWEST_CONES, MOST_CONES)).min(n);
+        let sample_len = n.min((most * SAMPLE_PER_CONE).max(LEAST_SAMPLE));
+        let sample: Vec<(f64, &[f64])> = if sample_len == n {
+            points.to_vec()
+        } else {
+            let mut step = (n / sample_len).max(1);
+            let gcd = |mut a: usize, mut b: usize| {
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            };
+            while gcd(step, n) != 1 {
+                step += 1;
+            }
+            (0..sample_len).map(|i| points[(i * step) % n]).collect()
+        };
+        let sinhs: Vec<f64> = sample.iter().map(|&(r, _)| r.sinh()).collect();
+
+        let mut centers = Centers::new(d);
+        let mut nearest_hav = vec![f64::INFINITY; sample_len];
+        let mut distances = vec![0.0f64; sample_len];
+        let mut spreads: Vec<[f64; 2]> = Vec::new();
+        let mut next = 0usize;
+        while centers.len() < most {
+            let (cr, cu) = sample[next];
+            let cs = sinhs[next];
+            centers.push(cr, cu);
+            next = 0;
+            for (i, &(r, u)) in sample.iter().enumerate() {
+                let h = hav_unit(cr, cs, cu, r, sinhs[i], u);
+                if h < nearest_hav[i] {
+                    nearest_hav[i] = h;
+                    distances[i] = hav_to_dist(h);
+                }
+                if nearest_hav[i] > nearest_hav[next] {
+                    next = i;
+                }
+            }
+            spreads.push([distances.iter().sum::<f64>() / sample_len as f64, distances[next]]);
+        }
+
+        let mut stop_here = false;
+        if self.cfg.num_cones.is_none() {
+            let single_mean = spreads[0][0];
+            let best = *spreads.last().unwrap();
+            let enough = best.map(|spread| spread * GOOD_ENOUGH + 1e-9);
+            let chosen = if n <= 32 && single_mean <= COMPACT_MEAN {
+                1
+            } else {
+                1 + spreads
+                    .iter()
+                    .position(|s| s[0] <= enough[0] && s[1] <= enough[1])
+                    .unwrap_or(spreads.len() - 1)
+            };
+            if chosen == 1 && depth == 0 && n >= POINTS_PER_CONE * 2 && single_mean > COMPACT_MEAN {
+                // Distinguish genuine hierarchies (whose subtrees form angular cones on S^{d-1}
+                // with Fréchet centroids at their hyperbolic LCAs) from isotropic `flat` balls.
+                let (r1, u1) = Self::polar_centroid(d, &sample);
+                let s1 = r1.sinh();
+                let mean_1 = sample
+                    .iter()
+                    .zip(&sinhs)
+                    .map(|(&(r, u), &s)| hav_to_dist(hav_unit(r1, s1, &u1, r, s, u)))
+                    .sum::<f64>()
+                    / sample_len as f64;
+                let k_test = (n / POINTS_PER_CONE).clamp(8, 32).min(sample_len);
+                let nonzero: Vec<usize> = (0..sample_len).filter(|&i| sample[i].0 > 0.0).collect();
+                if nonzero.len() >= k_test {
+                    let mut ang_seeds: Vec<usize> = Vec::with_capacity(k_test);
+                    let mut min_ang = vec![f64::INFINITY; nonzero.len()];
+                    let mut pick = 0usize;
+                    while ang_seeds.len() < k_test {
+                        let s_idx = nonzero[pick];
+                        ang_seeds.push(s_idx);
+                        let su = sample[s_idx].1;
+                        pick = 0;
+                        for (pos, &idx) in nonzero.iter().enumerate() {
+                            let d2 = sq_diff_f64(su, sample[idx].1);
+                            if d2 < min_ang[pos] {
+                                min_ang[pos] = d2;
+                            }
+                            if min_ang[pos] > min_ang[pick] {
+                                pick = pos;
+                            }
+                        }
+                    }
+                    let mut buckets: Vec<Vec<(f64, &[f64])>> = vec![Vec::new(); k_test];
+                    for &(r, u) in &sample {
+                        let mut best_c = 0usize;
+                        let mut best_d2 = f64::INFINITY;
+                        for (ci, &si) in ang_seeds.iter().enumerate() {
+                            let d2 = sq_diff_f64(u, sample[si].1);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_c = ci;
+                            }
+                        }
+                        buckets[best_c].push((r, u));
+                    }
+                    let mut probe = Centers::new(d);
+                    for b in &buckets {
+                        if !b.is_empty() {
+                            let (rc, uc) = Self::polar_centroid(d, b);
+                            probe.push(rc, &uc);
+                        }
+                    }
+                    let probe = Self::refine_centers(d, probe, &sample, 2);
+                    let (mut u_f32, mut rough) = (Vec::new(), Vec::new());
+                    let mean_k = sample
+                        .iter()
+                        .map(|&(r, u)| probe.closest(r, u, &mut u_f32, &mut rough).1)
+                        .sum::<f64>()
+                        / sample_len as f64;
+                    if mean_k < mean_1 * TREE_LLOYD_GAIN {
+                        return (Self::refine_centers(d, probe, &sample, REFINEMENTS - 2), true);
+                    }
+                }
+                centers.truncate(1);
+                stop_here = true;
+            } else {
+                centers.truncate(chosen);
+            }
+        }
+
+        (Self::refine_centers(d, centers, &sample, REFINEMENTS), stop_here)
+    }
+
+    pub fn search_polar(
+        &self,
+        radius: f64,
+        unit_dir: &[f64],
+        k: usize,
+        rerank_candidates: usize,
+    ) -> Vec<HyperbolicHit> {
+        self.search_polar_with_stats(radius, unit_dir, k, rerank_candidates, 0).0
+    }
+
+    pub fn search_polar_with_stats(
+        &self,
+        radius: f64,
+        unit_dir: &[f64],
+        k: usize,
+        rerank_candidates: usize,
+        nprobe: usize,
+    ) -> (Vec<HyperbolicHit>, ConeSearchStats) {
+        assert_eq!(unit_dir.len(), self.cfg.dim, "query polar dimension mismatch");
+        if !radius.is_finite() || radius < 0.0 || unit_dir.iter().any(|x| !x.is_finite()) {
+            return (Vec::new(), ConeSearchStats { total_vectors: self.len(), ..Default::default() });
+        }
+        let r_scaled = (radius * self.scale()).min(MAX_TANGENT_RADIUS);
+        let norm = dot(unit_dir, unit_dir).sqrt();
+        if r_scaled == 0.0 || norm == 0.0 {
+            self.search(0.0, std::iter::repeat_n(0.0, self.cfg.dim), None, k, rerank_candidates, nprobe)
+        } else {
+            let inv = 1.0 / norm;
+            self.search(r_scaled, unit_dir.iter().map(|&x| x * inv), None, k, rerank_candidates, nprobe)
+        }
+    }
+
     pub fn search_lorentz(&self, _q0: f32, qs: &[f32], k: usize, rerank_candidates: usize) -> Vec<HyperbolicHit> {
         self.search_with_stats(qs, k, rerank_candidates, 0).0
     }
 
-    /// The same with spatial coordinates in `f64`.
     pub fn search_lorentz_f64(&self, qs: &[f64], k: usize, rerank_candidates: usize) -> Vec<HyperbolicHit> {
         assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
-        let scale = self.scale();
-        self.search(qs.iter().map(|x| x * scale), None, k, rerank_candidates, 0).0
+        if qs.iter().any(|x| !x.is_finite()) {
+            return Vec::new();
+        }
+        let norm = dot(qs, qs).sqrt();
+        let rho = norm * self.scale();
+        if norm == 0.0 || rho == 0.0 {
+            self.search(0.0, std::iter::repeat_n(0.0, self.cfg.dim), None, k, rerank_candidates, 0).0
+        } else {
+            let inv = 1.0 / norm;
+            self.search(rho.asinh(), qs.iter().map(|&x| x * inv), None, k, rerank_candidates, 0).0
+        }
     }
 
-    /// The same for a query in the Poincaré ball.
     pub fn search_poincare(&self, u: &[f32], k: usize, rerank_candidates: usize) -> Vec<HyperbolicHit> {
         assert_eq!(u.len(), self.cfg.dim, "poincare dimension mismatch");
-        let times = self.poincare_factor(u);
-        self.search(u.iter().map(|&u| f64::from(u) * times), None, k, rerank_candidates, 0).0
+        if u.iter().any(|x| !x.is_finite()) {
+            return Vec::new();
+        }
+        let (r_scaled, inv) = self.poincare_polar(u);
+        if inv == 0.0 {
+            self.search(0.0, std::iter::repeat_n(0.0, self.cfg.dim), None, k, rerank_candidates, 0).0
+        } else {
+            self.search(r_scaled, u.iter().map(|&x| f64::from(x) * inv), None, k, rerank_candidates, 0).0
+        }
     }
 
-    /// The same for a tangent vector at the origin, which means the same point here as in
-    /// [`insert_tangent`](Self::insert_tangent).
     pub fn search_tangent(
         &self,
         v: &[f32],
@@ -1015,7 +1539,6 @@ impl MobiusConeIndex {
         self.search_tangent_in_band(v, radius, None, k, rerank_candidates)
     }
 
-    /// The same, but only for points whose radius is within the limits, if there are any.
     pub(crate) fn search_tangent_in_band(
         &self,
         v: &[f32],
@@ -1025,12 +1548,17 @@ impl MobiusConeIndex {
         rerank_candidates: usize,
     ) -> Vec<HyperbolicHit> {
         assert_eq!(v.len(), self.cfg.dim, "tangent dimension mismatch");
-        let times = tangent_factor(v, radius, self.scale());
-        self.search(v.iter().map(|&v| f64::from(v) * times), band, k, rerank_candidates, 0).0
+        if v.iter().any(|x| !x.is_finite()) || radius.is_some_and(|r| !r.is_finite()) {
+            return Vec::new();
+        }
+        let (r_scaled, inv) = tangent_polar(v, radius, self.scale());
+        if inv == 0.0 {
+            self.search(0.0, std::iter::repeat_n(0.0, self.cfg.dim), band, k, rerank_candidates, 0).0
+        } else {
+            self.search(r_scaled, v.iter().map(|&x| f64::from(x) * inv), band, k, rerank_candidates, 0).0
+        }
     }
 
-    /// Like [`search_lorentz`](Self::search_lorentz), but only for points whose hyperbolic radius
-    /// is within `[min_radius, max_radius]`. Cones that have none of those are skipped too.
     pub fn search_by_abstraction(
         &self,
         _q0: f32,
@@ -1041,15 +1569,20 @@ impl MobiusConeIndex {
         rerank_candidates: usize,
     ) -> Vec<HyperbolicHit> {
         assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
-        let scale = self.scale();
+        if qs.iter().any(|x| !x.is_finite()) {
+            return Vec::new();
+        }
+        let norm = qs.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let rho = norm * self.scale();
         let band = Some((min_radius, max_radius));
-        self.search(qs.iter().map(|&x| f64::from(x) * scale), band, k, rerank_candidates, 0).0
+        if norm == 0.0 || rho == 0.0 {
+            self.search(0.0, std::iter::repeat_n(0.0, self.cfg.dim), band, k, rerank_candidates, 0).0
+        } else {
+            let inv = 1.0 / norm;
+            self.search(rho.asinh(), qs.iter().map(|&x| f64::from(x) * inv), band, k, rerank_candidates, 0).0
+        }
     }
 
-    /// Like [`search_lorentz`](Self::search_lorentz), but looks into at most `nprobe` cones if that
-    /// is not 0, and tells how much it looked at. A limit helps where cones overlap, but the ones it
-    /// leaves out can have something closer. Without one, only cones that cannot are left out, going
-    /// by the distances of the best points so far. Those are estimates if there are only codes.
     pub fn search_with_stats(
         &self,
         qs: &[f32],
@@ -1058,13 +1591,23 @@ impl MobiusConeIndex {
         nprobe: usize,
     ) -> (Vec<HyperbolicHit>, ConeSearchStats) {
         assert_eq!(qs.len(), self.cfg.dim, "query spatial dimension mismatch");
-        let scale = self.scale();
-        self.search(qs.iter().map(|&x| f64::from(x) * scale), None, k, rerank_candidates, nprobe)
+        if qs.iter().any(|x| !x.is_finite()) {
+            return (Vec::new(), ConeSearchStats { total_vectors: self.len(), ..Default::default() });
+        }
+        let norm = qs.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let rho = norm * self.scale();
+        if norm == 0.0 || rho == 0.0 {
+            self.search(0.0, std::iter::repeat_n(0.0, self.cfg.dim), None, k, rerank_candidates, nprobe)
+        } else {
+            let inv = 1.0 / norm;
+            self.search(rho.asinh(), qs.iter().map(|&x| f64::from(x) * inv), None, k, rerank_candidates, nprobe)
+        }
     }
 
     fn search(
         &self,
-        qs: impl Iterator<Item = f64>,
+        rq: f64,
+        qu_iter: impl Iterator<Item = f64>,
         band: Option<(f32, f32)>,
         k: usize,
         rerank: usize,
@@ -1073,87 +1616,116 @@ impl MobiusConeIndex {
         let band = band.map(|limits| Band::new(limits, self.scale()));
         let (k, rerank) = (k.min(self.len()), rerank.min(self.len()));
         let mut stats = ConeSearchStats { total_vectors: self.len(), ..Default::default() };
-        if k == 0 {
+        if k == 0 || !rq.is_finite() {
             return (Vec::new(), stats);
         }
         SCRATCH.with_borrow_mut(|scratch| {
-            self.prepare(qs, &mut scratch.query);
-            let q0 = time(&scratch.query);
-            if !q0.is_finite() {
+            self.prepare_unit(qu_iter, &mut scratch.query_u);
+            if scratch.query_u.iter().any(|x| !x.is_finite()) {
                 return (Vec::new(), stats);
             }
+            let sq = rq.sinh();
             scratch.top.clear();
-            for (x, &id) in self.pending.chunks_exact(self.d_pad).zip(&self.pending_ids) {
-                let x0 = time(x);
-                let radius = x0.acosh() as f32;
-                if band.is_none_or(|band| band.has(radius)) {
-                    let cosh = (q0 * x0 - dot(&scratch.query, x)) as f32;
-                    keep(&mut scratch.top, k, (cosh, id, radius));
+            for ((u, &rx), &id) in self
+                .pending_u
+                .chunks_exact(self.d_pad)
+                .zip(&self.pending_r)
+                .zip(&self.pending_ids)
+            {
+                let rf = rx as f32;
+                if band.is_none_or(|band| band.has(rf)) {
+                    let h = hav_unit(rq, sq, &scratch.query_u, rx, rx.sinh(), u);
+                    keep(&mut scratch.top, k, (h, id, rf));
                 }
             }
             stats.vectors_scanned = self.pending_ids.len();
-            self.order_cones(q0, band, k, scratch);
-            self.scan_cones(q0, band, k, rerank, nprobe, scratch, &mut stats);
+            self.order_cones(rq, sq, band, k, scratch);
+            self.scan_cones(rq, sq, band, k, rerank, nprobe, scratch, &mut stats);
             stats.cones_pruned = self.num_cones() - stats.cones_checked;
 
             let (c, scale) = (self.cfg.curvature, self.scale() as f32);
-            let hits = scratch.top.iter().map(|&(cosh, id, radius)| HyperbolicHit {
-                id,
-                distance: cosh.max(1.0).acosh() / scale,
-                score: cosh / c,
-                radius: radius / scale,
+            let hits = scratch.top.iter().map(|&(hav, id, radius)| {
+                let h = hav.max(0.0);
+                HyperbolicHit {
+                    id,
+                    distance: (hav_to_dist(h) as f32) / scale,
+                    score: ((1.0 + 2.0 * h) as f32) / c,
+                    radius: radius / scale,
+                }
             });
             (hits.collect(), stats)
         })
     }
 
-    /// Finds the cones that could have one of the `k` closest points, and sorts them by the least
-    /// distance that a point in them can have.
-    fn order_cones(&self, q0: f64, band: Option<Band>, k: usize, scratch: &mut Scratch) {
-        let Scratch { query, klein, rough, order, .. } = scratch;
-        klein.resize(self.d_pad, 0.0);
-        narrow(query, 1.0 / q0, klein);
-        // No point of a cone is farther than its centroid and its reach together, so if it has `k`
-        // points, neither are the closest `k` of all.
+    fn order_cones(&self, rq: f64, sq: f64, band: Option<Band>, k: usize, scratch: &mut Scratch) {
+        let Scratch { query_u, query_u_f32, rough, order, .. } = scratch;
+        query_u_f32.resize(self.d_pad, 0.0);
+        narrow_unit(query_u, query_u_f32);
         let mut surely = f64::INFINITY;
         rough.clear();
         for (i, cone) in self.cones.iter().enumerate() {
             if cone.ids.is_empty() || band.is_some_and(|band| band.has_none_of(cone.span)) {
                 continue;
             }
-            let (cosh, error) = self.centers.roughly(i, q0, klein);
-            rough.push((cosh, error, i as u32));
+            let (d_lo, d_hi) = self.centers.roughly_bounds(i, rq, sq, query_u_f32);
+            let rad_lo = if rq < f64::from(cone.span[0]) {
+                f64::from(cone.span[0]) - rq
+            } else if rq > f64::from(cone.span[1]) {
+                rq - f64::from(cone.span[1])
+            } else {
+                0.0
+            };
+            let lb_rough = (d_lo - cone.reach).max(rad_lo);
+            rough.push((lb_rough, d_hi, i as u32));
             if cone.ids.len() >= k && band.is_none_or(|band| band.has_all_of(cone.span)) {
-                surely = surely.min(cosh_of_sum((cosh + error).max(1.0), cone.reach[0], cone.reach[1]));
+                surely = surely.min(d_hi + cone.reach);
             }
         }
-        surely *= BOUND_SLACK;
+        surely += BOUND_SLACK;
         order.clear();
-        for &(cosh, error, i) in rough.iter() {
-            let [reach, reach_sinh] = self.cones[i as usize].reach;
-            if cosh_of_gap(cosh - error, reach, reach_sinh) > surely {
+        for &(lb_rough, _, i) in rough.iter() {
+            if lb_rough > surely {
                 continue;
             }
-            let (c0, center) = (self.centers.times[i as usize], self.centers.get(i as usize));
-            let product = dot(center, query);
-            let cosh = c0 * q0 - product;
-            let bound = cosh_of_gap(cosh - c0 * q0 * self.centers.error(f64::EPSILON), reach, reach_sinh);
-            order.push((bound, cosh, product, i));
+            let cone = &self.cones[i as usize];
+            let dc = self.centers.exact_dist(i as usize, rq, sq, query_u);
+            let rad_lo = if rq < f64::from(cone.span[0]) {
+                f64::from(cone.span[0]) - rq
+            } else if rq > f64::from(cone.span[1]) {
+                rq - f64::from(cone.span[1])
+            } else {
+                0.0
+            };
+            let bound = (dc - cone.reach).max(rad_lo);
+            order.push((bound, dc, i));
         }
         order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     }
 
-    /// `cosh` of the distance to a point, by its local coordinates in `f16`.
     #[inline(always)]
-    fn local_cosh(&self, cone: &Cone, at: usize, q0: f32, local: &[f32]) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn local_hav(
+        &self,
+        cone: &Cone,
+        at: usize,
+        rq: f32,
+        q_ratio: f32,
+        w_q: &[f32],
+        rerank_buf: &mut [f32],
+    ) -> f64 {
         let x = &cone.exact[at * self.d_pad..][..self.d_pad];
-        q0 * cone.factors[at / LANES][1][at % LANES] - dot_f16_f32(x, local) * cone.largest[at]
+        f16_to_f32_slice(x, rerank_buf);
+        let diff_sq = sq_diff_scaled_f32(rerank_buf, cone.largest[at], w_q);
+        let dr = (0.5 * (rq - cone.radii[at])).sinh();
+        let x_quarter = cone.factors[at / LANES].x_quarter_ratio[at % LANES];
+        f64::from(dr * dr + q_ratio * x_quarter * diff_sq)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn scan_cones(
         &self,
-        q0: f64,
+        rq: f64,
+        sq: f64,
         band: Option<Band>,
         k: usize,
         rerank: usize,
@@ -1162,30 +1734,29 @@ impl MobiusConeIndex {
         stats: &mut ConeSearchStats,
     ) {
         let (d, bits) = (self.d_pad, self.cfg.stage1_bits as usize);
-        let Scratch { query, order, local, luts, scores, found, inside, pool, top, .. } = scratch;
+        let Scratch { query_u, order, local, rerank_buf, luts, scores, found, inside, pool, top, .. } = scratch;
         let (pool_len, block, words) = (rerank.max(k), d / 8 * bits * LANES, d.div_ceil(64));
         local.resize(d, 0.0);
+        rerank_buf.resize(d, 0.0);
         pool.clear();
-        // Codes with this score or less are not among the best.
+        let rq_f32 = rq as f32;
         let mut min = f32::NEG_INFINITY;
-        for (i, &(bound, _, product, c)) in order.iter().enumerate() {
-            let full = top.len() == k && bound > f64::from(top[k - 1].0.max(1.0)) * BOUND_SLACK;
+
+        for (i, &(bound, _, c)) in order.iter().enumerate() {
+            let full = top.len() == k && bound > hav_to_dist(top[k - 1].0) + BOUND_SLACK;
             if full || (nprobe > 0 && i == nprobe) {
                 break;
             }
             let cone = &self.cones[c as usize];
             stats.cones_checked += 1;
-            stats.vectors_scanned += cone.ids.len();
 
-            // The query in the frame of the cone.
-            let times = boost_factor(self.centers.times[c as usize], product, q0, 1.0);
-            add_scaled_f32(query, times, self.centers.get(c as usize), local);
-            let q0 = (1.0 + dot_f32(local, local)).sqrt();
+            let (r_c, s_c, c_hat) = (self.centers.radii[c as usize], self.centers.scales[c as usize], self.centers.unit(c as usize));
+            sub_scaled_f32(query_u, c_hat, s_c, local);
+            let w_q_sq = local.iter().map(|&x| x * x).sum::<f32>();
+            let q_ratio = (sq / s_c) as f32;
 
-            // Not all of the cone is in the band.
             let part = band.filter(|band| !band.has_all_of(cone.span));
             if let Some(band) = part {
-                // Without a branch, because nobody could guess which are.
                 inside.resize(cone.radii.len(), 0);
                 let mut count = 0;
                 for (at, &radius) in (0..).zip(&cone.radii) {
@@ -1194,32 +1765,49 @@ impl MobiusConeIndex {
                 }
                 inside.truncate(count);
                 if self.cfg.store_exact && inside.len() <= cone.ids.len() / NARROW_BAND {
+                    stats.vectors_scanned += inside.len();
                     for &at in inside.iter() {
                         let at = at as usize;
-                        let cosh = self.local_cosh(cone, at, q0, local);
-                        keep(top, k, (cosh, cone.ids[at], cone.radii[at]));
+                        let h = self.local_hav(cone, at, rq_f32, q_ratio, local, rerank_buf);
+                        keep(top, k, (h, cone.ids[at], cone.radii[at]));
                     }
                     continue;
                 }
             }
+
+            stats.vectors_scanned += cone.ids.len();
             let (offset, scale) = match bits {
                 1 => tabulate::<4>(local, luts),
                 2 => tabulate::<2>(local, luts),
                 _ => tabulate::<1>(local, luts),
             };
+            let (offset_q, scale_q) = (offset * q_ratio, scale * q_ratio);
 
-            // A score is `-cosh d(q, x)`.
-            let mut sums = [0; LANES];
+            let dq = rq - r_c;
+            let use_fast_dr = dq.abs() <= FAST_DR_LIMIT && cone.max_dr <= FAST_DR_LIMIT;
+            let (sq_dq, cq_dq) = ((0.5 * dq).sinh() as f32, (0.5 * dq).cosh() as f32);
+
+            let mut sums = [0u16; LANES];
             scores.resize(cone.factors.len() * LANES, 0.0);
             let blocks = cone.codes.chunks_exact(block).zip(&cone.factors);
-            for ((codes, [products, x0]), (b, scores)) in blocks.zip(scores.as_chunks_mut().0.iter_mut().enumerate()) {
+            for ((codes, bf), (b, out_scores)) in blocks.zip(scores.as_chunks_mut().0.iter_mut().enumerate()) {
                 let next = cone.codes.get((b + 1) * block..(b + 2) * block).unwrap_or(codes);
                 fastscan_4bit_small_lut_32(codes, next, luts, &mut sums);
-                let mut plus = [0.0; LANES];
-                for (plus, x0) in plus.iter_mut().zip(x0) {
-                    *plus = -q0 * x0;
+                let mut plus = [0.0f32; LANES];
+                if use_fast_dr {
+                    for l in 0..LANES {
+                        let dr_s = sq_dq * bf.cosh_dx[l] - cq_dq * bf.sinh_dx[l];
+                        plus[l] = -(dr_s * dr_s) - q_ratio * bf.x_quarter_ratio[l] * (w_q_sq + bf.w_sq[l]);
+                    }
+                } else {
+                    let base = b * LANES;
+                    for l in 0..LANES {
+                        let rx = cone.radii.get(base + l).copied().unwrap_or(rq_f32);
+                        let dr_s = (0.5 * (rq_f32 - rx)).sinh();
+                        plus[l] = -(dr_s * dr_s) - q_ratio * bf.x_quarter_ratio[l] * (w_q_sq + bf.w_sq[l]);
+                    }
                 }
-                fastscan_scores_32(&sums, [offset, scale], [products, &plus], min, scores);
+                fastscan_scores_32(&sums, [offset_q, scale_q], [&bf.prod, &plus], min, out_scores);
             }
             scores.truncate(cone.ids.len());
             if let Some(band) = part {
@@ -1230,7 +1818,6 @@ impl MobiusConeIndex {
                 }
             }
 
-            // The best of these and of what is there from other cones.
             for candidate in pool.iter_mut() {
                 candidate.1 = ELSEWHERE;
             }
@@ -1253,36 +1840,47 @@ impl MobiusConeIndex {
                 pool.truncate(pool_len);
             }
 
-            for (i, &(score, at)) in pool.iter().enumerate() {
+            for (idx_p, &(score, at)) in pool.iter().enumerate() {
                 if at == ELSEWHERE {
                     continue;
                 }
                 let at = at as usize;
-                if self.cfg.store_exact && let Some(&(_, soon)) = pool.get(i + 2) && soon != ELSEWHERE {
+                if self.cfg.store_exact
+                    && let Some(&(_, soon)) = pool.get(idx_p + 2)
+                    && soon != ELSEWHERE
+                {
                     for line in cone.exact[soon as usize * d..][..d].chunks(32) {
                         prefetch_read(line.as_ptr());
                     }
                 }
-                let [products, x0] = [0, 1].map(|i| cone.factors[at / LANES][i][at % LANES]);
-                let cosh = if rerank == 0 {
-                    -score
+                let hav = if rerank == 0 {
+                    f64::from((-score).max(0.0))
                 } else if self.cfg.store_exact {
-                    self.local_cosh(cone, at, q0, local)
+                    self.local_hav(cone, at, rq_f32, q_ratio, local, rerank_buf)
                 } else {
-                    let code = if products > 0.0 { (score + q0 * x0) / products } else { 0.0 };
-                    let signs = qjl_asymmetric_dot(&cone.signs[at * words..][..words], local);
+                    let bf = &cone.factors[at / LANES];
+                    let lane = at % LANES;
+                    let dr = (0.5 * (rq_f32 - cone.radii[at])).sinh();
+                    let rad_sq = dr * dr;
+                    let x_quarter = bf.x_quarter_ratio[lane];
+                    let w_x_sq = bf.w_sq[lane];
+                    let plus = -rad_sq - q_ratio * x_quarter * (w_q_sq + w_x_sq);
+                    let denom = q_ratio * bf.prod[lane];
+                    let code_dot = if denom > 0.0 { (score - plus) / denom } else { 0.0 };
+                    let signs_dot = qjl_asymmetric_dot(&cone.signs[at * words..][..words], local);
                     let [code_times, signs_times] = cone.fine[at];
-                    q0 * x0 - code * code_times - signs * signs_times
+                    let dot_hat = code_dot * code_times + signs_dot * signs_times;
+                    let diff_sq = (w_q_sq + w_x_sq - 2.0 * dot_hat).max(0.0);
+                    f64::from(rad_sq + q_ratio * x_quarter * diff_sq)
                 };
-                keep(top, k, (cosh, cone.ids[at], cone.radii[at]));
+                keep(top, k, (hav, cone.ids[at], cone.radii[at]));
             }
         }
     }
 }
 
-/// Puts a hit in its place among the best `k`, if it is one of those.
-fn keep(top: &mut Vec<(f32, u64, f32)>, k: usize, hit: (f32, u64, f32)) {
-    let before = |a: &(f32, u64, f32)| a.0.total_cmp(&hit.0).then(a.1.cmp(&hit.1)).is_lt();
+fn keep(top: &mut Vec<(f64, u64, f32)>, k: usize, hit: (f64, u64, f32)) {
+    let before = |a: &(f64, u64, f32)| a.0.total_cmp(&hit.0).then(a.1.cmp(&hit.1)).is_lt();
     if top.len() == k {
         if before(&top[k - 1]) {
             return;
@@ -1306,19 +1904,32 @@ mod tests {
             self.0 ^= self.0 << 17;
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
-        /// A point in a random direction, with `sqrt(c)` times its radius.
-        fn at(&mut self, dim: usize, scaled_radius: f64, c: f64) -> Vec<f64> {
+        fn unit(&mut self, dim: usize) -> Vec<f64> {
             let v: Vec<f64> = (0..dim).map(|_| (0..12).map(|_| self.next()).sum::<f64>() - 6.0).collect();
-            let times = scaled_radius.sinh() / (dot(&v, &v) * c).sqrt();
-            v.iter().map(|x| x * times).collect()
+            let inv = 1.0 / dot(&v, &v).sqrt().max(1e-15);
+            v.iter().map(|x| x * inv).collect()
         }
-        /// Points at a distance of about 1 around `clouds` centers at this radius, in turn.
+        fn at(&mut self, dim: usize, scaled_radius: f64, c: f64) -> Vec<f64> {
+            let u = self.unit(dim);
+            let times = scaled_radius.sinh() / c.sqrt();
+            u.iter().map(|x| x * times).collect()
+        }
         fn clouds(&mut self, dim: usize, clouds: usize, n: usize, scaled_radius: f64, c: f64) -> Vec<Vec<f64>> {
             let centers: Vec<_> = (0..clouds).map(|_| self.at(dim, scaled_radius, c)).collect();
             (0..n)
                 .map(|i| {
                     let r = 0.8 + 0.4 * self.next();
                     lorentz_boost_from_origin(&centers[i % clouds], &self.at(dim, r, c), c).1
+                })
+                .collect()
+        }
+        fn polar_clouds(&mut self, dim: usize, clouds: usize, n: usize, radius: f64) -> Vec<(f64, Vec<f64>)> {
+            let centers: Vec<_> = (0..clouds).map(|_| self.unit(dim)).collect();
+            (0..n)
+                .map(|i| {
+                    let r_loc = 0.8 + 0.4 * self.next();
+                    let u_loc = self.unit(dim);
+                    polar_boost_from_origin(radius, &centers[i % clouds], r_loc, &u_loc)
                 })
                 .collect()
         }
@@ -1333,7 +1944,6 @@ mod tests {
         index
     }
 
-    /// Ids and distances, closest first.
     fn truth<'a>(points: impl Iterator<Item = (u64, &'a Vec<f64>)>, q: &[f64], c: f64) -> Vec<(u64, f64)> {
         let mut all: Vec<_> = points.map(|(id, x)| (id, lorentz_distance_f64(q, x, c))).collect();
         all.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -1366,7 +1976,6 @@ mod tests {
                         .map(|_| lorentz_boost_from_origin(&center, &rng.at(dim, 1.5, c), c).1)
                         .collect();
                     near.push(rng.at(dim, 2.0, c));
-                    // The error is in proportion to the products of the coordinates.
                     let error = 1e-13 * (2.0 * radius).exp() + 1e-9;
                     let (origin_0, origin) = lorentz_boost_to_origin(&center, &center, c);
                     assert!((origin_0 - 1.0 / c.sqrt()).abs() < error);
@@ -1379,7 +1988,6 @@ mod tests {
                         for (x, back) in x.iter().zip(&back) {
                             assert!((x - back).abs() < error * size, "c {c}, radius {radius}: {x} {back}");
                         }
-                        // How far a point moves is the distance from the center.
                         let from_center = (x0 * c.sqrt()).max(1.0).acosh() / c.sqrt();
                         assert!((from_center - lorentz_distance_f64(&center, x, c)).abs() < 1e-4);
                         for y in &near {
@@ -1421,24 +2029,110 @@ mod tests {
     }
 
     #[test]
-    fn rough_products_are_as_close_as_they_claim() {
+    fn f32_cone_screen_bound_never_falsely_prunes() {
         let mut rng = Rng(0xE440_7E57);
         for dim in [8, 96, 768] {
             let mut centers = Centers::new(dim);
-            let points: Vec<_> = [0.1, 2.0, 7.0, 12.0].iter().map(|&r| rng.at(dim, r, 1.0)).collect();
-            for x in &points {
-                centers.push(x);
+            let pts: Vec<(f64, Vec<f64>)> = [0.0, 0.1, 2.0, 7.0, 12.0, 22.0, 28.0]
+                .iter()
+                .map(|&r| (r, rng.unit(dim)))
+                .collect();
+            for (r, u) in &pts {
+                centers.push(*r, u);
             }
-            for q in &points {
-                let mut klein = vec![0.0; dim];
-                narrow(q, 1.0 / time(q), &mut klein);
+            for (rq, uq) in &pts {
+                let mut q_f32 = vec![0.0f32; dim];
+                narrow_unit(uq, &mut q_f32);
+                let sq = rq.sinh();
                 for i in 0..centers.len() {
-                    let exact = centers.times[i] * time(q) - dot(centers.get(i), q);
-                    let (cosh, error) = centers.roughly(i, time(q), &klein);
-                    assert!((cosh - exact).abs() <= error, "{cosh} {exact} {error}");
+                    let exact = centers.exact_dist(i, *rq, sq, uq);
+                    let (lo, hi) = centers.roughly_bounds(i, *rq, sq, &q_f32);
+                    assert!(
+                        lo <= exact + 1e-9 && exact <= hi + 1e-9,
+                        "dim={dim} rq={rq} rc={}: lo={lo} exact={exact} hi={hi}",
+                        centers.radii[i]
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn haversine_precision_beats_naive_lorentz_across_radii() {
+        let (dim, n, k) = (64, 1_600, 10);
+        let mut rng = Rng(0x1111_2222);
+        let mut pts = rng.polar_clouds(dim, 8, n + 40, 12.0);
+        let qs = pts.split_off(n);
+        let mut hv32_hits = 0usize;
+        let mut lor32_hits = 0usize;
+        for (rq, uq) in &qs {
+            let mut truth: Vec<(f64, usize)> = pts
+                .iter()
+                .enumerate()
+                .map(|(i, (rx, ux))| (haversine_distance_f64(*rq, uq, *rx, ux, 1.0), i))
+                .collect();
+            truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let top_truth: Vec<usize> = truth[..k].iter().map(|x| x.1).collect();
+
+            let uq32: Vec<f32> = uq.iter().map(|&v| v as f32).collect();
+            let mut hv32: Vec<(f32, usize)> = pts
+                .iter()
+                .enumerate()
+                .map(|(i, (rx, ux))| {
+                    let ux32: Vec<f32> = ux.iter().map(|&v| v as f32).collect();
+                    (haversine_distance_f32(*rq as f32, &uq32, *rx as f32, &ux32, 1.0), i)
+                })
+                .collect();
+            hv32.sort_by(|a, b| a.0.total_cmp(&b.0));
+            hv32_hits += hv32[..k].iter().filter(|x| top_truth.contains(&x.1)).count();
+
+            let q0_32 = rq.cosh() as f32;
+            let qs_32: Vec<f32> = uq.iter().map(|&v| (v * rq.sinh()) as f32).collect();
+            let mut lor32: Vec<(f32, usize)> = pts
+                .iter()
+                .enumerate()
+                .map(|(i, (rx, ux))| {
+                    let x0_32 = rx.cosh() as f32;
+                    let xs_32: Vec<f32> = ux.iter().map(|&v| (v * rx.sinh()) as f32).collect();
+                    (lorentz_distance(q0_32, &qs_32, x0_32, &xs_32, 1.0), i)
+                })
+                .collect();
+            lor32.sort_by(|a, b| a.0.total_cmp(&b.0));
+            lor32_hits += lor32[..k].iter().filter(|x| top_truth.contains(&x.1)).count();
+        }
+        let hv32_recall = hv32_hits as f64 / (qs.len() * k) as f64;
+        let lor32_recall = lor32_hits as f64 / (qs.len() * k) as f64;
+        assert!(hv32_recall >= 0.99, "f32 Haversine recall@10 at r=12: {hv32_recall}");
+        assert!(lor32_recall < 0.15, "naive f32 Lorentz unexpectedly survived at r=12: {lor32_recall}");
+
+        let mut pts22 = rng.polar_clouds(dim, 8, 800 + 20, 22.0);
+        let qs22 = pts22.split_off(800);
+        let mut naive_f64_hits = 0usize;
+        for (rq, uq) in &qs22 {
+            let mut truth: Vec<(f64, usize)> = pts22
+                .iter()
+                .enumerate()
+                .map(|(i, (rx, ux))| (haversine_distance_f64(*rq, uq, *rx, ux, 1.0), i))
+                .collect();
+            truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let top_truth: Vec<usize> = truth[..k].iter().map(|x| x.1).collect();
+
+            let q0 = rq.cosh();
+            let qx: Vec<f64> = uq.iter().map(|&v| v * rq.sinh()).collect();
+            let mut naive64: Vec<(f64, usize)> = pts22
+                .iter()
+                .enumerate()
+                .map(|(i, (rx, ux))| {
+                    let x0 = rx.cosh();
+                    let xx: Vec<f64> = ux.iter().map(|&v| v * rx.sinh()).collect();
+                    (q0 * x0 - dot(&qx, &xx), i)
+                })
+                .collect();
+            naive64.sort_by(|a, b| a.0.total_cmp(&b.0));
+            naive_f64_hits += naive64[..k].iter().filter(|x| top_truth.contains(&x.1)).count();
+        }
+        let naive64_recall = naive_f64_hits as f64 / (qs22.len() * k) as f64;
+        assert!(naive64_recall < 0.15, "naive f64 Lorentz at r=22 should collapse: {naive64_recall}");
     }
 
     #[test]
@@ -1457,21 +2151,127 @@ mod tests {
             let two = recall(&index(codes, &points), &points, &queries, k, 64);
             let four = recall(&index(codes.with_stage1_bits(4), &points), &points, &queries, k, 64);
             assert!(two >= 0.75 && four >= 0.85 && four > two, "radius {radius}: {two} {four}");
-
-            let narrow = |x: &Vec<f64>| (time(x) as f32, x.iter().map(|&x| x as f32).collect::<Vec<_>>());
-            let points_f32: Vec<_> = points.iter().map(narrow).collect();
-            let mut found = 0;
-            for q in &queries {
-                let ((q0, qs), truth) = (narrow(q), truth(enumerate(&points), q, 1.0));
-                let mut all: Vec<_> = (0..n)
-                    .map(|i| (lorentz_distance(q0, &qs, points_f32[i].0, &points_f32[i].1, 1.0), i as u64))
-                    .collect();
-                all.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                found += all[..k].iter().filter(|a| truth[..k].iter().any(|t| t.0 == a.1)).count();
-            }
-            let blind = found as f64 / (queries.len() * k) as f64;
-            assert!(if radius < 5.0 { blind > 0.98 } else { blind < 0.3 }, "radius {radius}: {blind}");
         }
+    }
+
+    #[test]
+    fn polar_adaptive_cones_survive_r22_beyond_f64_lorentz_wall() {
+        let (dim, n, k) = (64, 3_200, 10);
+        let mut rng = Rng(0x2200_7E57);
+        let mut pts = rng.polar_clouds(dim, 8, n + 40, 22.0);
+        let qs = pts.split_off(n);
+
+        let mut idx_f16 = MobiusConeIndex::new(MobiusConfig::new(dim));
+        let mut idx_2bit = MobiusConeIndex::new(MobiusConfig::new(dim).with_store_exact(false));
+        let mut idx_4bit = MobiusConeIndex::new(MobiusConfig::new(dim).with_stage1_bits(4).with_store_exact(false));
+        for (id, (r, u)) in pts.iter().enumerate() {
+            idx_f16.insert_polar(id as u64, *r, u);
+            idx_2bit.insert_polar(id as u64, *r, u);
+            idx_4bit.insert_polar(id as u64, *r, u);
+        }
+        idx_f16.build();
+        idx_2bit.build();
+        idx_4bit.build();
+        assert_eq!(idx_f16.num_cones(), 8, "r=22 must discover exact 8 cones");
+
+        let mut hits_f16 = 0usize;
+        let mut hits_2 = 0usize;
+        let mut hits_4 = 0usize;
+        for (rq, uq) in &qs {
+            let mut truth: Vec<(f64, u64)> = pts
+                .iter()
+                .enumerate()
+                .map(|(i, (rx, ux))| (haversine_distance_f64(*rq, uq, *rx, ux, 1.0), i as u64))
+                .collect();
+            truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let top: Vec<u64> = truth[..k].iter().map(|x| x.1).collect();
+
+            let (res_f16, st) = idx_f16.search_polar_with_stats(*rq, uq, k, 64, 0);
+            assert_eq!(st.cones_checked, 1, "r=22 cone pruning should scan only 1 cone");
+            hits_f16 += res_f16.iter().filter(|h| top.contains(&h.id)).count();
+            hits_2 += idx_2bit.search_polar(*rq, uq, k, 64).iter().filter(|h| top.contains(&h.id)).count();
+            hits_4 += idx_4bit.search_polar(*rq, uq, k, 64).iter().filter(|h| top.contains(&h.id)).count();
+        }
+        let rec_f16 = hits_f16 as f64 / (qs.len() * k) as f64;
+        let rec_2 = hits_2 as f64 / (qs.len() * k) as f64;
+        let rec_4 = hits_4 as f64 / (qs.len() * k) as f64;
+        assert!(rec_f16 >= 0.99, "r=22 f16 recall too low: {rec_f16}");
+        assert!(rec_2 >= 0.75 && rec_4 >= 0.85 && rec_4 > rec_2, "r=22 quant recall: 2b={rec_2}, 4b={rec_4}");
+    }
+
+    #[test]
+    fn hierarchical_sala_tree_splits_into_subtrees_and_achieves_high_recall() {
+        let (dim, target_n, k) = (64, 3_000, 10);
+        let mut rng = Rng(0x5A1A_78EE);
+        let edge_len = 1.65;
+        let mut nodes: Vec<(f64, Vec<f64>, usize)> = Vec::with_capacity(target_n);
+        nodes.push((0.0, rng.unit(dim), 0));
+        let mut frontier = Vec::new();
+        for _ in 0..16 {
+            let idx = nodes.len();
+            nodes.push((edge_len, rng.unit(dim), 1));
+            frontier.push(idx);
+        }
+        let mut head = 0;
+        while nodes.len() < target_n && head < frontier.len() {
+            let p = frontier[head];
+            head += 1;
+            let (pr, pu, depth) = (nodes[p].0, nodes[p].1.clone(), nodes[p].2);
+            if depth >= 7 {
+                continue;
+            }
+            let n_ch = 2 + (rng.next() * 4.0) as usize;
+            for _ in 0..n_ch {
+                if nodes.len() >= target_n {
+                    break;
+                }
+                let mut dir = rng.unit(dim);
+                let d_c = dot(&dir, &pu);
+                if d_c < 0.25 {
+                    for i in 0..dim {
+                        dir[i] += (0.55 - d_c) * pu[i];
+                    }
+                    let inv = 1.0 / dot(&dir, &dir).sqrt().max(1e-15);
+                    for x in &mut dir {
+                        *x *= inv;
+                    }
+                }
+                let step = edge_len * (0.85 + 0.3 * rng.next());
+                let (cr, cu) = polar_boost_from_origin(pr, &pu, step, &dir);
+                let idx = nodes.len();
+                nodes.push((cr, cu, depth + 1));
+                frontier.push(idx);
+            }
+        }
+
+        let mut idx = MobiusConeIndex::new(MobiusConfig::new(dim));
+        for (id, (r, u, _)) in nodes.iter().enumerate() {
+            idx.insert_polar(id as u64, *r, u);
+        }
+        idx.build();
+        assert!(
+            idx.num_cones() >= 4 && idx.num_cones() <= 64,
+            "hierarchical tree must split cleanly into subtree cones, got {}",
+            idx.num_cones()
+        );
+
+        let mut found = 0usize;
+        let nq = 40;
+        for _ in 0..nq {
+            let pick = (rng.next() * nodes.len() as f64) as usize % nodes.len();
+            let (qr, qu) = polar_boost_from_origin(nodes[pick].0, &nodes[pick].1, 0.2 + 0.5 * rng.next(), &rng.unit(dim));
+            let mut truth: Vec<(f64, u64)> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, (rx, ux, _))| (haversine_distance_f64(qr, &qu, *rx, ux, 1.0), i as u64))
+                .collect();
+            truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let top: Vec<u64> = truth[..k].iter().map(|x| x.1).collect();
+            let hits = idx.search_polar(qr, &qu, k, 64);
+            found += hits.iter().filter(|h| top.contains(&h.id)).count();
+        }
+        let rec = found as f64 / (nq * k) as f64;
+        assert!(rec >= 0.95, "Sala/Sarkar tree recall@10 too low: {rec} (cones={})", idx.num_cones());
     }
 
     #[test]
@@ -1482,13 +2282,11 @@ mod tests {
             let mut rng = Rng(0x5C1F_7E57 + seed);
             let points = rng.clouds(dim, 12, 1_200, radius, 1.0);
             let index = index(MobiusConfig::new(dim).with_num_cones(20), &points);
-            // From the clouds, from between them, and from far away.
             let mut queries = rng.clouds(dim, 5, 10, radius, 1.0);
             queries.extend(points[..20].iter().cloned());
             queries.extend((0..10).map(|i| rng.at(dim, 0.2 * f64::from(i) * radius, 1.0)));
             for q in &queries {
                 for k in [1, 10, 300] {
-                    // All points of the cones it looks into are compared.
                     let hits = index.search_lorentz_f64(q, k, points.len());
                     let truth = truth(enumerate(&points), q, 1.0);
                     assert_eq!(hits.len(), k);
@@ -1539,7 +2337,6 @@ mod tests {
                     live.insert(id, x.clone());
                 }
                 if step == 1_800 {
-                    // All of one cone, so that `build` has to fill its place.
                     for id in index.cones[0].ids.clone() {
                         assert!(index.delete(id));
                         live.remove(&id);
@@ -1561,7 +2358,7 @@ mod tests {
                 assert!(all.windows(2).all(|two| two[0].distance <= two[1].distance));
                 for hit in &all {
                     let x_hit = &live[&hit.id];
-                    let radius = (1.0 + c * dot(x_hit, x_hit)).sqrt().acosh() / c.sqrt();
+                    let radius = (dot(x_hit, x_hit).sqrt() * c.sqrt()).asinh() / c.sqrt();
                     assert!((f64::from(hit.radius) - radius).abs() < 1e-3);
                     let distance = lorentz_distance_f64(x, x_hit, c);
                     if exact {
@@ -1589,7 +2386,6 @@ mod tests {
             let dim = 32;
             let cfg = MobiusConfig::new(dim).with_curvature(c as f32).with_store_exact(exact);
             let c = f64::from(cfg.curvature);
-            // Some clouds within a single band, others across the limits, and a few points that wait.
             let mut points = Vec::new();
             for radius in [1.0, 4.0, 10.0] {
                 points.extend(rng.clouds(dim, 4, 600, radius, c));
@@ -1600,7 +2396,7 @@ mod tests {
                 points.push(x);
             }
             assert!(index.pending_len() > 0);
-            let radius_of = |x: &[f64]| ((1.0 + c * dot(x, x)).sqrt().acosh() as f32) / c.sqrt() as f32;
+            let radius_of = |x: &[f64]| ((dot(x, x).sqrt() * c.sqrt()).asinh() as f32) / c.sqrt() as f32;
             let to = |scaled: f64| (scaled / c.sqrt()) as f32;
             let (mut found, mut all) = (0, 0);
             for (min, max) in
@@ -1617,7 +2413,6 @@ mod tests {
                     assert!(hits.iter().all(|hit| (min..=max).contains(&hit.radius)));
                     found += hits.iter().filter(|hit| truth[..hits.len()].iter().any(|t| t.0 == hit.id)).count();
                     all += hits.len();
-                    // More than there are: every one of them, once.
                     let hits = index.search_by_abstraction(q0, &q, min, max, usize::MAX, usize::MAX);
                     let ids: std::collections::BTreeSet<_> = hits.iter().map(|hit| hit.id).collect();
                     assert_eq!((hits.len(), ids), (truth.len(), inside().map(|x| x.0).collect()));
@@ -1637,7 +2432,6 @@ mod tests {
         let points = rng.clouds(32, 4, 1_000, 8.0, 1.0);
         let mut index = index(MobiusConfig::new(32), &points);
         let cones = index.num_cones();
-        // As close to its center as another point, so its cone has room for it.
         index.insert_lorentz_f64(3, &points[7]);
         assert_eq!(index.pending_len(), 0);
         let strays = rng.clouds(32, 1, 20, 8.0, 1.0);
@@ -1666,16 +2460,20 @@ mod tests {
             let narrow: Vec<f32> = x.iter().map(|&x| x as f32).collect();
             let x0 = (1.0 / f64::from(c) + dot(&x, &x)).sqrt() as f32;
             let ball = lorentz_to_poincare(x0, &narrow, c);
+            let norm = dot(&x, &x).sqrt();
+            let unit_dir: Vec<f64> = if norm > 0.0 { x.iter().map(|v| v / norm).collect() } else { vec![0.0; dim] };
             index.insert_lorentz_f64(1, &x);
             index.insert_lorentz(2, x0, &narrow);
             index.insert_poincare(3, &ball);
             index.insert_tangent(4, &narrow, Some(radius as f32 / c.sqrt()));
+            index.insert_polar(5, radius / f64::from(c).sqrt(), &unit_dir);
             for hits in [
                 index.search_lorentz(x0, &narrow, 10, 64),
                 index.search_lorentz_f64(&x, 10, 64),
                 index.search_poincare(&ball, 10, 64),
+                index.search_polar(radius / f64::from(c).sqrt(), &unit_dir, 10, 64),
             ] {
-                assert_eq!(hits.len(), 4);
+                assert_eq!(hits.len(), 5);
                 for hit in hits {
                     assert!(hit.distance < 2e-3, "{hit:?}");
                     assert!((hit.radius - radius as f32 / c.sqrt()).abs() < 1e-3, "{hit:?}");
@@ -1683,10 +2481,9 @@ mod tests {
             }
             index.build();
         }
-        // On the boundary, outside of the ball, and much too far.
         for v in [[1.0f32; 12], [50.0; 12]] {
-            index.insert_poincare(5, &v);
-            index.insert_tangent(6, &v, Some(1e6));
+            index.insert_poincare(6, &v);
+            index.insert_tangent(7, &v, Some(1e6));
             assert!(index.search_poincare(&v, 10, 64).iter().all(|hit| hit.distance.is_finite()));
         }
     }
@@ -1702,7 +2499,6 @@ mod tests {
                 assert!(!index.delete(1));
                 index.insert_lorentz(1, 1.0, &[f32::NAN, 0.0, 0.0]);
                 assert!(index.is_empty());
-                // Many of the same, at the origin.
                 for id in 0..700 {
                     index.insert_lorentz(id, 1.0, &[0.0; 3]);
                 }

@@ -1604,7 +1604,7 @@ impl AgentCognitiveIndex {
 
     /// Attaches Lorentz-Hyperbolic coordinates to an already-inserted cognitive memory,
     /// lazily initializing the opt-in index on first use. The index is a
-    /// [`MobiusConeIndex`](crate::vector::MobiusConeIndex), so radii up to 16 keep their neighbours
+    /// [`MobiusConeIndex`](crate::vector::MobiusConeIndex), so radii up to 30 keep their neighbours
     /// apart; larger ones count as 16.
     ///
     /// Every time the number of memories has doubled this makes all cones anew.
