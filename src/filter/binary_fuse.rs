@@ -4,6 +4,8 @@
 //! false-positive rate (theoretical `1/256 ≈ 0.39%`) with a 3-probe branchless
 //! XOR lookup: `(fp[h0] ^ fp[h1] ^ fp[h2]) == fingerprint(hash)`.
 
+use crate::wipe::wipe_vec;
+
 /// 8-bit 3-wise Binary Fuse Filter (Graf & Lemire, ACM JEA 2022).
 #[derive(Clone, Debug)]
 pub struct BinaryFuse8 {
@@ -71,12 +73,6 @@ fn calculate_size_factor(size: u32) -> f64 {
         return 0.0;
     }
     (0.875 + 0.22 * 1_000_000.0_f64.ln() / (size as f64).ln()).max(1.125)
-}
-
-/// Overwrites `words` before their memory goes back to the allocator.
-pub(crate) fn wipe(words: &mut [u64]) {
-    words.fill(0);
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 impl BinaryFuse8 {
@@ -220,7 +216,7 @@ impl BinaryFuse8 {
                 array_length = total_segments * segment_length;
                 segment_count_length = segment_count * segment_length;
                 t2count.resize(array_length as usize, 0);
-                wipe(&mut t2hash);
+                wipe_vec(&mut t2hash);
                 t2hash.resize(array_length as usize, 0);
                 alone.resize(array_length as usize, 0);
                 attempts = 0;
@@ -246,10 +242,9 @@ impl BinaryFuse8 {
         }
 
         // The keys can be parts of secrets, and these hashes can be turned back into them.
-        unique_keys.resize(keys.len(), 0); // The ones that `dedup` cut off too.
-        wipe(&mut unique_keys);
-        wipe(&mut t2hash);
-        wipe(&mut reverse_order);
+        wipe_vec(&mut unique_keys);
+        wipe_vec(&mut t2hash);
+        wipe_vec(&mut reverse_order);
 
         debug_assert!(segment_length.is_power_of_two());
         debug_assert_eq!(segment_length_mask, segment_length - 1);

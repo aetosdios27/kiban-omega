@@ -43,8 +43,8 @@ use crate::manifold::{DedupManifold, ManifoldError, MemoryId, ValueManifold, fas
 use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
 use crate::sched::PkIoScheduler;
 use crate::security::{
-    BlameReport, KnownSecret, Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier,
-    strip_terminal_escapes,
+    BlameReport, KnownSecret, Provenance, ProvenanceDraft, SecretGuardMode, SecretRegistry,
+    SigningKey, TrustTier, strip_terminal_escapes,
 };
 use crate::sync::AgentSyncIndex;
 use crate::transport::TransportIndex;
@@ -2250,7 +2250,9 @@ impl AgentIndexes {
 /// Unified `KibanOmega` embedded storage engine.
 pub struct KibanOmega<B: StorageBackend> {
     wal: Arc<WalEngine<B>>,
+    /// Without the `known_secrets`, which are in `secrets`.
     opts: KibanOmegaOptions,
+    secrets: SecretRegistry,
     decay_ns: DecayNamespace,
     hot_shards: Vec<RwLock<HotAgentShard>>,
     /// Lock-free `AtomicSeqlock` fast-path cache for `top_important_into(agent_id)` (`agent_id < 8192`).
@@ -2310,10 +2312,12 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// over any `StorageBackend` (`FileBackend` or `SimBackend`).
     pub fn open_with_backend(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
         let mut db = Self::open_cold(backend, opts)?;
-        db.open_hot()?;
+        // The registry has the only copy from here on. Nothing looks for them without a guard.
+        let known = std::mem::take(&mut db.opts.known_secrets);
         if db.opts.secret_guard != SecretGuardMode::Off {
-            crate::security::secret_scrub::prepare_known(&db.opts.known_secrets);
+            db.secrets = SecretRegistry::new(known);
         }
+        db.open_hot()?;
         Ok(db)
     }
 
@@ -2465,6 +2469,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         let db = Self {
             wal,
             opts: opts.clone(),
+            secrets: SecretRegistry::default(),
             decay_ns,
             hot_shards,
             decay_fast_slots,
@@ -3038,6 +3043,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         let db = Self {
             wal,
             opts: opts.clone(),
+            secrets: SecretRegistry::default(),
             decay_ns,
             hot_shards,
             decay_fast_slots,
@@ -4636,17 +4642,9 @@ impl<B: StorageBackend> KibanOmega<B> {
     fn guard_memory_text<'a>(&self, text: &'a str) -> io::Result<std::borrow::Cow<'a, str>> {
         match self.opts.secret_guard {
             SecretGuardMode::Off => Ok(std::borrow::Cow::Borrowed(text)),
-            SecretGuardMode::Redact => Ok(
-                crate::security::secret_scrub::scrub_text_cow_with_known(
-                    text,
-                    &self.opts.known_secrets,
-                ),
-            ),
+            SecretGuardMode::Redact => Ok(self.secrets.scrub(text).0),
             SecretGuardMode::Reject => {
-                if crate::security::secret_scrub::contains_secret_reject(
-                    text,
-                    &self.opts.known_secrets,
-                ) {
+                if self.secrets.refuses(text) {
                     Err(io::Error::from(io::ErrorKind::PermissionDenied))
                 } else {
                     Ok(std::borrow::Cow::Borrowed(text))
@@ -6031,8 +6029,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.opts.secret_guard
     }
 
-    pub(crate) fn known_secrets(&self) -> &[KnownSecret] {
-        &self.opts.known_secrets
+    pub(crate) fn secrets(&self) -> &SecretRegistry {
+        &self.secrets
     }
 }
 

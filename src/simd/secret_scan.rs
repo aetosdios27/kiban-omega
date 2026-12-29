@@ -23,8 +23,8 @@
 //! that hits, and at masks like `...`, the needle itself is compared.
 
 use crate::{
-    filter::binary_fuse::{BinaryFuse8, wipe},
     hardware::{ComputeGeometry, HardwareProfile, SimdTier},
+    wipe::{Wipe, wipe_vec},
 };
 
 /// Shortest token the high-entropy rule looks at (`RANDOM_MIN_LEN` in `secret_scrub`).
@@ -250,7 +250,7 @@ pub(crate) struct KnownFilter {
 }
 
 /// A needle to look for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Form<'a> {
     /// At least [`MIN_FORM`] bytes.
     Plain(&'a [u8]),
@@ -269,11 +269,15 @@ const BULLET: &[u8; 3] = "•".as_bytes().first_chunk().unwrap();
 const BULLETS: u32 = u32::MAX;
 
 /// Some bytes of a needle.
+#[derive(Clone, Copy)]
 struct Gram {
     bytes: u64,
     offset: u32,
     needle: u32,
 }
+
+// SAFETY: it only has integers.
+unsafe impl Wipe for Gram {}
 
 /// The grams of many needles, by hash.
 struct Grams {
@@ -286,8 +290,6 @@ struct Grams {
     /// on those with 32 KiB. False hits cost more than the way to the L2.
     words: Vec<u32>,
     word_bits: u32,
-    /// A second look at what `words` let through, if there are more grams than words.
-    fuse: Option<BinaryFuse8>,
     /// Sorted by hash, so that equal ones are next to each other.
     grams: Vec<Gram>,
     /// Where in `grams` the hashes begin whose top bits are the index.
@@ -302,27 +304,17 @@ fn hash(gram: u64) -> u32 {
 }
 
 impl Grams {
-    /// `words` get up to `most` bytes, a power of two, and all that a scan reads up to `room`.
-    fn new(mut grams: Vec<Gram>, most: usize, room: usize) -> Self {
+    /// `words` get up to `most` bytes, a power of two.
+    fn new(mut grams: Vec<Gram>, most: usize) -> Self {
         grams.sort_unstable_by_key(|g| (hash(g.bytes), g.bytes));
         let equal = grams.windows(2).filter(|w| w[0].bytes == w[1].bytes);
         let different = grams.len() - equal.count();
         let wanted = (different + 1).next_power_of_two().trailing_zeros().max(6);
         // `bits` takes ten more bits of the hash.
         let word_bits = wanted.min((most / size_of::<u32>()).ilog2()).min(22);
-        let room = room.saturating_sub(size_of::<u32>() << word_bits);
-        let fuse = (word_bits < wanted)
-            .then(|| {
-                let mut keys: Vec<_> = grams.iter().map(|g| g.bytes).collect();
-                let fuse = BinaryFuse8::build(&keys);
-                wipe(&mut keys);
-                fuse
-            })
-            .filter(|fuse| fuse.size_bytes() <= room);
         let mut out = Self {
             words: vec![0; 1 << word_bits],
             word_bits,
-            fuse,
             first: Vec::with_capacity((1 << word_bits) + 1),
             grams,
         };
@@ -338,11 +330,6 @@ impl Grams {
         out.first
             .resize((1 << word_bits) + 1, out.grams.len() as u32);
         out
-    }
-
-    /// How much a scan reads of this for text without any of the needles.
-    fn hot_bytes(&self) -> usize {
-        size_of_val(&self.words[..]) + self.fuse.as_ref().map_or(0, BinaryFuse8::size_bytes)
     }
 
     #[inline]
@@ -361,11 +348,6 @@ impl Grams {
 
     #[inline]
     fn compare(&self, gram: u64, at: usize, found: &mut impl FnMut(usize, usize) -> bool) -> bool {
-        if let Some(ref fuse) = self.fuse
-            && !fuse.contains(gram)
-        {
-            return false;
-        }
         let list = (hash(gram) >> (32 - self.word_bits)) as usize;
         let list = self.first[list] as usize..self.first[list + 1] as usize;
         self.grams[list].iter().any(|g| {
@@ -375,13 +357,19 @@ impl Grams {
                     .is_some_and(|start| found(g.needle as usize, start))
         })
     }
+
+    /// All of it tells something about the secrets. A gram can be computed from its hash, and
+    /// `words` and `first` have most bits of every hash.
+    fn wipe(&mut self) {
+        wipe_vec(&mut self.grams);
+        wipe_vec(&mut self.words);
+        wipe_vec(&mut self.first);
+    }
 }
 
 impl Drop for Grams {
     fn drop(&mut self) {
-        // They are parts of secrets.
-        self.grams.iter_mut().for_each(|g| g.bytes = 0);
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.wipe();
     }
 }
 
@@ -505,16 +493,16 @@ impl KnownFilter {
         };
         let rows = masked.iter().any(in_row);
         // Every needle has several samples and at most one mask, and masks are looked up less.
-        let (most, room) = (geometry.l2_tile_bytes, geometry.l2_hot_bytes);
-        let masked = Grams::new(masked, most / 4, room - most);
-        let samples = Grams::new(samples, most, room - masked.hot_bytes());
+        let most = geometry.l2_tile_bytes;
+        let masked = Grams::new(masked, most / 4);
+        let samples = Grams::new(samples, most);
         Self { samples, stride, masked, rows }
     }
 
     /// How much of the filter a scan reads for text without any of the needles.
     #[cfg(test)]
     fn hot_bytes(&self) -> usize {
-        self.samples.hot_bytes() + self.masked.hot_bytes()
+        size_of_val(&self.samples.words[..]) + size_of_val(&self.masked.words[..])
     }
 
     /// Calls `found` with a needle and where it would have to start, for every place that has the
@@ -1333,7 +1321,7 @@ mod tests {
         let mut random = Random(7);
         let mut strides = [0; 9];
         let mut places = 0;
-        let (mut tiny, mut fused) = (false, 0);
+        let (mut tiny, mut crowded) = (false, 0);
         let geometry = HardwareProfile::get().geometry;
         for _ in 0..if cfg!(debug_assertions) {
             3_000
@@ -1367,7 +1355,7 @@ mod tests {
             } else {
                 KnownFilter::new(forms)
             };
-            fused += usize::from(filter.samples.fuse.is_some());
+            crowded += usize::from(filter.samples.grams.len() > filter.samples.words.len());
             strides[filter.stride] += 1;
 
             let mut text = String::new();
@@ -1404,7 +1392,7 @@ mod tests {
         }
         assert!([2, 4, 8].iter().all(|&stride| strides[stride] > 20));
         assert!(places > 3_000);
-        assert!(fused > 100, "only {fused} filters had more grams than words");
+        assert!(crowded > 100, "only {crowded} filters had more grams than words");
     }
 
     #[test]
@@ -1440,6 +1428,18 @@ mod tests {
                     "{l2} {secrets} {words}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_wiped_filter() {
+        let forms = [Form::Plain(b"kestrel-4417-osprey"), Form::Masked(b"kest...prey", 4)];
+        let mut filter = KnownFilter::new(forms.into_iter());
+        for grams in [&mut filter.samples, &mut filter.masked] {
+            assert!(grams.words.iter().any(|&w| w != 0) && grams.first.iter().any(|&f| f != 0));
+            grams.wipe();
+            assert!(grams.words.iter().chain(&grams.first).all(|&w| w == 0));
+            assert!(grams.grams.iter().all(|g| (g.bytes, g.offset, g.needle) == (0, 0, 0)));
         }
     }
 

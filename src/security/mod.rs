@@ -43,7 +43,7 @@ pub use promotion::{
 };
 pub use provenance::{BlameReport, Provenance, ProvenanceDraft, SigningKey, TrustTier};
 pub use secret_scrub::{
-    KnownSecret, ScrubFinding, ScrubOutcome, SecretGuardMode, SecretSignal,
+    KnownSecret, ScrubFinding, ScrubOutcome, SecretGuardMode, SecretRegistry, SecretSignal,
     contains_secret_with_known, scrub_text, scrub_text_with_known,
 };
 pub use untrusted::{

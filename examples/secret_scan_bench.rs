@@ -11,9 +11,14 @@
 //! Each case walks 64 different texts, so the branch predictor cannot learn one buffer by heart.
 //! `hot` does repeat a single one, for comparison with older numbers taken that way.
 //! `read32` is the same walk with nothing but 32-byte loads, as the floor for this machine.
-//! It uses only the public API, so the same file builds against older versions of the crate.
+//!
+//! `detect` and `scrub` pass the secrets as a slice, which gets compared with the one before for
+//! every text. `registry` and `registry-scrub` are the same with a `SecretRegistry`, as the database
+//! has it. It uses only the public API. Without these two it builds against older versions.
 
-use kiban_omega::security::{KnownSecret, contains_secret_with_known, scrub_text_with_known};
+use kiban_omega::security::{
+    KnownSecret, SecretRegistry, contains_secret_with_known, scrub_text_with_known,
+};
 use std::{hint::black_box, time::Instant};
 
 const TEXTS: usize = 64;
@@ -274,13 +279,28 @@ struct Case {
     secret: bool,
 }
 
-fn run(op: &str, texts: &[String], known: &[KnownSecret], rounds: usize) -> u64 {
+fn run(op: &str, texts: &[String], registry: &SecretRegistry, rounds: usize) -> u64 {
     let mut acc = 0;
+    let known = registry.secrets();
     match op {
+        "registry" => {
+            for _ in 0..rounds {
+                for t in texts {
+                    acc += u64::from(registry.contains_secret(black_box(t)));
+                }
+            }
+        }
         "detect" => {
             for _ in 0..rounds {
                 for t in texts {
                     acc += u64::from(contains_secret_with_known(black_box(t), known));
+                }
+            }
+        }
+        "registry-scrub" => {
+            for _ in 0..rounds {
+                for t in texts {
+                    acc += black_box(registry.scrub_text(black_box(t))).text.len() as u64;
                 }
             }
         }
@@ -313,8 +333,11 @@ fn run(op: &str, texts: &[String], known: &[KnownSecret], rounds: usize) -> u64 
 }
 
 fn measure(cases: &[Case], hot: bool) {
-    let sets: Vec<_> = [0, 83, 500]
-        .map(|n| (n, known_secrets(n)))
+    let sets: Vec<_> = [0, 83, 500, 5_000]
+        .map(|n| {
+            let (raw, known) = known_secrets(n);
+            (n, (raw, SecretRegistry::new(known)))
+        })
         .into_iter()
         .collect();
     let set = |n: usize| &sets.iter().find(|(m, _)| *m == n).unwrap().1;
@@ -322,7 +345,7 @@ fn measure(cases: &[Case], hot: bool) {
         .iter()
         .map(|c| {
             let (raw, known) = set(c.known);
-            let mut t = texts(c.corpus, c.size, raw, known, c.secret);
+            let mut t = texts(c.corpus, c.size, raw, known.secrets(), c.secret);
             if hot {
                 t.truncate(1);
             }
@@ -399,15 +422,17 @@ fn main() {
         }
         "known" => {
             for corpus in CORPORA {
-                for known in [0, 83, 500] {
-                    for size in SIZES {
-                        cases.push(Case {
-                            op: "detect",
-                            corpus,
-                            size,
-                            known,
-                            secret: false,
-                        });
+                for known in [0, 83, 500, 5_000] {
+                    for op in ["detect", "registry"] {
+                        for size in SIZES {
+                            cases.push(Case {
+                                op,
+                                corpus,
+                                size,
+                                known,
+                                secret: false,
+                            });
+                        }
                     }
                 }
             }
@@ -449,6 +474,7 @@ fn main() {
                 &known,
                 text == "secret",
             );
+            let known = SecretRegistry::new(known);
             let ms: u128 = ms.parse().unwrap();
             let (start, mut rounds) = (Instant::now(), 0u64);
             while start.elapsed().as_millis() < ms {

@@ -27,3 +27,4 @@ pub mod sync;
 pub mod transport;
 pub mod vector;
 pub mod wal;
+mod wipe;
