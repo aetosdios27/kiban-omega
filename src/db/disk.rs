@@ -44,7 +44,10 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Condvar, OnceLock, Weak};
 use std::thread::JoinHandle;
 
+/// 4096 bytes is part of the on-disk format and must never change, whatever the page
+/// or sector size of the machine.
 const BLOCK: usize = 4096;
+const _: () = assert!(BLOCK == 4096);
 const GONE: u32 = u32::MAX;
 /// Current format: 4 KiB-padded blocks with restart points, in-block 64-bit checksum, and compact index.
 const MAGIC_3: &[u8; 8] = b"KIBANRN3";
