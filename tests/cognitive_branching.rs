@@ -694,3 +694,95 @@ fn merge_memory_branch_async_batches_durability_through_single_output_gate() {
         assert_eq!(main_hits(&reopened, &format!("asyncwinner{i:03}"))[0], id);
     }
 }
+
+/// Approvals are bound to the digest, so it may not change. This one is from before there was a
+/// detailed diff (commit a2fdaa5).
+#[test]
+fn diff_digest_is_what_it_always_was() {
+    let dir = Dir::new();
+    let db = dir.open();
+    let write = |branch: Option<BranchId>, text: &str, fact: Option<&str>, t: f64| {
+        let draft = ProvenanceDraft::new(TrustTier::VerifiedAgent, "agent:golden");
+        let (bt, entities, embedding) = (Bitemporal::point(t), ["Oslo"], [0.5, 1.0]);
+        match branch {
+            Some(b) => {
+                db.put_memory_on_branch(b, "kiban", text, &embedding, &entities, 0., 1., t, fact, bt, draft).unwrap();
+            }
+            None => {
+                db.put_memory_with_provenance(
+                    AGENT, "kiban", text, &embedding, &entities, 0., 1., t, fact, bt, draft,
+                )
+                .unwrap();
+            }
+        }
+    };
+    let b = db.fork_memory_branch(AGENT, "golden");
+    write(Some(b), "Ana lives in Oslo", Some("ana:city"), 2.);
+    write(Some(b), "A note", None, 3.);
+    let hex: String =
+        db.diff_memory_branch(b).unwrap().diff_digest.iter().map(|x| format!("{x:02x}")).collect();
+    assert_eq!(hex, "7f75c9b332dcb3ac26f04da9dd85a83568bb6a43e693c7b613f10979d49edcd3");
+    // Both sides of a change count.
+    let before = db.diff_memory_branch(b).unwrap().diff_digest;
+    write(None, "Ana lives in Rome", Some("ana:city"), 1.);
+    assert_ne!(db.diff_memory_branch(b).unwrap().diff_digest, before);
+}
+
+#[test]
+fn detailed_diff_shows_both_sides_and_keeps_the_digest() {
+    let dir = Dir::new();
+    let db = dir.open();
+    let write = |branch: Option<BranchId>, text: &str, scope: &str, fact: Option<&str>, t: f64, source: &str| {
+        let trust = if branch.is_some() { TrustTier::VerifiedAgent } else { TrustTier::HumanSigned };
+        let (bt, draft) = (Bitemporal::point(t), ProvenanceDraft::new(trust, source));
+        match branch {
+            Some(b) => db.put_memory_on_branch(b, scope, text, &[], &[], 0., 1., t, fact, bt, draft).unwrap().0,
+            None => db.put_memory_with_provenance(AGENT, scope, text, &[], &[], 0., 1., t, fact, bt, draft).unwrap().0,
+        }
+    };
+    let rome = write(None, "Ana lives in Rome", "people", Some("ana:city"), 10., "user:cli");
+    let gone = write(None, "An old note", "", None, 11., "user:cli");
+    let plain = db.put_memory_cognitive(AGENT, "No provenance", &[], &[], 0., 1., 12., None).unwrap().0;
+
+    let b = db.fork_memory_branch(AGENT, "detail");
+    let oslo = write(Some(b), "Ana lives in \x1b[31mOslo", "travel", Some("ana:city"), 20., "agent:\x1b[1mx");
+    let new = write(Some(b), "A new note", "", None, 21., "agent:x");
+    db.delete_memory_on_branch(b, gone).unwrap();
+    db.delete_memory_on_branch(b, plain).unwrap();
+
+    let short = db.diff_memory_branch(b).unwrap();
+    let long = db.diff_memory_branch_detailed(b).unwrap();
+    assert_eq!(long.diff_digest, short.diff_digest);
+    assert_eq!((long.source_branch, long.target_branch), (b, MAIN_BRANCH_ID));
+    assert_eq!(long.entries.iter().map(|e| e.entry.clone()).collect::<Vec<_>>(), short.entries);
+    assert_eq!(long.entries.len(), 4);
+    let find = |id| long.entries.iter().find(|e| e.entry.memory_id == id).unwrap();
+
+    let changed = find(oslo);
+    assert_eq!(changed.entry.kind, DiffKind::Modified);
+    let (before, after) = (changed.before.as_ref().unwrap(), changed.after.as_ref().unwrap());
+    assert_eq!((before.memory_id, before.agent_id, before.scope.as_str()), (rome, AGENT, "people"));
+    assert_eq!((before.bitemporal.tx_time, before.source.as_deref()), (10., Some("user:cli")));
+    assert_eq!((before.text_preview.as_str(), before.trust), ("Ana lives in Rome", Some(TrustTier::HumanSigned)));
+    assert_eq!((after.memory_id, after.agent_id, after.scope.as_str()), (oslo, AGENT, "travel"));
+    assert_eq!((after.bitemporal.tx_time, after.source.as_deref()), (20., Some("agent:x")));
+    assert_eq!((after.text_preview.as_str(), after.trust), ("Ana lives in Oslo", Some(TrustTier::VerifiedAgent)));
+
+    let added = find(new);
+    assert!(added.before.is_none() && added.after.as_ref().unwrap().text_preview == "A new note");
+    let removed = find(gone);
+    assert!(removed.after.is_none() && removed.before.as_ref().unwrap().memory_id == gone);
+    let bare = find(plain).before.as_ref().unwrap();
+    assert_eq!((bare.source.as_deref(), bare.trust), (None, None));
+
+    // After a merge, main has the branch's record. Its ID has to be the durable one.
+    let merged = db.merge_memory_branch(b).unwrap().merged_memory_ids;
+    let next = db.fork_memory_branch(AGENT, "next");
+    write(Some(next), "Ana lives in Bergen", "travel", Some("ana:city"), 30., "agent:x");
+    let diff = db.diff_memory_branch_detailed(next).unwrap();
+    let before = diff.entries[0].before.as_ref().unwrap();
+    assert!(merged.contains(&before.memory_id));
+    assert!(before.text_preview.ends_with("Oslo"));
+    db.discard_memory_branch(next).unwrap();
+    assert_eq!(db.diff_memory_branch_detailed(next).unwrap_err().kind(), ErrorKind::NotFound);
+}

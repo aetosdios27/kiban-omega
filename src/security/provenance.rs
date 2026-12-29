@@ -313,6 +313,90 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+/// What checking a memory's `KPR1` commitment showed. Only [`Self::Signed`] is proof.
+///
+/// The commitment covers [`COMMITTED_FIELDS`] and says nothing about [`UNVERIFIED_FIELDS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verification {
+    /// The memory was stored without provenance.
+    NoProvenance,
+    /// The hash matches, but it has no key. Anybody who can change the memory can make a new one,
+    /// so this only rules out accidents.
+    Unsigned,
+    /// Made with the signing key that this store was opened with, for exactly this text.
+    Signed,
+    /// Signed, but the store was opened without a key or with somebody else's.
+    KeyUnavailable,
+    /// The text or the provenance is not what the commitment was made for.
+    Mismatch,
+}
+
+impl Verification {
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::NoProvenance => "none",
+            Self::Unsigned => "unsigned",
+            Self::Signed => "signed",
+            Self::KeyUnavailable => "key_unavailable",
+            Self::Mismatch => "mismatch",
+        }
+    }
+
+    /// Whether to call the memory verified.
+    #[must_use]
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::Signed)
+    }
+
+    pub(crate) fn of(
+        provenance: Option<&Provenance>,
+        agent_id: u32,
+        id: MemoryId,
+        persisted_text: &[u8],
+        key: Option<&SigningKey>,
+    ) -> Self {
+        let Some(p) = provenance else {
+            return Self::NoProvenance;
+        };
+        if !p.signer_id.is_empty() && key.is_none_or(|k| k.id != p.signer_id) {
+            return Self::KeyUnavailable;
+        }
+        match p.verify(agent_id, id, persisted_text, key) {
+            false => Self::Mismatch,
+            true if p.signer_id.is_empty() => Self::Unsigned,
+            true => Self::Signed,
+        }
+    }
+
+    /// See [`BlameReport::commitment_valid`].
+    pub(crate) const fn commitment_valid(self) -> Option<bool> {
+        match self {
+            Self::NoProvenance => None,
+            Self::Unsigned | Self::Signed => Some(true),
+            Self::KeyUnavailable | Self::Mismatch => Some(false),
+        }
+    }
+}
+
+/// What a `KPR1` commitment is made from, by the names in [`BlameReport`] and [`Provenance`].
+pub const COMMITTED_FIELDS: &[&str] = &[
+    "agent_id",
+    "memory_id",
+    "text",
+    "trust",
+    "branch_id",
+    "source",
+    "source_hash",
+    "parent_hash",
+    "signer_id",
+];
+
+/// What a [`BlameReport`] also shows and no commitment covers. Somebody who changes these on disk
+/// is not found out by [`Verification::Signed`].
+pub const UNVERIFIED_FIELDS: &[&str] =
+    &["scope", "fact_key", "valid_from", "valid_to", "tx_time", "entities", "superseded"];
+
 /// Output of `kiban why` / [`crate::db::KibanOmega::blame_memory`]: full provenance, trust tier,
 /// terminal-sanitized text preview, and cryptographic commitment verification.
 #[derive(Clone, Debug, PartialEq)]
@@ -326,10 +410,14 @@ pub struct BlameReport {
     pub fact_key: Option<String>,
     pub bitemporal: Bitemporal,
     pub superseded: bool,
+    /// Read from the memory's search record for this report. Not part of the commitment.
+    pub entities: Vec<String>,
     pub provenance: Option<Provenance>,
-    /// `Some(true)` if provenance commitment verifies against persisted text; `Some(false)` on
-    /// tamper or missing/mismatched signing key; `None` if the record predates `KPR1`.
+    /// `Some(true)` if the commitment matches the persisted text, with or without a key;
+    /// `Some(false)` on tamper or missing/mismatched signing key; `None` without provenance.
+    /// Not enough to call a memory verified, see [`Self::verification`].
     pub commitment_valid: Option<bool>,
+    pub verification: Verification,
 }
 
 #[cfg(test)]

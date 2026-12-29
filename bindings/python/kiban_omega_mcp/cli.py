@@ -2,7 +2,7 @@
 
 Subcommands:
 - `ui [--port 0] [--no-open]`: inspect memory in a local browser
-- `why <memory_id>`: inspect verified KPR1 provenance & ANSI-safe text
+- `why <memory_id>`: inspect KPR1 provenance, whether it is verified, & ANSI-safe text
 - `log <fact_key>`: show full bitemporal version chain for a fact
 - `search <query> [--as-of <ts>] [--as-of-tx <ts>]`: hybrid & time-travel search
 - `forget-fact <fact_key>`: erase every version of a fact and purge disk bytes
@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from kiban_omega import KibanOmega, MemoryId
+
+from .keys import signing_key_or_none
 
 
 def _default_dir() -> str:
@@ -114,7 +116,8 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             # Before the lanes are counted: whoever has the store may still be creating them.
             with store_lock(args.store_dir):
                 lanes = args.num_lanes if args.num_lanes is not None else _detect_lanes(args.store_dir)
-                with KibanOmega(args.store_dir, num_lanes=lanes) as db:
+                key = signing_key_or_none(args.store_dir)
+                with KibanOmega(args.store_dir, num_lanes=lanes, signing_key=key) as db:
                     return run_ui(db, args.store_dir, args.port, args.agent_id, args.no_open)
         except StoreInUse:
             print(
@@ -124,7 +127,8 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             return 1
 
     lanes = args.num_lanes if args.num_lanes is not None else _detect_lanes(args.store_dir)
-    with KibanOmega(args.store_dir, num_lanes=lanes) as db:
+    key = signing_key_or_none(args.store_dir)
+    with KibanOmega(args.store_dir, num_lanes=lanes, signing_key=key) as db:
         if args.cmd == "why":
             mid = MemoryId.from_hex(args.memory_id)
             report = db.blame_memory(args.agent_id, mid)
@@ -137,8 +141,12 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                 prov = report.get("provenance") or {}
                 print(
                     f"id={report['memory_id']} trust={prov.get('trust', 'none')} "
-                    f"verified={report['commitment_valid']} scope={report['scope'] or '-'}"
+                    f"verified={str(report['verified']).lower()} ({report['verification']}) "
+                    f"scope={report['scope'] or '-'}"
                 )
+                if report["entities"]:
+                    print(f"entities={', '.join(report['entities'])}")
+                print(f"not covered by the signature: {', '.join(report['unverified_fields'])}")
                 print(report["safe_text"])
             return 0
 

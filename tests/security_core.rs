@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kiban_omega::cognitive::{Bitemporal, HybridWeights};
 use kiban_omega::db::{KibanOmega, KibanOmegaOptions};
 use kiban_omega::security::{
-    KnownSecret, LockState, PolicyTrust, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier,
-    TrustedPolicies, is_policy_trusted, parse_policy_lock, policy_digest, render_policy_lock,
+    COMMITTED_FIELDS, GuardAction, KnownSecret, LockState, MarkerKey, PolicyTrust, ProvenanceDraft,
+    SecretGuardMode, SecretSignal, SigningKey, TrustTier, TrustedPolicies, UNVERIFIED_FIELDS,
+    Verification, is_policy_trusted, parse_policy_lock, policy_digest, render_policy_lock,
     verify_policy_trust,
 };
 
@@ -440,4 +441,119 @@ fn policy_trust_pinning_detects_repo_policy_tampering() {
         ),
         PolicyTrust::Tampered { .. }
     ));
+}
+
+fn note(db: &KibanOmega<kiban_omega::wal::FileBackend>, text: &str) -> String {
+    let (id, _) = db.put_memory_cognitive(1, text, &[], &[], 0.0, 1.0, 100.0, None).unwrap();
+    String::from_utf8(db.get_id(id).unwrap().unwrap()).unwrap()
+}
+
+/// With one hash for everybody, a list of likely passwords is enough to read a marker, in this
+/// store, in any other and in an exported archive.
+#[test]
+fn a_weak_secret_has_another_marker_in_every_store() {
+    let weak = "Summer2026!";
+    let text = format!("Local setup uses DB_PASSWORD={weak}");
+    let (a, b) = (TempDir::new("marker_a"), TempDir::new("marker_b"));
+    let open = |dir: &TempDir| KibanOmega::open(dir.path(), KibanOmegaOptions::default()).unwrap();
+
+    let db = open(&a);
+    note(&db, "nothing to hide");
+    assert!(!a.path().join(MarkerKey::FILE).exists(), "a store without secrets needs no key");
+    let first = note(&db, &text);
+    assert!(first.starts_with("Local setup uses DB_PASSWORD=[REDACTED:kbn:env:"), "{first}");
+    assert_eq!(first, note(&db, &text), "the same secret can be recognized within a store");
+    assert_eq!(db.scrub_text(&text).text, first);
+    let archive = kiban_omega::sync::export_kbn(&db, 1, None).unwrap();
+    db.sync_all().unwrap();
+    drop(db);
+    assert_eq!(first, note(&open(&a), &text), "and after a restart");
+    let other = note(&open(&b), &text);
+    assert_ne!(first, other);
+
+    let unkeyed = &blake3::hash(weak.as_bytes()).to_hex()[..8];
+    let key = fs::read(a.path().join(MarkerKey::FILE)).unwrap();
+    assert!(!contains_subslice(&archive, &key), "the key stays out of archives");
+    for (path, bytes) in walk_all_bytes(a.path()) {
+        assert!(!contains_subslice(&bytes, weak.as_bytes()), "{path}");
+        assert!(!contains_subslice(&bytes, unkeyed.as_bytes()), "{path}");
+        assert!(path.ends_with(MarkerKey::FILE) || !contains_subslice(&bytes, &key), "{path}");
+    }
+}
+
+#[test]
+fn scrub_text_says_what_a_write_would_do() {
+    let stripe = concat!("sk_", "live_", "aaaaaaaaaaaaaaaaaaaaaaaa");
+    let text = format!("DB_PASSWORD=supersecretvalue is not {stripe} nor {stripe}");
+    let inline = format!("uses {text}");
+    let open = |dir: &TempDir, secret_guard| {
+        KibanOmega::open(dir.path(), KibanOmegaOptions { secret_guard, ..Default::default() }).unwrap()
+    };
+    let dir = TempDir::new("scrub_text");
+    let db = open(&dir, SecretGuardMode::Redact);
+    let clean = db.scrub_text("nothing here");
+    assert_eq!((clean.action, clean.text.as_str(), clean.rules.len()), (GuardAction::Pass, "nothing here", 0));
+    let scrubbed = db.scrub_text(&inline);
+    assert_eq!(scrubbed.action, GuardAction::Redact);
+    assert_eq!(scrubbed.rules, [SecretSignal::EnvKeyName, SecretSignal::ProviderPrefix]);
+    assert_eq!(scrubbed.text, note(&db, &inline));
+    drop(db);
+
+    let db = open(&dir, SecretGuardMode::Reject);
+    let refused = db.scrub_text(&inline);
+    assert_eq!((refused.action, refused.text.as_str()), (GuardAction::Reject, ""));
+    assert_eq!(refused.rules, scrubbed.rules);
+    assert!(db.put_memory_cognitive(1, &inline, &[], &[], 0.0, 1.0, 1.0, None).is_err());
+    drop(db);
+
+    let db = open(&dir, SecretGuardMode::Off);
+    let through = db.scrub_text(&inline);
+    assert_eq!((through.action, through.text), (GuardAction::Pass, inline));
+}
+
+#[test]
+fn only_a_signature_counts_as_verified() {
+    let dir = TempDir::new("verification");
+    let key = SigningKey::new("store-1", [7; 32]);
+    let open = |signing_key| {
+        KibanOmega::open(dir.path(), KibanOmegaOptions { signing_key, ..Default::default() }).unwrap()
+    };
+    let put = |db: &KibanOmega<_>, text: &str| {
+        let draft = ProvenanceDraft::new(TrustTier::VerifiedAgent, "mcp");
+        db.put_memory_with_provenance(
+            1, "kiban", text, &[], &["Ana", "Os\x1b[1mlo"], 0.0, 1.0, 100.0, None, Bitemporal::point(100.0), draft,
+        )
+        .unwrap()
+        .0
+    };
+    let db = open(None);
+    let unsigned = put(&db, "written without a key");
+    let bare = db.put_memory_cognitive(1, "no provenance", &[], &["Rome"], 0.0, 1.0, 1.0, None).unwrap().0;
+    let report = db.blame_memory(1, unsigned).unwrap();
+    assert_eq!((report.verification, report.commitment_valid), (Verification::Unsigned, Some(true)));
+    assert!(!report.verification.is_verified());
+    drop(db);
+
+    let db = open(Some(key.clone()));
+    let signed = put(&db, "written with a key");
+    let of = |id, key: Option<&SigningKey>| db.blame_memory_with_key(1, id, key).unwrap().verification;
+    assert_eq!(of(signed, Some(&key)), Verification::Signed);
+    assert!(of(signed, Some(&key)).is_verified());
+    assert_eq!(of(signed, None), Verification::KeyUnavailable);
+    assert_eq!(of(signed, Some(&SigningKey::new("store-2", [7; 32]))), Verification::KeyUnavailable);
+    assert_eq!(of(signed, Some(&SigningKey::new("store-1", [8; 32]))), Verification::Mismatch);
+    assert_eq!(of(unsigned, Some(&key)), Verification::Unsigned, "a key does not sign what is there");
+    assert_eq!(of(bare, Some(&key)), Verification::NoProvenance);
+    assert_eq!(db.blame_memory(1, bare).unwrap().commitment_valid, None);
+
+    // Entities come from the search record: also after it was rewritten, and after a restart.
+    assert_eq!(db.blame_memory(1, signed).unwrap().entities, ["Ana", "Oslo"]);
+    db.set_embeddings(1, &[(signed, &[1.0f32, 0.0][..])]).unwrap();
+    db.sync_all().unwrap();
+    drop(db);
+    let db = open(Some(key));
+    assert_eq!(db.blame_memory(1, signed).unwrap().entities, ["Ana", "Oslo"]);
+    assert_eq!(db.blame_memory(1, bare).unwrap().entities, ["Rome"]);
+    assert_eq!(db.blame_memory(1, signed).unwrap().verification, Verification::Signed);
+    assert!(COMMITTED_FIELDS.iter().all(|field| !UNVERIFIED_FIELDS.contains(field)));
 }

@@ -611,6 +611,24 @@ KoStatus ko_search_memory_branch_into(
     size_t *out_len
 );
 
+/* What the store's secret guard makes of a text, without storing it: JSON with "action" ("pass",
+ * "redact" or "reject"), "text" (null if rejected) and "rules". Release with ko_free_buf. */
+KoStatus ko_scrub_text_json(
+    KoDb *db,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
+/* ko_diff_memory_branch_json with "before" and "after" in every entry. */
+KoStatus ko_diff_memory_branch_detailed_json(
+    KoDb *db,
+    uint64_t branch_id,
+    uint8_t **out_ptr,
+    size_t *out_len
+);
+
 KoStatus ko_diff_memory_branch_json(
     KoDb *db,
     uint64_t branch_id,

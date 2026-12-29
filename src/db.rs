@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use crate::algebra::{SeqlockTable, CoreHlc, HlcStamp, ValueLocator};
 use crate::branch::{
-    AgentBranches, BranchDiff, BranchId, BranchInfo, BranchManager, BranchMergeOutcome,
+    AgentBranches, BranchDiff, BranchId, DetailedBranchDiff, BranchInfo, BranchManager, BranchMergeOutcome,
     BranchRecord, MAIN_BRANCH_ID, Marker, QuarantinedWrite, agent_of, no_ids_left,
 };
 use crate::cognitive::{
@@ -43,8 +43,8 @@ use crate::manifold::{DedupManifold, ManifoldError, MemoryId, ValueManifold, fas
 use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
 use crate::sched::PkIoScheduler;
 use crate::security::{
-    BlameReport, KnownSecret, Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier,
-    strip_terminal_escapes,
+    BlameReport, GuardAction, GuardedText, KnownSecret, MarkerKey, Provenance, ProvenanceDraft,
+    ScrubOutcome, SecretGuardMode, SigningKey, TrustTier, Verification, strip_terminal_escapes,
 };
 use crate::sync::AgentSyncIndex;
 use crate::transport::TransportIndex;
@@ -2260,6 +2260,8 @@ pub struct KibanOmega<B: StorageBackend> {
     branches: BranchManager,
     /// Incremental per-agent canonical sync state (`O(1)` `LtHash` equality + `O(Δ)` disk fetch).
     sync_indexes: RwLock<HashMap<u32, AgentSyncIndex>>,
+    /// Nothing reads or makes this before the first secret is redacted.
+    marker_key: MarkerKey,
     next_btx_id: std::sync::atomic::AtomicU64,
     ordered: Arc<[OrderedShardSlot]>,
     ordered_mask: usize,
@@ -2309,6 +2311,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn open_with_backend(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
         let mut db = Self::open_cold(backend, opts)?;
         db.open_hot()?;
+        db.marker_key = MarkerKey::new(db.wal.backend().checkpoint_dir().map(Path::to_path_buf));
         if db.opts.secret_guard != SecretGuardMode::Off {
             crate::security::secret_scrub::prepare_known(&db.opts.known_secrets);
         }
@@ -2469,6 +2472,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
             branches: BranchManager::default(),
             sync_indexes: RwLock::new(HashMap::new()),
+            marker_key: MarkerKey::new(None), // The real one comes in `open_with_backend`.
             next_btx_id: std::sync::atomic::AtomicU64::new(1),
             cognitive: AgentIndexes { scratch, ..Default::default() },
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
@@ -3042,6 +3046,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
             branches: BranchManager::default(),
             sync_indexes: RwLock::new(HashMap::new()),
+            marker_key: MarkerKey::new(None), // The real one comes in `open_with_backend`.
             next_btx_id: std::sync::atomic::AtomicU64::new(1),
             cognitive: AgentIndexes::default(),
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
@@ -4590,8 +4595,8 @@ impl<B: StorageBackend> KibanOmega<B> {
     }
 
     /// `kiban why`: inspects a memory's full provenance chain, trust tier, terminal-sanitized
-    /// text, and verifies its `KPR1` commitment against the persisted bytes in the store using
-    /// `self.opts.signing_key`.
+    /// text and entities, and checks its `KPR1` commitment against the persisted bytes in the store
+    /// using `self.opts.signing_key`. What that proves is in [`BlameReport::verification`].
     pub fn blame_memory(&self, agent_id: u32, id: MemoryId) -> Option<BlameReport> {
         self.blame_memory_with_key(agent_id, id, self.opts.signing_key.as_ref())
     }
@@ -4613,9 +4618,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             .ok()
             .flatten()
             .unwrap_or_else(|| indexed_text.as_bytes().to_vec());
-        let commitment_valid = provenance
-            .as_ref()
-            .map(|p| p.verify(agent_id, id, &persisted_bytes, key));
+        let verification = Verification::of(provenance.as_ref(), agent_id, id, &persisted_bytes, key);
         let display_source = String::from_utf8_lossy(&persisted_bytes);
         let safe_text = strip_terminal_escapes(&display_source);
         Some(BlameReport {
@@ -4626,9 +4629,57 @@ impl<B: StorageBackend> KibanOmega<B> {
             fact_key,
             bitemporal,
             superseded,
+            entities: self.entities_of(agent_id, id),
             provenance,
-            commitment_valid,
+            commitment_valid: verification.commitment_valid(),
+            verification,
         })
+    }
+
+    /// The entities a memory was stored with, from its search record. The index in memory only has
+    /// them as graph nodes, so this reads and decodes the record. Empty if there is none any more.
+    fn entities_of(&self, agent_id: u32, id: MemoryId) -> Vec<String> {
+        // `set_embeddings` may replace the record between the two reads.
+        for _ in 0..4 {
+            let revision = self.cognitive.read().get(&agent_id).and_then(|idx| idx.revision(id));
+            let Some(revision) = revision else { break };
+            let key = CognitiveRecord::wal_key_of(agent_id, id, revision);
+            if let Ok(Some(raw)) = self.sidecar(agent_id as usize % self.opts.num_lanes, &key) {
+                return CognitiveRecord::decode_with(&raw).map_or_else(Vec::new, |(rec, _)| {
+                    rec.entities.iter().map(|entity| strip_terminal_escapes(entity)).collect()
+                });
+            }
+        }
+        Vec::new()
+    }
+
+    /// What the secret guard of this store makes of `text`, without storing anything. For callers
+    /// that send a text elsewhere before they store it, such as to an embedding model. Writes go
+    /// through the guard anyway.
+    pub fn scrub_text(&self, text: &str) -> GuardedText {
+        let mode = self.opts.secret_guard;
+        let scrubbed = match mode {
+            SecretGuardMode::Off => None,
+            _ => Some(self.redact(text)).filter(|s| s.had_secrets()),
+        };
+        let Some(scrubbed) = scrubbed else {
+            return GuardedText { action: GuardAction::Pass, text: text.to_owned(), rules: Vec::new() };
+        };
+        let mut rules = Vec::new();
+        for finding in &scrubbed.findings {
+            if !rules.contains(&finding.signal) {
+                rules.push(finding.signal);
+            }
+        }
+        if mode == SecretGuardMode::Reject {
+            return GuardedText { action: GuardAction::Reject, text: String::new(), rules };
+        }
+        GuardedText { action: GuardAction::Redact, text: scrubbed.text, rules }
+    }
+
+    /// Scrubs `text` whatever the mode is, with the markers of this store.
+    pub(crate) fn redact(&self, text: &str) -> ScrubOutcome {
+        crate::security::secret_scrub::scrub_text_with_key(text, &self.opts.known_secrets, &self.marker_key)
     }
 
     fn guard_memory_text<'a>(&self, text: &'a str) -> io::Result<std::borrow::Cow<'a, str>> {
@@ -4638,6 +4689,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                 crate::security::secret_scrub::scrub_text_cow_with_known(
                     text,
                     &self.opts.known_secrets,
+                    &self.marker_key,
                 ),
             ),
             SecretGuardMode::Reject => {
@@ -5528,6 +5580,12 @@ impl<B: StorageBackend> KibanOmega<B> {
             ));
         }
         state.read().unwrap().diff(left, right)
+    }
+
+    /// [`Self::diff_memory_branch`] with both sides of every entry: what is on main now and what
+    /// the branch would put there. For looking at a branch. The digest is the same.
+    pub fn diff_memory_branch_detailed(&self, branch_id: BranchId) -> io::Result<DetailedBranchDiff> {
+        self.branches.locate(branch_id)?.read().unwrap().diff_detailed(branch_id, MAIN_BRANCH_ID)
     }
 
     /// Join a speculative branch into main, persisting only winning changes.

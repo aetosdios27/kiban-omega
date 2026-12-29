@@ -538,16 +538,20 @@ function showDetail(title,path,params,render) {
 function why(id) {
   showDetail('kiban why · Provenance','why',{memory_id:id},(target,data) => {
     const p = data.provenance || {};
-    const valid = data.commitment_valid;
-    const status = badge(valid == null ? 'Unsigned' : valid ? 'Verified' : 'Failed',
-                         valid == null ? '' : valid ? 'good' : 'warn');
+    // Only a signature that was checked with the key of this store makes it "Verified".
+    const [label,kind] = {signed:['Verified','good'],mismatch:['Failed','warn'],
+      key_unavailable:['Not verified, key missing','warn'],unsigned:['Unsigned',''],
+    }[data.verification] || ['No provenance',''];
+    const status = badge(label,kind);
     status.prepend(shield);
     const row = node('div','','row');
     row.append(status,badge(p.trust || 'No trust record',p.tainted ? 'warn' : ''));
     target.append(row,node('p',data.safe_text,'copy'));
     if (data.fact_key) target.append(node('div','Fact key','hint'),factLink(data.fact_key));
-    fields(target,{memory_id:id,branch_id:p.branch_id,scope:data.scope,source:p.source,
-      signer_id:p.signer_id,parent_hash:p.parent_hash,commitment:p.commitment,
+    fields(target,{memory_id:id,branch_id:p.branch_id,source:p.source,
+      signer_id:p.signer_id,parent_hash:p.parent_hash,commitment:p.commitment});
+    target.append(node('div','Not covered by the signature','hint'));
+    fields(target,{scope:data.scope,entities:data.entities.join(', '),
       valid_from:when(data.valid_from),valid_to:when(data.valid_to),tx_time:when(data.tx_time)});
   });
 }

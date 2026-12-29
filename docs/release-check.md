@@ -49,7 +49,7 @@ Environment: `rustc 1.100+`, `Python 3.14.10`, `cc`/`c++`.
 
 ## Follow-up validation
 
-The MIT license is present, `kiban_omega.h` declares all 57 exports, and workspace packaging verifies `kiban-pocket` and `kiban-omega` together before publication. Publish `kiban-pocket` first if releasing to crates.io.
+The MIT license is present, `kiban_omega.h` declares all 59 exports, and workspace packaging verifies `kiban-pocket` and `kiban-omega` together before publication. Publish `kiban-pocket` first if releasing to crates.io.
 
 The wheels from `tools/build-wheel.sh` bring the native library. The Linux x86-64 wheel was installed in an empty `python:3.12-slim` container, with no Rust or C compiler, and `tools/check-wheel.py` passed: one session remembered something and the next one found it. The macOS and ARM wheels are only built here. The *Release* workflow runs them on their own platforms.
 
