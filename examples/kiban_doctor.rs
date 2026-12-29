@@ -8,7 +8,7 @@
 //!
 //! A terminal also gets the logo. Pipes, `--json` and `NO_COLOR` do not.
 
-use kiban_omega::hardware::HardwareProfile;
+use kiban_omega::{hardware::HardwareProfile, simd::manifest};
 use std::{
     fmt::Write,
     io::{IsTerminal, stdout},
@@ -80,12 +80,15 @@ pub fn header(hw: &HardwareProfile) -> String {
         hw.logical_cores,
         hw.l2_bytes >> 10,
     );
+    let kernels = manifest::probe();
+    let right = kernels.iter().filter(|kernel| kernel.matches_scalar == Some(true)).count();
+    let checked = format!("{right}/{} kernels verified against scalar", kernels.len());
     let lines = [
         String::new(),
         // Bold in the color of the terminal, which is white on black and black on white.
         format!("\x1b[1mkiban\x1b[0m {}{}\x1b[0m", color(MUTED), env!("CARGO_PKG_VERSION")),
         format!("{}{machine}\x1b[0m", color(MUTED)),
-        format!("{}Agent memory is a storage problem.\x1b[0m", color(DIM)),
+        format!("{}{checked}\x1b[0m", color(DIM)),
         String::new(),
         String::new(),
     ];

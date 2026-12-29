@@ -5,7 +5,7 @@
 mod doctor;
 
 use doctor::{LOGO, header, is_for_people};
-use kiban_omega::hardware::HardwareProfile;
+use kiban_omega::{hardware::HardwareProfile, simd::manifest};
 
 /// `text` without its colors.
 fn plain(text: &str) -> String {
@@ -38,7 +38,9 @@ fn the_logo_is_symmetric_and_the_lines_start_in_one_column() {
     // An empty line, and six rows for twelve of pixels.
     assert_eq!(rows.len(), 7);
     assert!(rows.iter().all(|row| row.is_empty() || row.ends_with("\x1b[0m")), "{text:?}");
-    for (row, start) in rows[2..5].iter().zip(["kiban ", std::env::consts::ARCH, "Agent memory "]) {
+    let kernels = manifest::probe().len();
+    let checked = format!("{kernels}/{kernels} kernels verified against scalar");
+    for (row, start) in rows[2..5].iter().zip(["kiban ", std::env::consts::ARCH, &checked]) {
         let line: String = plain(row).chars().skip(14).collect();
         assert!(line.strip_prefix("   ").is_some_and(|line| line.starts_with(start)), "{line:?}");
         assert!(line.chars().count() < 66, "too wide for 80 columns: {line:?}");
