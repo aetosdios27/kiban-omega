@@ -12,6 +12,8 @@
 //! - Optional known-secret multi-encoding scrubbing (raw, URL-encoded, JSON-escaped, Base64,
 //!   and masked fingerprints like `sk-...1234`)
 
+use std::borrow::Cow;
+
 /// How Kiban reacts when a secret or credential is detected on a cognitive write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SecretGuardMode {
@@ -76,25 +78,110 @@ impl ScrubOutcome {
 #[derive(Clone)]
 pub struct KnownSecret {
     name: String,
-    raw: Vec<u8>,
+    needles: Vec<Needle>,
+    first_bytes: u64,
+    common_bytes: u64,
+    base64_bytes: u64,
+    min_len: usize,
+}
+
+#[derive(Clone)]
+struct Needle {
+    text: String,
+    required: u64,
+}
+
+fn byte_bit(byte: u8) -> u64 {
+    1u64.wrapping_shl(u32::from(byte))
+}
+
+fn wipe(mut bytes: Vec<u8>) {
+    bytes.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for Needle {
+    fn drop(&mut self) {
+        wipe(std::mem::take(&mut self.text).into_bytes());
+    }
 }
 
 impl KnownSecret {
     #[must_use]
     pub fn new(name: impl Into<String>, raw: impl Into<Vec<u8>>) -> Self {
-        Self { name: name.into(), raw: raw.into() }
+        let mut secret = Self {
+            name: name.into(),
+            needles: Vec::new(),
+            first_bytes: 0,
+            common_bytes: u64::MAX,
+            base64_bytes: u64::MAX,
+            min_len: usize::MAX,
+        };
+        let raw = match String::from_utf8(raw.into()) {
+            Ok(raw) if raw.len() >= 6 => raw,
+            Ok(short) => {
+                wipe(short.into_bytes());
+                return secret;
+            }
+            Err(err) => {
+                wipe(err.into_bytes());
+                return secret;
+            }
+        };
+
+        // Raw comes first, both for replacement priority and for fingerprinting every form.
+        secret.needles.reserve(8);
+        secret.add_needle(raw, false);
+        let raw = &secret.needles[0].text;
+        let url = percent_encode(raw.as_bytes());
+        let json = json_escape_minimal(raw);
+        let base64 = base64_encode(raw.as_bytes());
+        secret.add_needle(url, false);
+        secret.add_needle(json, false);
+        secret.add_needle(base64, true);
+
+        if secret.needles[0].text.len() >= 12 {
+            for mask in ["...", "****", "***", "••••"] {
+                let raw = &secret.needles[0].text;
+                // Keep each end within four bytes without slicing a UTF-8 code point.
+                let prefix = (0..=4).rev().find_map(|i| raw.get(..i)).unwrap();
+                let suffix = (0..=4)
+                    .rev()
+                    .find_map(|i| raw.get(raw.len() - i..))
+                    .unwrap();
+                secret.add_needle(format!("{prefix}{mask}{suffix}"), false);
+            }
+        }
+        secret
+    }
+
+    fn add_needle(&mut self, text: String, base64: bool) {
+        if text.len() < 6 {
+            wipe(text.into_bytes());
+            return;
+        }
+        self.first_bytes |= byte_bit(text.as_bytes()[0]);
+        self.min_len = self.min_len.min(text.len());
+        let required = text.bytes().fold(0, |bits, b| bits | byte_bit(b));
+        // Most variants share bytes from the prefix and suffix. Base64 changes the
+        // alphabet, so keep its mask separate to avoid losing this cheap rejection.
+        if base64 {
+            self.base64_bytes = required;
+        } else {
+            self.common_bytes &= required;
+        }
+        self.needles.push(Needle { text, required });
     }
 
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
-}
 
-impl Drop for KnownSecret {
-    fn drop(&mut self) {
-        self.raw.fill(0);
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    fn may_match(&self, len: usize, seen: u64) -> bool {
+        len >= self.min_len
+            && seen & self.first_bytes != 0
+            && (self.common_bytes & !seen == 0 || self.base64_bytes & !seen == 0)
     }
 }
 
@@ -103,34 +190,6 @@ impl std::fmt::Debug for KnownSecret {
         write!(f, "KnownSecret({}: [REDACTED])", self.name)
     }
 }
-
-const VALUE_PREFIXES: &[&str] = &[
-    "sk_live_",
-    "sk_test_",
-    "rk_live_",
-    "rk_test_",
-    "pk_live_",
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "ghu_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "re_",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "glpat-",
-    "npm_",
-    "pypi-",
-    "hf_",
-    "sbp_",
-    "whsec_",
-    "hyp_lease_",
-    "kbn_lease_",
-];
 
 const ENV_KEY_EXACT: &[&str] = &["SECRET", "TOKEN", "PASSWORD", "AUTH", "DSN"];
 const ENV_KEY_CONTAINS: &[&str] = &[
@@ -162,7 +221,13 @@ fn short_fp(raw: &[u8]) -> String {
 fn redaction_marker(signal: SecretSignal, raw: &[u8]) -> (String, ScrubFinding) {
     let fp = short_fp(raw);
     let marker = format!("[REDACTED:kbn:{}:{fp}]", signal.tag());
-    (marker, ScrubFinding { signal, fingerprint: fp })
+    (
+        marker,
+        ScrubFinding {
+            signal,
+            fingerprint: fp,
+        },
+    )
 }
 
 /// Scrubs free text using all heuristic & format detectors.
@@ -175,81 +240,87 @@ pub fn scrub_text(input: &str) -> ScrubOutcome {
 /// Base64, and masked forms) and all built-in secret detectors.
 #[must_use]
 pub fn scrub_text_with_known(input: &str, known: &[KnownSecret]) -> ScrubOutcome {
-    let mut text = input.to_owned();
+    let scan = scan_text(input, false);
     let mut findings = Vec::new();
-
-    // 1. Caller-registered known secrets in multiple wire encodings.
-    if !known.is_empty() {
-        text = scrub_known_variants(&text, known, &mut findings);
-    }
-
-    // 2. Full PEM private-key blocks (multi-line).
-    if text.contains("-----BEGIN ") {
-        text = scrub_pem_blocks(&text, &mut findings);
-    }
-
-    // 3. `.env`-style KEY=VALUE lines (checked line-by-line before token scanning).
-    if text.contains('=') {
-        text = scrub_env_assignments(&text, &mut findings);
-    }
-
-    // 4. Token-level scan for provider prefixes, `sk-` keys, URL credentials, and high-entropy
-    //    random tokens inside prose/code/JSON.
-    text = scrub_tokens(&text, &mut findings);
-
-    ScrubOutcome { text, findings }
-}
-
-fn scrub_known_variants(
-    input: &str,
-    known: &[KnownSecret],
-    findings: &mut Vec<ScrubFinding>,
-) -> String {
-    let mut out = input.to_owned();
+    let mut text = Cow::Borrowed(input);
+    let mut seen = scan.seen;
     for secret in known {
-        if secret.raw.len() < 6 {
+        if !secret.may_match(text.len(), seen) {
             continue;
         }
-        let Ok(raw_str) = std::str::from_utf8(&secret.raw) else {
-            continue;
-        };
-        let mut variants = Vec::with_capacity(5);
-        variants.push(raw_str.to_owned());
-        variants.push(percent_encode(&secret.raw));
-        variants.push(json_escape_minimal(raw_str));
-        variants.push(base64_encode(&secret.raw));
-        if raw_str.len() >= 12 {
-            // Catch common masked forms like `sk-...1234` or `sk_l****1234`.
-            let prefix = &raw_str[..4];
-            let suffix = &raw_str[raw_str.len() - 4..];
-            for mask in ["...", "****", "***", "••••"] {
-                variants.push(format!("{prefix}{mask}{suffix}"));
-            }
-        }
-        for needle in variants {
-            if needle.len() >= 6 && out.contains(&needle) {
-                let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, &secret.raw);
-                out = out.replace(&needle, &marker);
+        for needle in &secret.needles {
+            if needle.matches(&text, seen) {
+                let raw = secret.needles[0].text.as_bytes();
+                let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, raw);
+                // Later needles see earlier replacements. Stale bits only cause extra checks.
+                seen = marker.bytes().fold(seen, |bits, b| bits | byte_bit(b));
+                text = Cow::Owned(text.replace(&needle.text, &marker));
                 findings.push(finding);
             }
         }
     }
-    out
+
+    // Rewrites can change line and token boundaries. Reuse the first scan only while
+    // it still describes the current input, preserving known -> PEM -> env -> token order.
+    if scan.pem
+        && let Some(out) = scrub_pem_blocks(&text, &mut findings)
+    {
+        text = Cow::Owned(out);
+    }
+    if scan.equals
+        && let Some(out) = scrub_env_assignments(&text, &mut findings)
+    {
+        text = Cow::Owned(out);
+    }
+    let mut next = if findings.is_empty() {
+        scan.first
+    } else {
+        scan_text(&text, true).first
+    };
+    if next.is_some() {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_ref();
+        while let Some((range, signal)) = next {
+            out.push_str(&rest[..range.start]);
+            let (marker, finding) = redaction_marker(signal, rest[range.clone()].as_bytes());
+            out.push_str(&marker);
+            findings.push(finding);
+            rest = &rest[range.end..];
+            next = scan_text(rest, true).first;
+        }
+        out.push_str(rest);
+        text = Cow::Owned(out);
+    }
+    ScrubOutcome {
+        text: text.into_owned(),
+        findings,
+    }
 }
 
-fn scrub_pem_blocks(input: &str, findings: &mut Vec<ScrubFinding>) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Returns whether scrubbing would produce any findings, without allocating or hashing.
+#[must_use]
+pub fn contains_secret_with_known(input: &str, known: &[KnownSecret]) -> bool {
+    let scan = scan_text(input, true);
+    scan.first.is_some()
+        || (scan.pem && next_pem_block(input).is_some())
+        || (scan.equals && input.split('\n').any(|line| env_assignment(line).is_some()))
+        || known.iter().any(|secret| {
+            secret.may_match(input.len(), scan.seen)
+                && secret.needles.iter().any(|n| n.matches(input, scan.seen))
+        })
+}
+
+impl Needle {
+    fn matches(&self, text: &str, seen: u64) -> bool {
+        self.required & !seen == 0 && text.contains(&self.text)
+    }
+}
+
+fn next_pem_block(input: &str) -> Option<std::ops::Range<usize>> {
     let mut rest = input;
     while let Some(start) = rest.find("-----BEGIN ") {
         let after_begin = &rest[start..];
-        let header_end = after_begin
-            .get(11..)
-            .and_then(|tail| tail.find("-----").map(|e| 11 + e + 5));
-        let Some(h_end) = header_end else {
-            out.push_str(&rest[..start + 11]);
-            rest = &rest[start + 11..];
-            continue;
-        };
+        let h_end = 11 + after_begin[11..].find("-----")? + 5;
         let header = &after_begin[..h_end];
         let is_private = header.contains("PRIVATE KEY")
             || header.contains("RSA PRIVATE")
@@ -257,11 +328,9 @@ fn scrub_pem_blocks(input: &str, findings: &mut Vec<ScrubFinding>) -> String {
             || header.contains("OPENSSH PRIVATE")
             || header.contains("PGP PRIVATE");
         if !is_private {
-            out.push_str(&rest[..start + h_end]);
-            rest = &rest[start + h_end..];
+            rest = &after_begin[h_end..];
             continue;
         }
-        out.push_str(&rest[..start]);
         let end_idx = after_begin[h_end..]
             .find("-----END ")
             .and_then(|e| {
@@ -269,34 +338,58 @@ fn scrub_pem_blocks(input: &str, findings: &mut Vec<ScrubFinding>) -> String {
                 tail[9..].find("-----").map(|k| h_end + e + 9 + k + 5)
             })
             .unwrap_or(after_begin.len());
-        let block = &after_begin[..end_idx];
-        let (marker, finding) = redaction_marker(SecretSignal::PemPrivateKey, block.as_bytes());
+        let offset = input.len() - after_begin.len();
+        return Some(offset..offset + end_idx);
+    }
+    None
+}
+
+fn scrub_pem_blocks(input: &str, findings: &mut Vec<ScrubFinding>) -> Option<String> {
+    let mut rest = input;
+    let mut range = next_pem_block(rest)?;
+    let mut out = String::with_capacity(input.len());
+    loop {
+        out.push_str(&rest[..range.start]);
+        let (marker, finding) =
+            redaction_marker(SecretSignal::PemPrivateKey, rest[range.clone()].as_bytes());
         out.push_str(&marker);
         findings.push(finding);
-        rest = &after_begin[end_idx..];
+        rest = &rest[range.end..];
+        let Some(next) = next_pem_block(rest) else {
+            break;
+        };
+        range = next;
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
-fn scrub_env_assignments(input: &str, findings: &mut Vec<ScrubFinding>) -> String {
-    let mut out = String::with_capacity(input.len());
-    for chunk in input.split_inclusive('\n') {
-        let (line, nl) = match chunk.strip_suffix('\n') {
-            Some(l) => (l, "\n"),
-            None => (chunk, ""),
-        };
-        if let Some(rewritten) = try_scrub_env_line(line, findings) {
-            out.push_str(&rewritten);
-        } else {
-            out.push_str(line);
+fn scrub_env_assignments(input: &str, findings: &mut Vec<ScrubFinding>) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut start = 0;
+    for line in input.split('\n') {
+        let end = start + line.len();
+        if let Some((lead, raw_key, value)) = env_assignment(line) {
+            let (marker, finding) = redaction_marker(SecretSignal::EnvKeyName, value.as_bytes());
+            out.push_str(&input[copied..start]);
+            out.push_str(lead);
+            out.push_str(raw_key);
+            out.push('=');
+            out.push_str(&marker);
+            findings.push(finding);
+            copied = end;
         }
-        out.push_str(nl);
+        start = end + 1;
     }
-    out
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&input[copied..]);
+    Some(out)
 }
 
-fn try_scrub_env_line(line: &str, findings: &mut Vec<ScrubFinding>) -> Option<String> {
+fn env_assignment(line: &str) -> Option<(&str, &str, &str)> {
     let trimmed = line.trim_start();
     let lead_len = line.len() - trimmed.len();
     let (export_prefix, body) = match trimmed.strip_prefix("export ") {
@@ -317,7 +410,11 @@ fn try_scrub_env_line(line: &str, findings: &mut Vec<ScrubFinding>) -> Option<St
     let unquoted = val_trimmed
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| val_trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .or_else(|| {
+            val_trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
         .unwrap_or(val_trimmed);
     if unquoted.is_empty()
         || unquoted.starts_with("[REDACTED:kbn:")
@@ -330,106 +427,156 @@ fn try_scrub_env_line(line: &str, findings: &mut Vec<ScrubFinding>) -> Option<St
     if key.ends_with("_CLIENT_ID") && !matches_provider_prefix(unquoted) {
         return None;
     }
-    let is_secret_key = ENV_KEY_EXACT.contains(&key)
-        || ENV_KEY_CONTAINS.iter().any(|needle| key.contains(needle));
+    let is_secret_key =
+        ENV_KEY_EXACT.contains(&key) || ENV_KEY_CONTAINS.iter().any(|needle| key.contains(needle));
     if !is_secret_key {
         return None;
     }
-    let (marker, finding) = redaction_marker(SecretSignal::EnvKeyName, unquoted.as_bytes());
-    findings.push(finding);
-    Some(format!("{}{export_prefix}{raw_key}={marker}", &line[..lead_len]))
+    Some((&line[..lead_len + export_prefix.len()], raw_key, unquoted))
 }
 
 fn is_placeholder_value(val: &str) -> bool {
-    let lower = val.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "true" | "false" | "null" | "none" | "changeme" | "example" | "placeholder" | "xxx" | "redacted"
-    ) || lower.starts_with("your_")
-        || lower.starts_with("<your")
-        || lower.starts_with("replace_")
+    [
+        "true",
+        "false",
+        "null",
+        "none",
+        "changeme",
+        "example",
+        "placeholder",
+        "xxx",
+        "redacted",
+    ]
+    .iter()
+    .any(|s| val.eq_ignore_ascii_case(s))
+        || ["your_", "<your", "replace_"].iter().any(|prefix| {
+            val.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        })
 }
 
-fn scrub_tokens(input: &str, findings: &mut Vec<ScrubFinding>) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if is_token_delim(bytes[i]) {
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && !is_token_delim(bytes[i]) {
-            i += 1;
-        }
-        let token = &input[start..i];
-        // Preserve leading/trailing punctuation such as quotes, parens, commas, trailing periods.
-        let (lead, core, trail) = split_wrapping_punct(token);
-        if core.is_empty() || core.starts_with("[REDACTED:kbn:") || core.starts_with("HYP_GHOST_") {
-            out.push_str(token);
-            continue;
-        }
-        if let Some(signal) = classify_token(core) {
-            let (marker, finding) = redaction_marker(signal, core.as_bytes());
-            out.push_str(lead);
-            out.push_str(&marker);
-            out.push_str(trail);
-            findings.push(finding);
-        } else {
-            out.push_str(token);
-        }
+const LOWER: u8 = 1;
+const UPPER: u8 = 2;
+const DIGIT: u8 = 4;
+const DELIM: u8 = 8;
+const COLON: u8 = 16;
+const EQUALS: u8 = 32;
+const DASH: u8 = 64;
+const BYTE_CLASS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = match i as u8 {
+            b'a'..=b'z' => LOWER,
+            b'A'..=b'Z' => UPPER,
+            b'0'..=b'9' => DIGIT,
+            b':' => COLON,
+            b'=' => EQUALS,
+            b'-' => DASH,
+            b'"' | b'\'' | b'`' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'(' | b')' | b','
+            | b';' => DELIM,
+            b if b.is_ascii_whitespace() => DELIM,
+            _ => 0,
+        };
+        i += 1;
     }
-    out
+    table
+};
+
+#[derive(Default)]
+struct Scan {
+    seen: u64,
+    pem: bool,
+    equals: bool,
+    first: Option<(std::ops::Range<usize>, SecretSignal)>,
 }
 
-fn is_token_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'(' | b')' | b',' | b';')
+// Only ASCII bytes delimit tokens, so start and end are always UTF-8 boundaries.
+// Include delimiters in the byte mask since registered secrets can span tokens.
+fn scan_text(input: &str, stop_at_first: bool) -> Scan {
+    let mut scan = Scan::default();
+    let bytes = input.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let mut end = start;
+        let mut flags = 0;
+        while let Some(&b) = bytes.get(end) {
+            scan.seen |= byte_bit(b);
+            let class = BYTE_CLASS[usize::from(b)];
+            if class == DELIM {
+                break;
+            }
+            flags |= class;
+            end += 1;
+        }
+        scan.equals |= flags & EQUALS != 0;
+        if flags & DASH != 0 && end - start >= 10 && bytes[start..end].ends_with(b"-----BEGIN") {
+            scan.pem = true;
+        }
+        // Shortest provider prefix is three bytes plus an eight-byte tail.
+        if scan.first.is_none() && (end - start >= 11 || flags & COLON != 0) {
+            let core = input[start..end].trim_end_matches(['.', '!', '?']);
+            if let Some(signal) = classify_token(core, flags) {
+                scan.first = Some((start..start + core.len(), signal));
+                if stop_at_first {
+                    break;
+                }
+            }
+        }
+        start = end + 1;
+    }
+    scan
 }
 
-fn split_wrapping_punct(s: &str) -> (&str, &str, &str) {
-    let lead_end = s
-        .find(|c: char| !matches!(c, '"' | '\'' | '(' | '[' | '{' | '<' | '`'))
-        .unwrap_or(s.len());
-    let rest = &s[lead_end..];
-    let trail_start = rest
-        .rfind(|c: char| !matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | '`' | ',' | ';' | '.' | '!' | '?'))
-        .map_or(0, |idx| idx + rest[idx..].chars().next().unwrap().len_utf8());
-    (&s[..lead_end], &rest[..trail_start], &rest[trail_start..])
-}
-
-fn classify_token(token: &str) -> Option<SecretSignal> {
-    // Allow inline `key=value` or `Bearer <tok>` where only the value is scanned cleanly.
-    if url_has_password(token) {
+fn classify_token(token: &str, flags: u8) -> Option<SecretSignal> {
+    if token.starts_with("HYP_GHOST_") {
+        return None;
+    }
+    if flags & COLON != 0 && url_has_password(token) {
         return Some(SecretSignal::UrlCredentials);
     }
     if matches_provider_prefix(token) {
         return Some(SecretSignal::ProviderPrefix);
     }
-    if looks_random(token) {
+    let classes = flags & (LOWER | UPPER | DIGIT);
+    if token.len() >= RANDOM_MIN_LEN && classes.count_ones() >= 2 && looks_random(token) {
         return Some(SecretSignal::HighEntropy);
     }
     None
 }
 
 fn matches_provider_prefix(token: &str) -> bool {
-    if VALUE_PREFIXES
-        .iter()
-        .any(|p| token.starts_with(p) && token.len() >= p.len() + 8)
-    {
-        return true;
+    let bytes = token.as_bytes();
+    if bytes.len() < 11 {
+        return false;
     }
-    if let Some(tail) = token.strip_prefix("sk-")
-        && tail.len() >= 16
-        && tail
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return true;
+    // Dispatch on the first two bytes, leaving just the suffix and tail length to check.
+    let rest = &bytes[2..];
+    let matches = |suffix: &[u8]| rest.len() >= suffix.len() + 8 && rest.starts_with(suffix);
+    match &bytes[..2] {
+        b"sk" if rest[0] == b'-' => {
+            rest.len() >= 17
+                && rest[1..]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
+        b"sk" | b"rk" => matches(b"_live_") || matches(b"_test_"),
+        b"pk" => matches(b"_live_"),
+        b"gh" => rest.len() >= 10 && matches!(rest, [b'p' | b'o' | b's' | b'u', b'_', ..]),
+        b"gi" => matches(b"thub_pat_"),
+        b"xo" => rest.len() >= 11 && matches!(rest, [b'x', b'b' | b'p' | b'a', b'-', ..]),
+        b"re" | b"hf" => matches(b"_"),
+        b"AK" | b"AS" => matches(b"IA"),
+        b"AI" => matches(b"za"),
+        b"gl" => matches(b"pat-"),
+        b"np" => matches(b"m_"),
+        b"py" => matches(b"pi-"),
+        b"sb" => matches(b"p_"),
+        b"wh" => matches(b"sec_"),
+        b"hy" => matches(b"p_lease_"),
+        b"kb" => matches(b"n_lease_"),
+        _ => false,
     }
-    false
 }
 
 fn url_has_password(value: &str) -> bool {
@@ -453,10 +600,9 @@ fn url_has_password(value: &str) -> bool {
 /// character-class transition check.
 fn looks_random(value: &str) -> bool {
     let bytes = value.as_bytes();
-    if bytes.len() < RANDOM_MIN_LEN
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-+/=.".contains(b))
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || b"_-+/=.".contains(b))
         || is_canonical_uuid(bytes)
         || is_version_like(bytes)
     {
@@ -507,31 +653,14 @@ fn is_version_like(bytes: &[u8]) -> bool {
 }
 
 fn class_switches(bytes: &[u8]) -> (usize, usize) {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Class {
-        Upper,
-        Lower,
-        Digit,
-    }
-    let mut prev: Option<Class> = None;
-    let mut switches = 0usize;
-    let mut alnum = 0usize;
+    let mut prev = 0;
+    let mut switches = 0;
+    let mut alnum = 0;
     for &b in bytes {
-        let cur = if b.is_ascii_uppercase() {
-            Some(Class::Upper)
-        } else if b.is_ascii_lowercase() {
-            Some(Class::Lower)
-        } else if b.is_ascii_digit() {
-            Some(Class::Digit)
-        } else {
-            None
-        };
-        if let Some(c) = cur {
+        let cur = BYTE_CLASS[usize::from(b)] & (UPPER | LOWER | DIGIT);
+        if cur != 0 {
             alnum += 1;
-            if let Some(p) = prev
-                && p != c
-                && !(p == Class::Upper && c == Class::Lower)
-            {
+            if prev != 0 && prev != cur && !(prev == UPPER && cur == LOWER) {
                 switches += 1;
             }
         }
@@ -599,6 +728,171 @@ fn base64_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    const VALUE_PREFIXES: &[&str] = &[
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "pk_live_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "re_",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "glpat-",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "sbp_",
+        "whsec_",
+        "hyp_lease_",
+        "kbn_lease_",
+    ];
+
+    #[test]
+    fn provider_dispatch_preserves_lengths_and_token_boundaries() {
+        for prefix in VALUE_PREFIXES {
+            let token = format!("{prefix}12345678");
+            let input = format!("π ('{token}?!') 東京");
+            let result = scrub_text(&input);
+            assert_eq!(result.findings.len(), 1, "{prefix}");
+            assert_eq!(result.findings[0].signal, SecretSignal::ProviderPrefix);
+            assert!(result.text.ends_with("?!') 東京"));
+            assert!(contains_secret_with_known(&input, &[]));
+            for benign in [format!("{prefix}1234567."), format!("x{token}")] {
+                assert!(!contains_secret_with_known(&benign, &[]), "{benign}");
+                assert_eq!(scrub_text(&benign).text, benign);
+            }
+        }
+        assert!(contains_secret_with_known("sk-0123456789ab-_cd", &[]));
+        assert!(!contains_secret_with_known("sk-0123456789ab-_c", &[]));
+        assert!(!contains_secret_with_known("sk-0123456789ab+/cd", &[]));
+    }
+
+    #[test]
+    fn detection_matches_rewrites_and_exemptions() {
+        for (input, signal) in [
+            ("://a@b", SecretSignal::UrlCredentials),
+            (
+                "x-----BEGIN EC PRIVATE KEY-----\nbody",
+                SecretSignal::PemPrivateKey,
+            ),
+            (
+                "  export   DB_TOKEN = 'quiet value'\r\n",
+                SecretSignal::EnvKeyName,
+            ),
+            ("a1B2c3D4e5F6g7H8i9J0kLmN", SecretSignal::HighEntropy),
+        ] {
+            assert!(contains_secret_with_known(input, &[]), "{input}");
+            assert_eq!(scrub_text(input).findings[0].signal, signal);
+        }
+        for input in [
+            "postgres://user:@host/db",
+            "https://host/abc@site",
+            "-----BEGIN CERTIFICATE-----\nbody\n-----END CERTIFICATE-----",
+            "TOKEN=YoUr_VALUE\nPASSWORD=ChangeMe\nAPI_KEY=$HOME\nSECRET=HYP_GHOST_demo",
+            "TEAM_KEY_CLIENT_ID=example-client",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "v1.2-a1B2c3D4e5F6g7H8i9J0kLmN",
+            "a1B2c3D4e5F6g7H8i9J0kLm",
+            "abcdefghijklmnopqrstuvwxyz",
+            "HYP_GHOST_a1B2c3D4e5F6g7H8i9J0kLmN",
+        ] {
+            assert!(!contains_secret_with_known(input, &[]), "{input}");
+            assert!(!scrub_text(input).had_secrets(), "{input}");
+        }
+    }
+
+    #[test]
+    fn every_known_form_uses_the_raw_fingerprint() {
+        let raw = "(abc/x=\"a b\"\nxyz)";
+        let known = [KnownSecret::new("demo", raw.as_bytes())];
+        let fp = short_fp(raw.as_bytes());
+        for form in [
+            raw.to_owned(),
+            percent_encode(raw.as_bytes()),
+            json_escape_minimal(raw),
+            base64_encode(raw.as_bytes()),
+            "(abc...xyz)".into(),
+            "(abc****xyz)".into(),
+            "(abc***xyz)".into(),
+            "(abc••••xyz)".into(),
+        ] {
+            assert!(contains_secret_with_known(&form, &known));
+            let out = scrub_text_with_known(&form, &known);
+            assert_eq!(out.text, format!("[REDACTED:kbn:known:{fp}]"));
+            assert_eq!(out.findings.len(), 1);
+        }
+        let unicode = "abc🗝private🔐xyz";
+        let known = [KnownSecret::new("unicode", unicode.as_bytes())];
+        assert!(contains_secret_with_known(unicode, &known));
+        assert!(scrub_text_with_known(unicode, &known).had_secrets());
+        let ignored = [
+            KnownSecret::new("short", b"short"),
+            KnownSecret::new("binary", [0xff; 12]),
+        ];
+        assert!(!contains_secret_with_known("short", &ignored));
+    }
+
+    #[test]
+    fn earlier_replacements_preserve_finding_order_and_subsequent_token_boundaries() {
+        let input = "TOKEN=private\n-----BEGIN PRIVATE KEY-----\nvalue\n-----END PRIVATE KEY-----\nregisteredAKIA12345678, hf_12345678.";
+        let out = scrub_text_with_known(input, &[KnownSecret::new("demo", b"registered")]);
+        let signals: Vec<_> = out.findings.iter().map(|f| f.signal).collect();
+        assert_eq!(
+            signals,
+            [
+                SecretSignal::KnownSecret,
+                SecretSignal::PemPrivateKey,
+                SecretSignal::EnvKeyName,
+                SecretSignal::ProviderPrefix,
+                SecretSignal::ProviderPrefix
+            ]
+        );
+        assert!(out.text.ends_with("]."));
+    }
+
+    #[test]
+    #[ignore = "manual latency check, run optimized with --ignored --nocapture"]
+    fn scrub_latency() {
+        use std::{hint::black_box, time::Instant};
+
+        // Same registered-secret count and shape as kiban-chaos.
+        let known: Vec<_> = (0..83)
+            .map(|i| KnownSecret::new("demo", format!("internal:{i:012}")))
+            .collect();
+        let benign = "Remember to deploy using the staging database and locale sk-SK on port 5432.";
+        let secret = "Diagnostic 42\ninternal:000000000042\n";
+        for (label, text) in [("benign", benign), ("secret", secret)] {
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                black_box(scrub_text_with_known(black_box(text), black_box(&known)));
+            }
+            eprintln!(
+                "{label} scrub: {:.3} us/op",
+                start.elapsed().as_secs_f64() * 100.
+            );
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                black_box(contains_secret_with_known(
+                    black_box(text),
+                    black_box(&known),
+                ));
+            }
+            eprintln!(
+                "{label} detect: {:.3} us/op",
+                start.elapsed().as_secs_f64() * 100.
+            );
+        }
+    }
+
     #[test]
     fn redacts_provider_keys_and_keeps_benign_prose() {
         let secret = concat!("sk_", "live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz");
@@ -622,7 +916,10 @@ mod tests {
         let res = scrub_text(input);
         assert!(!res.text.contains("supersecret99"));
         assert!(!res.text.contains("my_custom_internal_value"));
-        assert!(res.text.contains("1234567890-abcdefg.apps.googleusercontent.com"));
+        assert!(
+            res.text
+                .contains("1234567890-abcdefg.apps.googleusercontent.com")
+        );
         assert!(res.text.contains("550e8400-e29b-41d4-a716-446655440000"));
         assert!(res.text.contains("v1.27.3-gke.100+build.4f9c2e1"));
     }

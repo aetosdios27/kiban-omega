@@ -40,8 +40,8 @@ pub use promotion::{
 };
 pub use provenance::{BlameReport, Provenance, ProvenanceDraft, SigningKey, TrustTier};
 pub use secret_scrub::{
-    KnownSecret, ScrubFinding, ScrubOutcome, SecretGuardMode, SecretSignal, scrub_text,
-    scrub_text_with_known,
+    KnownSecret, ScrubFinding, ScrubOutcome, SecretGuardMode, SecretSignal,
+    contains_secret_with_known, scrub_text, scrub_text_with_known,
 };
 pub use untrusted::{
     MAX_AGENT_CONTEXT_CHARS, UNTRUSTED_AGENT_CONTEXT_LABEL, escape_for_display,
