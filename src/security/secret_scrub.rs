@@ -692,8 +692,17 @@ fn scan_text(input: &str, stop_at_first: bool, need_seen: bool) -> Scan {
     scan
 }
 
+fn is_valid_ghost_token(token: &str) -> bool {
+    token.strip_prefix("HYP_GHOST_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
 fn classify_token_range(token: &str, flags: u8) -> Option<(std::ops::Range<usize>, SecretSignal)> {
-    if token.starts_with("HYP_GHOST_") {
+    if is_valid_ghost_token(token) {
         return None;
     }
     if flags & COLON != 0 && url_has_password(token) {
@@ -702,20 +711,38 @@ fn classify_token_range(token: &str, flags: u8) -> Option<(std::ops::Range<usize
     if matches_provider_prefix(token) {
         return Some((0..token.len(), SecretSignal::ProviderPrefix));
     }
-    // Check sub-tokens separated by `=`, `?`, or `&` (e.g. `STRIPE=sk_live_...`,
-    // `https://api.example.com?key=sk_live_...&foo=1`) so non-secret key names or query
-    // prefixes cannot mask a provider-prefixed secret.
-    if flags & (EQUALS | QUERY_AMP) != 0 {
+    // Check sub-tokens separated by `=`, `?`, `&`, or `:` (e.g. `STRIPE=sk_live_...`,
+    // `Authorization:sk_live_...`, `https://api.example.com?key=sk_live_...&foo=1`), plus `/`
+    // segments for unambiguous provider prefixes (`https://host/path/sk_live_...`).
+    let bytes = token.as_bytes();
+    if flags & (EQUALS | QUERY_AMP | COLON) != 0 {
         let mut seg_start = 0usize;
-        let bytes = token.as_bytes();
         while seg_start < bytes.len() {
             let mut seg_end = seg_start;
-            while seg_end < bytes.len() && !matches!(bytes[seg_end], b'=' | b'?' | b'&') {
+            while seg_end < bytes.len() && !matches!(bytes[seg_end], b'=' | b'?' | b'&' | b':') {
                 seg_end += 1;
             }
             if seg_end - seg_start >= 11 {
                 let seg = &token[seg_start..seg_end];
-                if !seg.starts_with("HYP_GHOST_") && matches_provider_prefix(seg) {
+                if !is_valid_ghost_token(seg) && matches_provider_prefix(seg) {
+                    return Some((seg_start..seg_end, SecretSignal::ProviderPrefix));
+                }
+            }
+            seg_start = seg_end + 1;
+        }
+    }
+    if bytes.contains(&b'/') {
+        let mut seg_start = 0usize;
+        while seg_start < bytes.len() {
+            let mut seg_end = seg_start;
+            while seg_end < bytes.len()
+                && !matches!(bytes[seg_end], b'/' | b'=' | b'?' | b'&' | b':')
+            {
+                seg_end += 1;
+            }
+            if seg_end - seg_start >= 11 {
+                let seg = &token[seg_start..seg_end];
+                if !is_valid_ghost_token(seg) && matches_unambiguous_provider_prefix(seg) {
                     return Some((seg_start..seg_end, SecretSignal::ProviderPrefix));
                 }
             }
@@ -727,6 +754,19 @@ fn classify_token_range(token: &str, flags: u8) -> Option<(std::ops::Range<usize
         return Some((0..token.len(), SecretSignal::HighEntropy));
     }
     None
+}
+
+/// Unambiguous provider prefixes safe to match inside `/`-separated URL paths without false
+/// positives on ordinary path slugs such as `/re_architecture` or `/hf_checkpoint`.
+fn matches_unambiguous_provider_prefix(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 11 {
+        return false;
+    }
+    if matches!(&bytes[..2], b"re" | b"hf") {
+        return false;
+    }
+    matches_provider_prefix(token)
 }
 
 fn matches_provider_prefix(token: &str) -> bool {
@@ -1177,5 +1217,32 @@ mod tests {
         assert!(tab_res.had_secrets());
         assert!(!tab_res.text.contains("supersecretvalue"));
         assert!(tab_res.text.starts_with("export\tDB_PASSWORD=[REDACTED:kbn:env:"));
+
+        // 6. Colon-delimited and URL-path provider keys.
+        let colon_auth = format!("Authorization:{stripe}");
+        assert!(contains_secret_with_known(&colon_auth, &[]));
+        let colon_res = scrub_text(&colon_auth);
+        assert!(!colon_res.text.contains(stripe));
+        assert!(colon_res.text.starts_with("Authorization:[REDACTED:kbn:prefix:"));
+
+        let url_path = format!("https://api.example.com/v1/tokens/{stripe}");
+        assert!(contains_secret_with_known(&url_path, &[]));
+        assert!(!scrub_text(&url_path).text.contains(stripe));
+        assert!(!contains_secret_with_known(
+            "https://docs.example.com/re_architecture_notes",
+            &[]
+        ));
+
+        // 7. Arbitrary HYP_GHOST_ prefix cannot smuggle URL credentials or provider keys.
+        let ghost_url = "HYP_GHOST_https://user:pass@db.internal/app";
+        assert!(contains_secret_with_known(ghost_url, &[]));
+        assert!(!scrub_text(ghost_url).text.contains("user:pass"));
+
+        let ghost_key = format!("HYP_GHOST_x={stripe}");
+        assert!(contains_secret_with_known(&ghost_key, &[]));
+        assert!(!scrub_text(&ghost_key).text.contains(stripe));
+
+        // Legitimate ghost placeholders remain exempted.
+        assert!(!contains_secret_with_known("HYP_GHOST_a1b2c3d4e5f6g7h8i9j0", &[]));
     }
 }

@@ -49,9 +49,29 @@ use crate::security::{
 use crate::sync::AgentSyncIndex;
 use crate::transport::TransportIndex;
 
+pub(crate) const BTX_PREFIX: &[u8] = b"\x00btx:";
+const BTX_START_PREFIX: &[u8] = b"\x00btx:s:";
 const BTX_ITEM_PREFIX: &[u8] = b"\x00btx:m:";
 const BTX_DEL_PREFIX: &[u8] = b"\x00btx:d:";
 const BTX_OK_PREFIX: &[u8] = b"\x00btx:ok:";
+
+fn btx_start_key(tx_id: u64, agent_id: u32) -> [u8; 19] {
+    let mut k = [0u8; 19];
+    k[0..7].copy_from_slice(BTX_START_PREFIX);
+    k[7..15].copy_from_slice(&tx_id.to_be_bytes());
+    k[15..19].copy_from_slice(&agent_id.to_be_bytes());
+    k
+}
+
+fn parse_btx_start_key(key: &[u8]) -> Option<(u64, u32)> {
+    let rest = key.strip_prefix(BTX_START_PREFIX)?;
+    if rest.len() != 12 {
+        return None;
+    }
+    let tx_id = u64::from_be_bytes(rest[0..8].try_into().ok()?);
+    let agent_id = u32::from_be_bytes(rest[8..12].try_into().ok()?);
+    Some((tx_id, agent_id))
+}
 
 fn btx_item_key(tx_id: u64, agent_id: u32, id: MemoryId) -> [u8; 35] {
     let mut k = [0u8; 35];
@@ -2383,7 +2403,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                     stamp: entry.stamp,
                     locator: loc,
                 });
-            } else if !k.starts_with(COGNITIVE_WAL_PREFIX) {
+            } else if !k.starts_with(COGNITIVE_WAL_PREFIX) && !k.starts_with(BTX_PREFIX) {
                 let shard = &mut ordered[kh as usize % shard_count];
                 // Restore the exact value bytes from the recovered ValueManifold for `put_key` entries.
                 if let Some((_, raw_bytes, is_comp)) = recovered
@@ -2487,14 +2507,21 @@ impl<B: StorageBackend> KibanOmega<B> {
         let mut latest: HashMap<u128, SidecarPlace> = HashMap::new();
         let mut orphans: Vec<Vec<u8>> = Vec::new();
         let mut committed_btx: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut btx_starts: Vec<(u64, u32, crate::algebra::HlcStamp)> = Vec::new();
         let mut btx_items: Vec<(u64, u32, u128)> = Vec::new();
         let mut btx_deletes: Vec<(u64, u32, u128)> = Vec::new();
+        let mut live_mem_stamps: Vec<(u32, u128, crate::algebra::HlcStamp)> = Vec::new();
         let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
         for lane in 0..db.wal.num_lanes() {
             db.wal.with_shard(lane, |st| {
                 for (k, entry) in st.live_keys.iter().filter(|(_, e)| !e.is_delete) {
                     if let Some(tx_id) = parse_btx_ok_key(k) {
                         committed_btx.insert(tx_id);
+                        orphans.push(k.to_vec());
+                        continue;
+                    }
+                    if let Some((tx_id, agent_id)) = parse_btx_start_key(k) {
+                        btx_starts.push((tx_id, agent_id, entry.stamp));
                         orphans.push(k.to_vec());
                         continue;
                     }
@@ -2506,6 +2533,15 @@ impl<B: StorageBackend> KibanOmega<B> {
                     if let Some((tx_id, agent_id, mem_id)) = parse_btx_del_key(k) {
                         btx_deletes.push((tx_id, agent_id, mem_id));
                         orphans.push(k.to_vec());
+                        continue;
+                    }
+                    if entry.rank_metric.is_some()
+                        && let Some(agent_id) = parse_agent_id(k)
+                        && let Some((mem_id, _, _)) = st
+                            .manifold
+                            .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                    {
+                        live_mem_stamps.push((agent_id, mem_id.0, entry.stamp));
                         continue;
                     }
                     if !k.starts_with(COGNITIVE_WAL_PREFIX) {
@@ -2544,8 +2580,10 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Crash-safe ARIES recovery for multi-record branch merges:
         // 1. Uncommitted `btx:m:` writes are rolled back completely (both cognitive sidecar AND
         //    primary `mem:` WAL record) while uncommitted `btx:d:` old records remain intact.
-        // 2. Committed `btx:ok:` transactions replay any unfinished `btx:d:` deletes atomically.
-        // 3. Rollback/replay deletions are flushed durably BEFORE erasing `btx:*` markers so even
+        // 2. Uncommitted `btx:s:` markers also catch a crash between `put_new` and `btx:m:` by
+        //    rolling back any sidcarless `mem:` record written after `start_stamp` for that agent.
+        // 3. Committed `btx:ok:` transactions replay any unfinished `btx:d:` deletes atomically.
+        // 4. Rollback/replay deletions are flushed durably BEFORE erasing `btx:*` markers so even
         //    a power loss mid-recovery stays idempotent.
         let mut recovery_deletes: Vec<(u32, MemoryId)> = Vec::new();
         for (tx_id, agent_id, mem_id) in btx_items {
@@ -2558,6 +2596,18 @@ impl<B: StorageBackend> KibanOmega<B> {
                     ));
                 }
                 recovery_deletes.push((agent_id, MemoryId(mem_id)));
+            }
+        }
+        for (tx_id, agent_id, start_stamp) in btx_starts {
+            if !committed_btx.contains(&tx_id) {
+                for &(mem_agent, mem_id, mem_stamp) in &live_mem_stamps {
+                    if mem_agent == agent_id
+                        && mem_stamp > start_stamp
+                        && !latest.contains_key(&mem_id)
+                    {
+                        recovery_deletes.push((agent_id, MemoryId(mem_id)));
+                    }
+                }
             }
         }
         for (tx_id, agent_id, mem_id) in btx_deletes {
@@ -2790,6 +2840,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Version 1 had the search records here as well. The log's shards have them in any version.
         for shard in &mut ordered {
             shard.drop_prefix(COGNITIVE_WAL_PREFIX);
+            shard.drop_prefix(BTX_PREFIX);
         }
         let tail = match tail_res {
             Ok(t) => t,
@@ -2876,7 +2927,10 @@ impl<B: StorageBackend> KibanOmega<B> {
                             stamp: rec.stamp,
                             locator: ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset()),
                         });
-                    } else if is_last && !rec.key.starts_with(COGNITIVE_WAL_PREFIX) {
+                    } else if is_last
+                        && !rec.key.starts_with(COGNITIVE_WAL_PREFIX)
+                        && !rec.key.starts_with(BTX_PREFIX)
+                    {
                         let shard = &mut ordered[kh as usize % shard_count];
                         let val_bytes = if rec.compressed {
                             opts.lang_codec
@@ -3513,8 +3567,8 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// syncing a WAL lane does nothing for it.
     #[inline]
     pub fn put_key(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
-        if key.starts_with(COGNITIVE_WAL_PREFIX) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved cognitive key"));
+        if key.starts_with(COGNITIVE_WAL_PREFIX) || key.starts_with(BTX_PREFIX) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved internal key"));
         }
         if let Some(hot) = &self.hot {
             return Self::put_hot(hot, key, value);
@@ -4346,7 +4400,23 @@ impl<B: StorageBackend> KibanOmega<B> {
         fact_key: Option<&str>,
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        let scope = scope.trim();
+        let scope_cow = self.guard_opt_str(scope.trim())?;
+        let scope = scope_cow.as_ref();
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
         let extras = Extras { scope: scope.to_string(), ..Default::default() };
         let (id, tok, _) = self.put_memory_indexed(
             agent_id,
@@ -4408,9 +4478,28 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
-        provenance: ProvenanceDraft,
+        mut provenance: ProvenanceDraft,
     ) -> io::Result<(MemoryId, DurabilityToken, Provenance)> {
-        let scope = scope.trim();
+        let scope_cow = self.guard_opt_str(scope.trim())?;
+        let scope = scope_cow.as_ref();
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
+        if let std::borrow::Cow::Owned(clean_src) = self.guard_opt_str(&provenance.source)? {
+            provenance.source = clean_src;
+        }
         let extras = Extras { scope: scope.to_string(), ..Default::default() };
         let (id, tok, sealed) = self.put_memory_indexed(
             agent_id,
@@ -4519,6 +4608,37 @@ impl<B: StorageBackend> KibanOmega<B> {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn guard_opt_str<'a>(&self, s: &'a str) -> io::Result<std::borrow::Cow<'a, str>> {
+        if s.is_empty() || self.opts.secret_guard == SecretGuardMode::Off {
+            return Ok(std::borrow::Cow::Borrowed(s));
+        }
+        self.guard_memory_text(s)
+    }
+
+    fn guard_entities(&self, entities: &[&str]) -> io::Result<Option<Vec<String>>> {
+        if entities.is_empty() || self.opts.secret_guard == SecretGuardMode::Off {
+            return Ok(None);
+        }
+        let mut owned: Option<Vec<String>> = None;
+        for (i, &ent) in entities.iter().enumerate() {
+            match self.guard_opt_str(ent)? {
+                std::borrow::Cow::Borrowed(_) => {
+                    if let Some(v) = &mut owned {
+                        v.push(ent.to_owned());
+                    }
+                }
+                std::borrow::Cow::Owned(redacted) => {
+                    let v = owned.get_or_insert_with(|| {
+                        entities[..i].iter().map(|&s| s.to_owned()).collect()
+                    });
+                    v.push(redacted);
+                }
+            }
+        }
+        Ok(owned)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4863,6 +4983,21 @@ impl<B: StorageBackend> KibanOmega<B> {
         speakers: Vec<String>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         // In one step: context attached later throws away the caches that searches rely on.
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
         let (id, tok, _) = self.put_memory_indexed(
             agent_id,
             text,
@@ -4997,6 +5132,21 @@ impl<B: StorageBackend> KibanOmega<B> {
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let radius = abstraction_radius.map(|r| r.max(0.0));
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
         let extras = Extras { hyperbolic: Some(radius), ..Default::default() };
         let (id, tok, _) = self.put_memory_indexed(
             agent_id,
@@ -5113,7 +5263,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
-        provenance: ProvenanceDraft,
+        mut provenance: ProvenanceDraft,
     ) -> io::Result<(MemoryId, Provenance)> {
         let agent = agent_of(branch_id);
         let state = self.branches.locate(branch_id)?;
@@ -5128,7 +5278,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             t0,
             fact_key,
             bt,
-            &provenance,
+            &mut provenance,
         )?;
         state
             .write()
@@ -5149,11 +5299,30 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
-        draft: &ProvenanceDraft,
+        draft: &mut ProvenanceDraft,
     ) -> io::Result<BranchRecord> {
         let text = self.guard_memory_text(text)?;
+        let scope_cow = self.guard_opt_str(scope.trim())?;
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
+        if let std::borrow::Cow::Owned(clean_src) = self.guard_opt_str(&draft.source)? {
+            draft.source = clean_src;
+        }
         let extras = Extras {
-            scope: scope.trim().to_owned(),
+            scope: scope_cow.into_owned(),
             ..Default::default()
         };
         self.validate_cognitive(
@@ -5199,7 +5368,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
-        provenance: ProvenanceDraft,
+        mut provenance: ProvenanceDraft,
     ) -> io::Result<QuarantinedWrite> {
         if !provenance.trust.is_tainted() {
             let (memory_id, token, provenance) = self.put_memory_with_provenance(
@@ -5232,7 +5401,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             t0,
             fact_key,
             bt,
-            &provenance,
+            &mut provenance,
         )?;
         let state = self.branches.agent(agent_id);
         let mut branches = state.write().unwrap();
@@ -5386,6 +5555,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         let mut btx_keys: Vec<Vec<u8>> = Vec::new();
         let mut pending_deletes: Vec<MemoryId> = Vec::new();
         let mut last_tok: Option<DurabilityToken> = None;
+        let mut btx_started = false;
 
         let outcome = branches.merge(
             branch_id,
@@ -5411,6 +5581,13 @@ impl<B: StorageBackend> KibanOmega<B> {
                 )
             },
             |write, previous| {
+                if !btx_started {
+                    let start_key = btx_start_key(tx_id, agent);
+                    let tok = self.put_sidecar(lane as u16, &start_key, &[])?;
+                    btx_keys.push(start_key.to_vec());
+                    last_tok = Some(tok);
+                    btx_started = true;
+                }
                 let mut new = None;
                 if let Some((rec, draft)) = write {
                     let entities: Vec<_> = rec.entities.iter().map(String::as_str).collect();
@@ -10059,5 +10236,126 @@ mod tests {
             fds_after <= fds_before + 4,
             "file descriptor leak across 24 open/drop cycles: before={fds_before}, after={fds_after}"
         );
+    }
+
+    #[test]
+    fn audit_round2_btx_key_reservation_ghost_put_new_and_metadata_guard() {
+        use super::{
+            Bitemporal, ProvenanceDraft, SecretGuardMode, TrustTier, btx_item_key, btx_start_key,
+        };
+        use std::io;
+
+        let sim = Arc::new(SimBackend::new(1));
+        let mut opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..Default::default()
+        };
+        opts.secret_guard = SecretGuardMode::Reject;
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let agent = 9u32;
+
+        // 1. User-forged \x00btx: keys must be rejected by put_key and put.
+        let (victim_id, _) = db
+            .put_memory_cognitive(agent, "precious victim", &[], &[], 0.0, 1.0, 1.0, None)
+            .unwrap();
+        let forged = btx_item_key(0, agent, victim_id);
+        assert_eq!(
+            db.put_key(0, &forged, b"").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            db.put(&forged, b"").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 2. Metadata secret guard in Reject mode rejects secrets in scope, fact_key, entities,
+        //    and provenance.source BEFORE any WAL write.
+        let secret = concat!("sk_", "live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz");
+        assert_eq!(
+            db.put_memory_scoped(
+                agent,
+                secret,
+                "benign text",
+                &[],
+                &[],
+                0.0,
+                1.0,
+                2.0,
+                None,
+                Bitemporal::point(2.0),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            db.put_memory_scoped(
+                agent,
+                "ops",
+                "benign text",
+                &[],
+                &[secret],
+                0.0,
+                1.0,
+                2.0,
+                None,
+                Bitemporal::point(2.0),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            db.put_memory_with_provenance(
+                agent,
+                "ops",
+                "benign text",
+                &[],
+                &[],
+                0.0,
+                1.0,
+                2.0,
+                Some(secret),
+                Bitemporal::point(2.0),
+                ProvenanceDraft::new(TrustTier::VerifiedAgent, "ok"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            db.put_memory_with_provenance(
+                agent,
+                "ops",
+                "benign text",
+                &[],
+                &[],
+                0.0,
+                1.0,
+                2.0,
+                None,
+                Bitemporal::point(2.0),
+                ProvenanceDraft::new(TrustTier::VerifiedAgent, secret),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // 3. Crash between btx:s + put_new and btx:m must roll back the ghost mem: record
+        //    and NEVER expose \x00btx:* markers in the ordered KV map after reopen.
+        let tx_crash = 0x1122_3344u64;
+        let _ = db.put_sidecar(0, &btx_start_key(tx_crash, agent), &[]).unwrap();
+        let (ghost_id, ghost_tok) = db.put_new(agent, 1.0, 3.0, b"speculative ghost").unwrap();
+        db.wal.wait_durable(ghost_tok);
+
+        let sim2 = Arc::new(sim.crash_and_reboot(0xA0D1_0001));
+        let db2 = KibanOmega::open_with_backend(sim2, opts).unwrap();
+        assert_eq!(
+            db2.get_id(victim_id).unwrap().as_deref(),
+            Some(b"precious victim".as_slice())
+        );
+        assert_eq!(db2.get_id(ghost_id).unwrap(), None);
+        assert!(db2.scan(b"\x00btx:", None, 16).is_empty());
     }
 }
