@@ -328,6 +328,56 @@ def untrust_repo(repo: Any, registry_path: Any = None) -> None:
         )
 
 
+def _is_throwaway_path(canonical: str) -> bool:
+    for prefix in ("/tmp", "/private/tmp"):
+        if canonical == prefix or canonical.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _trusted_repo_is_live(canonical: str) -> bool:
+    if _is_throwaway_path(canonical):
+        return False
+    return os.path.isdir(canonical)
+
+
+def list_trusted_repos(registry_path: Any = None) -> Dict[str, Any]:
+    """Return the trusted-repo registry mapping, sorted by canonical path."""
+    data = load_trusted_repos(registry_path)
+    return {key: data[key] for key in sorted(data)}
+
+
+def prune_trusted_repos(registry_path: Any = None) -> List[str]:
+    """Remove nonexistent and /tmp throwaway paths from the trusted-repo registry."""
+    data = load_trusted_repos(registry_path)
+    removed: List[str] = []
+    for key in list(data):
+        canonical = canonical_repo_path(key)
+        if not _trusted_repo_is_live(canonical):
+            del data[key]
+            removed.append(canonical if canonical != key else key)
+    if removed:
+        path = trusted_repos_path(registry_path)
+        _atomic_write(
+            path,
+            (json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            0o600,
+        )
+    return sorted(removed)
+
+
+def validate_repo_root(repo: Any) -> Path:
+    """Raise ValidationError unless repo is a directory with .git or .kiban."""
+    root = Path(canonical_repo_path(repo))
+    if not root.is_dir():
+        raise ValidationError(f"repository directory does not exist: {root}")
+    if not ((root / ".git").exists() or (root / ".kiban").exists()):
+        raise ValidationError(
+            f"not a git repository (no .git or .kiban found): {root}"
+        )
+    return root
+
+
 # Resolution
 
 
@@ -438,11 +488,33 @@ class RepoBrain:
                 continue
             try:
                 raw = path.read_bytes()
-                record = json.loads(raw.decode("utf-8"))
+                raw_text = raw.decode("utf-8")
+                record = json.loads(raw_text)
                 validate_record(record)
             except (OSError, UnicodeDecodeError, ValueError, ValidationError) as exc:
                 self._cache.pop(rel, None)
                 self._load_errors[rel] = str(exc)
+                continue
+            findings = scan_secret_findings(raw_text)
+            if findings:
+                self._cache.pop(rel, None)
+                self._load_errors[rel] = f"detected secret ({', '.join(findings)})"
+                continue
+            expected_hash = record_hash(record)
+            if not _HASH_RE.match(path.stem) or path.stem != expected_hash:
+                self._cache.pop(rel, None)
+                self._load_errors[rel] = (
+                    f"filename hash mismatch: expected {expected_hash}.json"
+                )
+                continue
+            parts = Path(rel).parts
+            expected_dir = sanitize_scope(record["scope"])
+            if len(parts) != 2 or parts[0] != expected_dir:
+                self._cache.pop(rel, None)
+                self._load_errors[rel] = (
+                    f"scope/directory mismatch: scope {record['scope']!r} expects "
+                    f"{expected_dir}/, found {'/'.join(parts[:-1]) or '.'}"
+                )
                 continue
             self._cache[rel] = (signature, record)
             self._load_errors.pop(rel, None)
@@ -717,6 +789,7 @@ def propose_share(
     *,
     sup: Optional[Iterable[str]] = None,
     queue_dir: Any = None,
+    secret_scanner: Any = None,
 ) -> Dict[str, Any]:
     """Queue a pending shared-fact proposal outside the repository."""
     if not isinstance(text, str):
@@ -736,6 +809,23 @@ def propose_share(
     sup_list = list(sup or [])
     if not all(isinstance(s, str) and _ID_RE.match(s) for s in sup_list):
         raise ValidationError("sup must contain 32-hex record ids")
+
+    scan_parts = [text, scope, key, reason, *ent_list]
+    findings = scan_secret_findings("\n".join(scan_parts), secret_scanner)
+    if findings:
+        raise SecretRejected(findings)
+
+    repo_root = validate_repo_root(repo)
+
+    for cite in cite_list:
+        rel = cite["path"]
+        pure = Path(rel)
+        if not rel or pure.is_absolute() or ".." in pure.parts:
+            raise CitationError("file_missing", cite)
+        check = check_citation(cite, repo_root)
+        if check["status"] != "fresh":
+            raise CitationError(check["status"], cite)
+        cite["digest"] = str(check["actual"])
 
     path = proposals_path(repo, queue_dir)
     with _queue_lock(path):
