@@ -1162,6 +1162,19 @@ _TRUST_TIERS = {
 }
 
 
+
+def _check_u32(value: int, name: str = "agent_id") -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 0xFFFF_FFFF:
+        raise ValueError(f"{name} must be an integer in 0..=4294967295, got {value!r}")
+    return value
+
+
+def _check_u16(value: int, name: str = "lane_id") -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 0xFFFF:
+        raise ValueError(f"{name} must be an integer in 0..=65535, got {value!r}")
+    return value
+
+
 class KibanOmega:
     """Embedded Kiban-Omega storage engine handle.
 
@@ -1254,6 +1267,7 @@ class KibanOmega:
         importance: float = 1.0,
         ts_secs: Optional[float] = None,
     ) -> Tuple[MemoryId, DurabilityToken]:
+        _check_u32(agent_id, 'agent_id')
         ts = time.time() if ts_secs is None else ts_secs
         s = _get_scratch()
         rc = self._fn_put_new(
@@ -1271,6 +1285,7 @@ class KibanOmega:
         return MemoryId(s.out_id.lo, s.out_id.hi), DurabilityToken(s.out_tok.lane_id, s.out_tok.lsn)
 
     def put_key(self, key: bytes, value: bytes, lane_id: int = 0) -> DurabilityToken:
+        _check_u16(lane_id, 'lane_id')
         s = _get_scratch()
         rc = self._fn_put_key(
             self._ptr,
@@ -1321,6 +1336,7 @@ class KibanOmega:
             self._fn_free_buf(out_ptr, n)
 
     def top_important(self, agent_id: int, k: int = 10) -> List[TopEntry]:
+        _check_u32(agent_id, 'agent_id')
         if k <= 0:
             return []
         s = _get_scratch()
@@ -1331,6 +1347,7 @@ class KibanOmega:
         return _unpack_top_entries_buf(buf, s.out_len.value)
 
     def recent_for_agent(self, agent_id: int, k: int = 10) -> List[TopEntry]:
+        _check_u32(agent_id, 'agent_id')
         if k <= 0:
             return []
         s = _get_scratch()
@@ -1380,6 +1397,7 @@ class KibanOmega:
     def delete_memory(self, agent_id: int, mem_id: MemoryId) -> Optional[DurabilityToken]:
         """Delete a memory from reads and search. ``None`` if the agent has none with this id.
         Call :meth:`purge_deleted` to also take the text off the disk."""
+        _check_u32(agent_id, 'agent_id')
         s = _get_scratch()
         rc = self._lib.ko_delete_memory(
             self._ptr,
@@ -1424,6 +1442,7 @@ class KibanOmega:
         ``embeddings`` may be a sequence of per-memory float sequences/arrays, a 2D contiguous
         float32 array (e.g. NumPy ``ndarray``), or a flat 1D buffer with ``embedding_dim`` set.
         """
+        _check_u32(agent_id, 'agent_id')
         if embeddings is None:
             raise ValueError("need one embedding for each id")
         n_ids = len(mem_ids)
@@ -1473,6 +1492,7 @@ class KibanOmega:
 
     def is_superseded(self, agent_id: int, mem_id: MemoryId) -> bool:
         """Whether a newer memory with the same ``fact_key`` has replaced this one."""
+        _check_u32(agent_id, 'agent_id')
         s = _get_scratch()
         rc = self._lib.ko_is_superseded(
             self._ptr,
@@ -1485,6 +1505,7 @@ class KibanOmega:
         return bool(s.out_int.value)
 
     def on_llm_wait_hint(self, agent_id: int) -> None:
+        _check_u32(agent_id, 'agent_id')
         self._lib.ko_on_llm_wait_hint(self._ptr, agent_id)
 
     def stats(self) -> dict:
@@ -1529,6 +1550,7 @@ class KibanOmega:
         ``embedding`` accepts ``None``, ``array('f')``, ``memoryview``, raw float32 ``bytes`` /
         ``bytearray``, float32 NumPy ``ndarray`` (zero-copy when writable and C-contiguous), or Python ``list[float]``.
         """
+        _check_u32(agent_id, 'agent_id')
         ts = time.time() if ts_secs is None else ts_secs
         text_b = text.encode("utf-8")
         emb_ptr, emb_len, _emb_keep = _as_f32_buf(embedding)
@@ -1615,6 +1637,7 @@ class KibanOmega:
     ) -> Tuple[MemoryId, DurabilityToken, str]:
         """Store a cognitive memory with sealed ``KPR1`` provenance and return
         ``(memory_id, durability_token, commitment_hex)``."""
+        _check_u32(agent_id, 'agent_id')
         if trust not in _TRUST_TIERS:
             raise ValueError(f"trust must be one of {sorted(_TRUST_TIERS)}")
         ts = time.time() if ts_secs is None else ts_secs
@@ -1661,6 +1684,7 @@ class KibanOmega:
 
     def blame_memory(self, agent_id: int, mem_id: MemoryId) -> Optional[dict]:
         """Verify ``KPR1`` cryptographic provenance for ``mem_id`` (`kiban why`)."""
+        _check_u32(agent_id, 'agent_id')
         out_ptr = ctypes.POINTER(ctypes.c_uint8)()
         out_len = ctypes.c_size_t()
         rc = self._lib.ko_blame_memory_json(
@@ -1682,6 +1706,7 @@ class KibanOmega:
 
     def fork_memory_branch(self, agent_id: int, name: str = "fork") -> int:
         """Fork an O(1) copy-on-write speculative memory branch for ``agent_id``."""
+        _check_u32(agent_id, 'agent_id')
         out_id = ctypes.c_uint64()
         rc = self._lib.ko_fork_memory_branch(
             self._ptr, agent_id, name.encode("utf-8"), _BYREF(out_id)
@@ -1692,6 +1717,7 @@ class KibanOmega:
 
     def fork(self, agent_id: int, name: str = "fork") -> "MemoryBranch":
         """Context-managed O(1) CoW memory branch (auto-discards unless ``.merge()`` is called)."""
+        _check_u32(agent_id, 'agent_id')
         return MemoryBranch(self, self.fork_memory_branch(agent_id, name))
 
     def put_memory_on_branch(
@@ -1816,10 +1842,12 @@ class KibanOmega:
             raise KibanOmegaError(f"ko_discard_memory_branch failed: {rc}")
 
     def list_memory_branches(self, agent_id: int) -> list[dict]:
+        _check_u32(agent_id, 'agent_id')
         return self._read_json_call(self._lib.ko_list_memory_branches_json, agent_id)
 
     def forget_fact(self, agent_id: int, fact_key: str) -> list[MemoryId]:
         """Delete EVERY version of ``fact_key`` and purge its bytes from disk (no resurrection)."""
+        _check_u32(agent_id, 'agent_id')
         out_ptr = ctypes.POINTER(ctypes.c_uint8)()
         out_len = ctypes.c_size_t()
         rc = self._lib.ko_forget_fact_json(
@@ -1836,6 +1864,7 @@ class KibanOmega:
 
     def fact_history(self, agent_id: int, fact_key: str) -> list[dict]:
         """Return every bitemporal version of ``fact_key`` (newest first) with KPR1 provenance."""
+        _check_u32(agent_id, 'agent_id')
         out_ptr = ctypes.POINTER(ctypes.c_uint8)()
         out_len = ctypes.c_size_t()
         rc = self._lib.ko_fact_history_json(
@@ -1871,6 +1900,7 @@ class KibanOmega:
         a flat 1D float32 buffer (``array('f')`` / ``memoryview`` / ``bytes``) with
         ``embedding_dim`` specified, or a sequence of per-memory float vectors.
         """
+        _check_u32(agent_id, 'agent_id')
         count = len(texts)
         if count == 0:
             return []
@@ -1981,6 +2011,7 @@ class KibanOmega:
         ``bytes``/``bytearray``, float32 NumPy ``ndarray`` (zero-copy when writable and C-contiguous), or
         Python ``list[float]``.
         """
+        _check_u32(agent_id, 'agent_id')
         if k <= 0:
             return []
         ts = time.time() if now_t is None else now_t
@@ -2051,6 +2082,7 @@ class KibanOmega:
         ``changed_at``, ``score``, and ``drift``: how far the embedding moved, near 0 for the same
         fact in other words, or ``None`` without embeddings.
         """
+        _check_u32(agent_id, 'agent_id')
         if k <= 0:
             return []
         q_b = query_text.encode("utf-8") if query_text else b""
@@ -2107,6 +2139,7 @@ class KibanOmega:
 
         Returns ``True`` if recorded, ``False`` if skipped (e.g. duplicate receipt or empty).
         """
+        _check_u32(agent_id, 'agent_id')
         q_ptr, q_len, _q_keep = _as_f32_buf(query_embedding)
         cited_ptr, cited_len, _c_keep = _pack_memory_ids(cited_ids)
         ignored_ptr, ignored_len, _i_keep = _pack_memory_ids(ignored_ids)
@@ -2131,6 +2164,7 @@ class KibanOmega:
         offset: Any,
     ) -> None:
         """Set (or clear when empty/None) the static model-keyed query offset for ``agent_id``."""
+        _check_u32(agent_id, 'agent_id')
         off_ptr, off_len, _off_keep = _as_f32_buf(offset)
         rc = self._lib.ko_set_cognitive_static_offset(
             self._ptr,
@@ -2159,6 +2193,7 @@ class KibanOmega:
     ) -> Tuple[MemoryId, DurabilityToken]:
         """Store a cognitive memory with session-burst, external-boundary, typed-entity,
         and speaker context metadata."""
+        _check_u32(agent_id, 'agent_id')
         ts = time.time() if ts_secs is None else ts_secs
         text_b = text.encode("utf-8")
         emb_ptr, emb_len, _emb_keep = _as_f32_buf(embedding)
@@ -2216,6 +2251,7 @@ class KibanOmega:
         """Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
         timestamp-gap session bursts, external-boundary partitioning, and typed budgeted
         maximum-coverage prefix selection."""
+        _check_u32(agent_id, 'agent_id')
         ts = time.time() if now_t is None else now_t
         q_b = query_text.encode("utf-8") if query_text else b""
         emb_ptr, emb_len, _emb_keep = _as_f32_buf(query_embedding)
@@ -2261,6 +2297,7 @@ class KibanOmega:
         Each predicate dict should have keys ``name`` (str), ``query_triggers`` (list[str]),
         and ``required_session_groups`` (list[list[str]]).
         """
+        _check_u32(agent_id, 'agent_id')
         pred_lines = []
         for p in predicates or []:
             name = p["name"]
@@ -2302,6 +2339,7 @@ class KibanOmega:
         ``"unsatisfied_constraint"``), ``decision_code`` (0/1/2), ``should_abstain`` (bool),
         ``max_cosine`` (float), and ``hits`` (list[dict]).
         """
+        _check_u32(agent_id, 'agent_id')
         ts = time.time() if now_t is None else now_t
         q_b = query_text.encode("utf-8") if query_text else b""
         emb_ptr, emb_len, _emb_keep = _as_f32_buf(query_embedding)
@@ -2364,6 +2402,7 @@ class KibanOmega:
         hierarchy the memory is. Radii up to 16 are kept apart, larger ones count as
         16. It is stored with the memory and still there after a reopen.
         """
+        _check_u32(agent_id, 'agent_id')
         ts = time.time() if ts_secs is None else ts_secs
         text_b = text.encode("utf-8")
         emb_ptr, emb_len, _emb_keep = _as_f32_buf(tangent_embedding)
@@ -2407,6 +2446,7 @@ class KibanOmega:
         radius zooming via ``min_radius`` / ``max_radius``. At least 128 and ``4 * k``
         candidates are compared closely, whatever ``rerank_candidates`` says.
         """
+        _check_u32(agent_id, 'agent_id')
         q_ptr, q_len, _q_keep = _as_f32_buf(query_tangent)
         out_ptr = ctypes.POINTER(_KoHyperbolicHit)()
         s = _get_scratch()

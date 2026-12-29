@@ -3,13 +3,17 @@ name = "kiban-omega"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Embedded key-value store that syncs to disk every 5 ms, with long-term memory for AI agents built in"
+description = "Embedded Rust storage engine with durable hot tier, CoW memory branches, and hybrid agent memory"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/aetosdios27/kiban-omega"
 keywords = ["database", "key-value", "embedded", "storage-engine", "agent-memory"]
 categories = ["database-implementations", "data-structures", "concurrency"]
 include = ["/src/**/*.rs", "/examples/**/*.rs", "/tests/**/*.rs", "/benches/**/*.rs", "/README.md", "/LICENSE"]
+
+[features]
+default = []
+experimental = []
 
 [dependencies]
 blake3 = "1"
@@ -77,6 +81,7 @@ harness = false
 [[bench]]
 name = "compaction_planner"
 harness = false
+required-features = ["experimental"]
 
 [[bench]]
 name = "memory_upkeep"
@@ -85,6 +90,7 @@ harness = false
 [[bench]]
 name = "space_seek"
 harness = false
+required-features = ["experimental"]
 
 [[bench]]
 name = "storage_efficiency"
@@ -101,6 +107,7 @@ harness = false
 [[bench]]
 name = "micro_primitives"
 harness = false
+required-features = ["experimental"]
 
 [[bench]]
 name = "v1_turboquant"
@@ -109,10 +116,12 @@ harness = false
 [[bench]]
 name = "v2_retrieval"
 harness = false
+required-features = ["experimental"]
 
 [[bench]]
 name = "v3_frontier_math"
 harness = false
+required-features = ["experimental"]
 
 [[bench]]
 name = "mobius_cones"

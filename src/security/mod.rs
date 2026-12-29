@@ -3,16 +3,19 @@
     unexpected_cfgs,
     reason = "Kani supplies cfg(kani) only during proof builds"
 )]
-//! Zero-trust security core for Kiban cognitive memory (ported from Hyperion's
-//! `#![forbid(unsafe_code)]` core).
+//! Security primitives for Kiban cognitive memory (`#![forbid(unsafe_code)]`).
 //!
-//! Enforces engine-level invariants before bytes reach the Light-Cone WAL or leave the
-//! store for an operator or another agent:
-//! - [`lease`]: scoped, expiring bearer credentials for memory actions.
-//! - [`promotion`]: single-use approval for a reviewed branch diff.
-//! - [`secret_scrub`]: pre-WAL multi-encoding secret & credential detection/redaction.
-//! - [`provenance`]: trust tiers, tamper-evident provenance chains, and `kiban blame` verification.
+//! Wired into the engine write/read/branch paths:
+//! - [`secret_scrub`]: pre-WAL multi-encoding secret & credential detection/redaction (paired with
+//!   the single-pass AVX2 candidate scanner in `crate::simd::secret_scan`). Not encryption at rest.
+//! - [`provenance`]: trust tiers, symmetric keyed-BLAKE3 tamper-evident chains (`KPR1`), and
+//!   `kiban why` / `blame_memory` verification.
 //! - [`untrusted`]: ANSI/CSI/OSC/DCS/C1 and Unicode bidi/zero-width sanitization for untrusted text.
+//! - [`promotion`]: single-use HMAC-bound approval gate (`PromotionGate`) used by
+//!   `promote_tainted_branch_with_gate`.
+//!
+//! Standalone building blocks (available to callers, not enforced automatically by `KibanOmega`):
+//! - [`lease`]: scoped, expiring bearer credentials (`LeaseStore`, `MemoryLease`).
 //! - [`policy_trust`]: BLAKE3-pinned anti-tamper verification for repo-local `.kiban/policy.toml`.
 
 #[cfg(kani)]

@@ -378,6 +378,18 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
             self.assertEqual(git_out["git_branch"], "feat/demo-branch")
             self.assertEqual(git_out["kiban_scope"], "demo-repo:feat/demo-branch")
 
+            # Direct Python API must reject out-of-range uint32 agent_id / uint16 lane_id
+            # instead of letting ctypes silently wrap into another agent's namespace.
+            with KibanOmega(tmp, num_lanes=2) as db3:
+                for bad_agent in (-1, 1 << 32, True):
+                    with self.assertRaises(ValueError):
+                        db3.put_new(bad_agent, b"nope")
+                    with self.assertRaises(ValueError):
+                        db3.search_cognitive(bad_agent, "nope")
+                for bad_lane in (-1, 1 << 16, False):
+                    with self.assertRaises(ValueError):
+                        db3.put_key(b"k", b"v", lane_id=bad_lane)
+
     def test_mcp_session_over_stdio(self) -> None:
         """What a client like Claude does: the real process, text only, no embeddings."""
         with tempfile.TemporaryDirectory() as tmp:

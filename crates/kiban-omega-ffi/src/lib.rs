@@ -525,13 +525,13 @@ pub unsafe extern "C" fn ko_output_gate(
     out_was_already_durable: *mut c_int,
 ) -> KoStatus {
     guard(|| {
-        if db.is_null() || (num_lanes > 0 && lane_lsns.is_null()) {
+        if db.is_null() || (num_lanes > 0 && lane_lsns.is_null()) || num_lanes > MAX_CAUSAL_LANES {
             return KoStatus::ErrInvalidArg;
         }
         let db = unsafe { &*db };
         let mut causal = CausalTokenVec::empty();
         if num_lanes > 0 {
-            let slice = unsafe { slice::from_raw_parts(lane_lsns, num_lanes.min(MAX_CAUSAL_LANES)) };
+            let slice = unsafe { slice::from_raw_parts(lane_lsns, num_lanes) };
             for (i, &lsn) in slice.iter().enumerate() {
                 causal.lsns[i] = lsn;
             }
