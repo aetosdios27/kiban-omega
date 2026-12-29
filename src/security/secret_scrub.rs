@@ -12,7 +12,15 @@
 //! - Optional known-secret multi-encoding scrubbing (raw, URL-encoded, JSON-escaped, Base64,
 //!   and masked fingerprints like `sk-...1234`)
 
-use std::borrow::Cow;
+use crate::simd::secret_scan::{self, Form, KnownFilter, Visitor};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// How Kiban reacts when a secret or credential is detected on a cognitive write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,24 +85,26 @@ impl ScrubOutcome {
 /// masked (`prefix...tail`) forms must never enter memory.
 #[derive(Clone)]
 pub struct KnownSecret {
-    name: String,
-    needles: Vec<Needle>,
-    first_bytes: u64,
-    first_exact: [u8; 4],
-    first_exact_len: u8,
-    common_bytes: u64,
-    base64_bytes: u64,
-    min_len: usize,
+    /// The same for clones only, whose needles are the same too.
+    id: u64,
+    needles: Box<[Needle]>,
+    name: Box<str>,
+    /// Built on first use for a list of secrets that this one ends or starts.
+    list: ListSlot,
 }
 
+/// One form of a secret, wiped when dropped.
 #[derive(Clone)]
-struct Needle {
-    text: String,
-    required: u64,
-}
+struct Needle(String);
 
-fn byte_bit(byte: u8) -> u64 {
-    1u64.wrapping_shl(u32::from(byte))
+/// Not cloned along with the secret: the clone will be part of another list.
+#[derive(Default)]
+struct ListSlot(OnceLock<Box<KnownList>>);
+
+impl Clone for ListSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 fn wipe(mut bytes: Vec<u8>) {
@@ -104,25 +114,22 @@ fn wipe(mut bytes: Vec<u8>) {
 
 impl Drop for Needle {
     fn drop(&mut self) {
-        wipe(std::mem::take(&mut self.text).into_bytes());
+        wipe(std::mem::take(&mut self.0).into_bytes());
     }
 }
 
 impl KnownSecret {
     #[must_use]
     pub fn new(name: impl Into<String>, raw: impl Into<Vec<u8>>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let mut secret = Self {
-            name: name.into(),
-            needles: Vec::new(),
-            first_bytes: 0,
-            first_exact: [0; 4],
-            first_exact_len: 0,
-            common_bytes: u64::MAX,
-            base64_bytes: u64::MAX,
-            min_len: usize::MAX,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            needles: Box::default(),
+            name: name.into().into(),
+            list: ListSlot::default(),
         };
         let raw = match String::from_utf8(raw.into()) {
-            Ok(raw) if raw.len() >= 6 => raw,
+            Ok(raw) if raw.len() >= MIN_NEEDLE => raw,
             Ok(short) => {
                 wipe(short.into_bytes());
                 return secret;
@@ -134,76 +141,177 @@ impl KnownSecret {
         };
 
         // Raw comes first, both for replacement priority and for fingerprinting every form.
-        secret.needles.reserve(8);
-        secret.add_needle(raw, false);
-        let raw = &secret.needles[0].text;
-        let url = percent_encode(raw.as_bytes());
-        let json = json_escape_minimal(raw);
-        let base64 = base64_encode(raw.as_bytes());
-        secret.add_needle(url, false);
-        secret.add_needle(json, false);
-        secret.add_needle(base64, true);
-
-        if secret.needles[0].text.len() >= 12 {
-            for mask in ["...", "****", "***", "••••"] {
-                let raw = &secret.needles[0].text;
-                // Keep each end within four bytes without slicing a UTF-8 code point.
-                let prefix = (0..=4).rev().find_map(|i| raw.get(..i)).unwrap();
-                let suffix = (0..=4)
-                    .rev()
-                    .find_map(|i| raw.get(raw.len() - i..))
-                    .unwrap();
-                secret.add_needle(format!("{prefix}{mask}{suffix}"), false);
+        let mut needles = Vec::with_capacity(8);
+        needles.extend([
+            percent_encode(raw.as_bytes()),
+            json_escape_minimal(&raw),
+            base64_encode(raw.as_bytes()),
+        ]);
+        if raw.len() >= 12 {
+            let (prefix, suffix) = masked_ends(&raw);
+            for mask in MASKS {
+                needles.push(format!("{prefix}{mask}{suffix}"));
             }
         }
+        needles.insert(0, raw);
+        let (long, short): (Vec<_>, Vec<_>) =
+            needles.into_iter().partition(|n| n.len() >= MIN_NEEDLE);
+        short.into_iter().for_each(|n| wipe(n.into_bytes()));
+        secret.needles = long.into_iter().map(Needle).collect();
         secret
-    }
-
-    fn add_needle(&mut self, text: String, base64: bool) {
-        if text.len() < 6 {
-            wipe(text.into_bytes());
-            return;
-        }
-        let first = text.as_bytes()[0];
-        self.first_bytes |= byte_bit(first);
-        if self.first_exact_len != u8::MAX {
-            let n = usize::from(self.first_exact_len);
-            if !self.first_exact[..n].contains(&first) {
-                if n < self.first_exact.len() {
-                    self.first_exact[n] = first;
-                    self.first_exact_len += 1;
-                } else {
-                    self.first_exact_len = u8::MAX;
-                }
-            }
-        }
-        self.min_len = self.min_len.min(text.len());
-        let required = text.bytes().fold(0, |bits, b| bits | byte_bit(b));
-        // Most variants share bytes from the prefix and suffix. Base64 changes the
-        // alphabet, so keep its mask separate to avoid losing this cheap rejection.
-        if base64 {
-            self.base64_bytes = required;
-        } else {
-            self.common_bytes &= required;
-        }
-        self.needles.push(Needle { text, required });
     }
 
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
-
-    fn may_match(&self, len: usize, seen: u64) -> bool {
-        len >= self.min_len
-            && seen & self.first_bytes != 0
-            && (self.common_bytes & !seen == 0 || self.base64_bytes & !seen == 0)
-    }
 }
 
 impl std::fmt::Debug for KnownSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "KnownSecret({}: [REDACTED])", self.name)
+    }
+}
+
+/// Shorter secrets, and shorter forms of a secret, are not looked for.
+const MIN_NEEDLE: usize = secret_scan::MIN_FORM;
+const MASKS: [&str; 4] = ["...", "****", "***", "••••"];
+
+/// One to four bytes from each end of a secret, without splitting a code point.
+fn masked_ends(raw: &str) -> (&str, &str) {
+    let prefix = (0..=4).rev().find_map(|i| raw.get(..i)).unwrap();
+    let suffix = (0..=4)
+        .rev()
+        .find_map(|i| raw.get(raw.len() - i..))
+        .unwrap();
+    (prefix, suffix)
+}
+
+/// What it takes to look for all the needles of a list of secrets at once.
+struct KnownList {
+    ids: Box<[u64]>,
+    filter: KnownFilter,
+    /// Which secret and which of its needles, by the number the filter knows them by.
+    needles: Box<[(u32, u32)]>,
+}
+
+impl KnownList {
+    fn new(known: &[KnownSecret]) -> Self {
+        let forms = || {
+            known.iter().enumerate().flat_map(|(i, secret)| {
+                (0..secret.needles.len()).map(move |j| (i as u32, j as u32, secret))
+            })
+        };
+        Self {
+            ids: known.iter().map(|secret| secret.id).collect(),
+            needles: forms().map(|(i, j, _)| (i, j)).collect(),
+            filter: KnownFilter::new(forms().map(|(_, j, secret)| {
+                let text = secret.needles[j as usize].0.as_str();
+                let mask = MASKS.iter().filter(|_| j > 0).find_map(|mask| {
+                    let (prefix, suffix) = masked_ends(&secret.needles[0].0);
+                    let masked = text.len() == prefix.len() + mask.len() + suffix.len()
+                        && text
+                            .as_bytes()
+                            .get(prefix.len()..)
+                            .is_some_and(|b| b.starts_with(mask.as_bytes()));
+                    masked.then_some(prefix.len())
+                });
+                match mask {
+                    Some(mask) => Form::Masked(text.as_bytes(), mask),
+                    None => Form::Plain(text.as_bytes()),
+                }
+            })),
+        }
+    }
+
+    /// The list for `known`, kept in its last secret so that it goes when the secrets do.
+    /// `None` if that place is taken, because these secrets were in another list before.
+    #[inline]
+    fn of(known: &[KnownSecret]) -> Option<&Self> {
+        [known.last()?, known.first()?].into_iter().find_map(|s| {
+            let list = s.list.0.get_or_init(|| Box::new(Self::new(known)));
+            list.is_for(known).then_some(&**list)
+        })
+    }
+
+    /// Secrets can be swapped between two calls without any trace, so every id gets compared.
+    #[inline]
+    fn is_for(&self, known: &[KnownSecret]) -> bool {
+        if self.ids.len() != known.len() {
+            return false;
+        }
+        // Four at a time and without an early exit, as this runs for every text.
+        let (ids, last_ids) = self.ids.as_chunks::<4>();
+        let (known, last) = known.as_chunks::<4>();
+        let mut differ = 0;
+        for ([a, b, c, d], [w, x, y, z]) in ids.iter().zip(known) {
+            differ |= (a ^ w.id) | (b ^ x.id) | (c ^ y.id) | (d ^ z.id);
+        }
+        for (id, secret) in last_ids.iter().zip(last) {
+            differ |= id ^ secret.id;
+        }
+        differ == 0
+    }
+}
+
+fn contains_known(text: &str, known: &[KnownSecret]) -> bool {
+    if known.is_empty() || text.len() < MIN_NEEDLE {
+        return false;
+    }
+    let Some(list) = KnownList::of(known) else {
+        let mut needles = known.iter().flat_map(|secret| &secret.needles);
+        return needles.any(|needle| text.contains(&needle.0));
+    };
+    list.filter.scan(text.as_bytes(), |needle, at| {
+        let (i, j) = list.needles[needle];
+        let needle = &known[i as usize].needles[j as usize].0;
+        text.as_bytes()[at..].starts_with(needle.as_bytes())
+    })
+}
+
+/// The first needle in `text`, by its place in the list and not in the text, from `from` on.
+/// Needles are named by the number of their secret and their own number within it.
+fn first_known(text: &str, known: &[KnownSecret], from: (u32, u32)) -> Option<(u32, u32)> {
+    if text.len() < MIN_NEEDLE {
+        return None;
+    }
+    let Some(list) = KnownList::of(known) else {
+        return known
+            .iter()
+            .enumerate()
+            .flat_map(|(i, secret)| {
+                (0..)
+                    .zip(&secret.needles)
+                    .map(move |(j, n)| ((i as u32, j), n))
+            })
+            .find(|(place, needle)| *place >= from && text.contains(&needle.0))
+            .map(|(place, _)| place);
+    };
+    let mut first = None;
+    list.filter.scan(text.as_bytes(), |needle, at| {
+        let place @ (i, j) = list.needles[needle];
+        if place >= from && first.is_none_or(|first| place < first) {
+            let needle = &known[i as usize].needles[j as usize].0;
+            if text.as_bytes()[at..].starts_with(needle.as_bytes()) {
+                first = Some(place);
+            }
+        }
+        false
+    });
+    first
+}
+
+/// Replaces known secrets one needle after the other. Later needles see earlier replacements.
+fn scrub_known(text: &mut Cow<'_, str>, known: &[KnownSecret], findings: &mut Vec<ScrubFinding>) {
+    let mut next = (0, 0);
+    while let Some((i, j)) = first_known(text, known, next) {
+        let needles = &known[i as usize].needles;
+        let raw = needles[0].0.as_bytes();
+        let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, raw);
+        let replaced = text.replace(&needles[j as usize].0, &marker);
+        replace_cow_owned(text, replaced);
+        findings.push(finding);
+        next = (i, j + 1);
     }
 }
 
@@ -226,6 +334,8 @@ const ENV_KEY_CONTAINS: &[&str] = &[
 
 const RANDOM_MIN_LEN: usize = 24;
 const RANDOM_MIN_BITS_PER_CHAR: f64 = 4.0;
+/// Fewer different characters than 2^4 cannot have 4 bits of entropy each.
+const RANDOM_MIN_DISTINCT: u32 = 16;
 const RANDOM_CHARS_PER_SWITCH: usize = 5;
 
 fn short_fp(raw: &[u8]) -> String {
@@ -244,44 +354,6 @@ fn redaction_marker(signal: SecretSignal, raw: &[u8]) -> (String, ScrubFinding) 
             fingerprint: fp,
         },
     )
-}
-
-/// Fast AVX2 first-byte screen across all registered [`KnownSecret`]s that fit inside `bytes`.
-///
-/// Returns `false` only when it is mathematically impossible for any secret in `known` to match.
-#[inline]
-fn known_may_match_first_bytes(bytes: &[u8], known: &[KnownSecret]) -> bool {
-    let mut unique = [0u8; 8];
-    let mut count = 0usize;
-    let mut any_eligible = false;
-    for secret in known {
-        if bytes.len() < secret.min_len {
-            continue;
-        }
-        any_eligible = true;
-        if secret.first_exact_len == u8::MAX {
-            return true;
-        }
-        for &b in &secret.first_exact[..usize::from(secret.first_exact_len)] {
-            if !unique[..count].contains(&b) {
-                if count == unique.len() {
-                    return true;
-                }
-                unique[count] = b;
-                count += 1;
-            }
-        }
-    }
-    any_eligible && crate::simd::secret_scan::avx2_contains_any_byte(bytes, &unique[..count])
-}
-
-#[inline]
-fn compute_seen_mask(bytes: &[u8]) -> u64 {
-    let mut seen = 0u64;
-    for &b in bytes {
-        seen |= byte_bit(b);
-    }
-    seen
 }
 
 /// Scrubs free text using all heuristic & format detectors.
@@ -322,91 +394,50 @@ fn replace_cow_owned<'a>(slot: &mut Cow<'a, str>, next: String) {
     }
 }
 
-fn scrub_text_inner<'a>(input: &'a str, known: &[KnownSecret]) -> (Cow<'a, str>, Vec<ScrubFinding>) {
-    let bytes = input.as_bytes();
-    // Ultra-fast AVX2 prefilter: proves zero built-in rules can match (0.000% false negatives).
-    if crate::simd::secret_scan::scan_quick_clean_builtin(bytes) {
-        if known.is_empty() {
-            return (Cow::Borrowed(input), Vec::new());
-        }
-        if (bytes.len() >= 128 || known.len() <= 8) && !known_may_match_first_bytes(bytes, known) {
-            return (Cow::Borrowed(input), Vec::new());
-        }
-        let mut seen = compute_seen_mask(bytes);
-        let mut findings = Vec::new();
-        let mut text = Cow::Borrowed(input);
-        for secret in known {
-            if !secret.may_match(text.len(), seen) {
-                continue;
-            }
-            for needle in &secret.needles {
-                if needle.matches(&text, seen) {
-                    let raw = secret.needles[0].text.as_bytes();
-                    let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, raw);
-                    seen = marker.bytes().fold(seen, |bits, b| bits | byte_bit(b));
-                    let replaced = text.replace(&needle.text, &marker);
-                    replace_cow_owned(&mut text, replaced);
-                    findings.push(finding);
-                }
-            }
-        }
-        // `[REDACTED:kbn:known:xxxxxxxx]` is bracket-delimited and cannot introduce any built-in
-        // secret rule on a `scan_quick_clean_builtin` input.
-        return (text, findings);
-    }
-
-    let check_known = !known.is_empty()
-        && (!(bytes.len() >= 128 || known.len() <= 8) || known_may_match_first_bytes(bytes, known));
-    let scan = scan_text(input, false, check_known);
-    let mut findings = Vec::new();
+fn scrub_text_inner<'a>(
+    input: &'a str,
+    known: &[KnownSecret],
+) -> (Cow<'a, str>, Vec<ScrubFinding>) {
     let mut text = Cow::Borrowed(input);
-    let mut seen = scan.seen;
-    if check_known {
-        for secret in known {
-            if !secret.may_match(text.len(), seen) {
-                continue;
-            }
-            for needle in &secret.needles {
-                if needle.matches(&text, seen) {
-                    let raw = secret.needles[0].text.as_bytes();
-                    let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, raw);
-                    // Later needles see earlier replacements. Stale bits only cause extra checks.
-                    seen = marker.bytes().fold(seen, |bits, b| bits | byte_bit(b));
-                    let replaced = text.replace(&needle.text, &marker);
-                    replace_cow_owned(&mut text, replaced);
-                    findings.push(finding);
-                }
-            }
-        }
+    let mut findings = Vec::new();
+    if !known.is_empty() {
+        scrub_known(&mut text, known, &mut findings);
     }
 
-    // Rewrites can change line and token boundaries. Reuse the first scan only while
-    // it still describes the current input, preserving known -> PEM -> env -> token order.
-    if scan.pem
-        && let Some(out) = scrub_pem_blocks(&text, &mut findings)
-    {
+    // The order is known secrets, PEM blocks, assignments and then tokens. Every rewrite can move
+    // line and token boundaries, so tokens found before one are looked for again.
+    let mut found = Finder::new(&text, Want::All);
+    secret_scan::scan(text.as_bytes(), &mut found);
+    let Finder {
+        pem,
+        assignment,
+        mut token,
+        ..
+    } = found;
+    let mut rewritten = false;
+    if pem && let Some(out) = scrub_pem_blocks(&text, &mut findings) {
         replace_cow_owned(&mut text, out);
+        rewritten = true;
     }
-    if scan.equals
+    if (assignment || rewritten)
         && let Some(out) = scrub_env_assignments(&text, &mut findings)
     {
         replace_cow_owned(&mut text, out);
+        rewritten = true;
     }
-    let mut next = if findings.is_empty() {
-        scan.first
-    } else {
-        scan_text(&text, true, false).first
-    };
-    if next.is_some() {
+    if rewritten {
+        token = first_token(&text);
+    }
+    if token.is_some() {
         let mut out = String::with_capacity(text.len());
         let mut rest = text.as_ref();
-        while let Some((range, signal)) = next {
+        while let Some((range, signal)) = token {
             out.push_str(&rest[..range.start]);
             let (marker, finding) = redaction_marker(signal, rest[range.clone()].as_bytes());
             out.push_str(&marker);
             findings.push(finding);
             rest = &rest[range.end..];
-            next = scan_text(rest, true, false).first;
+            token = first_token(rest);
         }
         out.push_str(rest);
         replace_cow_owned(&mut text, out);
@@ -417,48 +448,210 @@ fn scrub_text_inner<'a>(input: &'a str, known: &[KnownSecret]) -> (Cow<'a, str>,
 /// Returns whether scrubbing would produce any findings, without allocating or hashing.
 #[must_use]
 pub fn contains_secret_with_known(input: &str, known: &[KnownSecret]) -> bool {
-    let bytes = input.as_bytes();
-    if crate::simd::secret_scan::scan_quick_clean_builtin(bytes) {
-        if known.is_empty() {
-            return false;
-        }
-        if (bytes.len() >= 128 || known.len() <= 8) && !known_may_match_first_bytes(bytes, known) {
-            return false;
-        }
-        let seen = compute_seen_mask(bytes);
-        return known.iter().any(|secret| {
-            secret.may_match(input.len(), seen)
-                && secret.needles.iter().any(|n| n.matches(input, seen))
-        });
-    }
-
-    // Check built-in rules first without computing `seen` or touching `known` so provider/PEM/URL
-    // rejects exit immediately with zero extra passes over registered secrets.
-    let scan = scan_text(input, true, false);
-    if scan.first.is_some()
-        || scan.pem_confirmed
-        || (scan.pem && next_pem_block(input).is_some())
-        || (scan.equals && input.split('\n').any(|line| env_assignment(line).is_some()))
-    {
-        return true;
-    }
-    if known.is_empty() {
-        return false;
-    }
-    if (bytes.len() >= 128 || known.len() <= 8) && !known_may_match_first_bytes(bytes, known) {
-        return false;
-    }
-    let seen = compute_seen_mask(bytes);
-    known.iter().any(|secret| {
-        secret.may_match(input.len(), seen)
-            && secret.needles.iter().any(|n| n.matches(input, seen))
-    })
+    secret_scan::scan(input.as_bytes(), &mut Finder::new(input, Want::Any))
+        || contains_known(input, known)
 }
 
-impl Needle {
-    fn matches(&self, text: &str, seen: u64) -> bool {
-        self.required & !seen == 0 && text.contains(&self.text)
+fn first_token(text: &str) -> Option<(Range<usize>, SecretSignal)> {
+    let mut finder = Finder::new(text, Want::Token);
+    secret_scan::scan(text.as_bytes(), &mut finder);
+    finder.token
+}
+
+/// When a [`Finder`] has seen enough.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// Whether there is any secret.
+    Any,
+    /// Only the first token, no PEM blocks or assignments.
+    Token,
+    /// The first token, and whether there are PEM blocks or assignments anywhere.
+    All,
+}
+
+/// Applies the built-in rules to the places [`secret_scan::scan`] reports.
+///
+/// Nothing here may go over the same bytes again for every place reported, or a text made for it
+/// would take quadratic time. Looking back always ends at the previous place of that kind, and a
+/// token is classified only once.
+struct Finder<'a> {
+    text: &'a str,
+    want: Want,
+    pem: bool,
+    pem_checked: bool,
+    assignment: bool,
+    token: Option<(Range<usize>, SecretSignal)>,
+    /// The last token that turned out to be harmless.
+    harmless: Range<usize>,
+}
+
+impl<'a> Finder<'a> {
+    fn new(text: &'a str, want: Want) -> Self {
+        Self {
+            text,
+            want,
+            pem: false,
+            pem_checked: false,
+            assignment: false,
+            token: None,
+            harmless: 0..0,
+        }
     }
+
+    /// Classifies the token around `at`. Returns whether the scan can end.
+    fn token_at(&mut self, at: usize) -> bool {
+        // In the block with the first match there may be an earlier token still to come.
+        if self.harmless.contains(&at) || self.token.as_ref().is_some_and(|(t, _)| at >= t.start) {
+            return false;
+        }
+        let bytes = self.text.as_bytes();
+        let delimiter = |b: &u8| IS_DELIM[usize::from(*b)];
+        let start = bytes[..at].iter().rposition(delimiter).map_or(0, |i| i + 1);
+        let end = bytes[at..]
+            .iter()
+            .position(delimiter)
+            .map_or(bytes.len(), |i| at + i);
+        let flags = bytes[start..end]
+            .iter()
+            .fold(0, |flags, &b| flags | BYTE_CLASS[usize::from(b)]);
+        let core = self.text[start..end].trim_end_matches(['.', '!', '?']);
+        match classify_token_range(core, flags) {
+            Some((range, signal)) => {
+                self.token = Some((start + range.start..start + range.end, signal));
+                self.want != Want::All
+            }
+            None => {
+                self.harmless = start..end;
+                false
+            }
+        }
+    }
+
+    /// Where the provider prefix starts that has its first `_` or `-` at `at`.
+    #[inline]
+    fn provider_prefix(&self, at: usize) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let len = match &bytes[at.saturating_sub(3)..=at] {
+            [.., b's' | b'r' | b'p', b'k', b'_']
+            | [.., b's', b'k', b'-']
+            | [.., b'r', b'e', b'_']
+            | [.., b'h', b'f', b'_'] => 2,
+            [b'g', b'h', b'p' | b'o' | b's' | b'u', b'_']
+            | [b'n', b'p', b'm', b'_']
+            | [b's', b'b', b'p', b'_']
+            | [b'h', b'y', b'p', b'_']
+            | [b'k', b'b', b'n', b'_'] => 3,
+            [b'o', b'x', b'b' | b'p' | b'a', b'-'] | [b'y', b'p', b'i', b'-'] => 4,
+            [b'p', b'a', b't', b'-'] | [b's', b'e', b'c', b'_'] => 5,
+            [b'h', b'u', b'b', b'_'] => 6,
+            _ => return None,
+        };
+        self.provider_token(at.checked_sub(len)?)
+    }
+
+    /// `start`, if a part of a token begins there that has a provider prefix.
+    #[inline]
+    fn provider_token(&self, start: usize) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        if start > 0 {
+            let before = bytes[start - 1];
+            let class = BYTE_CLASS[usize::from(before)];
+            if class & (DELIM | COLON | EQUALS | QUERY_AMP) == 0 && before != b'/' {
+                return None;
+            }
+        }
+        // No rule looks further than this: `github_pat_` with 8 bytes or `sk-` with 16.
+        let head = &bytes[start..bytes.len().min(start + 19)];
+        let end = head.iter().position(|&b| IS_DELIM[usize::from(b)]);
+        matches_provider_prefix(&head[..end.unwrap_or(head.len())]).then_some(start)
+    }
+
+    /// Whether the `=` at `at` is the one of an assignment to a credential.
+    fn assignment_at(&self, at: usize) -> bool {
+        let bytes = self.text.as_bytes();
+        // Any other byte that `str::trim` might remove is part of a longer code point.
+        let space = |b: &u8| *b != b'\n' && (b.is_ascii_whitespace() || *b == 0x0B || *b >= 0x80);
+        let back = |to: usize, keep: &dyn Fn(&u8) -> bool| {
+            bytes[..to]
+                .iter()
+                .rposition(|b| !keep(b))
+                .map_or(0, |i| i + 1)
+        };
+        let key_end = back(at, &space);
+        let key = back(key_end, &|b| {
+            b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'
+        });
+        if key == key_end {
+            return false;
+        }
+        let mut start = back(key, &space);
+        if start < key && bytes[..start].ends_with(b"export") {
+            start = back(start - 6, &space);
+        }
+        if start > 0 && bytes[start - 1] != b'\n' {
+            return false;
+        }
+        let end = bytes[at..].iter().position(|&b| b == b'\n');
+        let line = &self.text[start..end.map_or(bytes.len(), |i| at + i)];
+        env_assignment(line).is_some()
+    }
+
+    fn pem_at(&mut self, at: usize) -> bool {
+        let bytes = self.text.as_bytes();
+        if !bytes[at + 1..].starts_with(b"BEGIN ") || !bytes[..at].ends_with(b"----") {
+            return false;
+        }
+        // Looks through all of the text from here on, so once is enough.
+        if !std::mem::replace(&mut self.pem_checked, true) {
+            self.pem = next_pem_block(&self.text[at - 4..]).is_some();
+        }
+        self.pem
+    }
+}
+
+impl Visitor for Finder<'_> {
+    #[inline]
+    fn mark(&mut self, at: usize) -> bool {
+        let bytes = self.text.as_bytes();
+        match bytes[at] {
+            b'=' if self.want != Want::Token && !self.assignment => {
+                // In a row of `=` only the first one can follow a key.
+                self.assignment = at > 0 && bytes[at - 1] != b'=' && self.assignment_at(at);
+                self.assignment && self.want == Want::Any
+            }
+            mark @ (b'_' | b'-') => {
+                if mark == b'-' && self.want != Want::Token && self.pem_at(at) {
+                    return self.want == Want::Any;
+                }
+                match self.provider_prefix(at) {
+                    Some(start) => self.token_at(start),
+                    None => false,
+                }
+            }
+            b'@' => {
+                // `user:password@` directly after `://`, so without another `/` or `@`.
+                let mut i = at;
+                while i > 0 && !ENDS_USER[usize::from(bytes[i - 1])] {
+                    i -= 1;
+                }
+                bytes[..i].ends_with(b"://") && self.token_at(at)
+            }
+            b'A' | b'a' if at >= 3 => {
+                matches!(&bytes[at - 3..=at], b"AKIA" | b"ASIA" | b"AIza")
+                    && self
+                        .provider_token(at - 3)
+                        .is_some_and(|start| self.token_at(start))
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn run(&mut self, start: usize) -> bool {
+        self.token_at(start)
+    }
+
+    const DELIMITER: &'static [bool; 256] = &IS_DELIM;
 }
 
 fn next_pem_block(input: &str) -> Option<std::ops::Range<usize>> {
@@ -574,7 +767,7 @@ fn env_assignment(line: &str) -> Option<(&str, &str, &str)> {
     {
         return None;
     }
-    if key.ends_with("_CLIENT_ID") && !matches_provider_prefix(unquoted) {
+    if key.ends_with("_CLIENT_ID") && !matches_provider_prefix(unquoted.as_bytes()) {
         return None;
     }
     let is_secret_key =
@@ -611,7 +804,6 @@ const DIGIT: u8 = 4;
 const DELIM: u8 = 8;
 const COLON: u8 = 16;
 const EQUALS: u8 = 32;
-const DASH: u8 = 64;
 const QUERY_AMP: u8 = 128;
 const BYTE_CLASS: [u8; 256] = {
     let mut table = [0; 256];
@@ -623,7 +815,6 @@ const BYTE_CLASS: [u8; 256] = {
             b'0'..=b'9' => DIGIT,
             b':' => COLON,
             b'=' => EQUALS,
-            b'-' => DASH,
             b'?' | b'&' => QUERY_AMP,
             b'"' | b'\'' | b'`' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'(' | b')' | b','
             | b';' => DELIM,
@@ -635,62 +826,23 @@ const BYTE_CLASS: [u8; 256] = {
     table
 };
 
-#[derive(Default)]
-struct Scan {
-    seen: u64,
-    pem: bool,
-    pem_confirmed: bool,
-    equals: bool,
-    first: Option<(std::ops::Range<usize>, SecretSignal)>,
-}
-
-// Only ASCII bytes delimit tokens, so start and end are always UTF-8 boundaries.
-// Include delimiters in the byte mask since registered secrets can span tokens.
-fn scan_text(input: &str, stop_at_first: bool, need_seen: bool) -> Scan {
-    let mut scan = Scan::default();
-    let bytes = input.as_bytes();
-    let mut start = 0;
-    let mut pem_checked = false;
-    while start < bytes.len() {
-        let mut end = start;
-        let mut flags = 0;
-        while let Some(&b) = bytes.get(end) {
-            if need_seen {
-                scan.seen |= byte_bit(b);
-            }
-            let class = BYTE_CLASS[usize::from(b)];
-            if class == DELIM {
-                break;
-            }
-            flags |= class;
-            end += 1;
-        }
-        scan.equals |= flags & EQUALS != 0;
-        if flags & DASH != 0 && end - start >= 10 && bytes[start..end].ends_with(b"-----BEGIN") {
-            if stop_at_first && !pem_checked {
-                pem_checked = true;
-                if next_pem_block(&input[start..]).is_some() {
-                    scan.pem_confirmed = true;
-                    break;
-                }
-            } else if !stop_at_first {
-                scan.pem = true;
-            }
-        }
-        // Shortest provider prefix is three bytes plus an eight-byte tail.
-        if scan.first.is_none() && (end - start >= 11 || flags & COLON != 0) {
-            let core = input[start..end].trim_end_matches(['.', '!', '?']);
-            if let Some((rel, signal)) = classify_token_range(core, flags) {
-                scan.first = Some((start + rel.start..start + rel.end, signal));
-                if stop_at_first {
-                    break;
-                }
-            }
-        }
-        start = end + 1;
+const IS_DELIM: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = BYTE_CLASS[i] == DELIM;
+        i += 1;
     }
-    scan
-}
+    table
+};
+
+/// What cannot be in the user and password of a URL, or not after an earlier `@` was looked at.
+const ENDS_USER: [bool; 256] = {
+    let mut table = IS_DELIM;
+    table[b'/' as usize] = true;
+    table[b'@' as usize] = true;
+    table
+};
 
 fn is_valid_ghost_token(token: &str) -> bool {
     token.strip_prefix("HYP_GHOST_").is_some_and(|rest| {
@@ -708,7 +860,7 @@ fn classify_token_range(token: &str, flags: u8) -> Option<(std::ops::Range<usize
     if flags & COLON != 0 && url_has_password(token) {
         return Some((0..token.len(), SecretSignal::UrlCredentials));
     }
-    if matches_provider_prefix(token) {
+    if matches_provider_prefix(token.as_bytes()) {
         return Some((0..token.len(), SecretSignal::ProviderPrefix));
     }
     // Check sub-tokens separated by `=`, `?`, `&`, or `:` (e.g. `STRIPE=sk_live_...`,
@@ -724,7 +876,7 @@ fn classify_token_range(token: &str, flags: u8) -> Option<(std::ops::Range<usize
             }
             if seg_end - seg_start >= 11 {
                 let seg = &token[seg_start..seg_end];
-                if !is_valid_ghost_token(seg) && matches_provider_prefix(seg) {
+                if !is_valid_ghost_token(seg) && matches_provider_prefix(seg.as_bytes()) {
                     return Some((seg_start..seg_end, SecretSignal::ProviderPrefix));
                 }
             }
@@ -766,11 +918,10 @@ fn matches_unambiguous_provider_prefix(token: &str) -> bool {
     if matches!(&bytes[..2], b"re" | b"hf") {
         return false;
     }
-    matches_provider_prefix(token)
+    matches_provider_prefix(bytes)
 }
 
-fn matches_provider_prefix(token: &str) -> bool {
-    let bytes = token.as_bytes();
+fn matches_provider_prefix(bytes: &[u8]) -> bool {
     if bytes.len() < 11 {
         return false;
     }
@@ -835,7 +986,16 @@ fn looks_random(value: &str) -> bool {
     let (switches, alnum) = class_switches(bytes);
     alnum > 0
         && switches * RANDOM_CHARS_PER_SWITCH >= alnum
+        && distinct(bytes) >= RANDOM_MIN_DISTINCT
         && shannon_entropy(bytes) >= RANDOM_MIN_BITS_PER_CHAR
+}
+
+/// How many different bytes there are, all of them below 0x80.
+fn distinct(ascii: &[u8]) -> u32 {
+    ascii
+        .iter()
+        .fold(0u128, |seen, &b| seen | 1 << (b & 0x7F))
+        .count_ones()
 }
 
 fn shannon_entropy(bytes: &[u8]) -> f64 {
@@ -949,8 +1109,454 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../tests/secret_reference/mod.rs"]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 16) % n as u64) as usize
+        }
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+    }
+
+    /// The same secrets for the scanner under test and for the reference.
+    struct Pair {
+        new: Vec<KnownSecret>,
+        old: Vec<reference::KnownSecret>,
+    }
+
+    impl Pair {
+        fn new(raw: &[String]) -> Self {
+            Self {
+                new: raw
+                    .iter()
+                    .map(|s| KnownSecret::new("k", s.as_bytes()))
+                    .collect(),
+                old: raw
+                    .iter()
+                    .map(|s| reference::KnownSecret::new(s.as_bytes()))
+                    .collect(),
+            }
+        }
+
+        /// Compares every way through the scanner with the reference. Returns whether `text`
+        /// has a secret.
+        fn check(&self, text: &str) -> bool {
+            let old = reference::scrub_text_with_known(text, &self.old);
+            let expected = !old.findings.is_empty();
+            assert_eq!(
+                reference::contains_secret_with_known(text, &self.old),
+                expected,
+                "the reference disagrees with itself on {text:?}"
+            );
+            assert_eq!(
+                contains_secret_with_known(text, &self.new),
+                expected,
+                "detection differs on {text:?}"
+            );
+            let new = scrub_text_with_known(text, &self.new);
+            assert_eq!(new.text, old.text, "scrubbed text differs on {text:?}");
+            let old: Vec<_> = old
+                .findings
+                .iter()
+                .map(|f| (f.signal.tag(), &f.fingerprint))
+                .collect();
+            let new: Vec<_> = new
+                .findings
+                .iter()
+                .map(|f| (f.signal.tag(), &f.fingerprint))
+                .collect();
+            assert_eq!(new, old, "findings differ on {text:?}");
+
+            // Without vector instructions, as on other CPUs. The dispatch above has already
+            // picked AVX2 where there is any.
+            let mut any = Finder::new(text, Want::Any);
+            let portable = secret_scan::scan_portable(text.as_bytes(), &mut any);
+            let builtin = reference::contains_secret_with_known(text, &[]);
+            assert_eq!(portable, builtin, "portable detection differs on {text:?}");
+            let [a, b] = [false, true].map(|portable| {
+                let mut all = Finder::new(text, Want::All);
+                if portable {
+                    secret_scan::scan_portable(text.as_bytes(), &mut all);
+                } else {
+                    secret_scan::scan(text.as_bytes(), &mut all);
+                }
+                (all.pem, all.assignment, all.token)
+            });
+            assert_eq!(a, b, "the two scans differ on {text:?}");
+            expected
+        }
+    }
+
+    const TAIL: &str = "aaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// One of everything the rules catch, including what used to slip through.
+    fn secrets() -> Vec<String> {
+        let mut out: Vec<String> = VALUE_PREFIXES
+            .iter()
+            .map(|prefix| format!("{prefix}12345678"))
+            .collect();
+        let stripe = format!("sk_live_{TAIL}");
+        out.extend([
+            stripe.clone(),
+            "sk-0123456789ab-_cd".into(),
+            "AKIA1234\x005678".into(),
+            "a1B2c3D4e5F6g7H8i9J0kLmN".into(),
+            "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6".into(),
+            "Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg+/QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo5ODc2NTQzMjEwYQ=="
+                .into(),
+            "a1B2c3D4e5F6g7H8i9J0kLmN!?.".into(),
+            // Exactly 4 bits of entropy per character.
+            "a1b2c3d4e5f6g7h8a1b2c3d4e5f6g7h8".into(),
+            // Only shaped like a UUID.
+            "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3g4h5i6j".into(),
+            "://a@b".into(),
+            "postgres://admin:pass@host/db".into(),
+            "https://token@host?x".into(),
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----".into(),
+            "x-----BEGIN EC PRIVATE KEY-----\nbody".into(),
+            "-----BEGIN X-----BEGIN PRIVATE KEY-----\nQUJDRA==\n-----END PRIVATE KEY-----".into(),
+            "-------BEGIN RSA PRIVATE KEY-----".into(),
+            "\nTOKEN=supersecretvalue".into(),
+            "\nexport API_KEY='quiet value'".into(),
+            "\nexport\tDB_PASSWORD=supersecretvalue".into(),
+            "\n  \u{a0}DB_TOKEN \u{3000}\x0b = quiet\r\n".into(),
+            "\nMY_DSN   =x".into(),
+            "\nMY_TOKEN\u{a0}=x".into(),
+            "\nMY_DSN\u{3000}=x".into(),
+            format!("STRIPE={stripe}"),
+            format!("?key={stripe}"),
+            format!("https://api.example.com/v1?key={stripe}&ok=1"),
+            concat!("https://api.example.com/v1?", "AK", "IA", "IOSFODNN7EXAMPLE").into(),
+            format!("Authorization:{stripe}"),
+            format!("https://api.example.com/v1/tokens/{stripe}"),
+            format!("/v1/tokens/{stripe}"),
+            format!("HYP_GHOST_x={stripe}"),
+            "HYP_GHOST_https://user:pass@db.internal/app".into(),
+        ]);
+        out
+    }
+
+    #[test]
+    fn every_secret_is_found_at_every_offset() {
+        let none = Pair::new(&[]);
+        let filler = "a snake_case-word: see https://x.io/a?b=c, π {\"k_e\": 1} "
+            .chars()
+            .cycle();
+        let mut found = 0;
+        let mut cases = 0;
+        for secret in secrets() {
+            for before in ["", " ", "\n", "(", "=", "/", "x", "`", "é", "["] {
+                for offset in 0..=132 {
+                    // Not just any number of bytes: `filler` has some two-byte characters.
+                    let mut text = String::new();
+                    for c in filler.clone() {
+                        if text.len() + c.len_utf8() > offset {
+                            break;
+                        }
+                        text.push(c);
+                    }
+                    text.push_str(&" ".repeat(offset - text.len()));
+                    text.push_str(before);
+                    text.push_str(&secret);
+                    // Once at the very end of the input, once with more after it.
+                    for after in ["", " and_more: text=1, to scan-over after it"] {
+                        found += usize::from(none.check(&format!("{text}{after}")));
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        // With an `x` or `=` before them, or text after a PEM header, not all of them count.
+        assert!(found * 10 > cases * 6, "{found} of {cases}");
+    }
+
+    #[test]
+    fn every_form_of_a_known_secret_is_found_at_every_offset() {
+        // The shortest secret decides how densely texts are sampled.
+        for shortest in ["zebra-q/\"42x", "zebra-q", "zebra/"] {
+            let raw = [shortest, "abcd/0123 wxyz", "é🔑 and 東京"].map(String::from);
+            let pair = Pair::new(&raw);
+            for raw in &raw {
+                let mut forms = vec![
+                    raw.clone(),
+                    percent_encode(raw.as_bytes()),
+                    json_escape_minimal(raw),
+                    base64_encode(raw.as_bytes()),
+                ];
+                if raw.len() >= 12 {
+                    let (start, end) = masked_ends(raw);
+                    forms.extend(MASKS.map(|mask| format!("{start}{mask}{end}")));
+                }
+                for form in forms {
+                    for offset in 0..=140 {
+                        for after in [0, 1, 2, 3, 5, 7, 30, 64, 65, 66, 100] {
+                            let text = format!("{}{form}{}", ".".repeat(offset), "*".repeat(after));
+                            assert!(pair.check(&text), "{text:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pieces that rules are made of or just miss, to be strung together at random.
+    const PIECES: &[&str] = &[
+        "sk_",
+        "sk-",
+        "live_",
+        "test_",
+        "rk_",
+        "pk_",
+        "gh",
+        "p_",
+        "o_",
+        "u_",
+        "github_",
+        "pat_",
+        "xox",
+        "b-",
+        "a-",
+        "re_",
+        "hf_",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "AK",
+        "IA",
+        "A",
+        "za",
+        "glpat-",
+        "npm_",
+        "pypi-",
+        "sbp_",
+        "whsec_",
+        "hyp_lease_",
+        "kbn_lease_",
+        "HYP_GHOST_",
+        "12345678",
+        "aaaaaaaa",
+        "0123456789ab",
+        "a1B2c3D4e5F6",
+        "g7H8i9J0kLmN",
+        "Zz9",
+        "abcdefghijklmnop",
+        "://",
+        ":",
+        "//",
+        "/",
+        "@",
+        "@b",
+        "user:pass@",
+        "https://",
+        "host",
+        "?",
+        "&",
+        "=",
+        "==",
+        " = ",
+        "key=",
+        "_",
+        "-",
+        "--",
+        "-----",
+        "-----BEGIN ",
+        "-----BEGIN",
+        "BEGIN ",
+        "PRIVATE KEY",
+        "RSA PRIVATE",
+        "CERTIFICATE",
+        "-----END ",
+        "PRIVATE KEY-----",
+        "\n",
+        "\r\n",
+        "\t",
+        " ",
+        "  ",
+        "\x0b",
+        "\0",
+        "\u{a0}",
+        "\u{3000}",
+        "é",
+        "π",
+        "東京",
+        "🔑",
+        "export",
+        "export ",
+        "export\t",
+        "TOKEN",
+        "PASSWORD",
+        "DB_",
+        "_KEY",
+        "API_KEY",
+        "SECRET=",
+        "DSN",
+        "_CLIENT_ID",
+        "AUTH = ",
+        "$HOME",
+        "true",
+        "changeme",
+        "your_",
+        "[REDACTED:kbn:",
+        "]",
+        "[",
+        "{",
+        "}",
+        "\"",
+        "'",
+        "`",
+        "(",
+        ")",
+        ",",
+        ";",
+        "<",
+        ">",
+        ".",
+        "!",
+        "?!.",
+        "+",
+        "|",
+        "\\",
+        "~",
+        "\x7f",
+        "%",
+        "#",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "v1.27.3-gke.100+build.4f9c2e1",
+        "word",
+        "the",
+        "snake_case_name",
+        "store_",
+        "task_id",
+        "inte",
+        "internal:",
+        "...",
+        "****",
+        "***",
+        "••••",
+        "•",
+    ];
+
+    fn random_text(rng: &mut Rng, known: &[String]) -> String {
+        let mut text = String::new();
+        // Mostly short, so that much happens around the ends and the block boundaries.
+        let len = [16, 40, 70, 140, 300][rng.below(5)];
+        let len = rng.below(len);
+        let kind = rng.below(4);
+        while text.len() < len {
+            match (kind, rng.below(24)) {
+                (_, 0) if !known.is_empty() => {
+                    let raw = known[rng.below(known.len())].as_str();
+                    let (start, end) = masked_ends(raw);
+                    match rng.below(7) {
+                        0 | 1 => text.push_str(raw),
+                        2 => text.push_str(&percent_encode(raw.as_bytes())),
+                        3 => text.push_str(&json_escape_minimal(raw)),
+                        4 => text.push_str(&base64_encode(raw.as_bytes())),
+                        5 => text.push_str(&format!("{start}{}{end}", rng.pick(&MASKS))),
+                        // All but the last character.
+                        _ => text.extend(raw.chars().take(raw.chars().count() - 1)),
+                    }
+                }
+                // Filler to move things along by a few bytes.
+                (0 | 1, 1..=11) => (0..rng.below(12)).for_each(|_| text.push('a')),
+                (0, 12..=16) => text.push(' '),
+                // Any character at all.
+                (2, 1..=11) => text.push(char::from(rng.below(128) as u8)),
+                (3, 1..=3) => text.push(char::from_u32(rng.below(0x3100) as u32).unwrap()),
+                _ => text.push_str(rng.pick(PIECES)),
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn random_texts_match_the_reference() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut token = |len: usize| -> String {
+            (0..len)
+                .map(|_| char::from(alphabet[rng.below(62)]))
+                .collect()
+        };
+        let many = (0..83)
+            .map(|i| match i % 3 {
+                0 => format!("internal:{}", token(12)),
+                1 => token(32),
+                _ => format!("pass-word_{}\"/{}", token(2), token(3)),
+            })
+            .collect();
+        // Some that turn up in the markers that replace others, repeat, or overlap each other.
+        let odd = [
+            "REDACTED",
+            "known:",
+            "aaaaaa",
+            "aaaaaaaaaaaaa",
+            "word word word",
+            "sk_live_12345678",
+            "snake_case_name",
+            "TOKEN=true",
+            "東京東京東京",
+            "é🔑é🔑éé",
+            "short",
+            "\0\0\0\0\0\0",
+            "...***",
+        ]
+        .map(String::from)
+        .to_vec();
+        let sets = [vec![], odd, many].map(|raw| (Pair::new(&raw), raw));
+        let cases = if cfg!(debug_assertions) {
+            30_000
+        } else {
+            400_000
+        };
+        let mut found = 0;
+        for case in 0..cases {
+            let (pair, raw) = &sets[case % 3];
+            found += usize::from(pair.check(&random_text(&mut rng, raw)));
+        }
+        // Texts of both kinds, or this shows little.
+        assert!(
+            found * 5 > cases && found * 5 < cases * 4,
+            "{found} of {cases}"
+        );
+    }
+
+    #[test]
+    fn a_changed_list_of_secrets_is_noticed() {
+        let mut known: Vec<_> = (0..4)
+            .map(|i| KnownSecret::new("k", format!("registered-{i}")))
+            .collect();
+        let has = |i: usize, known: &[KnownSecret]| {
+            let text = format!("see registered-{i} here");
+            let found = contains_secret_with_known(&text, known);
+            assert_eq!(scrub_text_with_known(&text, known).had_secrets(), found);
+            found
+        };
+        assert!((0..4).all(|i| has(i, &known)) && !has(4, &known));
+        // The same first and last secret, but not the same in between.
+        known[1] = KnownSecret::new("k", "registered-7");
+        assert!(has(7, &known) && has(2, &known) && !has(1, &known));
+        known.push(KnownSecret::new("k", "registered-8"));
+        assert!(has(8, &known) && has(7, &known) && !has(1, &known));
+        known.swap(0, 4);
+        assert!([8, 7, 2, 3, 0].iter().all(|&i| has(i, &known)));
+        assert!(has(0, &known[2..]) && !has(8, &known[2..]) && !has(0, &[]));
+        let clone = known.clone();
+        drop(known);
+        assert!([8, 7, 2, 3, 0].iter().all(|&i| has(i, &clone)) && !has(1, &clone));
+    }
 
     const VALUE_PREFIXES: &[&str] = &[
         "sk_live_",
@@ -1216,14 +1822,22 @@ mod tests {
         let tab_res = scrub_text(tab_env);
         assert!(tab_res.had_secrets());
         assert!(!tab_res.text.contains("supersecretvalue"));
-        assert!(tab_res.text.starts_with("export\tDB_PASSWORD=[REDACTED:kbn:env:"));
+        assert!(
+            tab_res
+                .text
+                .starts_with("export\tDB_PASSWORD=[REDACTED:kbn:env:")
+        );
 
         // 6. Colon-delimited and URL-path provider keys.
         let colon_auth = format!("Authorization:{stripe}");
         assert!(contains_secret_with_known(&colon_auth, &[]));
         let colon_res = scrub_text(&colon_auth);
         assert!(!colon_res.text.contains(stripe));
-        assert!(colon_res.text.starts_with("Authorization:[REDACTED:kbn:prefix:"));
+        assert!(
+            colon_res
+                .text
+                .starts_with("Authorization:[REDACTED:kbn:prefix:")
+        );
 
         let url_path = format!("https://api.example.com/v1/tokens/{stripe}");
         assert!(contains_secret_with_known(&url_path, &[]));
@@ -1243,6 +1857,9 @@ mod tests {
         assert!(!scrub_text(&ghost_key).text.contains(stripe));
 
         // Legitimate ghost placeholders remain exempted.
-        assert!(!contains_secret_with_known("HYP_GHOST_a1b2c3d4e5f6g7h8i9j0", &[]));
+        assert!(!contains_secret_with_known(
+            "HYP_GHOST_a1b2c3d4e5f6g7h8i9j0",
+            &[]
+        ));
     }
 }
