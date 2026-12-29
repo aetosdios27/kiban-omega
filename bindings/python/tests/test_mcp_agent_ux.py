@@ -746,12 +746,17 @@ class _Client:
     def __init__(self, directory: str, *, cwd: Path, env: dict, wait: bool = True) -> None:
         self.directory = directory
         self.wait = wait
+        child_env = dict(env)
+        pkg_root = str(Path(__file__).resolve().parents[1])
+        existing_pp = child_env.get("PYTHONPATH", "")
+        parts = [pkg_root] + [os.path.abspath(p) for p in existing_pp.split(os.pathsep) if p]
+        child_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(parts))
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "kiban_omega_mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             cwd=str(cwd),
-            env=env,
+            env=child_env,
             encoding="utf-8",
         )
         self.last_id = 0
