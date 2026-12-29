@@ -1169,7 +1169,10 @@ impl<B: StorageBackend> WalEngine<B> {
                 for lane_id in 0..engine.config.num_lanes {
                     let _ = engine.flush_and_sync_lane(lane_id as u16);
                 }
-                thread::sleep(interval);
+                if engine.stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::park_timeout(interval);
             }
         }));
     }
@@ -1177,7 +1180,10 @@ impl<B: StorageBackend> WalEngine<B> {
     pub fn stop_background_flusher(&self) {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.bg_thread.lock().unwrap().take() {
-            let _ = handle.join();
+            handle.thread().unpark();
+            if thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
         }
     }
 

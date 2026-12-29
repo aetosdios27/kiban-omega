@@ -2280,6 +2280,9 @@ impl<B: StorageBackend> Drop for KibanOmega<B> {
             // Best effort: a missing or stale checkpoint only means the next open replays the WAL.
             let _ = self.flush_checkpoint();
         }
+        // Break the Arc<WalEngine> cycle held by the background flusher thread so WalEngine
+        // and all lane file descriptors are released deterministically on close.
+        self.wal.stop_background_flusher();
     }
 }
 
@@ -10003,6 +10006,58 @@ mod tests {
         assert_eq!(
             db3.get_id(committed_new_id).unwrap().as_deref(),
             Some(b"committed fact v2".as_slice())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_and_drop_does_not_leak_threads_or_fds() {
+        let count_fds = || -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .map(|it| it.count())
+                .unwrap_or(0)
+        };
+        let base = std::env::temp_dir().join(format!(
+            "kiban_fd_leak_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Warm up one open/drop cycle so any process-global one-time setup is already done.
+        {
+            let dir = base.join("warm");
+            let opts = KibanOmegaOptions {
+                num_lanes: 2,
+                ..Default::default()
+            };
+            let db = KibanOmega::open(&dir, opts).unwrap();
+            db.put_memory_cognitive(1, "warm", &[], &[], 0.0, 1.0, 1.0, None)
+                .unwrap();
+        }
+        let fds_before = count_fds();
+
+        for i in 0..24 {
+            let dir = base.join(format!("s{i}"));
+            let opts = KibanOmegaOptions {
+                num_lanes: 2,
+                ..Default::default()
+            };
+            let db = KibanOmega::open(&dir, opts).unwrap();
+            db.put_memory_cognitive(1, "hello", &[], &[], 0.0, 1.0, 1.0, None)
+                .unwrap();
+        }
+
+        let fds_after = count_fds();
+        let _ = std::fs::remove_dir_all(&base);
+        // Before fixing the Arc<WalEngine> background-flusher cycle, 24 open/drop cycles leaked
+        // ~24 threads and ~192-216 file descriptors. Allow <= 4 FDs of test-runner jitter.
+        assert!(
+            fds_after <= fds_before + 4,
+            "file descriptor leak across 24 open/drop cycles: before={fds_before}, after={fds_after}"
         );
     }
 }
