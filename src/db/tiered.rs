@@ -121,7 +121,7 @@ impl ValueBatch {
 }
 
 fn check_key(key: &[u8]) -> io::Result<()> {
-    if key.starts_with(COGNITIVE_WAL_PREFIX) || key.starts_with(crate::db::BTX_PREFIX) {
+    if crate::db::is_reserved_internal_key(key) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved internal key"));
     }
     Ok(())

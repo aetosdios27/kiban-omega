@@ -304,10 +304,6 @@ impl CowMemoryStore {
         Arc::strong_count(&self.base.root)
     }
 
-    pub(crate) fn shared_lthash(&self) -> Arc<LtHash> {
-        Arc::clone(&self.lthash)
-    }
-
     /// Materialize the ordered map on first use (O(N)). Subsequent writes
     /// update this view incrementally, and forks never copy or retain it.
     pub fn snapshot_map(&self) -> &BTreeMap<Vec<u8>, BranchEntry> {
@@ -359,7 +355,7 @@ impl CowMemoryStore {
             branch_id,
             base: self.base.clone(),
             delta: BTreeMap::new(),
-            delta_lthash: None,
+            delta_lthash: OnceLock::new(),
         }
     }
 
@@ -469,7 +465,8 @@ pub struct ShadowClone {
     branch_id: u64,
     base: PersistentMap,
     delta: BTreeMap<Vec<u8>, BranchEntry>,
-    delta_lthash: Option<Box<LtHash>>,
+    // Worked out from `delta` when somebody first asks, and kept up to date from then on.
+    delta_lthash: OnceLock<Box<LtHash>>,
 }
 
 impl ShadowClone {
@@ -503,7 +500,7 @@ impl ShadowClone {
     }
 
     /// Applies an entry into `self.delta` if it strictly wins the LWW semilattice join
-    /// against the clone's current effective entry, updating `delta_lthash` incrementally.
+    /// against the clone's current effective entry, updating `delta_lthash` if it is in use.
     fn apply_local(&mut self, key: Vec<u8>, incoming: BranchEntry) -> bool {
         let current = self.delta.get(&key).or_else(|| self.base.get(&key));
         let wins = match current {
@@ -514,12 +511,14 @@ impl ShadowClone {
             return false;
         }
 
-        update_lthash_transition(
-            self.delta_lthash.get_or_insert_with(Box::default),
-            &key,
-            current.and_then(|e| e.value.as_deref()),
-            incoming.value.as_deref(),
-        );
+        if let Some(digest) = self.delta_lthash.get_mut() {
+            update_lthash_transition(
+                digest,
+                &key,
+                current.and_then(|e| e.value.as_deref()),
+                incoming.value.as_deref(),
+            );
+        }
         self.delta.insert(key, incoming);
         true
     }
@@ -567,10 +566,25 @@ impl ShadowClone {
     }
 
     /// Homomorphic [`LtHash`] delta `ΔH` such that `H(base) + ΔH == H(clone)`.
-    #[inline]
+    ///
+    /// The first call hashes the whole overlay. Only what is written later adds to that.
     pub fn delta_lthash(&self) -> &LtHash {
         static ZERO: LtHash = LtHash::zero();
-        self.delta_lthash.as_deref().unwrap_or(&ZERO)
+        if self.delta.is_empty() {
+            return &ZERO;
+        }
+        self.delta_lthash.get_or_init(|| {
+            let mut digest = Box::<LtHash>::default();
+            for (key, entry) in &self.delta {
+                update_lthash_transition(
+                    &mut digest,
+                    key,
+                    self.base.get(key).and_then(|e| e.value.as_deref()),
+                    entry.value.as_deref(),
+                );
+            }
+            digest
+        })
     }
 
     /// Returns `true` if `self` and `other` share the exact same underlying `Arc` base.
@@ -945,6 +959,34 @@ mod tests {
         assert_eq!(receipt.post_merge_lthash, expected_post_lthash);
         assert!(store.verify_lthash());
         assert_eq!(store.base_strong_count(), 1);
+    }
+
+    #[test]
+    fn delta_lthash_is_the_same_whenever_it_is_first_asked_for() {
+        let mut store = CowMemoryStore::new();
+        for i in 0..8u8 {
+            store.put(vec![i], vec![i; 3], 1);
+        }
+        let (mut early, mut late) = (store.fork(1), store.fork(1));
+        let write = |clone: &mut ShadowClone, i: u8| match i % 3 {
+            0 => clone.put(vec![i % 11], vec![i; 5], u64::from(i) + 2),
+            1 => clone.put(vec![i % 5], vec![i], u64::from(i) + 2),
+            _ => clone.delete(vec![i % 7], u64::from(i) + 2),
+        };
+        write(&mut early, 0);
+        assert!(!early.delta_lthash().is_zero());
+        for i in 1..40 {
+            write(&mut early, i);
+        }
+        for i in 0..40 {
+            write(&mut late, i);
+        }
+        assert_eq!(early.delta_lthash(), late.delta_lthash());
+        let child = late.fork_nested(1);
+        assert_eq!(child.delta_lthash(), early.delta_lthash());
+        let expected = store.lthash().add(late.delta_lthash());
+        assert_eq!(store.merge_clone(late).post_merge_lthash, expected);
+        assert!(store.verify_lthash());
     }
 
     #[test]

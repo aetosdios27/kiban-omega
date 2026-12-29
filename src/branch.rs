@@ -4,9 +4,10 @@
 //! snapshot is used for CoW writes, not as a second copy of the search index.
 //! Logical IDs stay in the lattice so WAL allocation order cannot affect LtHash.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, ErrorKind};
-use std::sync::{Arc, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockWriteGuard};
 
 use crate::algebra::cow_branch::BASE_BRANCH_ID;
 use crate::algebra::{BranchEntry, CowMemoryStore, ShadowClone, diff_clones_iblt};
@@ -215,6 +216,10 @@ fn denied(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::PermissionDenied, message)
 }
 
+pub(crate) fn no_ids_left() -> io::Error {
+    io::Error::other("branch IDs exhausted")
+}
+
 // Match AgentCognitiveIndex's case-insensitive fact chains. Tag keys so an
 // arbitrary fact name can never alias the bytes of a non-versioned memory.
 fn record_key(id: MemoryId, fact: Option<&str>) -> Vec<u8> {
@@ -224,120 +229,375 @@ fn record_key(id: MemoryId, fact: Option<&str>) -> Vec<u8> {
     [b"m".as_slice(), &id.0.to_be_bytes()].concat()
 }
 
-// Avoid calling the allocator under the agent write lock for short names.
-// Longer names are kept verbatim, including arbitrary UTF-8.
-enum BranchName {
-    Inline { bytes: [u8; 30], len: u8 },
-    Long(String),
+/// The name of a branch. Short ones need no allocation, and those of a batch are not stored at all.
+/// Anything else is kept verbatim, including arbitrary UTF-8.
+pub(crate) enum BranchName {
+    Inline { len: u8, bytes: [u8; 22] },
+    Long(Box<str>),
+    /// The name in the branch's [`Origin`] followed by its place in the batch.
+    Numbered,
 }
 
 impl BranchName {
-    fn new(name: &str) -> Self {
-        let mut bytes = [0; 30];
-        if name.len() > bytes.len() {
-            return Self::Long(name.to_owned());
-        }
-        bytes[..name.len()].copy_from_slice(name.as_bytes());
-        Self::Inline {
-            bytes,
-            len: name.len() as u8,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Inline { bytes, len } => std::str::from_utf8(&bytes[..*len as usize]).unwrap(),
-            Self::Long(name) => name,
+    #[inline]
+    pub(crate) fn new(name: &str) -> Self {
+        let mut bytes = [0; 22];
+        match bytes.get_mut(..name.len()) {
+            Some(b) => {
+                b.copy_from_slice(name.as_bytes());
+                Self::Inline { len: name.len() as u8, bytes }
+            }
+            None => Self::Long(name.into()),
         }
     }
 }
 
-struct ActiveBranch {
-    name: BranchName,
-    kind: BranchKind,
-    created_at_stamp: u64,
+/// Main as some branches found it when they were forked.
+struct Origin {
+    main: CowMemoryStore,
+    /// Digest of the main snapshot, which is also that of every branch nobody has written to.
+    digest: OnceLock<[u8; 32]>,
+    /// Branches that started here. All of `Origin` is guarded by the agent's lock, so forks need
+    /// no atomic reference count.
+    live: u32,
+    /// For a batch: the name its branches share, and the sequence number of the first.
+    batch: Option<(Box<str>, u32)>,
+}
+
+/// What a branch needs once somebody writes to it. Quarantines have it from the start.
+struct Overlay {
     clone: ShadowClone,
-    overlay_index: Option<Box<AgentCognitiveIndex>>,
+    /// The records in `clone`, for searches. Only made by the first of those.
+    index: OnceLock<Box<AgentCognitiveIndex>>,
     tombstones: Option<HashSet<MemoryId>>,
     // An empty BTreeMap needs neither allocation nor a per-thread hash seed.
     local_keys: BTreeMap<MemoryId, Vec<u8>>,
     next_local_id: u64,
-    fork_hash: Arc<LtHash>,
+    /// Commitment of the newest record written here, which the next one refers to.
+    last_commitment: [u8; 32],
+    /// Source and trust tier of a quarantine.
+    taint: Option<(String, TrustTier)>,
 }
 
-impl ActiveBranch {
+impl Overlay {
+    fn new(origin: &Origin, id: BranchId, taint: Option<(String, TrustTier)>) -> Box<Self> {
+        Box::new(Self {
+            clone: origin.main.fork(id),
+            index: OnceLock::new(),
+            tombstones: None,
+            local_keys: BTreeMap::new(),
+            next_local_id: 1,
+            last_commitment: [0; 32],
+            taint,
+        })
+    }
+
     fn remove_local(&mut self, key: &[u8]) -> io::Result<()> {
         if let Some(bytes) = self.clone.delta().get(key).and_then(|e| e.value.as_deref()) {
             let id = BranchRecord::decode(bytes)?.memory_id;
-            self.overlay_index
-                .as_mut()
-                .expect("indexed local record")
-                .delete(id);
+            if let Some(index) = self.index.get_mut() {
+                index.delete(id);
+            }
             self.local_keys.remove(&id);
         }
         Ok(())
     }
 
-    fn info(&self) -> BranchInfo {
-        let branch_id = self.clone.branch_id();
-        let hash = self.fork_hash.add(self.clone.delta_lthash());
-        let mut bytes = [0; 2048];
-        for (pair, lane) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(hash.lanes) {
-            pair.copy_from_slice(&lane.to_le_bytes());
+    fn index(&self) -> io::Result<&AgentCognitiveIndex> {
+        if let Some(index) = self.index.get() {
+            return Ok(index);
         }
-        BranchInfo {
-            branch_id,
-            agent_id: agent_of(branch_id),
-            name: self.name.as_str().to_owned(),
-            parent_branch_id: MAIN_BRANCH_ID,
-            kind: self.kind.clone(),
-            created_at_stamp: self.created_at_stamp,
-            delta_count: self.clone.delta_len(),
-            lthash_bytes: *blake3::hash(&bytes).as_bytes(),
+        let mut made = Box::<AgentCognitiveIndex>::default();
+        // By ID, which is the order they were written in.
+        for (&id, key) in &self.local_keys {
+            let bytes = self.clone.delta().get(key).and_then(|e| e.value.as_deref());
+            let mut record = BranchRecord::decode(bytes.ok_or_else(missing)?)?;
+            let provenance = record.provenance.take();
+            record.index(&mut made, id, provenance);
         }
+        Ok(self.index.get_or_init(|| made))
     }
 }
 
-/// The directory lock only protects agent lookup. Each agent serializes
-/// mutations, including approval verification and publication, under one lock.
+/// A live branch. Until somebody writes to it, this is all there is.
+struct Slot {
+    created_at_stamp: u64,
+    name: BranchName,
+    overlay: Option<Box<Overlay>>,
+    origin: u32,
+}
+const _: () = assert!(size_of::<Option<Slot>>() == 48);
+
+const PAGE: u32 = 256;
+
+#[derive(Default)]
+struct Page {
+    slots: Vec<Option<Slot>>,
+    live: u32,
+}
+
+/// The live branches of an agent. The lower half of a branch ID is a sequence number that is
+/// never given out twice, and which says where the branch is: no hashing, and an old ID can only
+/// find an empty slot or a page that is gone, never a newer branch.
+///
+/// A page stays until all of its branches are gone, so one branch can hold on to 12 KiB.
+#[derive(Default)]
+struct Forks {
+    /// The newest sequence number. 0 belongs to main.
+    last: u32,
+    /// The page `last` is on.
+    tail: Page,
+    /// Earlier pages with live branches.
+    full: BTreeMap<u32, Page>,
+    /// The sequence numbers of quarantines, in order.
+    tainted: BTreeSet<u32>,
+    origins: Vec<Option<Origin>>,
+    free_origins: Vec<u32>,
+    /// The origin that matches main as it is now, if there is one.
+    current: Option<u32>,
+}
+
+impl Forks {
+    #[inline]
+    fn get(&self, id: BranchId) -> io::Result<&Slot> {
+        let seq = id as u32;
+        let page = if seq / PAGE == self.last / PAGE {
+            Some(&self.tail)
+        } else {
+            self.full.get(&(seq / PAGE))
+        };
+        page.and_then(|p| p.slots.get((seq % PAGE) as usize)?.as_ref()).ok_or_else(missing)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: BranchId) -> io::Result<&mut Slot> {
+        let seq = id as u32;
+        let page = if seq / PAGE == self.last / PAGE {
+            Some(&mut self.tail)
+        } else {
+            self.full.get_mut(&(seq / PAGE))
+        };
+        page.and_then(|p| p.slots.get_mut((seq % PAGE) as usize)?.as_mut()).ok_or_else(missing)
+    }
+
+    /// The overlay to write to.
+    fn overlay(&mut self, id: BranchId) -> io::Result<&mut Overlay> {
+        let origin = self.get(id)?.origin as usize;
+        // `get_mut` would keep all of `self` borrowed.
+        if self.get(id)?.overlay.is_none() {
+            let made = Overlay::new(self.origins[origin].as_ref().expect("live origin"), id, None);
+            self.get_mut(id)?.overlay = Some(made);
+        }
+        Ok(self.get_mut(id)?.overlay.as_mut().expect("made above"))
+    }
+
+    fn origin(&self, slot: &Slot) -> &Origin {
+        self.origins[slot.origin as usize].as_ref().expect("live origin")
+    }
+
+    fn add_origin(&mut self, origin: Origin) -> u32 {
+        if let Some(at) = self.free_origins.pop() {
+            self.origins[at as usize] = Some(origin);
+            return at;
+        }
+        self.origins.push(Some(origin));
+        (self.origins.len() - 1) as u32
+    }
+
+    /// Lets go of an origin that nobody can start from or refer to any more.
+    #[inline]
+    fn drop_origin_if_unused(&mut self, at: u32) -> Option<Origin> {
+        let origin = &mut self.origins[at as usize];
+        if origin.as_ref().is_some_and(|o| o.live > 0) || self.current == Some(at) {
+            return None;
+        }
+        self.free_origins.push(at);
+        origin.take()
+    }
+
+    /// The caller has checked that there are numbers left and counts the branch in its origin.
+    #[inline]
+    fn push(&mut self, slot: Slot) -> u32 {
+        let seq = self.last + 1;
+        if seq.is_multiple_of(PAGE) {
+            self.turn_page();
+        }
+        self.last = seq;
+        if seq == 1 {
+            self.tail.slots.push(None);
+        }
+        debug_assert_eq!(self.tail.slots.len(), (seq % PAGE) as usize);
+        self.tail.slots.push(Some(slot));
+        self.tail.live += 1;
+        seq
+    }
+
+    #[cold]
+    fn turn_page(&mut self) {
+        let new = Page { slots: Vec::with_capacity(PAGE as usize), live: 0 };
+        let old = std::mem::replace(&mut self.tail, new);
+        if old.live > 0 {
+            self.full.insert(self.last / PAGE, old);
+        }
+    }
+
+    fn remove(&mut self, id: BranchId) -> io::Result<Discarded> {
+        let (seq, at) = (id as u32, (id as u32 % PAGE) as usize);
+        let slot = if seq / PAGE == self.last / PAGE {
+            let slot = self.tail.slots.get_mut(at).and_then(Option::take).ok_or_else(missing)?;
+            self.tail.live -= 1;
+            slot
+        } else {
+            let page = self.full.get_mut(&(seq / PAGE)).ok_or_else(missing)?;
+            let slot = page.slots.get_mut(at).and_then(Option::take).ok_or_else(missing)?;
+            page.live -= 1;
+            if page.live == 0 {
+                self.full.remove(&(seq / PAGE));
+            }
+            slot
+        };
+        if slot.overlay.as_ref().is_some_and(|o| o.taint.is_some()) {
+            self.tainted.remove(&seq);
+        }
+        self.origins[slot.origin as usize].as_mut().expect("live origin").live -= 1;
+        let origin = self.drop_origin_if_unused(slot.origin);
+        Ok(Discarded { overlay: slot.overlay, _name: slot.name, origin })
+    }
+
+    /// Sequence numbers and slots, oldest first.
+    fn iter(&self) -> impl Iterator<Item = (u32, &Slot)> {
+        let pages = self.full.iter().map(|(&no, page)| (no, page));
+        pages.chain([(self.last / PAGE, &self.tail)]).flat_map(|(no, page)| {
+            (no * PAGE..).zip(&page.slots).filter_map(|(seq, slot)| Some((seq, slot.as_ref()?)))
+        })
+    }
+}
+
+/// What is left of a branch. Dropping it can take a while, so do that without the agent's lock.
+pub(crate) struct Discarded {
+    overlay: Option<Box<Overlay>>,
+    _name: BranchName,
+    origin: Option<Origin>,
+}
+
+/// An agent and those whose hashes start with other bits. Agents are only ever added, so finding
+/// one needs neither a lock nor a reference count.
+struct AgentNode {
+    agent: u32,
+    state: RwLock<AgentBranches>,
+    next: [OnceLock<Box<AgentNode>>; 4],
+}
+
+/// The write lock, for a few nanoseconds of work. Many threads that fork at once would spend most
+/// of the time putting each other to sleep and waking up again, so this tries for a while first,
+/// some 30 µs at most.
+#[inline]
+fn write_soon(state: &RwLock<AgentBranches>) -> RwLockWriteGuard<'_, AgentBranches> {
+    match state.try_write() {
+        Ok(branches) => branches,
+        Err(_) => write_contended(state),
+    }
+}
+
+#[cold]
+fn write_contended(state: &RwLock<AgentBranches>) -> RwLockWriteGuard<'_, AgentBranches> {
+    for round in 0..24 {
+        for _ in 0..1 << round.min(6) {
+            std::hint::spin_loop();
+        }
+        if let Ok(branches) = state.try_write() {
+            return branches;
+        }
+    }
+    state.write().unwrap()
+}
+
+/// A record in the log that belongs to the bookkeeping of a merge, and the lane it is in.
+pub(crate) type Marker = (u16, Vec<u8>);
+
+/// Each agent serializes mutations, including approval verification and publication, under one lock.
 #[derive(Default)]
 pub struct BranchManager {
-    agents: RwLock<HashMap<u32, Arc<RwLock<AgentBranches>>>>,
+    agents: OnceLock<Box<AgentNode>>,
+    /// Markers of finished merges which nobody needs any more, in the order to erase them in.
+    settled: Mutex<Vec<Marker>>,
 }
 
 impl BranchManager {
+    /// Different agents differ somewhere in these bits.
     #[inline]
-    pub(crate) fn agent(&self, agent: u32) -> Arc<RwLock<AgentBranches>> {
-        if let Some(state) = self.agents.read().unwrap().get(&agent) {
-            return state.clone();
-        }
-        // Reserve space for a small burst of forks before taking either write
-        // lock. The first fork then avoids allocation on a cold worker thread.
-        let state = Arc::new(RwLock::new(AgentBranches {
-            active: HashMap::with_capacity(8),
-            ..AgentBranches::default()
-        }));
-        self.agents
-            .write()
-            .unwrap()
-            .entry(agent)
-            .or_insert(state)
-            .clone()
+    fn path(agent: u32) -> u64 {
+        let h = u64::from(agent).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^ (h >> 32)
     }
 
-    pub(crate) fn locate(&self, id: BranchId) -> io::Result<Arc<RwLock<AgentBranches>>> {
+    #[inline]
+    fn find(&self, agent: u32) -> Option<&RwLock<AgentBranches>> {
+        let (mut place, mut path) = (&self.agents, Self::path(agent));
+        loop {
+            let node = place.get()?;
+            if node.agent == agent {
+                return Some(&node.state);
+            }
+            place = &node.next[(path & 3) as usize];
+            path >>= 2;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn agent(&self, agent: u32) -> &RwLock<AgentBranches> {
+        self.find(agent).unwrap_or_else(|| self.add(agent))
+    }
+
+    #[cold]
+    fn add(&self, agent: u32) -> &RwLock<AgentBranches> {
+        let (mut place, mut path) = (&self.agents, Self::path(agent));
+        loop {
+            // Loses to another thread at times, and then looks further down.
+            let node = place.get_or_init(|| {
+                Box::new(AgentNode { agent, state: RwLock::default(), next: Default::default() })
+            });
+            if node.agent == agent {
+                return &node.state;
+            }
+            place = &node.next[(path & 3) as usize];
+            path >>= 2;
+        }
+    }
+
+    pub(crate) fn locate(&self, id: BranchId) -> io::Result<&RwLock<AgentBranches>> {
         if id == MAIN_BRANCH_ID {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "operation requires a non-main branch",
             ));
         }
-        self.agents
-            .read()
-            .unwrap()
-            .get(&agent_of(id))
-            .cloned()
-            .ok_or_else(missing)
+        self.find(agent_of(id)).ok_or_else(missing)
+    }
+
+    #[inline]
+    pub(crate) fn fork(
+        &self,
+        agent: u32,
+        name: &str,
+        taint: Option<(String, TrustTier)>,
+    ) -> Option<BranchId> {
+        let name = BranchName::new(name);
+        write_soon(self.agent(agent)).fork(agent, name, taint)
+    }
+
+    /// Adds markers for [`Self::take_settled`].
+    pub(crate) fn settle(&self, markers: Vec<Marker>) {
+        self.settled.lock().unwrap().extend(markers);
+    }
+
+    /// How many markers are waiting.
+    pub(crate) fn settled(&self) -> usize {
+        self.settled.lock().unwrap().len()
+    }
+
+    pub(crate) fn take_settled(&self) -> Vec<Marker> {
+        std::mem::take(&mut self.settled.lock().unwrap())
     }
 }
 
@@ -363,12 +623,20 @@ pub(crate) struct AgentBranches {
     physical: HashMap<Vec<u8>, MemoryId>,
     keys: HashMap<MemoryId, Vec<u8>>,
     history: HashMap<Vec<u8>, Vec<OlderVersion>>,
-    active: HashMap<BranchId, ActiveBranch>,
+    forks: Forks,
     clock: u64,
-    sequence: u32,
 }
 
 impl AgentBranches {
+    /// Main, to change it. The next fork needs a new origin, and without branches from the
+    /// present one nothing has to be copied.
+    fn main_mut(&mut self) -> &mut CowMemoryStore {
+        if let Some(at) = self.forks.current.take() {
+            self.forks.drop_origin_if_unused(at);
+        }
+        &mut self.main
+    }
+
     pub(crate) fn mirror(&mut self, rec: &CognitiveRecord, text: &str, sidecar: &[u8]) {
         self.clock += 1;
         let key = record_key(rec.memory_id, rec.fact_key.as_deref());
@@ -399,7 +667,8 @@ impl AgentBranches {
             });
         }
         self.physical.insert(key.clone(), rec.memory_id);
-        self.main.put(key, bytes, self.clock);
+        let stamp = self.clock;
+        self.main_mut().put(key, bytes, stamp);
     }
 
     pub(crate) fn forget(&mut self, id: MemoryId) {
@@ -411,12 +680,13 @@ impl AgentBranches {
             return;
         }
         self.clock += 1;
+        let stamp = self.clock;
         if let Some(previous) = self.history.get_mut(&key).and_then(Vec::pop) {
             self.physical.insert(key.clone(), previous.id);
-            self.main.put(key, previous.bytes, self.clock);
+            self.main_mut().put(key, previous.bytes, stamp);
         } else {
             self.physical.remove(&key);
-            self.main.delete(key, self.clock);
+            self.main_mut().delete(key, stamp);
         }
     }
 
@@ -431,8 +701,10 @@ impl AgentBranches {
         };
         if self.physical.get(key) == Some(&id) {
             if let Some(bytes) = self.main.get(key) {
+                let (key, bytes) = (key.clone(), update(bytes)?);
                 self.clock += 1;
-                self.main.put(key.clone(), update(bytes)?, self.clock);
+                let stamp = self.clock;
+                self.main_mut().put(key, bytes, stamp);
             }
         } else if let Some(version) = self
             .history
@@ -444,65 +716,133 @@ impl AgentBranches {
         Ok(())
     }
 
+    /// The origin for forks of main as it is now.
     #[inline]
-    pub(crate) fn fork(&mut self, agent_id: u32, name: &str, kind: BranchKind) -> BranchId {
-        self.sequence = self.sequence.checked_add(1).expect("branch IDs exhausted");
-        let branch_id = (u64::from(agent_id) << 32) | u64::from(self.sequence);
+    fn current_origin(&mut self) -> u32 {
+        if let Some(at) = self.forks.current {
+            return at;
+        }
+        let at = self.forks.add_origin(Origin {
+            main: self.main.clone(),
+            digest: OnceLock::new(),
+            live: 0,
+            batch: None,
+        });
+        self.forks.current = Some(at);
+        at
+    }
+
+    /// `None` once the agent has used up its branch IDs.
+    #[inline]
+    pub(crate) fn fork(
+        &mut self,
+        agent_id: u32,
+        name: BranchName,
+        taint: Option<(String, TrustTier)>,
+    ) -> Option<BranchId> {
+        let seq = self.forks.last.checked_add(1)?;
+        let branch_id = (u64::from(agent_id) << 32) | u64::from(seq);
+        let at = self.current_origin();
+        let origin = self.forks.origins[at as usize].as_mut().expect("current origin");
+        origin.live += 1;
+        let overlay = taint.map(|taint| Overlay::new(origin, branch_id, Some(taint)));
+        if overlay.is_some() {
+            self.forks.tainted.insert(seq);
+        }
         self.clock += 1;
-        self.active.insert(
-            branch_id,
-            ActiveBranch {
-                name: BranchName::new(name),
-                kind,
+        self.forks.push(Slot { created_at_stamp: self.clock, name, overlay, origin: at });
+        Some(branch_id)
+    }
+
+    /// Forks `count` branches off the same snapshot of main, and returns the first ID. The others
+    /// follow it. `None`, and no branch at all, if there are not enough IDs left.
+    pub(crate) fn fork_many(&mut self, agent_id: u32, name: Box<str>, count: u32) -> Option<BranchId> {
+        let first = self.forks.last.checked_add(1)?;
+        self.forks.last.checked_add(count)?;
+        let origin = self.forks.add_origin(Origin {
+            main: self.main.clone(),
+            digest: OnceLock::new(),
+            live: count,
+            batch: Some((name, first)),
+        });
+        for _ in 0..count {
+            self.clock += 1;
+            self.forks.push(Slot {
                 created_at_stamp: self.clock,
-                clone: self.main.fork(branch_id),
-                overlay_index: None,
-                tombstones: None,
-                local_keys: BTreeMap::new(),
-                next_local_id: 1,
-                fork_hash: self.main.shared_lthash(),
-            },
-        );
-        branch_id
+                name: BranchName::Numbered,
+                overlay: None,
+                origin,
+            });
+        }
+        Some((u64::from(agent_id) << 32) | u64::from(first))
     }
 
-    fn branch(&self, id: BranchId) -> io::Result<&ActiveBranch> {
-        self.active.get(&id).ok_or_else(missing)
+    /// The overlay of a branch, if somebody has written to it.
+    fn overlay(&self, id: BranchId) -> io::Result<Option<&Overlay>> {
+        Ok(self.forks.get(id)?.overlay.as_deref())
     }
 
-    pub(crate) fn list(&self) -> Vec<BranchInfo> {
-        let mut infos: Vec<_> = self.active.values().map(ActiveBranch::info).collect();
-        infos.sort_by_key(|i| i.branch_id);
-        infos
+    pub(crate) fn list(&self, agent_id: u32) -> Vec<BranchInfo> {
+        let digest = |hash: &LtHash| {
+            let mut bytes = [0; 2048];
+            for (pair, lane) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(hash.lanes) {
+                pair.copy_from_slice(&lane.to_le_bytes());
+            }
+            *blake3::hash(&bytes).as_bytes()
+        };
+        let info = |(seq, slot): (u32, &Slot)| {
+            let origin = self.forks.origin(slot);
+            let delta = slot.overlay.as_ref().map(|o| &o.clone).filter(|c| c.delta_len() > 0);
+            BranchInfo {
+                branch_id: (u64::from(agent_id) << 32) | u64::from(seq),
+                agent_id,
+                name: match (&slot.name, &origin.batch) {
+                    (BranchName::Inline { len, bytes }, _) => {
+                        std::str::from_utf8(&bytes[..usize::from(*len)]).expect("copied from a str").to_owned()
+                    }
+                    (BranchName::Long(name), _) => name.to_string(),
+                    (BranchName::Numbered, Some((name, first))) => format!("{name}{}", seq - first),
+                    (BranchName::Numbered, None) => unreachable!("only batches number their branches"),
+                },
+                parent_branch_id: MAIN_BRANCH_ID,
+                kind: match slot.overlay.as_ref().and_then(|o| o.taint.clone()) {
+                    Some((source, trust)) => BranchKind::Tainted { source, trust },
+                    None => BranchKind::Speculative,
+                },
+                created_at_stamp: slot.created_at_stamp,
+                delta_count: delta.map_or(0, ShadowClone::delta_len),
+                lthash_bytes: match delta {
+                    Some(clone) => digest(&origin.main.lthash().add(clone.delta_lthash())),
+                    None => *origin.digest.get_or_init(|| digest(origin.main.lthash())),
+                },
+            }
+        };
+        self.forks.iter().map(info).collect()
     }
 
-    pub(crate) fn discard(&mut self, id: BranchId) -> io::Result<()> {
-        self.active.remove(&id).ok_or_else(missing)?;
-        Ok(())
+    pub(crate) fn discard(&mut self, id: BranchId) -> io::Result<Discarded> {
+        self.forks.remove(id)
     }
 
     pub(crate) fn quarantine(&mut self, agent: u32, draft: &ProvenanceDraft) -> io::Result<BranchId> {
         if draft.branch_id != MAIN_BRANCH_ID {
-            let branch = self.branch(draft.branch_id)?;
-            if !matches!(branch.kind, BranchKind::Tainted { .. }) {
+            if agent_of(draft.branch_id) != agent {
+                return Err(missing());
+            }
+            if self.overlay(draft.branch_id)?.is_none_or(|o| o.taint.is_none()) {
                 return Err(denied("quarantine requires a tainted branch"));
             }
             return Ok(draft.branch_id);
         }
-        let kind = BranchKind::Tainted {
-            source: draft.source.clone(),
-            trust: draft.trust,
-        };
-        if let Some(id) = self
-            .active
-            .values()
-            .filter(|b| b.kind == kind)
-            .map(|b| b.clone.branch_id())
-            .min()
-        {
-            return Ok(id);
+        for &seq in &self.forks.tainted {
+            let id = (u64::from(agent) << 32) | u64::from(seq);
+            let taint = self.overlay(id)?.and_then(|o| o.taint.as_ref());
+            if taint.is_some_and(|(source, trust)| *source == draft.source && *trust == draft.trust) {
+                return Ok(id);
+            }
         }
-        Ok(self.fork(agent, "quarantine", kind))
+        let taint = Some((draft.source.clone(), draft.trust));
+        self.fork(agent, BranchName::new("quarantine"), taint).ok_or_else(no_ids_left)
     }
 
     pub(crate) fn put(
@@ -512,18 +852,16 @@ impl AgentBranches {
         mut draft: ProvenanceDraft,
         signer: Option<&SigningKey>,
     ) -> io::Result<(MemoryId, Provenance)> {
-        let branch = self.active.get_mut(&id).ok_or_else(missing)?;
-        match branch.kind {
-            BranchKind::Tainted { trust, .. } => draft.trust = draft.trust.min(trust),
-            _ if draft.trust.is_tainted() => return Err(denied("tainted writes require a tainted branch")),
-            _ => {}
+        let taint = self.overlay(id)?.and_then(|o| o.taint.as_ref());
+        match taint {
+            Some((_, trust)) => draft.trust = draft.trust.min(*trust),
+            None if draft.trust.is_tainted() => return Err(denied("tainted writes require a tainted branch")),
+            None => {}
         }
+        let branch = self.forks.overlay(id)?;
         draft.branch_id = id;
         if draft.parent_hash == [0; 32] {
-            draft.parent_hash = branch
-                .overlay_index
-                .as_ref()
-                .map_or([0; 32], |index| index.last_provenance_commitment(id));
+            draft.parent_hash = branch.last_commitment;
         }
         // 0xff is outside MemoryId::encode_len_class's range. The other
         // 120 bits are the branch ID and a 56-bit monotone local sequence.
@@ -542,23 +880,26 @@ impl AgentBranches {
         self.clock += 1;
         branch.clone.put(key.clone(), bytes, self.clock);
         branch.local_keys.insert(local, key);
-        let index = branch.overlay_index.get_or_insert_with(Box::default);
-        record.index(index, local, Some(prov.clone()));
+        branch.last_commitment = prov.commitment;
+        if let Some(index) = branch.index.get_mut() {
+            record.index(index, local, Some(prov.clone()));
+        }
         Ok((local, prov))
     }
 
     pub(crate) fn delete(&mut self, id: BranchId, memory: MemoryId) -> io::Result<()> {
-        let branch = self.active.get_mut(&id).ok_or_else(missing)?;
+        let branch = self.overlay(id)?;
         let key = branch
-            .local_keys
-            .get(&memory)
+            .and_then(|b| b.local_keys.get(&memory))
             .or_else(|| {
                 self.keys.get(&memory).filter(|k| {
-                    self.physical.get(*k) == Some(&memory) && !branch.clone.delta().contains_key(*k)
+                    self.physical.get(*k) == Some(&memory)
+                        && !branch.is_some_and(|b| b.clone.delta().contains_key(*k))
                 })
             })
             .cloned()
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "memory not visible on branch"))?;
+        let branch = self.forks.overlay(id)?;
         branch.remove_local(&key)?;
         branch
             .tombstones
@@ -580,25 +921,28 @@ impl AgentBranches {
         k: usize,
         weights: HybridWeights,
     ) -> io::Result<Vec<CognitiveHit>> {
-        let b = self.branch(id)?;
-        let mut hits = b.overlay_index.as_ref().map_or_else(Vec::new, |index| {
-            index.search(text, embedding, now, k.min(b.local_keys.len()), weights)
-        });
+        let b = self.overlay(id)?;
+        let mut hits = match b {
+            Some(b) if !b.local_keys.is_empty() => {
+                b.index()?.search(text, embedding, now, k.min(b.local_keys.len()), weights)
+            }
+            _ => Vec::new(),
+        };
         if let Some(index) = main {
-            let mut count = k.saturating_add(b.clone.delta_len()).min(self.keys.len());
+            let delta_len = b.map_or(0, |b| b.clone.delta_len());
+            let mut count = k.saturating_add(delta_len).min(self.keys.len());
             loop {
                 let mut base = index.search(text, embedding, now, count, weights);
                 let exhausted = base.len() < count || count == self.keys.len();
                 base.retain(|hit| {
                     !hit.superseded
                         && !b
-                            .tombstones
-                            .as_ref()
+                            .and_then(|b| b.tombstones.as_ref())
                             .is_some_and(|ids| ids.contains(&hit.memory_id))
                         && self
                             .keys
                             .get(&hit.memory_id)
-                            .is_some_and(|key| !b.clone.delta().contains_key(key))
+                            .is_some_and(|key| !b.is_some_and(|b| b.clone.delta().contains_key(key)))
                 });
                 if exhausted || base.len() >= k {
                     hits.extend(base);
@@ -613,17 +957,27 @@ impl AgentBranches {
     }
 
     pub(crate) fn diff(&self, left: BranchId, right: BranchId) -> io::Result<BranchDiff> {
-        let a = self.branch(left)?;
-        let b = (right != MAIN_BRANCH_ID)
-            .then(|| self.branch(right))
-            .transpose()?;
+        // An unwritten branch has the same differences as one with an empty overlay.
+        let open = |id| -> io::Result<_> {
+            let slot = self.forks.get(id)?;
+            Ok(match &slot.overlay {
+                Some(overlay) => Cow::Borrowed(&overlay.clone),
+                None => Cow::Owned(self.forks.origin(slot).main.fork(id)),
+            })
+        };
+        let a: Cow<ShadowClone> = open(left)?;
+        let b = (right != MAIN_BRANCH_ID).then(|| open(right)).transpose()?;
+        let (a, b) = (&*a, b.as_deref());
+        let is_local = |id, memory| -> io::Result<bool> {
+            Ok(id != MAIN_BRANCH_ID && self.overlay(id)?.is_some_and(|o| o.local_keys.contains_key(&memory)))
+        };
         let (keys, symbols) = if let Some(b) = b {
             // Different fork times can mean different snapshots. Compare only
             // the overlays, as both branches search against today's main.
             let empty = CowMemoryStore::new();
-            let delta = |branch: &ActiveBranch| {
-                let mut clone = empty.fork(branch.clone.branch_id());
-                for (key, entry) in branch.clone.delta() {
+            let delta = |branch: &ShadowClone| {
+                let mut clone = empty.fork(branch.branch_id());
+                for (key, entry) in branch.delta() {
                     match &entry.value {
                         Some(value) => clone.put(key.clone(), value.clone(), entry.stamp),
                         None => clone.delete(key.clone(), entry.stamp),
@@ -631,8 +985,8 @@ impl AgentBranches {
                 }
                 clone
             };
-            let result = if a.clone.shares_base_with(&b.clone) {
-                diff_clones_iblt(&a.clone, &b.clone)
+            let result = if a.shares_base_with(b) {
+                diff_clones_iblt(a, b)
             } else {
                 diff_clones_iblt(&delta(a), &delta(b))
             };
@@ -643,24 +997,19 @@ impl AgentBranches {
             match result {
                 Ok(diff)
                     if left == right
-                        || (diff.only_in_a.len() + diff.conflicting_keys.len() == a.clone.delta_len()
-                            && diff.only_in_b.len() + diff.conflicting_keys.len() == b.clone.delta_len()) =>
+                        || (diff.only_in_a.len() + diff.conflicting_keys.len() == a.delta_len()
+                            && diff.only_in_b.len() + diff.conflicting_keys.len() == b.delta_len()) =>
                 {
                     (diff.all_differing_keys(), diff.symbols_used)
                 }
                 _ => {
-                    let exact: BTreeSet<_> = a
-                        .clone
-                        .delta()
-                        .keys()
-                        .chain(b.clone.delta().keys())
-                        .cloned()
-                        .collect();
+                    let exact: BTreeSet<_> =
+                        a.delta().keys().chain(b.delta().keys()).cloned().collect();
                     (exact.into_iter().collect(), 0)
                 }
             }
         } else {
-            (a.clone.delta().keys().cloned().collect(), 0)
+            (a.delta().keys().cloned().collect(), 0)
         };
         let mut hash = blake3::Hasher::new();
         hash.update(b"kiban:cognitive-diff:v1\0");
@@ -669,8 +1018,8 @@ impl AgentBranches {
         let mut entries = Vec::new();
         for key in keys {
             let base = self.main.get_entry(&key);
-            let source = a.clone.delta().get(&key).or(base);
-            let target = b.and_then(|b| b.clone.delta().get(&key)).or(base);
+            let source = a.delta().get(&key).or(base);
+            let target = b.and_then(|b| b.delta().get(&key)).or(base);
             fn value(entry: Option<&BranchEntry>) -> Option<&[u8]> {
                 entry.and_then(|e| e.value.as_deref())
             }
@@ -693,8 +1042,8 @@ impl AgentBranches {
             }
             let rec = BranchRecord::decode(bytes)?;
             let memory_id = if rec.memory_id.len_class() == 255
-                && !a.local_keys.contains_key(&rec.memory_id)
-                && !b.is_some_and(|b| b.local_keys.contains_key(&rec.memory_id))
+                && !is_local(left, rec.memory_id)?
+                && !is_local(right, rec.memory_id)?
             {
                 self.physical.get(&key).copied().unwrap_or(rec.memory_id)
             } else {
@@ -718,8 +1067,11 @@ impl AgentBranches {
         })
     }
 
-    /// Validate the whole batch before attempting any WAL changes. The caller
-    /// holds the agent write lock through validation, publication and the join.
+    /// Validate the whole branch before attempting any WAL changes, then `publish` its winning
+    /// changes one by one and `commit` them. The caller holds the agent write lock all the while.
+    ///
+    /// Nothing here changes until `commit` has succeeded. After an error the branch is as it was,
+    /// and the caller has to take back what it has published.
     pub(crate) fn merge(
         &mut self,
         id: BranchId,
@@ -730,15 +1082,19 @@ impl AgentBranches {
             Option<(&BranchRecord, ProvenanceDraft)>,
             Option<MemoryId>,
         ) -> io::Result<Option<MemoryId>>,
+        commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<BranchMergeOutcome> {
-        let branch = self.active.get(&id).ok_or_else(missing)?;
-        match (&branch.kind, promotion) {
-            (BranchKind::Tainted { .. }, None) => {
+        static UNWRITTEN: BTreeMap<Vec<u8>, BranchEntry> = BTreeMap::new();
+        let overlay = self.overlay(id)?;
+        let delta = overlay.map_or(&UNWRITTEN, |o| o.clone.delta());
+        let taint = overlay.and_then(|o| o.taint.as_ref());
+        match (taint, promotion) {
+            (Some(_), None) => {
                 return Err(denied(
                     "tainted branch cannot merge into main without explicit promotion",
                 ));
             }
-            (BranchKind::Tainted { .. }, Some((digest, trust, approver))) => {
+            (Some(_), Some((digest, trust, approver))) => {
                 if trust.is_tainted() || approver.trim().is_empty() {
                     return Err(denied("promotion requires a trusted tier and named approver"));
                 }
@@ -751,7 +1107,7 @@ impl AgentBranches {
         }
 
         let mut changes = Vec::new();
-        for (key, entry) in branch.clone.delta() {
+        for (key, entry) in delta {
             if self.main.get_entry(key).is_some_and(|old| old >= entry) {
                 continue;
             }
@@ -805,22 +1161,26 @@ impl AgentBranches {
             } else {
                 None
             };
-            changes.push((key.clone(), old, write));
+            changes.push((key, old, write));
         }
 
-        let mut merged_memory_ids = Vec::new();
-        let mut applied = self.main.fork(id);
-        let mut restored = Vec::new();
+        struct Change {
+            key: Vec<u8>,
+            stamp: u64,
+            /// What a promotion sealed anew. Otherwise main gets the branch's own bytes.
+            resealed: Option<Vec<u8>>,
+            /// The current head, if it stays as an older version.
+            retain: Option<OlderVersion>,
+            /// The current head, if it goes away.
+            previous: Option<MemoryId>,
+            new: Option<MemoryId>,
+        }
+        let mut published = Vec::with_capacity(changes.len());
         for (key, old, write) in changes {
-            let entry = &branch.clone.delta()[&key];
-            let value = match &write {
-                Some((rec, _)) if promotion.is_some() => Some(rec.encode()?),
-                _ => entry.value.clone(),
-            };
             // Retain prior main versions for time travel. Parallel branch
             // contenders, in contrast, must leave only the lattice winner.
             let retain = if let (Some(old), Some((rec, _)), Some(head)) =
-                (old, &write, self.main.get_entry(&key))
+                (old, &write, self.main.get_entry(key))
                 && head.branch_id == BASE_BRANCH_ID
                 && let Some(bytes) = &head.value
             {
@@ -833,20 +1193,32 @@ impl AgentBranches {
             } else {
                 None
             };
-            let previous = old.filter(|_| retain.is_none());
-            let new = match publish(write.as_ref().map(|(rec, draft)| (rec, draft.clone())), previous) {
-                Ok(new) => new,
-                Err(err) => {
-                    // No multi-record WAL transaction exists. Keep completed
-                    // changes in the mirror so a retry skips them.
-                    self.main.merge_clone(applied);
-                    self.restore_heads(id, restored);
-                    return Err(err);
-                }
+            let resealed = match &write {
+                Some((rec, _)) if promotion.is_some() => Some(rec.encode()?),
+                _ => None,
             };
-            match value {
-                Some(bytes) => applied.put(key.clone(), bytes, entry.stamp),
-                None => applied.delete(key.clone(), entry.stamp),
+            let previous = old.filter(|_| retain.is_none());
+            let new = publish(write.as_ref().map(|(rec, draft)| (rec, draft.clone())), previous)?;
+            let (key, stamp) = (key.clone(), delta[key].stamp);
+            published.push(Change { key, stamp, resealed, retain, previous, new });
+        }
+        commit()?;
+
+        // The changes are in the log. From here on nothing may fail.
+        let count = delta.len();
+        let gone = self.forks.remove(id)?;
+        let mut winning = match gone.overlay {
+            Some(overlay) if promotion.is_none() => overlay.clone,
+            _ => self.main.fork(id),
+        };
+        let mut merged_memory_ids = Vec::with_capacity(published.len());
+        let mut restored = Vec::new();
+        for Change { key, stamp, resealed, retain, previous, new } in published {
+            if promotion.is_some() {
+                match resealed {
+                    Some(bytes) => winning.put(key.clone(), bytes, stamp),
+                    None => winning.delete(key.clone(), stamp),
+                }
             }
             if let Some(version) = retain {
                 self.history.entry(key.clone()).or_default().push(version);
@@ -861,25 +1233,23 @@ impl AgentBranches {
                 merged_memory_ids.push(new);
             } else if let Some(older) = self.history.get_mut(&key).and_then(Vec::pop) {
                 self.physical.insert(key.clone(), older.id);
-                restored.push((key, older.bytes, entry.stamp));
+                restored.push((key, older.bytes, stamp));
             }
         }
-        let branch = self.active.remove(&id).unwrap();
-        let count = branch.clone.delta_len();
-        let winning = if promotion.is_some() {
-            drop(branch);
-            applied
+        // Without these, main is copied less.
+        drop(gone.origin);
+        let (keys_applied, tombstones_applied) = if winning.delta_len() == 0 {
+            (0, 0)
         } else {
-            drop(applied);
-            branch.clone
+            let receipt = self.main_mut().merge_clone(winning);
+            (receipt.keys_applied, receipt.tombstones_applied)
         };
-        let receipt = self.main.merge_clone(winning);
         self.restore_heads(id, restored);
         Ok(BranchMergeOutcome {
             branch_id: id,
-            keys_applied: receipt.keys_applied,
-            keys_superseded: count - receipt.keys_applied,
-            tombstones_applied: receipt.tombstones_applied,
+            keys_applied,
+            keys_superseded: count - keys_applied,
+            tombstones_applied,
             merged_memory_ids,
             post_merge_lthash: self.main.lthash().clone(),
         })
@@ -893,7 +1263,7 @@ impl AgentBranches {
             for (key, bytes, stamp) in restored {
                 heads.put(key, bytes, stamp);
             }
-            self.main.merge_clone(heads);
+            self.main_mut().merge_clone(heads);
         }
     }
 }
@@ -902,26 +1272,61 @@ impl AgentBranches {
 mod tests {
     use super::*;
 
+    fn fork(agent: &mut AgentBranches, name: &str) -> BranchId {
+        agent.fork(7, BranchName::new(name), None).unwrap()
+    }
+
+    fn quarantine(agent: &mut AgentBranches, source: &str) -> BranchId {
+        agent.quarantine(7, &ProvenanceDraft::new(TrustTier::UntrustedExternal, source)).unwrap()
+    }
+
+    fn record(text: &str, fact: &str) -> BranchRecord {
+        BranchRecord {
+            agent_id: 7,
+            memory_id: MemoryId::default(),
+            scope: String::new(),
+            text: text.to_owned(),
+            embedding: vec![1., 0.],
+            entities: Vec::new(),
+            lambda: 0.,
+            s0: 1.,
+            t0: 1.,
+            fact_key: Some(fact.to_owned()),
+            bitemporal: Bitemporal::point(1.),
+            provenance: None,
+        }
+    }
+
     #[test]
     fn fork_names_round_trip_and_hash_stays_at_fork_time() {
         let mut agent = AgentBranches::default();
         let names = [
             "",
             "短い名前",
+            "0123456789012345678901",
+            "01234567890123456789012",
             "012345678901234567890123456789",
             "a longer name with a unicode suffix 🦀",
         ];
         for name in names {
-            agent.fork(7, name, BranchKind::Speculative);
+            fork(&mut agent, name);
         }
-        let infos = agent.list();
-        assert!(infos.iter().map(|info| info.name.as_str()).eq(names));
-        agent.main.put(b"key".to_vec(), b"later".to_vec(), 1);
-        assert_eq!(agent.list(), infos);
+        let first = agent.fork_many(7, "batch-".into(), 3).unwrap();
+        let infos = agent.list(7);
+        let all = names.into_iter().chain(["batch-0", "batch-1", "batch-2"]);
+        assert!(infos.iter().map(|info| info.name.as_str()).eq(all));
+        assert_eq!(infos[7].branch_id, first + 1);
+        assert!(infos.is_sorted_by(|a, b| {
+            a.branch_id < b.branch_id && a.created_at_stamp < b.created_at_stamp
+        }));
+        agent.main_mut().put(b"key".to_vec(), b"later".to_vec(), 1);
+        assert_eq!(agent.list(7), infos);
+        fork(&mut agent, "after");
+        assert_ne!(agent.list(7)[9].lthash_bytes, infos[0].lthash_bytes);
     }
 
     #[test]
-    fn forks_share_the_base_and_start_with_empty_indexes() {
+    fn forks_share_the_base_and_start_with_nothing_else() {
         let mut agent = AgentBranches::default();
         for i in 0..1024 {
             let rec = CognitiveRecord {
@@ -937,20 +1342,155 @@ mod tests {
             };
             agent.mirror(&rec, "baseline", &rec.encode());
         }
-        for _ in 0..8 {
-            let id = agent.fork(7, "experiment", BranchKind::Speculative);
-            let branch = agent.branch(id).unwrap();
-            assert_eq!(branch.clone.delta_len(), 0);
-            assert!(branch.overlay_index.is_none());
-            assert!(branch.tombstones.is_none());
-        }
-        assert_eq!(agent.main.base_strong_count(), 9);
-        let id = agent.list()[0].branch_id;
-        agent.delete(id, MemoryId(1)).unwrap();
-        let branch = agent.branch(id).unwrap();
-        assert!(branch.overlay_index.is_none());
-        assert!(branch.tombstones.as_ref().unwrap().contains(&MemoryId(1)));
-        agent.active.clear();
         assert_eq!(agent.main.base_strong_count(), 1);
+        for _ in 0..8 {
+            let id = fork(&mut agent, "experiment");
+            assert!(agent.overlay(id).unwrap().is_none());
+        }
+        // Main and one origin, however many branches there are.
+        assert_eq!(agent.main.base_strong_count(), 2);
+        let id = agent.list(7)[0].branch_id;
+        agent.delete(id, MemoryId(1)).unwrap();
+        let overlay = agent.overlay(id).unwrap().unwrap();
+        assert!(overlay.index.get().is_none());
+        assert!(overlay.tombstones.as_ref().unwrap().contains(&MemoryId(1)));
+        for info in agent.list(7) {
+            drop(agent.discard(info.branch_id).unwrap());
+        }
+        agent.main_mut();
+        assert_eq!(agent.main.base_strong_count(), 1);
+        assert!(agent.forks.origins.iter().all(Option::is_none));
+    }
+
+    /// Compares the slab with a map, with branches that live for a long and a short time.
+    #[test]
+    fn an_old_id_never_finds_a_newer_branch() {
+        let mut agent = AgentBranches::default();
+        let mut live = BTreeMap::new();
+        let mut gone = Vec::new();
+        let mut random = 0x2545_F491_4F6C_DD1Du64;
+        for step in 0..6000u32 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            match random % 16 {
+                0..6 => {
+                    let name = format!("single {step}");
+                    live.insert(fork(&mut agent, &name), name);
+                }
+                6 => {
+                    let n = 1 + (random >> 32) as u32 % 90;
+                    let name = format!("batch {step}/");
+                    let first = agent.fork_many(7, name.as_str().into(), n).unwrap();
+                    live.extend((0..n).map(|i| (first + u64::from(i), format!("{name}{i}"))));
+                }
+                7 => agent.main_mut().put(vec![step as u8], step.to_le_bytes().to_vec(), u64::from(step)),
+                _ => {
+                    // Mostly the newest ones, so that some of the others grow old.
+                    let back = if random & 256 == 0 { live.len() } else { live.len().min(300) };
+                    if back == 0 {
+                        continue;
+                    }
+                    let id = *live.keys().rev().nth((random >> 32) as usize % back).unwrap();
+                    live.remove(&id);
+                    drop(agent.discard(id).unwrap());
+                    gone.push(id);
+                }
+            }
+        }
+        assert!(live.len() > 100 && gone.len() > 1000);
+        let infos = agent.list(7);
+        assert!(infos.iter().map(|i| (i.branch_id, &i.name)).eq(live.iter().map(|(&id, name)| (id, name))));
+        for id in gone {
+            assert_eq!(agent.overlay(id).err().unwrap().kind(), ErrorKind::NotFound);
+            assert_eq!(agent.discard(id).err().unwrap().kind(), ErrorKind::NotFound);
+            assert!(agent.put(id, record("late", "late"), ProvenanceDraft::default(), None).is_err());
+        }
+        assert!(agent.overlay(agent.forks.last as u64 + 1).is_err());
+        assert_eq!(agent.list(7), infos);
+        for id in live.into_keys() {
+            drop(agent.discard(id).unwrap());
+        }
+        agent.main_mut();
+        assert!(agent.forks.full.is_empty() && agent.forks.tail.live == 0);
+        assert!(agent.forks.origins.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn running_out_of_ids_forks_nothing_and_starts_no_number_again() {
+        let mut agent = AgentBranches::default();
+        agent.forks.last = u32::MAX - 3;
+        agent.forks.tail.slots.resize_with(((u32::MAX - 3) % PAGE + 1) as usize, || None);
+        assert!(agent.fork_many(7, "too many".into(), 4).is_none());
+        assert!(agent.list(7).is_empty());
+        let first = agent.fork_many(7, "fits".into(), 2).unwrap();
+        let last = fork(&mut agent, "last");
+        assert_eq!((last, last as u32), (first + 2, u32::MAX));
+        assert!(agent.fork(7, BranchName::new("one more"), None).is_none());
+        assert!(agent.fork_many(7, "more".into(), 1).is_none());
+        assert_eq!(agent.list(7).len(), 3);
+        drop(agent.discard(last).unwrap());
+        assert!(agent.fork(7, BranchName::new("one more"), None).is_none());
+    }
+
+    #[test]
+    fn quarantines_are_found_among_many_branches() {
+        let mut agent = AgentBranches::default();
+        agent.fork_many(7, "clean".into(), 1000).unwrap();
+        let web = quarantine(&mut agent, "web");
+        let mail = quarantine(&mut agent, "mail");
+        agent.fork_many(7, "clean".into(), 1000).unwrap();
+        assert_ne!(web, mail);
+        assert_eq!([quarantine(&mut agent, "web"), quarantine(&mut agent, "mail")], [web, mail]);
+        let draft = ProvenanceDraft::new(TrustTier::UntrustedExternal, "web");
+        let clean = agent.list(7)[0].branch_id;
+        for branch in [clean, web + 10_000] {
+            assert!(agent.quarantine(7, &draft.clone().with_branch(branch)).is_err());
+        }
+        drop(agent.discard(web).unwrap());
+        assert_ne!(quarantine(&mut agent, "web"), web);
+    }
+
+    #[test]
+    fn a_search_finds_the_same_whether_the_index_was_there_first() {
+        let search = |agent: &AgentBranches, id| {
+            let hits = agent.search(id, None, "discovery", &[1., 0.], 2., 10, HybridWeights::default());
+            let texts = hits.unwrap().into_iter().map(|h| (h.memory_id.0 as u64, h.score.to_bits()));
+            texts.collect::<Vec<_>>()
+        };
+        let mut agent = AgentBranches::default();
+        let (early, late) = (fork(&mut agent, "early"), fork(&mut agent, "late"));
+        for (step, text) in ["one discovery", "a discovery", "another discovery", "no"].iter().enumerate() {
+            for id in [early, late] {
+                let fact = ["a", "b", "a", "c"][step];
+                agent.put(id, record(text, fact), ProvenanceDraft::default(), None).unwrap();
+            }
+            search(&agent, early);
+        }
+        assert!(agent.overlay(early).unwrap().unwrap().index.get().is_some());
+        assert!(agent.overlay(late).unwrap().unwrap().index.get().is_none());
+        let hits = search(&agent, early);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits, search(&agent, late));
+    }
+
+    #[test]
+    fn many_agents_each_keep_their_own_state() {
+        let manager = BranchManager::default();
+        let agents: Vec<u32> = (0..2000).chain((0..32).map(|b| 1 << b)).chain([u32::MAX]).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for &a in &agents {
+                        manager.fork(a, "mine", None).unwrap();
+                    }
+                });
+            }
+        });
+        for &a in &agents {
+            let times = agents.iter().filter(|&&b| a == b).count();
+            assert_eq!(manager.agent(a).read().unwrap().list(a).len(), 4 * times, "agent {a}");
+        }
+        assert!(manager.locate(u64::from(123_456u32) << 32 | 1).is_err());
     }
 }
