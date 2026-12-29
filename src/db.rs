@@ -44,7 +44,7 @@ use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCovera
 use crate::sched::PkIoScheduler;
 use crate::security::{
     BlameReport, KnownSecret, Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier,
-    contains_secret_with_known, strip_terminal_escapes,
+    strip_terminal_escapes,
 };
 use crate::sync::AgentSyncIndex;
 use crate::transport::TransportIndex;
@@ -2309,6 +2309,9 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn open_with_backend(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
         let mut db = Self::open_cold(backend, opts)?;
         db.open_hot()?;
+        if db.opts.secret_guard != SecretGuardMode::Off {
+            crate::security::secret_scrub::prepare_known(&db.opts.known_secrets);
+        }
         Ok(db)
     }
 
@@ -4638,7 +4641,10 @@ impl<B: StorageBackend> KibanOmega<B> {
                 ),
             ),
             SecretGuardMode::Reject => {
-                if contains_secret_with_known(text, &self.opts.known_secrets) {
+                if crate::security::secret_scrub::contains_secret_reject(
+                    text,
+                    &self.opts.known_secrets,
+                ) {
                     Err(io::Error::from(io::ErrorKind::PermissionDenied))
                 } else {
                     Ok(std::borrow::Cow::Borrowed(text))
@@ -10910,5 +10916,96 @@ mod tests {
         assert_eq!(db2.get_id(ghost_id).unwrap(), None);
         assert!(db2.get_id(plain_id).unwrap().is_some());
         assert!(db2.scan(b"\x00btx:", None, 16).is_empty());
+    }
+
+    #[test]
+    fn reject_guard_checks_every_metadata_field_for_builtin_and_known_secrets() {
+        use super::{KnownSecret, SecretGuardMode};
+        use std::io;
+
+        let builtin = concat!("sk_", "live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz");
+        let raw_known = "internal:0123456789ab";
+        for count in [0usize, 83, 500] {
+            let known: Vec<KnownSecret> = (0..count)
+                .map(|i| {
+                    let raw = if i + 1 == count {
+                        raw_known.to_owned()
+                    } else {
+                        format!("internal:{i:012}")
+                    };
+                    KnownSecret::new(format!("known-{i}"), raw.into_bytes())
+                })
+                .collect();
+            let opts = KibanOmegaOptions {
+                num_lanes: 1,
+                secret_guard: SecretGuardMode::Reject,
+                known_secrets: known,
+                ..Default::default()
+            };
+            let db =
+                KibanOmega::open_with_backend(Arc::new(SimBackend::new(1)), opts).unwrap();
+            let agent = 11u32;
+            let bt = Bitemporal::point(2.0);
+            let mut rejected = 0usize;
+            for secret in std::iter::once(builtin).chain((count > 0).then_some(raw_known)) {
+                for field in ["scope", "fact_key", "entities", "source"] {
+                    let result: io::Result<()> = match field {
+                        "scope" => db
+                            .put_memory_scoped(
+                                agent, secret, "benign", &[], &[], 0., 1., 2., None, bt,
+                            )
+                            .map(|_| ()),
+                        "fact_key" => db
+                            .put_memory_scoped(
+                                agent, "ops", "benign", &[], &[], 0., 1., 2., Some(secret), bt,
+                            )
+                            .map(|_| ()),
+                        "entities" => db
+                            .put_memory_scoped(
+                                agent, "ops", "benign", &[], &[secret], 0., 1., 2., None, bt,
+                            )
+                            .map(|_| ()),
+                        "source" => db
+                            .put_memory_with_provenance(
+                                agent,
+                                "ops",
+                                "benign",
+                                &[],
+                                &[],
+                                0.,
+                                1.,
+                                2.,
+                                None,
+                                bt,
+                                ProvenanceDraft::new(TrustTier::VerifiedAgent, secret),
+                            )
+                            .map(|_| ()),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        result.unwrap_err().kind(),
+                        io::ErrorKind::PermissionDenied,
+                        "{count} known secrets, {field} with {secret:?}"
+                    );
+                    rejected += 1;
+                }
+            }
+            let expected = if count > 0 { 8 } else { 4 };
+            assert_eq!(rejected, expected);
+            db.put_memory_with_provenance(
+                agent,
+                "ops",
+                "benign",
+                &[],
+                &[],
+                0.,
+                1.,
+                2.,
+                None,
+                bt,
+                ProvenanceDraft::new(TrustTier::VerifiedAgent, "clean-source"),
+            )
+            .unwrap();
+        }
     }
 }

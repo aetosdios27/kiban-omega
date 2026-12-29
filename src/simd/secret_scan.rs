@@ -44,6 +44,10 @@ pub(crate) trait Visitor {
     /// The bytes that separate tokens. All of them have to be breaks in [`CLASS`], or runs would
     /// be taken for longer than they are.
     const DELIMITER: &'static [bool; 256];
+
+    /// Whether the visitor only wants to know if there is any secret. Such a visitor can look at
+    /// marks before runs and stop as soon as it confirms one.
+    const ANY: bool = false;
 }
 
 /// Nibble tables for `lo[b & 15] & hi[b >> 4]`. Each bit stands for one set of bytes. A set comes
@@ -793,6 +797,12 @@ mod avx2 {
         // The first of two such words, only where the word before has a break. Otherwise the run was
         // already looked at. The two words before `base` were seen with the last block.
         let runs = words & (words >> 1) & !(words << 1) & !1;
+        if V::ANY {
+            if marks != 0 && report_marks(marks, base, visitor) {
+                return true;
+            }
+            return runs != 0 && report_runs(runs, base, bytes, visitor);
+        }
         // Out of line, to keep the registers of the loop for what is there in every block.
         if runs != 0 && report_runs(runs, base, bytes, visitor) {
             // The caller wants all of this block.
@@ -807,7 +817,14 @@ mod avx2 {
     fn report_marks<V: Visitor>(mut marks: u64, base: usize, visitor: &mut V) -> bool {
         let mut stop = false;
         while marks != 0 {
-            stop |= visitor.mark(base + marks.trailing_zeros() as usize);
+            let hit = visitor.mark(base + marks.trailing_zeros() as usize);
+            if V::ANY {
+                if hit {
+                    return true;
+                }
+            } else {
+                stop |= hit;
+            }
             marks &= marks - 1;
         }
         stop
@@ -819,7 +836,14 @@ mod avx2 {
         let mut stop = false;
         while runs != 0 {
             let word = base + 8 * runs.trailing_zeros() as usize - 16;
-            if may_be_random::<V>(bytes, word)
+            if V::ANY {
+                if may_be_random::<V>(bytes, word)
+                    && let Some(start) = random_run(bytes, word, V::DELIMITER)
+                    && visitor.run(start)
+                {
+                    return true;
+                }
+            } else if may_be_random::<V>(bytes, word)
                 && let Some(start) = random_run(bytes, word, V::DELIMITER)
             {
                 stop |= visitor.run(start);

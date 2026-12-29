@@ -452,6 +452,18 @@ pub fn contains_secret_with_known(input: &str, known: &[KnownSecret]) -> bool {
         || contains_known(input, known)
 }
 
+/// Whether [`SecretGuardMode::Reject`] refuses `input`: the answer of
+/// [`contains_secret_with_known`], from a scan that ends at the first secret it can confirm.
+pub(crate) fn contains_secret_reject(input: &str, known: &[KnownSecret]) -> bool {
+    secret_scan::scan(input.as_bytes(), &mut RejectFinder::new(input))
+        || contains_known(input, known)
+}
+
+/// Builds what looking for `known` needs, which the first text would have to wait for otherwise.
+pub(crate) fn prepare_known(known: &[KnownSecret]) {
+    KnownList::of(known);
+}
+
 fn first_token(text: &str) -> Option<(Range<usize>, SecretSignal)> {
     let mut finder = Finder::new(text, Want::Token);
     secret_scan::scan(text.as_bytes(), &mut finder);
@@ -463,6 +475,8 @@ fn first_token(text: &str) -> Option<(Range<usize>, SecretSignal)> {
 enum Want {
     /// Whether there is any secret.
     Any,
+    /// Whether there is any secret, with fast paths for the write guard.
+    Reject,
     /// Only the first token, no PEM blocks or assignments.
     Token,
     /// The first token, and whether there are PEM blocks or assignments anywhere.
@@ -549,6 +563,28 @@ impl<'a> Finder<'a> {
         self.provider_token(at.checked_sub(len)?)
     }
 
+    /// Confirms a provider prefix starting at `start` for a yes/no scan.
+    #[inline]
+    fn any_provider_at(&mut self, start: usize) -> bool {
+        if self.harmless.contains(&start) {
+            return false;
+        }
+        let bytes = self.text.as_bytes();
+        if (start == 0 || IS_DELIM[usize::from(bytes[start - 1])])
+            && let Some(rule) = provider_rule(&bytes[start..])
+            && !rule.check_tail
+        {
+            let at = start + rule.min_len - 1;
+            if at < bytes.len()
+                && !IS_DELIM[usize::from(bytes[at])]
+                && !matches!(bytes[at], b'.' | b'!' | b'?')
+            {
+                return true;
+            }
+        }
+        self.token_at(start)
+    }
+
     /// `start`, if a part of a token begins there that has a provider prefix.
     #[inline]
     fn provider_token(&self, start: usize) -> Option<usize> {
@@ -603,10 +639,37 @@ impl<'a> Finder<'a> {
         }
         // Looks through all of the text from here on, so once is enough.
         if !std::mem::replace(&mut self.pem_checked, true) {
-            self.pem = next_pem_block(&self.text[at - 4..]).is_some();
+            self.pem = private_pem_header(&self.text[at - 4..]).is_some();
         }
         self.pem
     }
+}
+
+/// A [`Finder`] that only asks whether there is any secret. Its `ANY` answer is a constant, so
+/// the scan does not pay for a runtime question on the clean path.
+struct RejectFinder<'a>(Finder<'a>);
+
+impl<'a> RejectFinder<'a> {
+    #[inline]
+    fn new(text: &'a str) -> Self {
+        Self(Finder::new(text, Want::Reject))
+    }
+}
+
+impl Visitor for RejectFinder<'_> {
+    const ANY: bool = true;
+
+    #[inline]
+    fn mark(&mut self, at: usize) -> bool {
+        self.0.mark(at)
+    }
+
+    #[inline]
+    fn run(&mut self, start: usize) -> bool {
+        self.0.token_at(start)
+    }
+
+    const DELIMITER: &'static [bool; 256] = &IS_DELIM;
 }
 
 impl Visitor for Finder<'_> {
@@ -617,14 +680,20 @@ impl Visitor for Finder<'_> {
             b'=' if self.want != Want::Token && !self.assignment => {
                 // In a row of `=` only the first one can follow a key.
                 self.assignment = at > 0 && bytes[at - 1] != b'=' && self.assignment_at(at);
-                self.assignment && self.want == Want::Any
+                self.assignment && matches!(self.want, Want::Any | Want::Reject)
             }
             mark @ (b'_' | b'-') => {
                 if mark == b'-' && self.want != Want::Token && self.pem_at(at) {
-                    return self.want == Want::Any;
+                    return matches!(self.want, Want::Any | Want::Reject);
                 }
                 match self.provider_prefix(at) {
-                    Some(start) => self.token_at(start),
+                    Some(start) => {
+                        if self.want == Want::Reject {
+                            self.any_provider_at(start)
+                        } else {
+                            self.token_at(start)
+                        }
+                    }
                     None => false,
                 }
             }
@@ -638,9 +707,13 @@ impl Visitor for Finder<'_> {
             }
             b'A' | b'a' if at >= 3 => {
                 matches!(&bytes[at - 3..=at], b"AKIA" | b"ASIA" | b"AIza")
-                    && self
-                        .provider_token(at - 3)
-                        .is_some_and(|start| self.token_at(start))
+                    && self.provider_token(at - 3).is_some_and(|start| {
+                        if self.want == Want::Reject {
+                            self.any_provider_at(start)
+                        } else {
+                            self.token_at(start)
+                        }
+                    })
             }
             _ => false,
         }
@@ -654,34 +727,48 @@ impl Visitor for Finder<'_> {
     const DELIMITER: &'static [bool; 256] = &IS_DELIM;
 }
 
-fn next_pem_block(input: &str) -> Option<std::ops::Range<usize>> {
-    let mut rest = input;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        let after_begin = &rest[start..];
-        let h_end = 11 + after_begin[11..].find("-----")? + 5;
-        let header = &after_begin[..h_end];
-        let is_private = header.contains("PRIVATE KEY")
-            || header.contains("RSA PRIVATE")
-            || header.contains("EC PRIVATE")
-            || header.contains("OPENSSH PRIVATE")
-            || header.contains("PGP PRIVATE");
-        if !is_private {
-            // Advance only past "-----BEGIN " (not past the closing "-----") so overlapping
-            // headers like "-----BEGIN X-----BEGIN PRIVATE KEY-----" cannot swallow the real header.
-            rest = &after_begin[11..];
-            continue;
+/// Where `needle` first is in `text`. For a few bytes in a short text this takes less than
+/// `str::find`, which prepares every search.
+#[inline]
+fn find_short<const N: usize>(text: &[u8], needle: &[u8; N]) -> Option<usize> {
+    text.windows(N).position(|w| w == needle)
+}
+
+/// The first header of a private key in `input`, from its `-----BEGIN ` to the closing `-----`.
+fn private_pem_header(input: &str) -> Option<Range<usize>> {
+    let bytes = input.as_bytes();
+    let mut from = 0;
+    loop {
+        let start = from + find_short(&bytes[from..], b"-----BEGIN ")?;
+        let name = start + 11;
+        let end = name + find_short(&bytes[name..], b"-----")? + 5;
+        let header = &bytes[start..end];
+        if find_short(header, b"PRIVATE KEY").is_some()
+            || find_short(header, b"RSA PRIVATE").is_some()
+            || find_short(header, b"EC PRIVATE").is_some()
+            || find_short(header, b"OPENSSH PRIVATE").is_some()
+            || find_short(header, b"PGP PRIVATE").is_some()
+        {
+            return Some(start..end);
         }
-        let end_idx = after_begin[h_end..]
-            .find("-----END ")
-            .and_then(|e| {
-                let tail = &after_begin[h_end + e..];
-                tail[9..].find("-----").map(|k| h_end + e + 9 + k + 5)
-            })
-            .unwrap_or(after_begin.len());
-        let offset = input.len() - after_begin.len();
-        return Some(offset..offset + end_idx);
+        // Advance only past "-----BEGIN " (not past the closing "-----") so overlapping
+        // headers like "-----BEGIN X-----BEGIN PRIVATE KEY-----" cannot swallow the real header.
+        from = name;
     }
-    None
+}
+
+fn next_pem_block(input: &str) -> Option<Range<usize>> {
+    let header = private_pem_header(input)?;
+    let body = &input[header.end..];
+    let end = body
+        .find("-----END ")
+        .and_then(|e| {
+            body[e + 9..]
+                .find("-----")
+                .map(|k| header.end + e + 9 + k + 5)
+        })
+        .unwrap_or(input.len());
+    Some(header.start..end)
 }
 
 fn scrub_pem_blocks(input: &str, findings: &mut Vec<ScrubFinding>) -> Option<String> {
@@ -921,37 +1008,72 @@ fn matches_unambiguous_provider_prefix(token: &str) -> bool {
     matches_provider_prefix(bytes)
 }
 
+#[derive(Clone, Copy)]
+struct ProviderRule {
+    min_len: usize,
+    check_tail: bool,
+}
+
+#[inline(always)]
+fn provider_rule(bytes: &[u8]) -> Option<ProviderRule> {
+    let rest = bytes.get(2..)?;
+    let none = |min_len| {
+        Some(ProviderRule {
+            min_len,
+            check_tail: false,
+        })
+    };
+    match bytes.get(..2)? {
+        b"sk" if rest.first() == Some(&b'-') => Some(ProviderRule {
+            min_len: 19,
+            check_tail: true,
+        }),
+        b"sk" | b"rk" if rest.starts_with(b"_live_") || rest.starts_with(b"_test_") => none(16),
+        b"pk" if rest.starts_with(b"_live_") => none(16),
+        b"gh"
+            if rest
+                .get(..2)
+                .is_some_and(|r| matches!(r, [b'p' | b'o' | b's' | b'u', b'_'])) =>
+        {
+            none(12)
+        }
+        b"gi" if rest.starts_with(b"thub_pat_") => none(19),
+        b"xo"
+            if rest
+                .get(..3)
+                .is_some_and(|r| matches!(r, [b'x', b'b' | b'p' | b'a', b'-'])) =>
+        {
+            none(13)
+        }
+        b"re" | b"hf" if rest.starts_with(b"_") => none(11),
+        b"AK" | b"AS" if rest.starts_with(b"IA") => none(12),
+        b"AI" if rest.starts_with(b"za") => none(12),
+        b"gl" if rest.starts_with(b"pat-") => none(14),
+        b"np" if rest.starts_with(b"m_") => none(12),
+        b"py" if rest.starts_with(b"pi-") => none(13),
+        b"sb" if rest.starts_with(b"p_") => none(12),
+        b"wh" if rest.starts_with(b"sec_") => none(14),
+        b"hy" if rest.starts_with(b"p_lease_") => none(18),
+        b"kb" if rest.starts_with(b"n_lease_") => none(18),
+        _ => None,
+    }
+}
+
+#[inline]
 fn matches_provider_prefix(bytes: &[u8]) -> bool {
     if bytes.len() < 11 {
         return false;
     }
-    // Dispatch on the first two bytes, leaving just the suffix and tail length to check.
-    let rest = &bytes[2..];
-    let matches = |suffix: &[u8]| rest.len() >= suffix.len() + 8 && rest.starts_with(suffix);
-    match &bytes[..2] {
-        b"sk" if rest[0] == b'-' => {
-            rest.len() >= 17
-                && rest[1..]
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        }
-        b"sk" | b"rk" => matches(b"_live_") || matches(b"_test_"),
-        b"pk" => matches(b"_live_"),
-        b"gh" => rest.len() >= 10 && matches!(rest, [b'p' | b'o' | b's' | b'u', b'_', ..]),
-        b"gi" => matches(b"thub_pat_"),
-        b"xo" => rest.len() >= 11 && matches!(rest, [b'x', b'b' | b'p' | b'a', b'-', ..]),
-        b"re" | b"hf" => matches(b"_"),
-        b"AK" | b"AS" => matches(b"IA"),
-        b"AI" => matches(b"za"),
-        b"gl" => matches(b"pat-"),
-        b"np" => matches(b"m_"),
-        b"py" => matches(b"pi-"),
-        b"sb" => matches(b"p_"),
-        b"wh" => matches(b"sec_"),
-        b"hy" => matches(b"p_lease_"),
-        b"kb" => matches(b"n_lease_"),
-        _ => false,
+    let Some(rule) = provider_rule(bytes) else {
+        return false;
+    };
+    if bytes.len() < rule.min_len {
+        return false;
     }
+    !rule.check_tail
+        || bytes[3..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn url_has_password(value: &str) -> bool {
@@ -1165,6 +1287,16 @@ mod tests {
                 expected,
                 "detection differs on {text:?}"
             );
+            assert_eq!(
+                contains_secret_reject(text, &self.new),
+                expected,
+                "reject detection differs on {text:?}"
+            );
+            assert_eq!(
+                contains_secret_reject(text, &self.new),
+                contains_secret_with_known(text, &self.new),
+                "yes/no paths differ on {text:?}"
+            );
             let new = scrub_text_with_known(text, &self.new);
             assert_eq!(new.text, old.text, "scrubbed text differs on {text:?}");
             let old: Vec<_> = old
@@ -1238,7 +1370,13 @@ mod tests {
             format!("STRIPE={stripe}"),
             format!("?key={stripe}"),
             format!("https://api.example.com/v1?key={stripe}&ok=1"),
-            concat!("https://api.example.com/v1?", "AK", "IA", "IOSFODNN7EXAMPLE").into(),
+            concat!(
+                "https://api.example.com/v1?",
+                "AK",
+                "IA",
+                "IOSFODNN7EXAMPLE"
+            )
+            .into(),
             format!("Authorization:{stripe}"),
             format!("https://api.example.com/v1/tokens/{stripe}"),
             format!("/v1/tokens/{stripe}"),
@@ -1861,5 +1999,182 @@ mod tests {
             "HYP_GHOST_a1b2c3d4e5f6g7h8i9j0",
             &[]
         ));
+    }
+
+    fn random_token(rng: &mut Rng, alphabet: &[u8], len: usize) -> String {
+        (0..len)
+            .map(|_| char::from(alphabet[rng.below(alphabet.len())]))
+            .collect()
+    }
+
+    fn known_raw(count: usize, seed: u64) -> Vec<String> {
+        let mut rng = Rng(seed);
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        (0..count)
+            .map(|i| match i % 5 {
+                0 => format!("internal:{}", random_token(&mut rng, alphabet, 12)),
+                1 => random_token(&mut rng, alphabet, 32),
+                2 => format!(
+                    "pass-word_{}\"/{}",
+                    random_token(&mut rng, alphabet, 2),
+                    random_token(&mut rng, alphabet, 3)
+                ),
+                3 => random_token(&mut rng, alphabet, 8),
+                _ => format!("{}-{}-{i}", "demo", random_token(&mut rng, alphabet, 6)),
+            })
+            .collect()
+    }
+
+    fn mixed_text(rng: &mut Rng, known: &[String]) -> String {
+        let mut text = String::new();
+        match rng.below(8) {
+            0 => text.push_str(
+                "HYP_GHOST_a1b2c3d4e5f6g7h8i9j0 harmless_token sk-SK postgres://user:@host/x ",
+            ),
+            1 => {
+                text.push_str("v1.27.3-gke.100+build.4f9c2e1 550e8400-e29b-41d4-a716-446655440000 ")
+            }
+            2 => {
+                text.push_str(&random_text(rng, known));
+                text.push(' ');
+            }
+            _ => {}
+        }
+        text.push_str(&random_text(rng, known));
+        if rng.below(4) == 0 {
+            text.push(' ');
+            text.push_str(&random_text(rng, known));
+        }
+        text
+    }
+
+    fn yes_no_sets() -> Vec<(Pair, Vec<String>)> {
+        [known_raw(0, 1), known_raw(83, 2), known_raw(500, 3)]
+            .into_iter()
+            .map(|raw| {
+                let pair = Pair::new(&raw);
+                (pair, raw)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reject_yes_no_matches_full_scan_on_fixed_cases() {
+        let sets = yes_no_sets();
+        let harmless = [
+            "",
+            "short",
+            "HYP_GHOST_a1b2c3d4e5f6g7h8i9j0",
+            "v1.27.3-gke.100+build.4f9c2e1",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "https://docs.example.com/re_architecture_notes",
+            "postgres://user:@host/db",
+            "TOKEN=changeme",
+            "é東京🔑 harmless_token",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ];
+        for (pair, raw) in &sets {
+            for text in harmless {
+                assert!(!pair.check(text), "harmless {text:?}");
+            }
+            for secret in secrets() {
+                pair.check(&secret);
+                pair.check(&format!("harmless_token sk-SK 12345 {secret} tail"));
+            }
+            for len in 0..=80 {
+                let short: String = "aB3_- .:/é".chars().cycle().take(len).collect();
+                pair.check(&short);
+            }
+            for offset in 0..=130 {
+                let filler = "a".repeat(offset);
+                let builtin = format!("{filler}sk_live_12345678");
+                pair.check(&builtin);
+                if let Some(known) = raw.first() {
+                    pair.check(&format!("{filler}{known}"));
+                }
+            }
+        }
+        let mut rng = Rng(0x5EED_0FDE);
+        for case in 0..6_000 {
+            let (pair, raw) = &sets[case % sets.len()];
+            let text = mixed_text(&mut rng, raw);
+            pair.check(&text);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual one-million-case differential run"]
+    fn reject_yes_no_matches_full_scan_million_cases() {
+        let sets = yes_no_sets();
+        let mut rng = Rng(0xC0DE_1234_5678_9ABC);
+        for case in 0..1_000_000u32 {
+            let (pair, raw) = &sets[case as usize % sets.len()];
+            let text = mixed_text(&mut rng, raw);
+            let old = reference::scrub_text_with_known(&text, &pair.old);
+            let expected = !old.findings.is_empty();
+            assert_eq!(
+                reference::contains_secret_with_known(&text, &pair.old),
+                expected,
+                "reference differs on {text:?}"
+            );
+            assert_eq!(
+                scrub_text_with_known(&text, &pair.new).had_secrets(),
+                expected,
+                "full scrub differs on {text:?}"
+            );
+            assert_eq!(
+                contains_secret_with_known(&text, &pair.new),
+                expected,
+                "full detect differs on {text:?}"
+            );
+            assert_eq!(
+                contains_secret_reject(&text, &pair.new),
+                expected,
+                "reject differs on {text:?}"
+            );
+        }
+    }
+
+    /// A provider prefix whose token ends before the shortest real key does is not a secret, however
+    /// long the text goes on after it.
+    #[test]
+    fn reject_ignores_provider_prefixes_cut_short_by_a_delimiter() {
+        let pair = Pair::new(&[]);
+        for prefix in [
+            "sk-",
+            "sk_live_",
+            "sk_test_",
+            "rk_live_",
+            "pk_live_",
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "ghu_",
+            "github_pat_",
+            "xoxb-",
+            "xoxp-",
+            "xoxa-",
+            "re_",
+            "hf_",
+            "AKIA",
+            "ASIA",
+            "AIza",
+            "glpat-",
+            "npm_",
+            "pypi-",
+            "sbp_",
+            "whsec_",
+            "hyp_lease_",
+            "kbn_lease_",
+        ] {
+            for tail in 0..24 {
+                for delimiter in [" ", ",", "\n", "\"", ")", ".", "é"] {
+                    let tail = "run".repeat(8)[..tail].to_owned();
+                    pair.check(&format!(
+                        "the {prefix}{tail}{delimiter}of all the tests today"
+                    ));
+                }
+            }
+        }
     }
 }
