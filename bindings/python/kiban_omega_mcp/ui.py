@@ -226,22 +226,33 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _deny(self, message):
-        # Closing a connection with unread input resets it, which can lose the reply.
-        length = self.headers.get("Content-Length", "")
-        if re.fullmatch(r"[0-9]{1,9}", length):
-            self.rfile.read(min(int(length), 65536))
         self._send(403, {"error": message})
+
+    def _discard_unread_body(self):
+        # Closing a connection with unread input resets it, which can lose the reply.
+        # The limit keeps a client from sending forever.
+        left = min(self.unread, 1 << 20)
+        while left > 0 and (chunk := self.rfile.read(min(left, 65536))):
+            left -= len(chunk)
 
     def _body(self):
         if self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers:
             raise ValueError
         length = _integer(self.headers.get("Content-Length"), 65536, 1)
+        self.unread = 0
         data = json.loads(self.rfile.read(length).decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError
         return data
 
     def _handle(self):
+        length = self.headers.get("Content-Length", "")
+        self.unread = int(length) if re.fullmatch(r"[0-9]{1,9}", length) else 0
+        self._reply()
+        self.wfile.flush()
+        self._discard_unread_body()
+
+    def _reply(self):
         server = self.server
         # Also reject DNS rebinding: a foreign Host must never receive the token.
         if (self.headers.get("Host") != f"127.0.0.1:{server.server_port}"

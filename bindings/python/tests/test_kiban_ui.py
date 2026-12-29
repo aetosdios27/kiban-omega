@@ -11,6 +11,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -417,6 +418,27 @@ class TestUiWrites(UiTestCase):
             with self.subTest(path=path, data=str(data)[:80]):
                 self.post(path, data, 400)
         self.assertEqual(len(self.db.fact_history(AGENT, KEY)), 2)
+
+    def test_refusing_a_body_early_does_not_reset_the_connection(self) -> None:
+        # The reply arrives before the body has been sent. Sending the rest must still work.
+        body = b"x" * 70000
+        for token, status in ((self.server.token, b"400"), ("wrong", b"403")):
+            with self.subTest(status=status), socket.create_connection(
+                ("127.0.0.1", self.server.server_port), timeout=30
+            ) as sock:
+                sock.sendall(
+                    f"POST /api/forget-fact HTTP/1.1\r\nHost: 127.0.0.1:{self.server.server_port}\r\n"
+                    f"Content-Type: application/json\r\nX-Kiban-Token: {token}\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n".encode()
+                )
+                reply = sock.recv(65536)
+                self.assertEqual(reply.split()[1], status)
+                # In pieces: Linux only reports a reset to the send after the one that caused it.
+                for start in range(0, len(body), 1000):
+                    sock.sendall(body[start:start + 1000])
+                while chunk := sock.recv(65536):
+                    reply += chunk
+                self.assertIn(b'"error"', reply)
 
 
 class TestUiCli(unittest.TestCase):
