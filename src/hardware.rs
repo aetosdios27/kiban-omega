@@ -52,10 +52,12 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
 pub const DESTRUCTIVE_CACHE_LINE: usize = align_of::<CachePadded<u8>>();
 
 /// Instruction sets that Kiban has kernels for, the widest last. A CPU can have others, see
-/// [`IsaFeatures`]. There are no AArch64 kernels yet, so every ARM CPU is `Scalar`.
+/// [`IsaFeatures`]. On AArch64 there is only a checksum, so ARM CPUs are `ArmCrc` or `Scalar`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SimdTier {
     Scalar,
+    /// The CRC32 instructions of ARMv8. They are no vectors.
+    ArmCrc,
     Sse42,
     Avx2,
     Avx2Gfni,
@@ -74,6 +76,7 @@ impl SimdTier {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Scalar => "scalar",
+            Self::ArmCrc => "armv8-crc",
             Self::Sse42 => "sse4.2",
             Self::Avx2 => "avx2",
             Self::Avx2Gfni => "avx2+gfni",
@@ -152,6 +155,7 @@ impl IsaFeatures {
             Self { avx2: true, gfni: true, .. } => SimdTier::Avx2Gfni,
             Self { avx2: true, .. } => SimdTier::Avx2,
             Self { sse42: true, .. } => SimdTier::Sse42,
+            Self { crc: true, .. } => SimdTier::ArmCrc,
             _ => SimdTier::Scalar,
         }
     }
@@ -369,7 +373,7 @@ impl HardwareProfile {
             SimdTier::Avx512 | SimdTier::Avx512Gfni => 16,
             SimdTier::Avx2 | SimdTier::Avx2Gfni => 8,
             SimdTier::Sse42 => 4,
-            SimdTier::Scalar => 1,
+            SimdTier::ArmCrc | SimdTier::Scalar => 1,
         };
         Ok(Self {
             specs,

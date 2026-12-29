@@ -371,7 +371,7 @@ pub fn compute_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
         return unsafe { parallel_frame_crc(frame) };
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("crc") {
+    if crate::manifold::memory_id::crc32c_backend() == crate::simd::SimdTier::ArmCrc {
         // SAFETY: runtime feature detection guards every CRC instruction.
         return unsafe { parallel_frame_crc(frame) };
     }

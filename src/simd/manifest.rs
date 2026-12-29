@@ -51,6 +51,15 @@ pub fn probe() -> Vec<KernelStatus> {
     // Bytes with no pattern that a wrong shuffle would leave alone.
     let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8).collect();
 
+    let crc32c = {
+        let same = fast_crc32(&bytes) == crc32c_scalar(&bytes);
+        let status = kernel("crc32c", crc32c_backend(), &[Sse42], "sse4.2", same);
+        if cfg!(target_arch = "aarch64") {
+            KernelStatus { implemented: &[ArmCrc], needs: "crc", ..status }
+        } else {
+            status
+        }
+    };
     let gf256 = {
         let (mut fast, mut portable) = (bytes.clone(), bytes.clone());
         gf256_mul_acc(&mut fast, &bytes, 0x53);
@@ -93,7 +102,7 @@ pub fn probe() -> Vec<KernelStatus> {
             "avx2 bmi1 bmi2 lzcnt popcnt",
             secret_scan::matches_scalar(),
         ),
-        kernel("crc32c", crc32c_backend(), &[Sse42], "sse4.2", fast_crc32(&bytes) == crc32c_scalar(&bytes)),
+        crc32c,
         kernel("gf256", gf256_backend(), &[Avx2, Avx2Gfni, Avx512Gfni], "avx2", gf256),
         kernel("lthash", lthash_backend(), &[Avx2, Avx512], "avx2", lthash),
         kernel("fastscan", fastscan_backend(), &[Avx2, Avx2Gfni], "avx2", fastscan),

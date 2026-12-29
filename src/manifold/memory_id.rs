@@ -136,6 +136,10 @@ pub(crate) fn crc32c_backend() -> SimdTier {
     if std::arch::is_x86_feature_detected!("sse4.2") {
         return SimdTier::Sse42;
     }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        return SimdTier::ArmCrc;
+    }
     SimdTier::Scalar
 }
 
@@ -154,7 +158,7 @@ pub fn fast_crc32(data: &[u8]) -> u32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("crc") {
+        if crc32c_backend() == SimdTier::ArmCrc {
             // SAFETY: `crc` verified at runtime.
             return unsafe { crc32c_armv8(data) };
         }

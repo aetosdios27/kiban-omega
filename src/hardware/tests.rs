@@ -141,6 +141,9 @@ fn a_tier_needs_all_of_its_features() {
     // Atom cores have GFNI without AVX2.
     let atom = IsaFeatures { sse42: true, gfni: true, ..IsaFeatures::default() };
     assert_eq!(atom.tier(), SimdTier::Sse42);
+    let arm = IsaFeatures { neon: true, crc: true, pmull: true, ..IsaFeatures::default() };
+    assert_eq!(arm.tier(), SimdTier::ArmCrc);
+    assert_eq!(IsaFeatures { crc: false, ..arm }.tier(), SimdTier::Scalar);
 }
 
 #[test]
