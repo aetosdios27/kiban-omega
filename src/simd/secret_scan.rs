@@ -269,12 +269,20 @@ struct Gram {
     needle: u32,
 }
 
+use crate::filter::BinaryFuse8;
+use crate::hardware::HardwareProfile;
+
 /// The grams of many needles, by hash.
 struct Grams {
     /// For each gram two bits of one word. The top bits of its hash say which word, the next five
     /// how far down from the top the first bit is, and five more the same for the second.
+    /// Dynamically bounded to the host CPU's L1d cache budget via [`HardwareProfile`].
     words: Vec<u32>,
     word_bits: u32,
+    /// Optional 8-bit Binary Fuse Filter (`1.125 B/key`, `< 0.4%` FPR) engaged automatically when
+    /// unique grams would overflow the host CPU's L1d Blocked Bloom budget, keeping the hot filter
+    /// L1d-resident across 32 KiB Zen 4, 48 KiB Intel/Zen 5, 64 KiB Graviton, and 128 KiB Apple M.
+    fuse: Option<BinaryFuse8>,
     /// Sorted by hash, so that equal ones are next to each other.
     grams: Vec<Gram>,
     /// Where in `grams` the hashes begin whose top bits are the index.
@@ -293,14 +301,27 @@ impl Grams {
         grams.sort_unstable_by_key(|g| (hash(g.bytes), g.bytes));
         let equal = grams.windows(2).filter(|w| w[0].bytes == w[1].bytes);
         let different = grams.len() - equal.count();
-        // Between one and two words for each. Up to 500 secrets or so they fit in the L1 cache.
+        let hw = HardwareProfile::get();
+        let max_bits = hw.geometry.secret_bloom_max_word_bits;
         let word_bits = (different + 1)
             .next_power_of_two()
             .trailing_zeros()
-            .clamp(6, 18);
+            .clamp(6, max_bits);
+        let fuse = if hw.should_use_binary_fuse(different) && different > 0 {
+            let mut unique = Vec::with_capacity(different);
+            for g in &grams {
+                if unique.last().copied() != Some(g.bytes) {
+                    unique.push(g.bytes);
+                }
+            }
+            Some(BinaryFuse8::build(&unique))
+        } else {
+            None
+        };
         let mut out = Self {
             words: vec![0; 1 << word_bits],
             word_bits,
+            fuse,
             first: Vec::with_capacity((1 << word_bits) + 1),
             grams,
         };
@@ -334,6 +355,11 @@ impl Grams {
 
     #[inline]
     fn compare(&self, gram: u64, at: usize, found: &mut impl FnMut(usize, usize) -> bool) -> bool {
+        if let Some(ref fuse) = self.fuse
+            && !fuse.contains(gram)
+        {
+            return false;
+        }
         let list = (hash(gram) >> (32 - self.word_bits)) as usize;
         let list = self.first[list] as usize..self.first[list + 1] as usize;
         self.grams[list].iter().any(|g| {
