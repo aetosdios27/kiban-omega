@@ -12,6 +12,7 @@ pub mod db;
 pub mod exec;
 pub mod filter;
 pub mod governor;
+mod group_cache;
 pub mod hardware;
 #[cfg(feature = "experimental")]
 pub mod index;

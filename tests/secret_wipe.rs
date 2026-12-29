@@ -1,6 +1,7 @@
-//! No memory goes back to the allocator with a registered secret, or a part of one, in it.
+//! No memory goes back to the allocator with a registered secret, or a part of one, in it, and none
+//! keeps one that was dropped.
 //!
-//! The allocator here looks at every block before it frees it. Run it optimized too, since the
+//! The allocator here looks at every block before it frees it, and knows those in use. Run it optimized too, since the
 //! mistakes it is for are dead stores that only an optimizer removes:
 //! `cargo test --profile ci-release --test secret_wipe`.
 
@@ -9,7 +10,10 @@ use kiban_omega::security::{
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    },
 };
 
 /// All the parts have bytes that nothing else in this program has next to each other. Each of the
@@ -22,6 +26,11 @@ const PARTS: [&[u8]; 8] = [
     b"ZqXj", b"JxQz", b"WvKq", b"7Yp3", b"Xz9Q", b"jZk5", b"\"/\"/\"/\"/\"/", BASE64,
 ];
 
+fn parts_in(bytes: &[u8]) -> impl Iterator<Item = usize> {
+    let has = |part: &[u8]| bytes.windows(part.len()).any(|bytes| bytes == part);
+    (0..PARTS.len()).filter(move |&i| has(PARTS[i]))
+}
+
 struct Watching;
 
 static WATCH: AtomicBool = AtomicBool::new(false);
@@ -29,6 +38,9 @@ static FREED: AtomicUsize = AtomicUsize::new(0);
 static LEAKS: AtomicUsize = AtomicUsize::new(0);
 /// One bit for each of `PARTS` that was found.
 static WHICH: AtomicUsize = AtomicUsize::new(0);
+/// Address and size of the blocks in use that were allocated while watching.
+static IN_USE: [(AtomicUsize, AtomicUsize); 1024] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 1024];
 
 // SAFETY: passes everything on to `System`. `realloc` is the default one, which allocates, copies
 // and frees with the functions here.
@@ -36,7 +48,17 @@ unsafe impl GlobalAlloc for Watching {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // Zeroed, so that `dealloc` never reads memory that was not written.
         // SAFETY: the caller keeps to the same rules.
-        unsafe { System.alloc_zeroed(layout) }
+        let block = unsafe { System.alloc_zeroed(layout) };
+        if WATCH.load(SeqCst) {
+            let free = |slot: &&(AtomicUsize, AtomicUsize)| {
+                slot.0.compare_exchange(0, block.expose_provenance(), SeqCst, SeqCst).is_ok()
+            };
+            match IN_USE.iter().find(free) {
+                Some(slot) => slot.1.store(layout.size(), SeqCst),
+                None => std::process::abort(),
+            }
+        }
+        block
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
@@ -44,12 +66,14 @@ unsafe impl GlobalAlloc for Watching {
             // SAFETY: the block is still allocated, and `alloc` initialized all of it.
             let bytes = unsafe { std::slice::from_raw_parts(block, layout.size()) };
             FREED.fetch_add(1, SeqCst);
-            for (i, part) in PARTS.iter().enumerate() {
-                if bytes.windows(part.len()).any(|bytes| bytes == *part) {
-                    LEAKS.fetch_add(1, SeqCst);
-                    WHICH.fetch_or(1 << i, SeqCst);
-                }
+            for i in parts_in(bytes) {
+                LEAKS.fetch_add(1, SeqCst);
+                WHICH.fetch_or(1 << i, SeqCst);
             }
+        }
+        if let Some(slot) = IN_USE.iter().find(|slot| slot.0.load(SeqCst) == block.addr()) {
+            slot.1.store(0, SeqCst);
+            slot.0.store(0, SeqCst);
         }
         // SAFETY: the caller keeps to the same rules.
         unsafe { System.dealloc(block, layout) }
@@ -69,6 +93,22 @@ fn leaks(f: impl FnOnce()) -> (usize, usize) {
     WATCH.store(false, SeqCst);
     assert!(FREED.load(SeqCst) > before, "nothing was freed");
     (LEAKS.load(SeqCst), WHICH.load(SeqCst))
+}
+
+/// How many blocks in use, of those that were allocated while watching, have a part of a secret. No
+/// other thread may use any memory meanwhile.
+fn kept() -> usize {
+    let has_parts = |slot: &&(AtomicUsize, AtomicUsize)| {
+        let (block, size) = (slot.0.load(SeqCst), slot.1.load(SeqCst));
+        // SAFETY: the block is in use, `alloc` initialized all of it, and nobody writes to it now.
+        size > 0
+            && parts_in(unsafe {
+                std::slice::from_raw_parts(std::ptr::with_exposed_provenance(block), size)
+            })
+            .next()
+            .is_some()
+    };
+    IN_USE.iter().filter(has_parts).count()
 }
 
 fn secrets() -> Vec<KnownSecret> {
@@ -99,6 +139,47 @@ fn freed_memory_has_no_parts_of_secrets() {
         assert!(!contains_secret_with_known("nothing in here", &known));
     };
     assert_eq!(leaks(slices), (0, 0), "lists for slices");
+
+    // Threads that scanned with a secret do not keep any of it, though they are still there and do
+    // nothing after it was dropped. One of them has it from the other, and did not make it.
+    let other_threads = || {
+        let mut known = secrets();
+        std::thread::scope(|scope| {
+            let (scanned, has_scanned) = mpsc::channel();
+            let shared = std::sync::Arc::new(std::mem::take(&mut known));
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let (known, scanned) = (shared.clone(), scanned.clone());
+                    let (end, ended) = mpsc::channel::<()>();
+                    scope.spawn(move || {
+                        assert!(!contains_secret_with_known("nothing in here", &known));
+                        assert!(!scrub_text_with_known("nothing in here", &known).had_secrets());
+                        drop(known);
+                        scanned.send(()).unwrap();
+                        ended.recv().unwrap();
+                    });
+                    has_scanned.recv().unwrap();
+                    end
+                })
+                .collect();
+            let mut known = std::sync::Arc::into_inner(shared).unwrap();
+            let secrets_only = {
+                let before = kept();
+                let same = secrets();
+                let more = kept() - before;
+                drop(same);
+                more
+            };
+            assert!(kept() > secrets_only, "this does not notice the list");
+            drop(known.pop());
+            // What is left are the forms of the first, and not the list with parts of both.
+            assert!((1..secrets_only).contains(&kept()));
+            drop(known);
+            assert_eq!(kept(), 0, "blocks in use have parts of a dropped secret");
+            threads.iter().for_each(|end| end.send(()).unwrap());
+        });
+    };
+    assert_eq!(leaks(other_threads), (0, 0), "lists that other threads used");
 
     // Every rewrite but the last leaves secrets that a later one finds. The markers are longer than
     // what they replace, so that a buffer that is not large enough from the start has to grow.

@@ -13,17 +13,13 @@
 //!   and masked fingerprints like `sk-...1234`)
 
 use crate::{
-    hardware::CachePadded,
+    group_cache::{Cache, HasMember, Member, with_value},
     simd::secret_scan::{self, Form, KnownFilter, Visitor},
     wipe::{wipe_string, wipe_vec},
 };
 use std::{
     borrow::Cow,
     ops::Range,
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
-        atomic::{AtomicUsize, Ordering},
-    },
 };
 
 /// How Kiban reacts when a secret or credential is detected on a cognitive write.
@@ -89,15 +85,23 @@ impl ScrubOutcome {
 /// masked (`prefix...tail`) forms must never enter memory.
 #[derive(Clone)]
 pub struct KnownSecret {
-    /// Never changes and stays where it is, so its address tells secrets apart.
-    body: Box<SecretBody>,
+    /// Drops the lists that were made with it for slices, as soon as it is dropped.
+    body: Member<SecretBody, KnownList>,
 }
 
 #[derive(Clone)]
-struct SecretBody {
+pub(crate) struct SecretBody {
     needles: Box<[Needle]>,
     name: Box<str>,
-    lists: ListSlot,
+}
+
+impl HasMember for KnownSecret {
+    type Data = SecretBody;
+    type Value = KnownList;
+    #[inline]
+    fn member(&self) -> &Member<SecretBody, KnownList> {
+        &self.body
+    }
 }
 
 /// One form of a secret, wiped when dropped.
@@ -113,45 +117,8 @@ impl Drop for Needle {
 impl KnownSecret {
     #[must_use]
     pub fn new(name: impl Into<String>, raw: impl Into<Vec<u8>>) -> Self {
-        let mut secret = Self {
-            body: Box::new(SecretBody {
-                needles: Box::default(),
-                name: name.into().into(),
-                lists: ListSlot::default(),
-            }),
-        };
-        let raw = match String::from_utf8(raw.into()) {
-            Ok(raw) if raw.len() >= MIN_NEEDLE => raw,
-            Ok(short) => {
-                wipe_string(short);
-                return secret;
-            }
-            Err(err) => {
-                wipe_vec(&mut err.into_bytes());
-                return secret;
-            }
-        };
-
-        // Raw comes first, both for replacement priority and for fingerprinting every form.
-        let mut needles = Vec::with_capacity(8);
-        needles.extend([
-            percent_encode(raw.as_bytes()),
-            json_escape_minimal(&raw),
-            base64_encode(raw.as_bytes()),
-        ]);
-        if raw.len() >= 12 {
-            let (prefix, suffix) = masked_ends(&raw);
-            for mask in MASKS {
-                // Unlike `format!` this allocates once.
-                needles.push([prefix, mask, suffix].concat());
-            }
-        }
-        needles.insert(0, raw);
-        let (long, short): (Vec<_>, Vec<_>) =
-            needles.into_iter().partition(|n| n.len() >= MIN_NEEDLE);
-        short.into_iter().for_each(wipe_string);
-        secret.body.needles = long.into_iter().map(Needle).collect();
-        secret
+        let body = SecretBody { needles: needles(raw.into()), name: name.into().into() };
+        Self { body: Member::new(body) }
     }
 
     #[must_use]
@@ -164,6 +131,41 @@ impl std::fmt::Debug for KnownSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "KnownSecret({}: [REDACTED])", self.body.name)
     }
+}
+
+/// Every form of `raw` to look for. None if it is too short or not UTF-8.
+fn needles(raw: Vec<u8>) -> Box<[Needle]> {
+    let raw = match String::from_utf8(raw) {
+        Ok(raw) if raw.len() >= MIN_NEEDLE => raw,
+        Ok(short) => {
+            wipe_string(short);
+            return Box::default();
+        }
+        Err(err) => {
+            wipe_vec(&mut err.into_bytes());
+            return Box::default();
+        }
+    };
+
+    // Raw comes first, both for replacement priority and for fingerprinting every form.
+    let mut needles = Vec::with_capacity(8);
+    needles.extend([
+        percent_encode(raw.as_bytes()),
+        json_escape_minimal(&raw),
+        base64_encode(raw.as_bytes()),
+    ]);
+    if raw.len() >= 12 {
+        let (prefix, suffix) = masked_ends(&raw);
+        for mask in MASKS {
+            // Unlike `format!` this allocates once.
+            needles.push([prefix, mask, suffix].concat());
+        }
+    }
+    needles.insert(0, raw);
+    let (long, short): (Vec<_>, Vec<_>) =
+        needles.into_iter().partition(|n| n.len() >= MIN_NEEDLE);
+    short.into_iter().for_each(wipe_string);
+    long.into_iter().map(Needle).collect()
 }
 
 /// Shorter secrets, and shorter forms of a secret, are not looked for.
@@ -184,7 +186,7 @@ fn masked_ends(raw: &str) -> (&str, &str) {
 type Place = (u32, u32);
 
 /// What it takes to look for all the needles of a list of secrets at once.
-struct KnownList {
+pub(crate) struct KnownList {
     filter: KnownFilter,
     /// Every place of every needle, ordered by needle. Many are the same: a secret of letters and
     /// digits is its own percent-encoded and its own JSON-escaped form. The filter knows each
@@ -281,19 +283,29 @@ impl<'a> Known<'a> {
     }
 
     /// Replaces known secrets one needle after the other. Later needles see earlier replacements.
-    fn scrub(self, text: &mut Cow<'_, str>, findings: &mut Vec<ScrubFinding>) {
-        let mut next = (0, 0);
-        while let Some((i, j)) = self.first_in(text, next) {
+    /// `None` if there are none.
+    #[inline]
+    fn scrub(self, input: &str) -> Option<Box<ScrubOutcome>> {
+        self.first_in(input, (0, 0)).map(|first| self.scrub_from(input, first))
+    }
+
+    #[inline(never)]
+    fn scrub_from(self, input: &str, first: Place) -> Box<ScrubOutcome> {
+        let mut text = Cow::Borrowed(input);
+        let mut findings = Vec::new();
+        let mut found = Some(first);
+        while let Some((i, j)) = found {
             let raw = self.needle((i, 0)).as_bytes();
-            let marker = redact(SecretSignal::KnownSecret, raw, findings);
+            let marker = redact(SecretSignal::KnownSecret, raw, &mut findings);
             let edits: Vec<_> = text
                 .match_indices(self.needle((i, j)))
                 .map(|(at, needle)| Edit { range: at..at + needle.len(), marker: &marker })
                 .collect();
-            let replaced = rewrite(text, &edits);
-            replace_cow_owned(text, replaced);
-            next = (i, j + 1);
+            let replaced = rewrite(&text, &edits);
+            replace_cow_owned(&mut text, replaced);
+            found = self.first_in(&text, (i, j + 1));
         }
+        Box::new(ScrubOutcome { text: text.into_owned(), findings })
     }
 }
 
@@ -347,19 +359,20 @@ impl SecretRegistry {
     /// Like [`scrub_text_with_known`].
     #[must_use]
     pub fn scrub_text(&self, input: &str) -> ScrubOutcome {
-        let (text, findings) = self.scrub(input);
-        ScrubOutcome { text: text.into_owned(), findings }
+        scrub_builtin(input, self.scrub_known(input)).map_or_else(|| unchanged(input), |new| *new)
     }
 
     /// The text is `Cow::Borrowed(input)`, without any allocation, if it has no secret.
     pub(crate) fn scrub<'a>(&self, input: &'a str) -> (Cow<'a, str>, Vec<ScrubFinding>) {
-        let mut text = Cow::Borrowed(input);
-        let mut findings = Vec::new();
-        if let Some(known) = self.known() {
-            known.scrub(&mut text, &mut findings);
+        match scrub_builtin(input, self.scrub_known(input)) {
+            None => (Cow::Borrowed(input), Vec::new()),
+            Some(new) => (Cow::Owned(new.text), new.findings),
         }
-        scrub_builtin(&mut text, &mut findings);
-        (text, findings)
+    }
+
+    #[inline]
+    fn scrub_known(&self, input: &str) -> Option<Box<ScrubOutcome>> {
+        self.known()?.scrub(input)
     }
 }
 
@@ -369,149 +382,17 @@ impl std::fmt::Debug for SecretRegistry {
     }
 }
 
-/// The list for a slice of secrets, which can be another slice the next time.
-struct SliceList {
-    /// Where each secret is. None of them can have been freed, or the list would be gone too, so
-    /// the same address is the same secret.
-    addresses: Box<[usize]>,
-    list: KnownList,
-}
-
-impl SliceList {
-    /// Secrets can be swapped between two calls without any trace, so every one gets compared.
-    #[inline]
-    fn is_for(&self, known: &[KnownSecret]) -> bool {
-        if self.addresses.len() != known.len() {
-            return false;
-        }
-        // Eight at a time and without an early exit, so that the compiler uses several vectors.
-        // This runs for every text.
-        let (addresses, last_addresses) = self.addresses.as_chunks::<8>();
-        let (known, last_known) = known.as_chunks::<8>();
-        let mut differ = [0; 8];
-        for (addresses, known) in addresses.iter().zip(known) {
-            for i in 0..8 {
-                differ[i] |= addresses[i] ^ known[i].address();
-            }
-        }
-        let last = last_addresses.iter().zip(last_known);
-        differ.iter().fold(0, |a, b| a | b) == 0
-            && last.fold(0, |differ, (address, secret)| differ | (address ^ secret.address())) == 0
-    }
-}
-
-impl KnownSecret {
-    #[inline]
-    fn address(&self) -> usize {
-        (&raw const *self.body).addr()
-    }
-}
-
-/// What a secret has to do with the lists that the functions for slices keep.
-///
-/// A secret is part of one list at most, the last that was made with it. Dropping the secret wipes
-/// that list, and so does making another one with it. Without that, a list would keep parts of
-/// secrets that are long gone, and secrets that are registered one by one, with a scan after each,
-/// would leave a list for every number of them. Slices that overlap and take turns get a new list
-/// each time, and are better off with a [`SecretRegistry`] each.
-#[derive(Default)]
-struct ListSlot {
-    /// For the slices that start with this secret.
-    home: OnceLock<Arc<ListHome>>,
-    /// Has the list that this secret is part of.
-    member_of: Mutex<Weak<ListHome>>,
-}
-
-/// Has the list of the last slice that started with a secret, once for every few threads. If all of
-/// them had to take the same lock for every text, they would mostly wait for each other.
-#[derive(Default)]
-struct ListHome {
-    /// Held while making a list, but not while clearing one.
-    making: Mutex<()>,
-    lists: [CachePadded<RwLock<Option<Arc<SliceList>>>>; 16],
-}
-
-impl ListHome {
-    /// Waits for the scans that use the old list, so it must not be called from one.
-    fn set(&self, list: Option<Arc<SliceList>>) {
-        for slot in &self.lists {
-            let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
-            slot.clone_from(&list);
-        }
-    }
-
-    /// The place in `lists` for this thread.
-    #[inline]
-    fn slot(&self) -> &RwLock<Option<Arc<SliceList>>> {
-        static THREADS: AtomicUsize = AtomicUsize::new(0);
-        thread_local! {
-            static THREAD: usize = THREADS.fetch_add(1, Ordering::Relaxed);
-        }
-        &self.lists[THREAD.with(|thread| thread % self.lists.len())]
-    }
-}
-
-impl ListSlot {
-    /// Makes this secret part of the list in `home`, and of no other.
-    fn move_to(&self, home: Weak<ListHome>) {
-        let mut slot = self.member_of.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = std::mem::replace(&mut *slot, home.clone());
-        drop(slot);
-        if !Weak::ptr_eq(&before, &home)
-            && let Some(before) = before.upgrade()
-        {
-            before.set(None);
-        }
-    }
-}
-
-/// The clone will be part of another list.
-impl Clone for ListSlot {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
-impl Drop for ListSlot {
-    fn drop(&mut self) {
-        self.move_to(Weak::new());
-    }
-}
-
 /// Calls `look` with the list for `known`, which is made now if there is none.
+///
+/// The list goes as soon as one of the secrets does. Slices that start with the same secret and take
+/// turns get a new list each time, and are better off with a [`SecretRegistry`] each.
 #[inline]
 fn with_list<R>(known: &[KnownSecret], look: impl FnOnce(Known<'_>) -> R) -> Option<R> {
-    let home = known.first()?.body.lists.home.get_or_init(Arc::default);
-    let slot = home.slot().read().unwrap_or_else(PoisonError::into_inner);
-    if let Some(list) = slot.as_ref().filter(|list| list.is_for(known)) {
-        return Some(look(Known { secrets: known, list: &list.list }));
+    thread_local! {
+        static LISTS: Cache<KnownList> = const { Cache::new() };
     }
-    drop(slot);
-    let list = make_list(known, home);
-    Some(look(Known { secrets: known, list: &list.list }))
-}
-
-#[cold]
-fn make_list(known: &[KnownSecret], home: &Arc<ListHome>) -> Arc<SliceList> {
-    let making = home.making.lock().unwrap_or_else(PoisonError::into_inner);
-    let slot = home.slot().read().unwrap_or_else(PoisonError::into_inner);
-    if let Some(list) = slot.as_ref().filter(|list| list.is_for(known)) {
-        // Another thread was faster.
-        return Arc::clone(list);
-    }
-    drop(slot);
-    let list = Arc::new(SliceList {
-        addresses: known.iter().map(KnownSecret::address).collect(),
-        list: KnownList::new(known),
-    });
-    home.set(Some(Arc::clone(&list)));
-    drop(making);
-    // The secrets are borrowed until all of them belong to the new list, so none can go without
-    // clearing it. This comes after the list is there, so that whoever takes one of them away in
-    // the meantime finds something to clear.
-    let home = Arc::downgrade(home);
-    known.iter().for_each(|secret| secret.body.lists.move_to(home.clone()));
-    list
+    let look = |list: &KnownList| look(Known { secrets: known, list });
+    with_value(&LISTS, known, || KnownList::new(known), look)
 }
 
 const ENV_KEY_EXACT: &[&str] = &["SECRET", "TOKEN", "PASSWORD", "AUTH", "DSN"];
@@ -597,16 +478,22 @@ pub fn scrub_text(input: &str) -> ScrubOutcome {
 /// Base64, and masked forms) and all built-in secret detectors.
 #[must_use]
 pub fn scrub_text_with_known(input: &str, known: &[KnownSecret]) -> ScrubOutcome {
-    let mut text = Cow::Borrowed(input);
-    let mut findings = Vec::new();
-    if text.len() >= MIN_NEEDLE {
-        with_list(known, |known| known.scrub(&mut text, &mut findings));
+    let new = if known.is_empty() { None } else { scrub_known(input, known) };
+    scrub_builtin(input, new).map_or_else(|| unchanged(input), |new| *new)
+}
+
+/// Not inlined, to keep [`scrub_text`] short.
+#[inline(never)]
+fn scrub_known(input: &str, known: &[KnownSecret]) -> Option<Box<ScrubOutcome>> {
+    if input.len() < MIN_NEEDLE {
+        return None;
     }
-    scrub_builtin(&mut text, &mut findings);
-    ScrubOutcome {
-        text: text.into_owned(),
-        findings,
-    }
+    with_list(known, |known| known.scrub(input)).flatten()
+}
+
+#[inline]
+fn unchanged(input: &str) -> ScrubOutcome {
+    ScrubOutcome { text: input.to_owned(), findings: Vec::new() }
 }
 
 #[inline]
@@ -616,55 +503,67 @@ fn replace_cow_owned<'a>(slot: &mut Cow<'a, str>, next: String) {
     }
 }
 
-/// Applies the built-in rules, after the known secrets are gone.
+/// Applies the built-in rules to `input`, or to `new`, which is what it was replaced with when it
+/// had known secrets. `None` if it had no secret at all.
+///
+/// Most texts have none. So nothing is made for them, and what a scrub returns is behind a pointer.
 #[inline]
-fn scrub_builtin(text: &mut Cow<'_, str>, findings: &mut Vec<ScrubFinding>) {
+fn scrub_builtin(input: &str, new: Option<Box<ScrubOutcome>>) -> Option<Box<ScrubOutcome>> {
+    let text = new.as_ref().map_or(input, |new| &new.text);
     let mut found = Finder::new(text, Want::All);
     secret_scan::scan(text.as_bytes(), &mut found);
     let Finder { pem, assignment, .. } = found;
-    if pem || assignment || found.token.is_some() {
-        let token = found.token;
-        rewrite_found(text, findings, pem, assignment, token);
+    if !pem && !assignment && found.token.is_none() {
+        return new;
     }
+    let token = found.token;
+    rewrite_found(input, new, pem, assignment, token)
 }
 
 /// The order is known secrets, PEM blocks, assignments and then tokens. Every rewrite can move
 /// line and token boundaries, so tokens found before one are looked for again.
-///
-/// Not inlined, because most texts have nothing to rewrite.
 #[inline(never)]
 fn rewrite_found(
-    text: &mut Cow<'_, str>,
-    findings: &mut Vec<ScrubFinding>,
+    input: &str,
+    new: Option<Box<ScrubOutcome>>,
     pem: bool,
     assignment: bool,
     mut token: Option<(Range<usize>, SecretSignal)>,
-) {
+) -> Option<Box<ScrubOutcome>> {
+    let (mut text, mut findings) = match new {
+        None => (Cow::Borrowed(input), Vec::new()),
+        Some(new) => (Cow::Owned(new.text), new.findings),
+    };
     let mut rewritten = false;
-    if pem && let Some(out) = scrub_pem_blocks(text, findings) {
-        replace_cow_owned(text, out);
+    if pem && let Some(out) = scrub_pem_blocks(&text, &mut findings) {
+        replace_cow_owned(&mut text, out);
         rewritten = true;
     }
     if (assignment || rewritten)
-        && let Some(out) = scrub_env_assignments(text, findings)
+        && let Some(out) = scrub_env_assignments(&text, &mut findings)
     {
-        replace_cow_owned(text, out);
+        replace_cow_owned(&mut text, out);
         rewritten = true;
     }
     if rewritten {
-        token = first_token(text);
+        token = first_token(&text);
     }
     let mut from = 0;
-    let out = rewrite_each(text, || {
+    let out = rewrite_each(&text, || {
         let (range, signal) = token.take()?;
         let range = from + range.start..from + range.end;
         from = range.end;
         token = first_token(&text[from..]);
-        let marker = redact(signal, text[range.clone()].as_bytes(), findings);
+        let marker = redact(signal, text[range.clone()].as_bytes(), &mut findings);
         Some(Edit { range, marker })
     });
     if let Some(out) = out {
-        replace_cow_owned(text, out);
+        replace_cow_owned(&mut text, out);
+    }
+    match text {
+        // What looked like a secret was none.
+        Cow::Borrowed(_) => None,
+        Cow::Owned(text) => Some(Box::new(ScrubOutcome { text, findings })),
     }
 }
 
@@ -1913,47 +1812,33 @@ mod tests {
         assert!([8, 7, 2, 3, 0].iter().all(|&i| has(i, &clone)) && !has(1, &clone));
     }
 
-    /// How many of the secrets keep a list.
-    fn lists(known: &[KnownSecret]) -> usize {
-        let has_list = |s: &&KnownSecret| {
-            let home = s.body.lists.home.get();
-            home.is_some_and(|home| home.lists.iter().any(|list| list.read().unwrap().is_some()))
-        };
-        known.iter().filter(has_list).count()
-    }
-
     #[test]
     fn a_list_goes_with_any_of_its_secrets() {
         let secret = |i: usize| KnownSecret::new("k", format!("registered-{i:02}"));
         let has = |i: usize, known: &[KnownSecret]| {
             contains_secret_with_known(&format!("see registered-{i:02} here"), known)
         };
+        // How many lists there are with a secret, and how many of those are kept.
+        let lists = |known: &[KnownSecret], i: usize| known[i].body.entries();
         let mut known = Vec::new();
         for i in 0..20 {
             known.push(secret(i));
             assert!(has(i, &known) && has(0, &known) && !has(i + 1, &known));
-            assert_eq!(lists(&known), 1, "with {i} secrets");
+            assert_eq!(lists(&known, 0), (1, 1), "with {i} secrets");
         }
         for at in [7, 18, 0] {
             // It is gone with the secret, not only with the next scan.
             known.remove(at);
-            assert_eq!(lists(&known), 0, "without secret {at}");
+            assert!((0..known.len()).all(|i| lists(&known, i) == (0, 0)), "without secret {at}");
             assert!(has(3, &known));
         }
-        // A secret can move on to another list, which ends the first one.
-        assert!(has(3, &known[1..]) && lists(&known) == 1);
-        assert!(has(3, &known) && lists(&known) == 1);
-        // Lists without a secret in common are kept side by side, once no secret is left that was
-        // in a list with those of the other.
-        for _ in 0..2 {
-            assert!(has(3, &known[..5]) && has(12, &known[5..]));
-        }
-        assert_eq!(lists(&known), 2);
+        // Lists that share a secret are not both kept, but both stay in the cache of the thread.
+        assert!(has(3, &known[1..]) && has(3, &known) && lists(&known, 5).1 == 1);
         // A clone starts without one, and does not end that of the original.
         let clone = known.clone();
-        assert!(lists(&clone) == 0 && has(3, &clone[..5]));
+        assert!(lists(&clone, 0) == (0, 0) && has(3, &clone));
         drop(clone);
-        assert_eq!(lists(&known), 2);
+        assert!(lists(&known, 0).0 >= 1);
     }
 
     #[test]
@@ -1965,7 +1850,7 @@ mod tests {
                 let known = &known;
                 scope.spawn(move || {
                     for i in 0..300 {
-                        // Overlapping lists, which keep taking secrets from each other.
+                        // Overlapping lists.
                         let known = &known[(thread + i) % 5..];
                         let has = |n| contains_secret_with_known(&format!("registered-{n}"), known);
                         assert!(has(17) && has(39) && !has(40));
@@ -1973,7 +1858,6 @@ mod tests {
                 });
             }
         });
-        assert!(lists(&known) <= 1);
     }
 
     #[test]
