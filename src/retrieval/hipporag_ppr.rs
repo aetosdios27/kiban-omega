@@ -351,29 +351,17 @@ const HUB: u32 = if cfg!(test) { 4 } else { 256 };
 /// Takes more off a bound than rounding can have.
 const ROUNDING: f32 = 0.999;
 /// The masses of at least this many memories or shared entities do not fit well in the L2 cache.
-/// Fewer gain nothing from `push_large`, `pull_large` and `spread_large`.
+/// Fewer gain nothing from [`spread_large`].
 const LARGE: usize = if cfg!(test) { 64 } else { 200_000 };
 /// How many links ahead a node is prefetched.
 const AHEAD: usize = 16;
 
-/// Prefetches the node `AHEAD` links after `i`, if there is one.
-///
-/// # Safety
-/// Every link is below the length `base` points into.
-#[inline(always)]
-unsafe fn prefetch_ahead(base: *const f32, links: &[u32], i: usize) {
-    if i + AHEAD < links.len() {
-        // SAFETY: the caller's promise, and a prefetch does not fault.
-        unsafe { prefetch_read(base.add(links[i + AHEAD] as usize)) };
-    }
-}
-
-/// Adds `share` to every node in `links`, for a small `at`.
+/// Adds `share` to every node in `links`.
 ///
 /// # Safety
 /// Every link is below `at.len()`.
 #[inline(always)]
-unsafe fn push_small(links: &[u32], share: f32, at: &mut [f32]) {
+unsafe fn push(links: &[u32], share: f32, at: &mut [f32]) {
     debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
     let (fours, rest) = links.as_chunks::<4>();
     // SAFETY: the caller's promise.
@@ -390,41 +378,12 @@ unsafe fn push_small(links: &[u32], share: f32, at: &mut [f32]) {
     }
 }
 
-/// Adds `share` to every node in `links`, for a large `at`, prefetching `AHEAD` links ahead.
-///
-/// # Safety
-/// Every link is below `at.len()`.
-unsafe fn push_large(links: &[u32], share: f32, at: &mut [f32]) {
-    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
-    let base = at.as_mut_ptr();
-    let (fours, rest) = links.as_chunks::<4>();
-    let mut i = 0;
-    // SAFETY: the caller's promise.
-    unsafe {
-        for l in fours {
-            prefetch_ahead(base.cast_const(), links, i);
-            prefetch_ahead(base.cast_const(), links, i + 1);
-            prefetch_ahead(base.cast_const(), links, i + 2);
-            prefetch_ahead(base.cast_const(), links, i + 3);
-            *base.add(l[0] as usize) += share;
-            *base.add(l[1] as usize) += share;
-            *base.add(l[2] as usize) += share;
-            *base.add(l[3] as usize) += share;
-            i += 4;
-        }
-        for (k, &l) in rest.iter().enumerate() {
-            prefetch_ahead(base.cast_const(), links, i + k);
-            *base.add(l as usize) += share;
-        }
-    }
-}
-
-/// The sum over all nodes in `links`, for a small `at`.
+/// The sum over all nodes in `links`.
 ///
 /// # Safety
 /// Every link is below `at.len()`.
 #[inline(always)]
-unsafe fn pull_small(links: &[u32], at: &[f32]) -> f32 {
+unsafe fn pull(links: &[u32], at: &[f32]) -> f32 {
     debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
     let (fours, rest) = links.as_chunks::<4>();
     // Two sums, so that an addition need not wait for the one before.
@@ -437,36 +396,6 @@ unsafe fn pull_small(links: &[u32], at: &[f32]) -> f32 {
         }
         for &l in rest {
             a += *at.get_unchecked(l as usize);
-        }
-    }
-    a + b
-}
-
-/// The sum over all nodes in `links`, for a large `at`, prefetching `AHEAD` links ahead.
-///
-/// # Safety
-/// Every link is below `at.len()`.
-unsafe fn pull_large(links: &[u32], at: &[f32]) -> f32 {
-    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
-    let base = at.as_ptr();
-    let (fours, rest) = links.as_chunks::<4>();
-    // Two sums, so that an addition need not wait for the one before.
-    let (mut a, mut b) = (0.0, 0.0);
-    let mut i = 0;
-    // SAFETY: the caller's promise.
-    unsafe {
-        for l in fours {
-            prefetch_ahead(base, links, i);
-            prefetch_ahead(base, links, i + 1);
-            prefetch_ahead(base, links, i + 2);
-            prefetch_ahead(base, links, i + 3);
-            a += *base.add(l[0] as usize) + *base.add(l[1] as usize);
-            b += *base.add(l[2] as usize) + *base.add(l[3] as usize);
-            i += 4;
-        }
-        for (k, &l) in rest.iter().enumerate() {
-            prefetch_ahead(base, links, i + k);
-            a += *base.add(l as usize);
         }
     }
     a + b
@@ -554,9 +483,7 @@ impl Mass {
     unsafe fn spread<const FAR: bool>(&mut self, links: &[u32], share: f32) {
         if self.everywhere {
             // SAFETY: the caller's promise.
-            unsafe {
-                if FAR { push_large(links, share, &mut self.at) } else { push_small(links, share, &mut self.at) }
-            }
+            unsafe { push(links, share, &mut self.at) }
         } else if FAR {
             // SAFETY: the caller's promise.
             unsafe { spread_large(&mut self.at, &mut self.touched, links, share) }
@@ -1174,9 +1101,7 @@ impl HippoRagGraph {
         };
         // SAFETY (for all of `push`, `pull` and `spread` below): links are only ever made to
         // memories and shared entities that exist, and every array has room for all of them.
-        let asked = |m: u32, share: &[f32]| unsafe {
-            if FAR_ENTITIES { pull_large(self.links_of(m), share) } else { pull_small(self.links_of(m), share) }
-        };
+        let asked = |m: u32, share: &[f32]| unsafe { pull(self.links_of(m), share) };
         // What a memory with mass `x` gives to each of its entities, and what lone ones return.
         let gives = |m: u32, x: f32| if x >= EPS { stay * x / total(m).max(1.0) } else { 0.0 };
         let returns = |lone: f32, x: f32| if x >= EPS { lone * (stay * x) } else { 0.0 };
@@ -1608,7 +1533,7 @@ mod tests {
         assert!((hits[0].score - 4.0 / 7.0).abs() < 1e-6);
     }
 
-    /// The old loops, kept as a reference the fast ones have to match bit for bit.
+    /// The old loop, kept as a reference the fast one has to match bit for bit.
     ///
     /// # Safety
     /// Every link is below `at.len()`.
@@ -1627,27 +1552,6 @@ mod tests {
                 *at.get_unchecked_mut(l as usize) += share;
             }
         }
-    }
-
-    /// The old sum, kept as a reference the fast one has to match bit for bit.
-    ///
-    /// # Safety
-    /// Every link is below `at.len()`.
-    unsafe fn plain_pull(links: &[u32], at: &[f32]) -> f32 {
-        debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
-        let (fours, rest) = links.as_chunks::<4>();
-        let (mut a, mut b) = (0.0, 0.0);
-        // SAFETY: the caller's promise.
-        unsafe {
-            for l in fours {
-                a += *at.get_unchecked(l[0] as usize) + *at.get_unchecked(l[1] as usize);
-                b += *at.get_unchecked(l[2] as usize) + *at.get_unchecked(l[3] as usize);
-            }
-            for &l in rest {
-                a += *at.get_unchecked(l as usize);
-            }
-        }
-        a + b
     }
 
     /// The old spread, kept as a reference the fast one has to match bit for bit.
@@ -1975,43 +1879,6 @@ mod tests {
                         "nodes = {nodes}, everywhere = {everywhere}, call = {call}"
                     );
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn pull_matches_plain_below_and_above_large() {
-        let mut x = 0x1319_8A2E_0370_7344u64;
-        let mut below = |n: usize| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x >> 20) as usize % n
-        };
-        for nodes in [LARGE - 16, LARGE, LARGE + 50] {
-            let at: Vec<f32> = (0..nodes)
-                .map(|i| match i % 13 {
-                    0 => 0.0,
-                    1 => -0.0,
-                    2 => f32::from_bits(1),
-                    3 => f32::from_bits(0x007F_FFFF),
-                    4 => f32::MIN_POSITIVE,
-                    5 => -1234.5,
-                    _ => (below(2_000_000) as f32 - 1_000_000.0) / 7.0,
-                })
-                .collect();
-            for call in 0..250 {
-                let len = if call % 53 == 7 {
-                    2_000 + below(3_000)
-                } else if call % 11 == 0 {
-                    0
-                } else {
-                    below(101)
-                };
-                let links: Vec<u32> = (0..len).map(|_| below(nodes) as u32).collect();
-                // SAFETY: every link is below `nodes`, which is `at.len()`.
-                let sums = unsafe { [pull_small(&links, &at), pull_large(&links, &at), plain_pull(&links, &at)] };
-                assert_eq!(sums.map(f32::to_bits), [sums[2].to_bits(); 3], "nodes = {nodes}, call = {call}, len = {len}");
             }
         }
     }
