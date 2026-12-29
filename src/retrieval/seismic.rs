@@ -341,24 +341,48 @@ struct Term<'a> {
     done: usize,
 }
 
+/// Scores eight postings in scalar code, for a group with a length of [`LONG`].
+#[cfg(target_arch = "x86_64")]
+#[cold]
+fn long_group(
+    eight: &[Posting; 8],
+    weight: f32,
+    per_len: f32,
+    doc_lens: &[f32],
+    adds: &mut [f32; 8],
+) {
+    for (posting, add) in eight.iter().zip(adds) {
+        let len = if posting.len < LONG {
+            f32::from(posting.len)
+        } else {
+            doc_lens[posting.slot as usize]
+        };
+        let tf = f32::from(posting.tf);
+        *add = (weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
+    }
+}
+
 /// The first postings of `term` up to the one for slot `end`, eight at a time: see
-/// [`SeismicIndex::add_term`].
+/// [`SeismicIndex::add_term`]. A group with a length of [`LONG`] is scored in scalar code, with
+/// the true lengths from `doc_lens`; every other group uses AVX2.
 ///
 /// # Safety
 /// The slots are rising, those still to do are at least `start`, there are `end - start` scores,
-/// no length is [`LONG`], and `touched` has room for all postings if `TOUCH`.
+/// and `touched` has room for all postings if `TOUCH`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn add_term_avx2<const TOUCH: bool>(
     term: &mut Term,
     (start, end): (usize, usize),
     per_len: f32,
+    doc_lens: &[f32],
     scores: &mut [f32],
     touched: &mut Vec<u32>,
 ) {
     use std::arch::x86_64::*;
     let (weights, per_lens) = (_mm256_set1_ps(term.weight), _mm256_set1_ps(per_len));
     let (base, low) = (_mm256_set1_ps(BM25_K1_ONE_MINUS_B), _mm256_set1_epi32(0xFFFF));
+    let sentinel = _mm256_set1_epi32(LONG as i32);
     let mut touched_end = touched.len();
     let (eights, _) = term.postings[term.done..].as_chunks::<8>();
     for eight in eights {
@@ -373,11 +397,16 @@ unsafe fn add_term_avx2<const TOUCH: bool>(
             // swaps them back.
             let uses = _mm256_shuffle_ps::<0b11_01_11_01>(_mm256_loadu_ps(a), _mm256_loadu_ps(b));
             let uses = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_castps_si256(uses));
-            let tf = _mm256_cvtepi32_ps(_mm256_and_si256(uses, low));
-            let len = _mm256_cvtepi32_ps(_mm256_srli_epi32::<16>(uses));
-            let below = _mm256_add_ps(_mm256_add_ps(tf, base), _mm256_mul_ps(len, per_lens));
-            let add = _mm256_div_ps(_mm256_mul_ps(weights, tf), below);
-            _mm256_storeu_ps(adds.as_mut_ptr(), add);
+            let lens = _mm256_srli_epi32::<16>(uses);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi32(lens, sentinel)) != 0 {
+                long_group(eight, term.weight, per_len, doc_lens, &mut adds);
+            } else {
+                let tf = _mm256_cvtepi32_ps(_mm256_and_si256(uses, low));
+                let len = _mm256_cvtepi32_ps(lens);
+                let below = _mm256_add_ps(_mm256_add_ps(tf, base), _mm256_mul_ps(len, per_lens));
+                let add = _mm256_div_ps(_mm256_mul_ps(weights, tf), below);
+                _mm256_storeu_ps(adds.as_mut_ptr(), add);
+            }
             for (posting, add) in eight.iter().zip(adds) {
                 let place = posting.slot as usize - start;
                 let score = scores.get_unchecked_mut(place);
@@ -410,8 +439,6 @@ pub struct SeismicIndex {
     sequential_ids: bool,
     total_tokens: u64,
     live_count: usize,
-    /// Whether some memory is too long for a [`Posting`].
-    any_long: bool,
     /// Reusable scratch buffer for `insert()` to avoid allocating a `HashMap` per document.
     insert_scratch: Vec<u32>,
 }
@@ -433,7 +460,6 @@ impl SeismicIndex {
             sequential_ids: true,
             total_tokens: 0,
             live_count: 0,
-            any_long: false,
             insert_scratch: Vec::new(),
         }
     }
@@ -496,7 +522,6 @@ impl SeismicIndex {
         self.doc_lens.push(doc_len as f32);
         self.total_tokens += doc_len as u64;
         self.live_count += 1;
-        self.any_long |= doc_len >= LONG as usize;
 
         scratch.sort_unstable();
         for uses in scratch.chunk_by(|a, b| a == b) {
@@ -682,14 +707,16 @@ impl SeismicIndex {
         touched: &mut Vec<u32>,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if !self.any_long && std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx2") {
             assert_eq!(scores.len(), end - start);
             if TOUCH {
                 touched.reserve(term.postings.len());
             }
             // SAFETY: AVX2 is there. Slots are added in rising order, and those before `start`
             // are done. The rest was just made sure of.
-            unsafe { add_term_avx2::<TOUCH>(term, (start, end), per_len, scores, touched) };
+            unsafe {
+                add_term_avx2::<TOUCH>(term, (start, end), per_len, &self.doc_lens, scores, touched)
+            };
         }
         for posting in &term.postings[term.done..] {
             let slot = posting.slot as usize;
@@ -815,6 +842,188 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn check_against_plain(
+        idx: &SeismicIndex,
+        query: &str,
+        ks: &[usize],
+        also_ids: &[u64],
+    ) {
+        let all = plain_search(idx, query, usize::MAX);
+        let want_of = |id: u64| all.iter().find(|h| h.id == id).map_or(0.0, |h| h.score);
+        for &k in ks {
+            let plain = plain_search(idx, query, k);
+            assert_eq!(idx.search(query, k), plain, "{query}, k {k}");
+            let mut also: Vec<(u64, f32)> = also_ids.iter().map(|&id| (id, 9.0)).collect();
+            assert_eq!(
+                idx.search_and_score(query, k, None, &mut also),
+                plain,
+                "{query}, k {k}"
+            );
+            for (id, score) in also {
+                assert_eq!(score, want_of(id), "{query}, k {k}, also {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_documents_in_every_lane_match_the_plain_search() {
+        for length in [65534, 65535, 65536, 70000] {
+            let long = "ww ".repeat(length);
+            for group in 0..3 {
+                for lane in 0..8 {
+                    let slot = group * 8 + lane;
+                    let mut idx = SeismicIndex::new();
+                    for i in 0..24 {
+                        if i == slot {
+                            idx.insert(i as u64, &long);
+                        } else {
+                            idx.insert(i as u64, "ww");
+                        }
+                    }
+                    assert_eq!(idx.doc_lens[slot], length as f32);
+                    check_against_plain(&idx, "ww", &[1, 7, 24, 100], &[slot as u64, 0]);
+                    check_against_plain(&idx, "ww ww", &[1, 24], &[slot as u64]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn several_and_all_long_documents_in_one_group_match_the_plain_search() {
+        let lengths = [
+            65534usize, 70000, 65535, 65536, 70000, 70000, 70000, 65535,
+            1, 70000, 1, 65535, 1, 1, 70000, 1,
+            1, 1, 1, 1, 1, 1, 1, 1,
+        ];
+        let mut idx = SeismicIndex::new();
+        for (i, &len) in lengths.iter().enumerate() {
+            if len == 1 {
+                idx.insert(i as u64, "ww");
+            } else {
+                idx.insert(i as u64, &"ww ".repeat(len));
+            }
+            assert_eq!(idx.doc_lens[i], len as f32);
+        }
+        check_against_plain(&idx, "ww", &[1, 5, 16, 24], &[0, 3, 9, 15]);
+        check_against_plain(&idx, "ww ww", &[1, 24], &[0, 7]);
+    }
+
+    #[test]
+    fn deleting_a_long_document_or_its_neighbour_matches_the_plain_search() {
+        let mut idx = SeismicIndex::new();
+        for i in 0..24 {
+            if i == 3 {
+                idx.insert(i as u64, &"ww ".repeat(70000));
+            } else if i == 10 {
+                idx.insert(i as u64, &"ww ".repeat(65535));
+            } else {
+                idx.insert(i as u64, "ww");
+            }
+        }
+        assert!(idx.delete(4));
+        assert_eq!(idx.doc_lens[4], 0.0);
+        check_against_plain(&idx, "ww", &[1, 7, 24], &[3, 4, 10]);
+        assert!(idx.delete(3));
+        assert_eq!(idx.doc_lens[3], 0.0);
+        check_against_plain(&idx, "ww", &[1, 7, 24], &[3, 4, 10]);
+    }
+
+    #[test]
+    fn long_documents_at_a_stretch_boundary_match_the_plain_search() {
+        let slots = STRETCH + 16;
+        let mut idx = SeismicIndex::new();
+        let mut long_ids = Vec::new();
+        for slot in 0..slots {
+            let long_len = match slot {
+                x if x == STRETCH - 1 => Some(70000),
+                x if x == STRETCH => Some(65535),
+                x if x == STRETCH + 1 => Some(65536),
+                _ => None,
+            };
+            if let Some(len) = long_len {
+                let mut text = "common ".repeat(len - 1);
+                text.push_str("rare");
+                idx.insert(slot as u64, &text);
+                assert_eq!(idx.doc_lens[slot], len as f32);
+                long_ids.push(slot as u64);
+            } else if (STRETCH - 8..STRETCH + 8).contains(&slot) {
+                idx.insert(slot as u64, "common rare");
+            } else {
+                idx.insert(slot as u64, "common");
+            }
+        }
+        check_against_plain(&idx, "common", &[1, 10, 100], &long_ids);
+        check_against_plain(&idx, "rare", &[1, 10, 100], &long_ids);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_handles_a_sentinel_in_a_group_and_keeps_going() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut postings = Vec::with_capacity(27);
+        let mut doc_lens = vec![0.0f32; 27];
+        for (slot, doc_len) in doc_lens.iter_mut().enumerate() {
+            let len = if [3usize, 8, 15].contains(&slot) { LONG } else { (slot % 7 + 1) as u16 };
+            let tf = (slot % 5 + 1) as u16;
+            postings.push(Posting { slot: slot as u32, tf, len });
+            *doc_len = if len == LONG {
+                if slot == 8 { 65535.0 } else if slot == 15 { 70000.0 } else { 65536.0 }
+            } else {
+                f32::from(len)
+            };
+        }
+        let weight = 2.3f32;
+        let per_len = 0.17f32;
+        let mut want = [0.0f32; 27];
+        for i in 0..24 {
+            let posting = postings[i];
+            let len = if posting.len < LONG { f32::from(posting.len) } else { doc_lens[i] };
+            let tf = f32::from(posting.tf);
+            want[i] = (weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
+        }
+
+        let mut scores = [0.0f32; 27];
+        let mut term = Term { postings: &postings, weight, done: 0 };
+        let mut touched = Vec::new();
+        // SAFETY: AVX2 was detected above and term.done is 0.
+        unsafe {
+            add_term_avx2::<false>(
+                &mut term,
+                (0, 27),
+                per_len,
+                &doc_lens,
+                &mut scores,
+                &mut touched,
+            )
+        };
+        assert_eq!(term.done, 24);
+        for i in 0..27 {
+            assert_eq!(scores[i].to_bits(), want[i].to_bits(), "slot {i}");
+        }
+
+        let mut scores = [0.0f32; 27];
+        let mut term = Term { postings: &postings, weight, done: 0 };
+        let mut touched = Vec::with_capacity(postings.len());
+        // SAFETY: AVX2 was detected above, term.done is 0, and touched has room.
+        unsafe {
+            add_term_avx2::<true>(
+                &mut term,
+                (0, 27),
+                per_len,
+                &doc_lens,
+                &mut scores,
+                &mut touched,
+            )
+        };
+        assert_eq!(term.done, 24);
+        assert_eq!(touched, (0..24).collect::<Vec<u32>>());
+        for i in 0..27 {
+            assert_eq!(scores[i].to_bits(), want[i].to_bits(), "slot {i}");
         }
     }
 }
