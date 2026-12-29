@@ -110,6 +110,7 @@ run_guards() {
     section "Agent guards"
     python3 tools/agent-guards.py --self-test
     python3 tools/agent-guards.py
+    python3 tools/bench_board/test_run_bench.py
 }
 
 run_clippy() {

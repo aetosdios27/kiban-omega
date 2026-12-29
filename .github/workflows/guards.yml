@@ -1,0 +1,39 @@
+name: Guards
+
+# ci.yml skips changes that only touch documentation or the website. This one runs for every change,
+# and tools/agent-guards.py fails if anybody adds a path filter here.
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Agent guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the guards catch what they were written for
+        run: python3 tools/agent-guards.py --self-test
+      - name: Check the repository
+        run: python3 tools/agent-guards.py
+      - name: Check that the benchmark board refuses stale results
+        run: python3 tools/bench_board/test_run_bench.py
+      # A pull request can change the guards, but not the ones it is judged by here. The copy has to
+      # be in tools/, because the script finds the repository from its own place.
+      - name: Check the repository with the guards from master
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin master
+          git show FETCH_HEAD:tools/agent-guards.py > tools/agent-guards-master.py
+          python3 tools/agent-guards-master.py --self-test
+          python3 tools/agent-guards-master.py

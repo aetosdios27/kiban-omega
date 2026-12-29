@@ -1,5 +1,7 @@
 //! SIMD kernels for `LtHash` over `(Z / 2^16 Z)^1024` (2048 bytes, 64-byte aligned).
 
+use crate::simd::SimdTier;
+
 /// Number of `u16` lanes in an `LtHash` digest (`1024 × 2 bytes = 2048 bytes`).
 pub const LTHASH_LANES: usize = 1024;
 
@@ -157,23 +159,32 @@ pub unsafe fn lthash_sub_assign_avx512(dst: &mut [u16; LTHASH_LANES], src: &[u16
     }
 }
 
-/// Runtime-dispatched `LtHash` addition: `dst += src (mod 2^16)`.
+/// What [`lthash_add_assign`] and [`lthash_sub_assign`] run on this CPU.
 #[inline]
-pub fn lthash_add_assign(dst: &mut [u16; LTHASH_LANES], src: &[u16; LTHASH_LANES]) {
+pub(crate) fn lthash_backend() -> SimdTier {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
-            // SAFETY: CPU feature flags checked immediately above.
-            unsafe { lthash_add_assign_avx512(dst, src) };
-            return;
+            return SimdTier::Avx512;
         }
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature flag checked immediately above.
-            unsafe { lthash_add_assign_avx2(dst, src) };
-            return;
+            return SimdTier::Avx2;
         }
+    }
+    SimdTier::Scalar
+}
+
+/// Runtime-dispatched `LtHash` addition: `dst += src (mod 2^16)`.
+#[inline]
+pub fn lthash_add_assign(dst: &mut [u16; LTHASH_LANES], src: &[u16; LTHASH_LANES]) {
+    // SAFETY: `lthash_backend` only names a tier whose features it detected.
+    #[cfg(target_arch = "x86_64")]
+    match lthash_backend() {
+        SimdTier::Avx512 => return unsafe { lthash_add_assign_avx512(dst, src) },
+        SimdTier::Avx2 => return unsafe { lthash_add_assign_avx2(dst, src) },
+        _ => {}
     }
     lthash_add_assign_scalar(dst, src);
 }
@@ -181,20 +192,12 @@ pub fn lthash_add_assign(dst: &mut [u16; LTHASH_LANES], src: &[u16; LTHASH_LANES
 /// Runtime-dispatched `LtHash` subtraction: `dst -= src (mod 2^16)`.
 #[inline]
 pub fn lthash_sub_assign(dst: &mut [u16; LTHASH_LANES], src: &[u16; LTHASH_LANES]) {
+    // SAFETY: `lthash_backend` only names a tier whose features it detected.
     #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            // SAFETY: CPU feature flags checked immediately above.
-            unsafe { lthash_sub_assign_avx512(dst, src) };
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature flag checked immediately above.
-            unsafe { lthash_sub_assign_avx2(dst, src) };
-            return;
-        }
+    match lthash_backend() {
+        SimdTier::Avx512 => return unsafe { lthash_sub_assign_avx512(dst, src) },
+        SimdTier::Avx2 => return unsafe { lthash_sub_assign_avx2(dst, src) },
+        _ => {}
     }
     lthash_sub_assign_scalar(dst, src);
 }

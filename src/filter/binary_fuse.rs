@@ -73,6 +73,12 @@ fn calculate_size_factor(size: u32) -> f64 {
     (0.875 + 0.22 * 1_000_000.0_f64.ln() / (size as f64).ln()).max(1.125)
 }
 
+/// Overwrites `words` before their memory goes back to the allocator.
+pub(crate) fn wipe(words: &mut [u64]) {
+    words.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 impl BinaryFuse8 {
     /// Builds an 8-bit Binary Fuse Filter over `keys` via 3-wise XOR peeling.
     ///
@@ -214,6 +220,7 @@ impl BinaryFuse8 {
                 array_length = total_segments * segment_length;
                 segment_count_length = segment_count * segment_length;
                 t2count.resize(array_length as usize, 0);
+                wipe(&mut t2hash);
                 t2hash.resize(array_length as usize, 0);
                 alone.resize(array_length as usize, 0);
                 attempts = 0;
@@ -237,6 +244,12 @@ impl BinaryFuse8 {
                 _ => fingerprints[h2] = f ^ fingerprints[h0] ^ fingerprints[h1],
             }
         }
+
+        // The keys can be parts of secrets, and these hashes can be turned back into them.
+        unique_keys.resize(keys.len(), 0); // The ones that `dedup` cut off too.
+        wipe(&mut unique_keys);
+        wipe(&mut t2hash);
+        wipe(&mut reverse_order);
 
         debug_assert!(segment_length.is_power_of_two());
         debug_assert_eq!(segment_length_mask, segment_length - 1);

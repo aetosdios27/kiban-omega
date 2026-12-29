@@ -137,6 +137,8 @@ use hot as disk;
 mod tiered;
 use disk::Disk;
 pub use disk::DiskStats;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use disk::{block_checksum_backend, block_checksum_matches_scalar};
 use hot::{Found, Hot};
 pub use tiered::{PocketL0Config, PocketL0Stats, ValueBatch};
 

@@ -212,7 +212,7 @@ impl<B: StorageBackend> Cold<B> {
             }
         }
         let lanes = self.wal.num_lanes();
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2);
+        let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(1));
         let work: Vec<_> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
         self.each(if entries.len() < 256 { 1 } else { threads }, work.len(), |i| {
             let (puts, deletes) = work[i].lock().unwrap().take().expect("taken once");

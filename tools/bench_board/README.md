@@ -14,13 +14,21 @@ python3 -m pip install --target /tmp/kiban_bench_cache/py sqlite-vec==0.1.6
 PYTHONPATH=/tmp/kiban_bench_cache/py python3 -B tools/bench_board/run_bench.py --dense-questions 120 --passes 3 --cpu 0
 ```
 
-The first run downloads the 277 MB dataset and checks its SHA-256. It runs `kiban-chaos` if `/tmp/kiban_chaos_after.json` is missing. Add `--kani-log PATH` to reuse the output of an earlier `cargo kani --lib --harness security::kani_proofs`.
+The first run downloads the 277 MB dataset and checks its SHA-256. It runs `kiban-chaos` if `/tmp/kiban_chaos_after.json` is missing, and writes the hash of the program next to the report. Add `--kani-log PATH` to reuse the output of an earlier `cargo kani --lib --harness security::kani_proofs`.
 
 These commands measure the engine you have checked out. The tables below are for commit `190facb`. To repeat them exactly, build the library and `kiban-chaos` in a worktree of that commit, then add:
 
 ```sh
 --commit 190facb --lib PATH/libkiban_omega_ffi.so --chaos-bin PATH/kiban-chaos
 ```
+
+The runner stops if it cannot tell that the results belong together:
+
+- The library or `kiban-chaos` is not in a git worktree, or in one whose engine source differs from that of `--commit`.
+- That worktree has uncommitted changes to the engine, or a source file that is newer than the binary.
+- The chaos report is from another build of `kiban-chaos`, or nothing says which one wrote it.
+
+`--allow-stale` publishes anyway and lists the reasons in `origin_doubts` in `bench_results.json`.
 
 With the dataset and vectors cached, the recorded run took 3.5 minutes. Embedding all the sessions for 120 questions takes about five more on a CPU.
 
