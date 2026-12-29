@@ -1,6 +1,7 @@
 """Operator CLI for Kiban (`kiban-cli` / `python -m kiban_omega_mcp.cli`).
 
 Subcommands:
+- `ui [--port 0] [--no-open]`: inspect memory in a local browser
 - `why <memory_id>`: inspect verified KPR1 provenance & ANSI-safe text
 - `log <fact_key>`: show full bitemporal version chain for a fact
 - `search <query> [--as-of <ts>] [--as-of-tx <ts>]`: hybrid & time-travel search
@@ -90,7 +91,13 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
     p_git = sub.add_parser("git-branch", help="Map current git branch/worktree to Kiban scope")
     p_git.add_argument("--repo", default=".", help="Git repository or worktree path")
 
+    p_ui = sub.add_parser("ui", help="Inspect memory in a local browser")
+    p_ui.add_argument("--port", type=int, default=0, help="Loopback port (default: automatic)")
+    p_ui.add_argument("--no-open", action="store_true", help="Print the URL without opening a browser")
+
     args = p.parse_args(argv)
+    if args.cmd == "ui" and not (0 <= args.port <= 65535 and 0 <= args.agent_id < 2**32):
+        p_ui.error("expected port 0–65535 and an unsigned 32-bit agent ID")
 
     if args.cmd == "git-branch":
         ctx = _git_branch_context(args.repo)
@@ -99,6 +106,22 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         else:
             print(f"repo={ctx['repo']} branch={ctx['git_branch']} head={ctx['head']} scope={ctx['kiban_scope']}")
         return 0
+
+    if args.cmd == "ui":
+        from .ui import StoreInUse, run_ui, store_lock
+
+        try:
+            # Before the lanes are counted: whoever has the store may still be creating them.
+            with store_lock(args.store_dir):
+                lanes = args.num_lanes if args.num_lanes is not None else _detect_lanes(args.store_dir)
+                with KibanOmega(args.store_dir, num_lanes=lanes) as db:
+                    return run_ui(db, args.store_dir, args.port, args.agent_id, args.no_open)
+        except StoreInUse:
+            print(
+                f"error: {args.store_dir} is in use, probably by an MCP session. Close it and try again.",
+                file=sys.stderr,
+            )
+            return 1
 
     lanes = args.num_lanes if args.num_lanes is not None else _detect_lanes(args.store_dir)
     with KibanOmega(args.store_dir, num_lanes=lanes) as db:
