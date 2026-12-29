@@ -341,48 +341,25 @@ struct Term<'a> {
     done: usize,
 }
 
-/// Scores eight postings in scalar code, for a group with a length of [`LONG`].
-#[cfg(target_arch = "x86_64")]
-#[cold]
-fn long_group(
-    eight: &[Posting; 8],
-    weight: f32,
-    per_len: f32,
-    doc_lens: &[f32],
-    adds: &mut [f32; 8],
-) {
-    for (posting, add) in eight.iter().zip(adds) {
-        let len = if posting.len < LONG {
-            f32::from(posting.len)
-        } else {
-            doc_lens[posting.slot as usize]
-        };
-        let tf = f32::from(posting.tf);
-        *add = (weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
-    }
-}
-
 /// The first postings of `term` up to the one for slot `end`, eight at a time: see
-/// [`SeismicIndex::add_term`]. A group with a length of [`LONG`] is scored in scalar code, with
-/// the true lengths from `doc_lens`; every other group uses AVX2.
+/// [`SeismicIndex::add_term`].
 ///
 /// # Safety
-/// The slots are rising, those still to do are at least `start`, there are `end - start` scores,
-/// and `touched` has room for all postings if `TOUCH`.
+/// The slots are rising, those still to do are at least `start`, there are at least `end - start`
+/// scores, no memory before `end` is too long for a posting, and `touched` has room for all
+/// postings if `TOUCH`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn add_term_avx2<const TOUCH: bool>(
     term: &mut Term,
     (start, end): (usize, usize),
     per_len: f32,
-    doc_lens: &[f32],
     scores: &mut [f32],
     touched: &mut Vec<u32>,
 ) {
     use std::arch::x86_64::*;
     let (weights, per_lens) = (_mm256_set1_ps(term.weight), _mm256_set1_ps(per_len));
     let (base, low) = (_mm256_set1_ps(BM25_K1_ONE_MINUS_B), _mm256_set1_epi32(0xFFFF));
-    let sentinel = _mm256_set1_epi32(LONG as i32);
     let mut touched_end = touched.len();
     let (eights, _) = term.postings[term.done..].as_chunks::<8>();
     for eight in eights {
@@ -397,16 +374,11 @@ unsafe fn add_term_avx2<const TOUCH: bool>(
             // swaps them back.
             let uses = _mm256_shuffle_ps::<0b11_01_11_01>(_mm256_loadu_ps(a), _mm256_loadu_ps(b));
             let uses = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_castps_si256(uses));
-            let lens = _mm256_srli_epi32::<16>(uses);
-            if _mm256_movemask_epi8(_mm256_cmpeq_epi32(lens, sentinel)) != 0 {
-                long_group(eight, term.weight, per_len, doc_lens, &mut adds);
-            } else {
-                let tf = _mm256_cvtepi32_ps(_mm256_and_si256(uses, low));
-                let len = _mm256_cvtepi32_ps(lens);
-                let below = _mm256_add_ps(_mm256_add_ps(tf, base), _mm256_mul_ps(len, per_lens));
-                let add = _mm256_div_ps(_mm256_mul_ps(weights, tf), below);
-                _mm256_storeu_ps(adds.as_mut_ptr(), add);
-            }
+            let tf = _mm256_cvtepi32_ps(_mm256_and_si256(uses, low));
+            let len = _mm256_cvtepi32_ps(_mm256_srli_epi32::<16>(uses));
+            let below = _mm256_add_ps(_mm256_add_ps(tf, base), _mm256_mul_ps(len, per_lens));
+            let add = _mm256_div_ps(_mm256_mul_ps(weights, tf), below);
+            _mm256_storeu_ps(adds.as_mut_ptr(), add);
             for (posting, add) in eight.iter().zip(adds) {
                 let place = posting.slot as usize - start;
                 let score = scores.get_unchecked_mut(place);
@@ -439,6 +411,8 @@ pub struct SeismicIndex {
     sequential_ids: bool,
     total_tokens: u64,
     live_count: usize,
+    /// The slots of the memories too long for a [`Posting`], rising.
+    long_slots: Vec<u32>,
     /// Reusable scratch buffer for `insert()` to avoid allocating a `HashMap` per document.
     insert_scratch: Vec<u32>,
 }
@@ -460,6 +434,7 @@ impl SeismicIndex {
             sequential_ids: true,
             total_tokens: 0,
             live_count: 0,
+            long_slots: Vec::new(),
             insert_scratch: Vec::new(),
         }
     }
@@ -522,6 +497,9 @@ impl SeismicIndex {
         self.doc_lens.push(doc_len as f32);
         self.total_tokens += doc_len as u64;
         self.live_count += 1;
+        if doc_len >= LONG as usize {
+            self.long_slots.push(slot as u32);
+        }
 
         scratch.sort_unstable();
         for uses in scratch.chunk_by(|a, b| a == b) {
@@ -695,6 +673,14 @@ impl SeismicIndex {
         best.into_iter().map(|r| SparseHit { id: r as u64, score: ranked_score(r) }).collect()
     }
 
+    /// The first memory from `slot` on that is too long for a [`Posting`], or `end` if that comes
+    /// before. To look for one in every eight postings would make all searches a quarter slower.
+    #[cfg(target_arch = "x86_64")]
+    fn before_long(&self, slot: u32, end: usize) -> usize {
+        let next = self.long_slots.partition_point(|&long| long < slot);
+        self.long_slots.get(next).map_or(end, |&long| end.min(long as usize))
+    }
+
     /// Adds what a term gives to the scores of the memories from `start` to `end` that use it.
     /// `scores` begins with the one at `start`. With `TOUCH`, the places that had no score before
     /// go into `touched`.
@@ -707,30 +693,37 @@ impl SeismicIndex {
         touched: &mut Vec<u32>,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
             assert_eq!(scores.len(), end - start);
             if TOUCH {
                 touched.reserve(term.postings.len());
             }
-            // SAFETY: AVX2 is there. Slots are added in rising order, and those before `start`
-            // are done. The rest was just made sure of.
-            unsafe {
-                add_term_avx2::<TOUCH>(term, (start, end), per_len, &self.doc_lens, scores, touched)
-            };
         }
-        for posting in &term.postings[term.done..] {
-            let slot = posting.slot as usize;
-            if slot >= end {
-                break;
+        while term.done < term.postings.len() {
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                let stop = self.before_long(term.postings[term.done].slot, end);
+                // SAFETY: AVX2 is there. Slots are added in rising order, and those before `start`
+                // are done. The rest was just made sure of.
+                unsafe { add_term_avx2::<TOUCH>(term, (start, stop), per_len, scores, touched) };
             }
-            let len = if posting.len < LONG { f32::from(posting.len) } else { self.doc_lens[slot] };
-            let tf = f32::from(posting.tf);
-            let score = &mut scores[slot - start];
-            if TOUCH && *score == 0.0 {
-                touched.push((slot - start) as u32);
+            // The next eight reach a long memory, or are the last ones before `end`.
+            for posting in term.postings[term.done..].iter().take(8) {
+                let slot = posting.slot as usize;
+                if slot >= end {
+                    return;
+                }
+                let len = if posting.len < LONG { f32::from(posting.len) } else { self.doc_lens[slot] };
+                let tf = f32::from(posting.tf);
+                let score = &mut scores[slot - start];
+                if TOUCH && *score == 0.0 {
+                    touched.push((slot - start) as u32);
+                }
+                *score += (term.weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
+                term.done += 1;
             }
-            *score += (term.weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
-            term.done += 1;
         }
     }
 }
@@ -961,69 +954,35 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn avx2_handles_a_sentinel_in_a_group_and_keeps_going() {
+    fn avx2_stops_only_for_the_eight_with_a_long_document() {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        let mut postings = Vec::with_capacity(27);
-        let mut doc_lens = vec![0.0f32; 27];
-        for (slot, doc_len) in doc_lens.iter_mut().enumerate() {
-            let len = if [3usize, 8, 15].contains(&slot) { LONG } else { (slot % 7 + 1) as u16 };
-            let tf = (slot % 5 + 1) as u16;
-            postings.push(Posting { slot: slot as u32, tf, len });
-            *doc_len = if len == LONG {
-                if slot == 8 { 65535.0 } else if slot == 15 { 70000.0 } else { 65536.0 }
-            } else {
-                f32::from(len)
-            };
+        let mut idx = SeismicIndex::new();
+        for slot in 0..35 {
+            idx.insert(slot, &"ww ".repeat(if slot == 10 { 70_000 } else { 1 + slot as usize % 5 }));
         }
-        let weight = 2.3f32;
-        let per_len = 0.17f32;
-        let mut want = [0.0f32; 27];
-        for i in 0..24 {
-            let posting = postings[i];
-            let len = if posting.len < LONG { f32::from(posting.len) } else { doc_lens[i] };
-            let tf = f32::from(posting.tf);
-            want[i] = (weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
-        }
+        assert_eq!(idx.long_slots, [10]);
+        assert_eq!([0, 10, 11].map(|slot| idx.before_long(slot, 35)), [10, 10, 35]);
+        assert_eq!(idx.before_long(0, 9), 9);
 
-        let mut scores = [0.0f32; 27];
-        let mut term = Term { postings: &postings, weight, done: 0 };
-        let mut touched = Vec::new();
-        // SAFETY: AVX2 was detected above and term.done is 0.
-        unsafe {
-            add_term_avx2::<false>(
-                &mut term,
-                (0, 27),
-                per_len,
-                &doc_lens,
-                &mut scores,
-                &mut touched,
-            )
-        };
-        assert_eq!(term.done, 24);
-        for i in 0..27 {
-            assert_eq!(scores[i].to_bits(), want[i].to_bits(), "slot {i}");
+        let postings = &idx.postings[idx.terms.find("ww").unwrap() as usize][..];
+        let mut scores = [0.0f32; 35];
+        let mut touched = Vec::with_capacity(35);
+        let mut term = Term { postings, weight: 2.3, done: 0 };
+        for (from, done) in [(0, 8), (16, 32)] {
+            term.done = from;
+            let stop = idx.before_long(postings[from].slot, 35);
+            // SAFETY: AVX2 was detected, and `stop` is before any long memory still to do.
+            unsafe { add_term_avx2::<true>(&mut term, (0, stop), 0.17, &mut scores, &mut touched) };
+            assert_eq!(term.done, done);
         }
-
-        let mut scores = [0.0f32; 27];
-        let mut term = Term { postings: &postings, weight, done: 0 };
-        let mut touched = Vec::with_capacity(postings.len());
-        // SAFETY: AVX2 was detected above, term.done is 0, and touched has room.
-        unsafe {
-            add_term_avx2::<true>(
-                &mut term,
-                (0, 27),
-                per_len,
-                &doc_lens,
-                &mut scores,
-                &mut touched,
-            )
-        };
-        assert_eq!(term.done, 24);
-        assert_eq!(touched, (0..24).collect::<Vec<u32>>());
-        for i in 0..27 {
-            assert_eq!(scores[i].to_bits(), want[i].to_bits(), "slot {i}");
+        assert_eq!(touched, (0..8).chain(16..32).collect::<Vec<u32>>());
+        for (slot, score) in scores.iter().enumerate() {
+            let (tf, len) = (f32::from(postings[slot].tf), idx.doc_lens[slot]);
+            let want = 2.3 * tf / (tf + BM25_K1_ONE_MINUS_B + len * 0.17);
+            let want = if touched.contains(&(slot as u32)) { want } else { 0.0 };
+            assert_eq!(score.to_bits(), want.to_bits(), "slot {slot}");
         }
     }
 }
