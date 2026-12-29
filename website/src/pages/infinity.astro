@@ -16,7 +16,7 @@ const most = room[3][2];
 <Base
   type="article"
   title="Cheating infinity, by kiban-omega"
-  description="How a map that never runs out of room breaks 32-bit numbers, and the one move that fixes it: from 9–13% to 99.9–100% recall, 56 to 63 times faster."
+  description="How Polar Haversine and adaptive local residual cones fix hyperbolic search: from 0.6% naive f32 and 12% global 2-bit to 100% recall past r = 22, up to 16× faster than exact f32 cone pruning."
   imageAlt="Cheating infinity. A Möbius strip printed in black dots on orange."
 >
   <article class="story">
@@ -25,8 +25,8 @@ const most = room[3][2];
         <h1>Cheating infinity.</h1>
         <div class="lede">
           <p>
-            An agent’s memories grow like a tree, and a tree runs out of room on anything flat. Here is the map that never does, how it broke
-            our numbers, and the one move that made search 56 to 63 times faster.
+            An agent’s memories grow like a tree, and a tree runs out of room on anything flat. Here is how Polar Haversine fixes floating-point
+            cancellation, why 2-bit codes still need adaptive local frames, and what each piece buys when controlled separately.
           </p>
           <a class="btn ink" href="#map">Drag the map</a>
         </div>
@@ -90,12 +90,12 @@ const most = room[3][2];
     <section class="orange">
       <div class="wrap">
         <div class="txt wide">
-          <h2>Then the computer runs out of digits.</h2>
+          <h2>Then naive math runs out of digits.</h2>
           <p>
-            The distance between two memories is one number minus another. At 12 steps out both are about 6.6 billion, and the answer is about 1. A <span class="nb">32-bit</span> float that big moves in steps of 512, so the answer drowns.
+            In global coordinates, the Minkowski product subtracts two numbers of size <span class="nb">cosh²(r)</span> (~6.6 billion at 12 steps out), losing <span class="nb">O(e²ʳ)</span> precision: naive <span class="nb">32-bit</span> Lorentz collapses to 0.6% recall at <span class="nb">r = 12</span>, and even <span class="nb">64-bit</span> Lorentz dies past <span class="nb">r = 16</span>.
           </p>
           <p>
-            Here is the trick. No place on this map is special, so you may slide the whole map until the group you are looking at sits in the middle. All distances stay the same, and all the numbers get small. Do that first, and even 2 bits per number are enough.
+            Rewriting distance as the non-negative <strong>Hyperbolic Haversine</strong> cuts error growth in half (<span class="nb">O(eʳ)</span>), keeping exact <span class="nb">32-bit</span> alive at <span class="nb">r = 12</span> (99.7% recall) and extending <span class="nb">64-bit</span> past <span class="nb">r = 30</span>. Yet global 2-bit quantization still fails (12–19% recall) because a unit step spans <span class="nb">Δθ ~ 2e⁻ʳ</span> — so <a href={LINKS.mobius}>MobiusConeIndex</a> quantizes adaptive local angular residuals <span class="nb">(u − c) · sinh(r_c)</span> per cone instead.
           </p>
         </div>
         <Collapse client:visible />
@@ -105,16 +105,16 @@ const most = room[3][2];
     <section>
       <div class="wrap">
         <div class="txt wide">
-          <h2>What it buys.</h2>
+          <h2>What each piece buys.</h2>
           <p>
-            <a href={LINKS.mobius}>MobiusConeIndex</a> does this for every group of memories, and skips the groups that are too far away to matter. The 2-bit index before it kept everything in one frame.
+            <a href={LINKS.mobius}>MobiusConeIndex</a> combines Polar Haversine cone pruning with adaptive 2-bit FastScan residuals and 64 local <span class="nb">f16</span> reranks. Below it is compared against exact <span class="nb">f32</span> Haversine cone pruning (so pruning is controlled separately from quantization; flat row is against <span class="nb">f32</span> brute force).
           </p>
         </div>
         <div class="scroll" tabindex="0" role="region" aria-label="Benchmark results">
           <table class="grid res-t">
             <thead>
               <tr>
-                <th scope="col" rowspan="2">Data</th><th scope="colgroup" colspan="2">One 2-bit index</th><th scope="colgroup" colspan="2">Moved to the middle</th>
+                <th scope="col" rowspan="2">Data</th><th scope="colgroup" colspan="2">Exact f32 Haversine cones</th><th scope="colgroup" colspan="2">Adaptive Haversine cones</th>
                 <th scope="col" rowspan="2">Faster</th>
               </tr>
               <tr>{[0, 1].map(() => ["recall@10", "µs"].map((t) => <th scope="col">{t}</th>))}</tr>
@@ -134,8 +134,7 @@ const most = room[3][2];
           </table>
         </div>
         <p class="note">
-          One core, 200 queries that are not in the index, distances of 2 to 12 from the middle, synthetic data. Most of the speed comes from skipping groups, so data without any gains the least.
-          At 12 steps out, plain <span class="nb">32-bit</span> brute force over 8,000 points finds 0.3%.
+          Single core, 200 held-out queries, recall against exact <span class="nb">f64</span> Polar Haversine. At <span class="nb">r = 12</span> (100K × 128), exact <span class="nb">f32</span> Haversine cone pruning alone gives 42× over brute force (99.7%, 89.7 µs), and adaptive 2-bit + <span class="nb">f16</span> cones add another 4.6× (100%, 19.4 µs) while staying 100% accurate at <span class="nb">r = 22</span> where <span class="nb">f32</span> Haversine (5.1%) and <span class="nb">f64</span> Lorentz boosts (2.8%) both fail.
         </p>
       </div>
     </section>

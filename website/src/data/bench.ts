@@ -74,11 +74,11 @@ export const LONGMEM = [
   ["HNSW", 47.0, 8.06],
 ] as const;
 
-/** BENCHMARKS.md, "Hyperbolic Search in Local Frames": points, 2-bit recall and µs, Möbius recall and µs, faster. */
+/** BENCHMARKS.md, "Hyperbolic Search via Polar Haversine + Adaptive Cones": shape, size, f32 cone B&B recall & µs, Haversine Cones recall & µs, faster vs f32 cone (or brute). */
 export const MOBIUS = [
-  ["Separate clouds", "100,000 × 128", "9–13%", "443–485", "99.9–100%", "7.5–8.1", "56–63×"],
-  ["Separate clouds", "100,000 × 768", "14–30%", "1,345–1,657", "100%", "24–29", "50–62×"],
-  ["16 large clouds", "100,000 × 128", "3–4%", "422–516", "99.8%", "13", "33–40×"],
-  ["Overlapping clouds", "100,000 × 128", "2–7%", "422–481", "100%", "17–20", "23–26×"],
-  ["No clouds at all", "100,000 × 128", "64–69%", "437–442", "92–96%", "133–139", "3.2–3.3×"],
+  ["Separate clouds (r = 12)", "100,000 × 128", "99.7%", "89.7", "100%", "19.4", "4.6× (195× vs brute)"],
+  ["Separate clouds (r = 22)", "100,000 × 128", "5.1%", "84.9", "100%", "18.7", "584× vs f64 brute"],
+  ["Overlapping clouds (r = 12)", "100,000 × 128", "99.1%", "555.5", "100%", "33.8", "16.4× (116× vs brute)"],
+  ["Sala/Sarkar tree (r ≤ 9.4)", "8,000 × 128", "100%", "163.7", "99.5%", "25.9", "6.3× (10.6× vs brute)"],
+  ["No clouds at all (r ≤ 12)", "8,000 × 128", "100%", "269.3", "93.8%", "65.4", "4.1× vs brute"],
 ] as const;
