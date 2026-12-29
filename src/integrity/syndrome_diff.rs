@@ -51,6 +51,37 @@ unsafe fn toggle_pclmul(words: &mut [u64], x: u64) {
     }
 }
 
+// One carryless multiply reduced modulo `x^64 + x^4 + x^3 + x + 1`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+unsafe fn gf64_mul_pmull(a: u64, b: u64) -> u64 {
+    use std::arch::aarch64::vmull_p64;
+    let product = vmull_p64(a, b);
+    let fold = vmull_p64((product >> 64) as u64, GF64_POLY);
+    let carry = vmull_p64((fold >> 64) as u64, GF64_POLY);
+    (product as u64) ^ (fold as u64) ^ (carry as u64)
+}
+
+// Four interleaved power streams avoid a single 128-multiply dependency chain.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+unsafe fn toggle_pmull(words: &mut [u64], x: u64) {
+    let first = x;
+    // SAFETY: the caller has verified the `aes` feature is present.
+    let second = unsafe { gf64_mul_pmull(first, first) };
+    // SAFETY: the caller has verified the `aes` feature is present.
+    let stride = unsafe { gf64_mul_pmull(second, second) };
+    // SAFETY: the caller has verified the `aes` feature is present.
+    let mut powers = [first, second, unsafe { gf64_mul_pmull(first, second) }, stride];
+    for chunk in words.chunks_mut(4) {
+        for (word, power) in chunk.iter_mut().zip(&mut powers) {
+            *word ^= *power;
+            // SAFETY: the enclosing function requires the `aes` feature.
+            *power = unsafe { gf64_mul_pmull(*power, stride) };
+        }
+    }
+}
+
 /// Squaring in `GF(2^64)`.
 #[inline]
 pub fn gf64_sq(a: u64) -> u64 {
@@ -309,6 +340,12 @@ impl<const MAX_DIFF: usize> SyndromeSketch<MAX_DIFF> {
             unsafe { toggle_pclmul(&mut self.syndromes, x) };
             return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            // SAFETY: the CPU feature is checked above, and `aes` covers 64-bit PMULL.
+            unsafe { toggle_pmull(&mut self.syndromes, x) };
+            return;
+        }
         let mut pow = x;
         for s in &mut self.syndromes {
             *s ^= pow;
@@ -388,6 +425,120 @@ impl<const MAX_DIFF: usize> SyndromeSketch<MAX_DIFF> {
 #[cfg(test)]
 mod tests {
     use super::SyndromeSketch;
+
+    const EDGE_XS: [u64; 9] = [
+        1,
+        2,
+        3,
+        u64::MAX,
+        1 << 63,
+        (1 << 63) | 1,
+        0x1B,
+        0xF000_0000_0000_0000,
+        0x8000_0000_0000_001B,
+    ];
+
+    fn check_platform_toggle_matches_scalar<const N: usize>() {
+        let mut rng = 0x243F_6A88_85A3_08D3u64;
+        let mut xs: Vec<u64> = EDGE_XS.to_vec();
+        for _ in 0..2048 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            xs.push(rng.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        }
+        let mut sketch = SyndromeSketch::<N>::new();
+        let mut expected = vec![0u64; 2 * N];
+        for x in xs {
+            sketch.toggle(x);
+            let mut pow = x;
+            for word in &mut expected {
+                *word ^= pow;
+                pow = super::gf64_mul(pow, x);
+            }
+            assert_eq!(sketch.syndromes, expected);
+        }
+    }
+
+    #[test]
+    fn platform_toggle_matches_scalar_for_edge_and_random_values() {
+        check_platform_toggle_matches_scalar::<1>();
+        check_platform_toggle_matches_scalar::<2>();
+        check_platform_toggle_matches_scalar::<3>();
+        check_platform_toggle_matches_scalar::<16>();
+    }
+
+    #[test]
+    fn toggle_zero_changes_nothing_and_toggle_twice_cancels() {
+        let mut sketch = SyndromeSketch::<8>::new();
+        let before = sketch.syndromes.clone();
+        sketch.toggle(0);
+        assert_eq!(sketch.syndromes, before);
+
+        let extra: Vec<u64> = (1..=64u64)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1))
+            .collect();
+        for &x in EDGE_XS.iter().chain(extra.iter()) {
+            sketch.toggle(x);
+        }
+        assert!(sketch.syndromes.iter().any(|&w| w != 0));
+        for &x in EDGE_XS.iter().chain(extra.iter()) {
+            sketch.toggle(x);
+        }
+        assert_eq!(sketch.syndromes, vec![0u64; 16]);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn hardware_pmull_multiply_matches_scalar() {
+        if !std::arch::is_aarch64_feature_detected!("aes") {
+            return;
+        }
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        for &a in &EDGE_XS {
+            for &b in &EDGE_XS {
+                pairs.push((a, b));
+            }
+        }
+        let mut rng = 0xA5A5_5A5A_1234_4321u64;
+        for _ in 0..1000 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let a = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let b = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            pairs.push((a, b));
+        }
+        for (a, b) in pairs {
+            // SAFETY: `aes` verified above, which covers 64-bit PMULL.
+            let hw = unsafe { super::gf64_mul_pmull(a, b) };
+            assert_eq!(hw, super::gf64_mul(a, b), "a={a:#x} b={b:#x}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hardware_pclmul_multiply_matches_scalar() {
+        if !std::is_x86_feature_detected!("pclmulqdq") {
+            return;
+        }
+        let mut sketch = SyndromeSketch::<4>::new();
+        for &x in &EDGE_XS {
+            sketch.toggle(x);
+        }
+        let mut expected = vec![0u64; 8];
+        for &x in &EDGE_XS {
+            let mut pow = x;
+            for word in &mut expected {
+                *word ^= pow;
+                pow = super::gf64_mul(pow, x);
+            }
+        }
+        assert_eq!(sketch.syndromes, expected);
+    }
 
     #[test]
     fn powers_match_scalar_including_partial_chunks() {
