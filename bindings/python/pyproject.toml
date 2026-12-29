@@ -25,7 +25,9 @@ Repository = "https://github.com/aetosdios27/kiban-omega"
 Issues = "https://github.com/aetosdios27/kiban-omega/issues"
 
 [project.scripts]
-# `uvx kiban-omega` starts the MCP server.
+# `kiban` is the one command: bare on a TTY it prints help, with piped stdin it
+# starts the MCP server, and with a subcommand it runs the CLI.
+kiban = "kiban_omega_mcp.server:main"
 kiban-omega = "kiban_omega_mcp.server:main"
 kiban-omega-mcp = "kiban_omega_mcp.server:main"
 kiban-cli = "kiban_omega_mcp.cli:main"

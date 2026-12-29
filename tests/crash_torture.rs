@@ -2048,6 +2048,7 @@ fn compaction_disk_commit_failure_and_retry() {
         assert!(rep2.lthash_verified && rep2.crc_combine_verified);
         db.sync_all().unwrap();
         drop(db);
+        drop(backend);
 
         // Reopen from disk (both with checkpoint and with checkpoint removed) and verify all keys.
         for &remove_ckpt in &[false, true] {
@@ -2864,6 +2865,7 @@ fn cold_segment_history(seed: u64) -> usize {
             }
             1 => {
                 eng.sync_all().unwrap();
+                drop(eng);
                 eng = open_engine(dir.path(), num_lanes, true).unwrap();
                 let got = engine_contents(&eng, &codec);
                 let mut h = hist.lock().unwrap();
@@ -2900,6 +2902,7 @@ fn cold_segments_bound_space_and_write_cost() {
     let (mut last_id, mut ingested, mut written) = (0, 0u64, 0u64);
     for round in 1..=60u64 {
         if round % 20 == 0 {
+            drop(eng);
             eng = open_engine(dir.path(), 1, true).unwrap();
         }
         let start = rng.next_u64() % (keys - 900);
