@@ -1,0 +1,39 @@
+name: Website
+
+# ci.yml skips website/, so this is the only check the site gets. Vercel deploys it from master.
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "website/**"
+      - .github/workflows/website.yml
+  pull_request:
+    paths:
+      - "website/**"
+      - .github/workflows/website.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Types, lint, tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26 # as on Vercel
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - run: npm run verify
