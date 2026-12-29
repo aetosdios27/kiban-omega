@@ -624,3 +624,73 @@ fn main_changes_invalidate_a_review_and_win_over_older_branch_writes() {
     assert!(main_hits(&db, "amendment").is_empty());
     assert_eq!(main_hits(&db, "fresh"), [main]);
 }
+
+#[test]
+fn merge_memory_branch_async_batches_durability_through_single_output_gate() {
+    use kiban_omega::wal::CausalTokenVec;
+    use std::time::Instant;
+
+    let dir = Dir::new();
+    let db = dir.open();
+
+    // Tainted branch must still be rejected by merge_memory_branch_async.
+    let tainted = db
+        .fork_tainted_branch(AGENT, "tainted-async", TrustTier::UntrustedExternal, "web")
+        .unwrap();
+    put(&db, tainted, "tainted async payload", None);
+    assert_eq!(
+        db.merge_memory_branch_async(tainted).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    db.discard_memory_branch(tainted).unwrap();
+
+    // Empty clean branch returns None DurabilityToken.
+    let empty = db.fork_memory_branch(AGENT, "empty-async");
+    let (empty_out, empty_tok) = db.merge_memory_branch_async(empty).unwrap();
+    assert_eq!(empty_out.keys_applied, 0);
+    assert!(empty_tok.is_none());
+
+    // Fork 64 parallel RL branches, merge all 64 asynchronously without per-merge fsync,
+    // and seal durability with ONE output_gate group-commit.
+    const N: usize = 64;
+    let branches: Vec<_> = (0..N)
+        .map(|i| {
+            let b = db.fork_memory_branch(AGENT, &format!("rl-async-{i}"));
+            put(&db, b, &format!("asyncwinner{i:03} discovery"), Some(&format!("slot-{i}")));
+            b
+        })
+        .collect();
+
+    let mut causal = CausalTokenVec::empty();
+    let mut merged_ids = Vec::with_capacity(N);
+    let t0 = Instant::now();
+    for &b in &branches {
+        let (outcome, tok) = db.merge_memory_branch_async(b).unwrap();
+        assert_eq!(outcome.keys_applied, 1);
+        merged_ids.push(outcome.merged_memory_ids[0]);
+        causal.record_token(tok.expect("non-empty branch merge must emit DurabilityToken"));
+    }
+    let async_merge_us = t0.elapsed().as_secs_f64() * 1e6 / N as f64;
+    assert!(db.list_memory_branches(AGENT).is_empty());
+
+    // Single batched Light-Cone output_gate wait for all 64 merges.
+    let t_gate = Instant::now();
+    let (released, _stats) = db.output_gate(&causal, || true);
+    let gate_us = t_gate.elapsed().as_secs_f64() * 1e6;
+    assert!(released);
+    eprintln!(
+        "[branch_async] {N} merges: {async_merge_us:.2} us/op (async merge), single output_gate: {gate_us:.2} us"
+    );
+
+    // Drop and reopen from disk: all 64 committed records and KPR1 commitments must survive,
+    // and btx sidecar markers are cleanly reconciled on recovery.
+    drop(db);
+    let reopened = dir.open();
+    assert_eq!(reopened.embedding_dims().len(), N);
+    for (i, &id) in merged_ids.iter().enumerate() {
+        let report = reopened.blame_memory(AGENT, id).unwrap();
+        assert_eq!(report.safe_text, format!("asyncwinner{i:03} discovery"));
+        assert_eq!(report.commitment_valid, Some(true));
+        assert_eq!(main_hits(&reopened, &format!("asyncwinner{i:03}"))[0], id);
+    }
+}

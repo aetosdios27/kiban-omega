@@ -239,7 +239,10 @@ fn guard_signer_id<B: StorageBackend>(db: &KibanOmega<B>, id: &str) -> io::Resul
     Ok(())
 }
 
-fn guard_record<B: StorageBackend>(db: &KibanOmega<B>, rec: &mut BranchRecord) -> io::Result<()> {
+pub(crate) fn guard_record<B: StorageBackend>(
+    db: &KibanOmega<B>,
+    rec: &mut BranchRecord,
+) -> io::Result<()> {
     let mode = db.secret_guard_mode();
     if mode == SecretGuardMode::Off {
         return Ok(());
@@ -417,6 +420,14 @@ pub fn verify_kbn(bytes: &[u8], expected_signer: Option<&SigningKey>) -> io::Res
         if rec.agent_id != agent_id || rec.encode()? != raw {
             return Err(invalid("noncanonical or foreign KBN1 record"));
         }
+        let bt = rec.bitemporal;
+        if bt.valid_from.is_nan()
+            || bt.valid_to.is_nan()
+            || bt.tx_time.is_nan()
+            || bt.valid_from > bt.valid_to
+        {
+            return Err(invalid("invalid KBN1 bitemporal interval"));
+        }
         records.push(rec);
     }
     if digest(&records) != lthash_digest {
@@ -467,9 +478,14 @@ pub fn import_kbn<B: StorageBackend>(
             &source,
         )?),
     };
+    let verified_signature = !archive.header.signer_id.is_empty();
     for rec in &archive.records {
         let entities: Vec<_> = rec.entities.iter().map(String::as_str).collect();
-        let draft = draft_of(rec);
+        let mut draft = draft_of(rec);
+        // Unsigned KBN1 archives cannot launder TrustTier::HumanSigned into a target store.
+        if !verified_signature && draft.trust == TrustTier::HumanSigned {
+            draft.trust = TrustTier::VerifiedAgent;
+        }
         if let Some(id) = branch {
             if let Err(err) = db.put_memory_on_branch(
                 id,

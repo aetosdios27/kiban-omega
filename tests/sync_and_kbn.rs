@@ -387,3 +387,127 @@ fn repeated_legacy_content_syncs_once_without_a_reverse_archive() {
             .already_in_sync
     );
 }
+
+#[test]
+fn unsigned_kbn_cannot_launder_human_signed_trust() {
+    let from = db();
+    let to_unsigned = db();
+    let to_signed = db();
+    let key = signer();
+    let draft = ProvenanceDraft::new(TrustTier::HumanSigned, "operator:aetos");
+    from.put_memory_with_provenance(
+        AGENT,
+        "ops",
+        "Always run crash tests before cutting a release",
+        &EMB,
+        &["release"],
+        0.,
+        1.,
+        1.,
+        Some("release.policy"),
+        Bitemporal::point(1.),
+        draft,
+    )
+    .unwrap();
+
+    // Unsigned export -> import must downgrade HumanSigned to VerifiedAgent.
+    let unsigned_bytes = export_kbn(&from, AGENT, None).unwrap();
+    import_kbn(
+        &to_unsigned,
+        AGENT,
+        &unsigned_bytes,
+        None,
+        ImportMode::MergeTrusted,
+    )
+    .unwrap();
+    let imported_unsigned = snapshot(&to_unsigned, AGENT);
+    assert_eq!(imported_unsigned.records.len(), 1);
+    assert_eq!(
+        imported_unsigned.records[0].provenance.as_ref().unwrap().trust,
+        TrustTier::VerifiedAgent
+    );
+
+    // Signed export -> verified import preserves HumanSigned.
+    let signed_bytes = export_kbn(&from, AGENT, Some(&key)).unwrap();
+    import_kbn(
+        &to_signed,
+        AGENT,
+        &signed_bytes,
+        Some(&key),
+        ImportMode::MergeTrusted,
+    )
+    .unwrap();
+    let imported_signed = snapshot(&to_signed, AGENT);
+    assert_eq!(
+        imported_signed.records[0].provenance.as_ref().unwrap().trust,
+        TrustTier::HumanSigned
+    );
+}
+
+#[test]
+fn verify_kbn_rejects_invalid_bitemporal_window() {
+    let from = db();
+    write(&from, TEXT, None);
+    let mut bytes = export_kbn(&from, AGENT, None).unwrap();
+    // Corrupt valid_from > valid_to inside the encoded record so verify_kbn must reject it.
+    // Find the first occurrence of valid_from = 10.0f64.to_le_bytes() and flip it to 999.0.
+    let needle = 10.0f64.to_le_bytes();
+    let pos = bytes
+        .windows(8)
+        .position(|w| w == needle)
+        .expect("valid_from bytes present in archive");
+    bytes[pos..pos + 8].copy_from_slice(&999.0f64.to_le_bytes());
+    // Recompute the archive's trailing unkeyed integrity hash (last 32 bytes = BLAKE3(body)).
+    let body_len = bytes.len() - 32;
+    let body_hash = blake3::hash(&bytes[..body_len]);
+    bytes[body_len..].copy_from_slice(body_hash.as_bytes());
+    let err = verify_kbn(&bytes, None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn set_embeddings_does_not_drift_sync_index_after_off_to_redact_reopen() {
+    let sim = Arc::new(SimBackend::new(1));
+    let mut off_opts = KibanOmegaOptions {
+        num_lanes: 1,
+        ..Default::default()
+    };
+    off_opts.secret_guard = SecretGuardMode::Off;
+    let legacy = KibanOmega::open_with_backend(Arc::clone(&sim), off_opts).unwrap();
+    let raw_secret = concat!("sk_", "live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz");
+    let (id, _) = legacy
+        .put_memory_cognitive(
+            AGENT,
+            &format!("legacy token {raw_secret}"),
+            &[1., 0., 0., 0.],
+            &[],
+            0.,
+            1.,
+            1.,
+            None,
+        )
+        .unwrap();
+    legacy.sync_all().unwrap();
+    drop(legacy);
+
+    // Reopen under default SecretGuardMode::Redact, prime sync index, then mutate embeddings.
+    let mut redact_opts = KibanOmegaOptions {
+        num_lanes: 1,
+        ..Default::default()
+    };
+    redact_opts.secret_guard = SecretGuardMode::Redact;
+    let local = KibanOmega::open_with_backend(sim, redact_opts).unwrap();
+    let remote = db();
+
+    let first = sync_agents_iblt(&local, &remote, AGENT, None).unwrap();
+    assert!(first.post_sync_lthash_match);
+    assert_eq!(first.sent_to_remote, 1);
+
+    // Updating embeddings must guard the cached sync record identically to exported().
+    local.set_embeddings(AGENT, &[(id, &[0., 1., 0., 0.])]).unwrap();
+    let second = sync_agents_iblt(&local, &remote, AGENT, None).unwrap();
+    assert!(second.post_sync_lthash_match);
+    for rec in &snapshot(&remote, AGENT).records {
+        assert!(!rec.text.contains(raw_secret));
+    }
+}
