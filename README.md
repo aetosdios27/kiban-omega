@@ -24,7 +24,7 @@
 
 <br>
 
-**For key-value workloads**, the hot tier reached **259 million operations per second** in the original 16-thread benchmark with 95% reads and 5% writes. The 5 ms epoch is a scheduling target. Use [durability tokens](#durability) to confirm a write has reached disk.
+**For key-value workloads**, the optional `kiban-pocket` hot tier (x86-64 Linux with AVX2) reached **259 million operations per second** in the original 16-thread benchmark with 95% reads and 5% writes, targeting a 5 ms epoch sync (the default WAL background flusher without `pocket_l0` targets 2 ms). Use [durability tokens](#durability) to confirm a write has reached disk.
 
 kiban-omega logs the *final value* of each key once per 5 ms window, however many times and from however many cores it was written. This saves the most log space when writes concentrate on a small set of keys.
 
@@ -113,6 +113,10 @@ The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 * **It can say it doesn't know.** Set a threshold, and a search with too little evidence returns nothing instead of the least bad guess.
 * **Replies wait for the disk, but you won't notice.** A write returns at once, and `output_gate` holds the reply until the memories behind it are durable. With a small local model, they already were in 20 of 20 turns: thinking takes longer than a sync.
 * **The 10 most recent and most important memories are always ready.** Listing them takes less than 0.1 µs.
+* **CoW memory branches & crash-atomic merges.** Fork an agent's memory in `O(1)` (`fork_memory_branch` / `fork_memory_branches`, 262,144 live forks in 2.0 ms / `7.6 ns` each, 14 MB RAM), isolate speculative subagent writes, discard losers in nanoseconds (`0.145 µs` p50), and merge winners durably to disk (`522 µs` p50, or `17.5–34 µs/branch` in a batch) with exact `btx:m`/`btx:d`/`btx:ok` crash recovery. Unmerged branches live in RAM and vanish on crash.
+* **Pre-WAL secret guard & taint quarantine.** A single-pass AVX2 scanner (`44 ps/byte` on 4 KB prose, `190–293 ps/byte` on `snake_case` code with up to 500 registered secrets; scalar fallback on ARM/macOS) screens cognitive text and metadata before WAL writes in `Redact` or fail-closed `Reject` mode. Untrusted inputs (`put_memory_quarantined`) land in a tainted branch that cannot merge into `main` without explicit promotion (`PromotionGate`). Note: this is a pre-write DLP scrubber, not encryption at rest, and `KPR1` provenance uses a symmetric keyed-BLAKE3 MAC rather than asymmetric signatures.
+* **Portable `.kbn` archives, `O(Δ)` IBLT sync & local UI.** Export/import keyed-BLAKE3 `KBN1` snapshots, reconcile peers via Rateless IBLT + incremental `LtHash` (`sync_agents_iblt`), and inspect a local store in the browser with `kiban-cli ui` (loopback-only, hash-CSP, CSRF token).
+* **500-question LongMemEval-S & chaos bench board.** See [`tools/bench_board/`](tools/bench_board/README.md) for full unmodified 500q text (`97.6%` R@5, `99.0%` R@10, `0.321 ms` p99 vs SQLite FTS5 `1.336 ms`) and 120q dense (`88.3%` R@1, `96.7%` R@5, `0.919` MRR, `0.312 ms` p99 vs `sqlite-vec` `1.777 ms`) results, plus [`tools/kiban_chaos/`](tools/kiban_chaos/README.md).
 * **It can run in little RAM.** With `low_memory: true` the texts and the exact embeddings stay in a file, and searches return the same results. 100,000 memories with 384-dimensional embeddings then take 88 MiB of RAM instead of 341. The store needs more than twice the disk while it is open.
 
 ### How it compares
@@ -332,6 +336,7 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 
 * **Earlier versions, 0.2.0 included, may refuse a store that this one has written.** This happens once a write arrives with `Durability::Normal` while an older one is being synced, as the log then has a layout they do not know. They also cannot read its checkpoints, and replay the log instead.
 * **`low_memory` relies on the page cache.** Searches read the exact embeddings from a file. They get much slower if the kernel has no RAM left to cache it. Opening a store replays the log every time. With 100,000 memories that takes 2.4 s instead of 1.3 s, and up to 490 MiB of RAM until it is done.
+* **No encryption at rest or multi-tenant auth yet.** Store files are plaintext on disk (the secret guard is a pre-WAL scrubber, not encryption), and `agent_id` in local MCP/Python usage is a caller-supplied namespace integer rather than an authenticated principal.
 * **It is young.** All results come from one laptop, and there are no known production users. If you run [`tools/hotrace`](tools/hotrace) or [`tools/diskrace`](tools/diskrace) on other hardware, please [open an issue](https://github.com/aetosdios27/kiban-omega/issues) with what you get, whoever wins.
 * **Data larger than RAM is opt-in.** By default the ordered tier keeps its keys and values in memory. `cold_on_disk: true` keeps them on disk instead, at about 2.4 bytes of memory per key. There is no way back, merging needs up to twice the space, and a read panics if the disk fails or a file is damaged.
 * **Nothing outruns the disk.** When data arrives faster than the disk takes it, writers are slowed down. Most waits are short, but while loading the 1 GB test above the longest was between 0.13 and 0.35 s, depending on the run.
@@ -340,12 +345,15 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 
 ## Repository
 
-* `crates/kiban-pocket/`: the hot tier, usable on its own.
-* `src/db/`: the store itself, and how the two tiers become one.
-* `src/wal/`: the write-ahead log.
-* `src/index/`, `src/transport/`, `src/compaction/`: the ordered tier.
-* `src/sim/`: the simulated disk that loses power on command.
-* `src/simd/`: vector kernels, each tested bit for bit against a scalar version.
+* `crates/kiban-pocket/`: the hot tier (x86-64 Linux + AVX2), usable on its own.
+* `crates/kiban-omega-ffi/` & `bindings/python/`: C ABI (`57 ko_*` exports), Python bindings, stdio MCP server, CLI, and local `kiban ui`.
+* `src/db.rs`, `src/db/`: the unified store, ordered tier, and `cold_on_disk` sorted runs.
+* `src/wal/`: multi-lane BLAKE3-chained WAL, GF(2⁸) parity, 2-round parallel `purge_deleted()`, and verified checkpoints.
+* `src/branch.rs`, `src/algebra/cow_branch.rs`, `src/sync.rs`: CoW memory branching, persistent 32-way B-tree, `KBN1` archives, and Rateless IBLT sync.
+* `src/cognitive.rs`, `src/retrieval/`, `src/vector/`, `src/crystal/`: hybrid bitemporal search, 2-bit `TurboQuantIndex`, exact BM25, HippoRAG-2 PPR, and decay crystals.
+* `src/security/`, `src/simd/`: pre-WAL AVX2 secret scanner, taint quarantine, keyed-BLAKE3 provenance, and bit-identical SIMD/scalar kernels.
+* `src/sim/`, `tools/powercut/`, `tools/kiban_chaos/`, `tools/bench_board/`: deterministic crash simulator, VM power-cut harness, torture suite, and 500q LongMemEval-S bench board.
+* Experimental research prototypes (`src/index/`, `src/compaction/`, `src/retrieval/{deflation,hopfield,muvera,sheaf}.rs`) are gated behind `--features experimental`.
 * `docs/`: design notes and test reports.
 
 Run the tests with `cargo test --workspace --release`.
