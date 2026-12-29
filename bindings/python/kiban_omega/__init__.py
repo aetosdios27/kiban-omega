@@ -1107,17 +1107,21 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.ko_search_memory_branch_into.restype = ctypes.c_int
 
-    for fn in (
-        lib.ko_diff_memory_branch_json,
-        lib.ko_merge_memory_branch_json,
-    ):
-        fn.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint64,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        fn.restype = ctypes.c_int
+    lib.ko_diff_memory_branch_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_diff_memory_branch_json.restype = ctypes.c_int
+
+    lib.ko_merge_memory_branch_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_merge_memory_branch_json.restype = ctypes.c_int
 
     lib.ko_discard_memory_branch.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
     lib.ko_discard_memory_branch.restype = ctypes.c_int
@@ -1130,15 +1134,23 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.ko_list_memory_branches_json.restype = ctypes.c_int
 
-    for fn in (lib.ko_forget_fact_json, lib.ko_fact_history_json):
-        fn.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_char_p,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        fn.restype = ctypes.c_int
+    lib.ko_forget_fact_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_forget_fact_json.restype = ctypes.c_int
+
+    lib.ko_fact_history_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_fact_history_json.restype = ctypes.c_int
 
 
 _SECRET_GUARD_MODES = {"off": 0, "redact": 1, "reject": 2}
