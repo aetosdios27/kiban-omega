@@ -10752,11 +10752,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn open_and_drop_does_not_leak_threads_or_fds() {
-        let count_fds = || -> usize {
-            std::fs::read_dir("/proc/self/fd")
-                .map(|it| it.count())
-                .unwrap_or(0)
-        };
         let base = std::env::temp_dir().join(format!(
             "kiban_fd_leak_test_{}_{}",
             std::process::id(),
@@ -10767,18 +10762,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&base).unwrap();
 
-        // Warm up one open/drop cycle so any process-global one-time setup is already done.
-        {
-            let dir = base.join("warm");
-            let opts = KibanOmegaOptions {
-                num_lanes: 2,
-                ..Default::default()
-            };
-            let db = KibanOmega::open(&dir, opts).unwrap();
-            db.put_memory_cognitive(1, "warm", &[], &[], 0.0, 1.0, 1.0, None)
-                .unwrap();
-        }
-        let fds_before = count_fds();
+        // Only this test's own files: others open stores in the same process at the same time.
+        let open_here = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                .filter(|target| target.starts_with(&base))
+                .count()
+        };
 
         for i in 0..24 {
             let dir = base.join(format!("s{i}"));
@@ -10789,16 +10780,13 @@ mod tests {
             let db = KibanOmega::open(&dir, opts).unwrap();
             db.put_memory_cognitive(1, "hello", &[], &[], 0.0, 1.0, 1.0, None)
                 .unwrap();
+            assert_ne!(open_here(), 0, "the check does not see an open store");
         }
 
-        let fds_after = count_fds();
+        let left = open_here();
         let _ = std::fs::remove_dir_all(&base);
-        // Before fixing the Arc<WalEngine> background-flusher cycle, 24 open/drop cycles leaked
-        // ~24 threads and ~192-216 file descriptors. Allow <= 4 FDs of test-runner jitter.
-        assert!(
-            fds_after <= fds_before + 4,
-            "file descriptor leak across 24 open/drop cycles: before={fds_before}, after={fds_after}"
-        );
+        // A background thread that is not stopped keeps its store, and all 8 to 9 of its files.
+        assert_eq!(left, 0, "files still open after 24 stores were dropped");
     }
 
     #[test]
