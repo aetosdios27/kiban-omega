@@ -1,0 +1,135 @@
+[
+  {
+    "rule": "align",
+    "file": "examples/power_cut.rs",
+    "symbol": "Sector",
+    "hash": "44bf0a3d93e8",
+    "category": "direct-io",
+    "reason": "O_DIRECT buffer for one 512-byte sector. 4096 is a multiple of the block size of every disk the power cut test runs on."
+  },
+  {
+    "rule": "align",
+    "file": "examples/wal_reservations.rs",
+    "symbol": "SlotMeta",
+    "hash": "51e15ab2be25",
+    "category": "x86-padding",
+    "reason": "Keeps the slots of two writers apart in an experiment that only ran on x86-64."
+  },
+  {
+    "rule": "align",
+    "file": "examples/wal_reservations.rs",
+    "symbol": "GroupReq",
+    "hash": "4644c0747d42",
+    "category": "x86-padding",
+    "reason": "Keeps the requests of two writers apart in an experiment that only ran on x86-64."
+  },
+  {
+    "rule": "align",
+    "file": "examples/wal_reservations.rs",
+    "symbol": "SeqlockFrontier",
+    "hash": "cf96b4ad2a90",
+    "category": "x86-padding",
+    "reason": "Keeps the frontier apart from the counters in an experiment that only ran on x86-64."
+  },
+  {
+    "rule": "align",
+    "file": "examples/wal_reservations.rs",
+    "symbol": "Counters",
+    "hash": "f62bf8b0f283",
+    "category": "x86-padding",
+    "reason": "Keeps the counters apart from the frontier in an experiment that only ran on x86-64."
+  },
+  {
+    "rule": "align",
+    "file": "src/algebra/horizon.rs",
+    "symbol": "CachePaddedAtomicU64",
+    "hash": "9aa0d35a15f4",
+    "category": "x86-padding",
+    "reason": "Keeps the watermarks of two cores apart. Two of them share a line on CPUs with 128-byte lines until CachePadded replaces it."
+  },
+  {
+    "rule": "align",
+    "file": "src/algebra/seqlock.rs",
+    "symbol": "AtomicSeqlock",
+    "hash": "e67832ebf0b3",
+    "category": "x86-padding",
+    "reason": "Keeps a lock apart from its neighbours. Not enough on CPUs with 128-byte lines until CachePadded replaces it."
+  },
+  {
+    "rule": "align",
+    "file": "src/crystal/registry.rs",
+    "symbol": "PrefixCrystals",
+    "hash": "7a5e25454f96",
+    "category": "layout",
+    "reason": "What every write reads is in the first 64 bytes, which are on one line whether lines have 64 or 128 bytes.",
+    "proof": "src/crystal/registry.rs#assert!(std::mem::offset_of!(PrefixCrystals, mask) + size_of::<CrystalMask>() <= 64)"
+  },
+  {
+    "rule": "align",
+    "file": "src/db.rs",
+    "symbol": "HotAgentShard",
+    "hash": "75541534e0c4",
+    "category": "x86-padding",
+    "reason": "Keeps the shards of two lanes apart. Not enough on CPUs with 128-byte lines until CachePadded replaces it."
+  },
+  {
+    "rule": "align",
+    "file": "src/db.rs",
+    "symbol": "OrderedShardSlot",
+    "hash": "5232b8fc9df2",
+    "category": "x86-padding",
+    "reason": "Keeps the locks of two shards apart. Not enough on CPUs with 128-byte lines until CachePadded replaces it."
+  },
+  {
+    "rule": "align",
+    "file": "src/db.rs",
+    "symbol": "OrderedShard",
+    "hash": "72ec22c63951",
+    "category": "x86-padding",
+    "reason": "Keeps the state of a shard apart from its write lock. Not enough on CPUs with 128-byte lines until CachePadded replaces it."
+  },
+  {
+    "rule": "align",
+    "file": "src/index/fusion_node.rs",
+    "symbol": "FusionNode16",
+    "hash": "80bf2d123275",
+    "category": "layout",
+    "reason": "The search loads the 32 bytes of sketches with an aligned AVX2 load, and the mask is on the same line.",
+    "proof": "src/index/fusion_node.rs#assert_eq!(std::mem::align_of::<FusionNode16>(), 64)"
+  },
+  {
+    "rule": "align",
+    "file": "src/integrity/lthash.rs",
+    "symbol": "LtHash",
+    "hash": "8f79d65a0bbe",
+    "category": "layout",
+    "reason": "No vector load of the 2048 bytes of lanes crosses a cache line, with registers of up to 64 bytes.",
+    "proof": "src/integrity/lthash.rs#assert!(size_of::<LtHash>() == 2048)"
+  },
+  {
+    "rule": "align",
+    "file": "src/simd/bitweaving.rs",
+    "symbol": "BitWeavingBlock256",
+    "hash": "85a5d97ef706",
+    "category": "layout",
+    "reason": "The probe reads each of the 8 planes of 32 bytes with an aligned AVX2 load.",
+    "proof": "src/simd/bitweaving.rs#assert!(size_of::<BitWeavingBlock256>() == 256)"
+  },
+  {
+    "rule": "align",
+    "file": "src/transport/pockets.rs",
+    "symbol": "TransportPocket",
+    "hash": "38ca8e60c4a6",
+    "category": "layout",
+    "reason": "A pocket is exactly 64 bytes, so that a lookup reads one line.",
+    "proof": "src/transport/pockets.rs#assert!(std::mem::size_of::<TransportPocket>() == 64)"
+  },
+  {
+    "rule": "align",
+    "file": "src/wal/engine.rs",
+    "symbol": "LaneDurability",
+    "hash": "f420d3bf78e4",
+    "category": "x86-padding",
+    "reason": "Keeps the sync state of two lanes apart. Not enough on CPUs with 128-byte lines until CachePadded replaces it."
+  }
+]

@@ -1,5 +1,6 @@
 name: CI
 
+# guards.yml has no path filter and runs the guards for every change, also for those skipped here.
 on:
   push:
     branches: [master, main]

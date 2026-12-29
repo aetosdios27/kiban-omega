@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
-use std::sync::atomic::{Ordering, compiler_fence};
+
+use crate::wipe::{wipe_array, wipe_vec};
 
 pub const LEASE_ID_PREFIX: &str = "kbn_lid_";
 pub const LEASE_TOKEN_PREFIX: &str = "kbn_lease_";
@@ -128,8 +129,7 @@ impl RawLeaseToken {
             token.push(HEX[usize::from(byte >> 4)]);
             token.push(HEX[usize::from(byte & 15)]);
         }
-        bytes.fill(0);
-        compiler_fence(Ordering::SeqCst);
+        wipe_array(&mut bytes);
         Ok(Self(token))
     }
 
@@ -147,8 +147,7 @@ impl fmt::Debug for RawLeaseToken {
 
 impl Drop for RawLeaseToken {
     fn drop(&mut self) {
-        self.0.fill(0);
-        compiler_fence(Ordering::SeqCst);
+        wipe_vec(&mut self.0);
     }
 }
 

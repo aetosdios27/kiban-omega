@@ -15,6 +15,8 @@ pub struct BitWeavingBlock256 {
     pub planes: [[u64; 4]; 8],
 }
 
+const _: () = assert!(size_of::<BitWeavingBlock256>() == 256);
+
 impl BitWeavingBlock256 {
     /// Sets slot `idx` (`0..256`) to 8-bit fingerprint `fp`.
     #[inline]

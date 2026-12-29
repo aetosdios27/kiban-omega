@@ -71,6 +71,9 @@ pub struct PrefixCrystals {
     pub seen_set: Option<Box<BloomSummary<8>>>,
 }
 
+// Every write reads up to here, and it is on one cache line.
+const _: () = assert!(std::mem::offset_of!(PrefixCrystals, mask) + size_of::<CrystalMask>() <= 64);
+
 impl Default for PrefixCrystals {
     fn default() -> Self {
         Self::with_mask(CrystalMask::ALL)

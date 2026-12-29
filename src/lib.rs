@@ -12,6 +12,8 @@ pub mod db;
 pub mod exec;
 pub mod filter;
 pub mod governor;
+mod group_cache;
+pub mod hardware;
 #[cfg(feature = "experimental")]
 pub mod index;
 pub mod integrity;
@@ -26,3 +28,4 @@ pub mod sync;
 pub mod transport;
 pub mod vector;
 pub mod wal;
+mod wipe;

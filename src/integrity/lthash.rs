@@ -14,6 +14,8 @@ pub struct LtHash {
     pub lanes: [u16; LTHASH_LANES],
 }
 
+const _: () = assert!(size_of::<LtHash>() == 2048);
+
 impl Default for LtHash {
     #[inline]
     fn default() -> Self {

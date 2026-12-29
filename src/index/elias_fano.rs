@@ -37,8 +37,8 @@ pub unsafe fn select1_in_word_bmi2(word: u64, rank: u32) -> u32 {
 pub fn select1_in_word(word: u64, rank: u32) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("bmi2") {
-            // SAFETY: `bmi2` verified at runtime.
+        if crate::hardware::has_fast_bmi2() {
+            // SAFETY: only true on CPUs with `bmi2`.
             return unsafe { select1_in_word_bmi2(word, rank) };
         }
     }

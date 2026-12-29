@@ -9,8 +9,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
 use super::stem::{stem, stem_ascii_in_place};
-use crate::simd::select::{find_at_least, guess_least};
-
+use crate::simd::{
+    SimdTier,
+    select::{find_at_least, guess_least},
+};
 
 const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
@@ -396,6 +398,30 @@ unsafe fn add_term_avx2<const TOUCH: bool>(
     }
 }
 
+/// What adding up the scores runs on this CPU. An index with a memory of [`LONG`] words or more
+/// uses the portable code instead.
+#[inline]
+pub(crate) fn seismic_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return SimdTier::Avx2;
+    }
+    SimdTier::Scalar
+}
+
+/// For the report of [`crate::simd::manifest`]: whether the portable code finds the same.
+pub(crate) fn seismic_matches_scalar() -> bool {
+    let mut index = SeismicIndex::new();
+    for i in 0..40 {
+        index.insert(i, &["checksum"; 5][..1 + i as usize % 5].join(" "));
+    }
+    let fast = index.search("checksum", 40);
+    index.any_long = true;
+    let portable = index.search("checksum", 40);
+    fast.len() == 40
+        && fast.iter().zip(&portable).all(|(a, b)| a.id == b.id && a.score.to_bits() == b.score.to_bits())
+}
+
 /// An index of all words in the memories' texts.
 #[derive(Clone, Debug)]
 pub struct SeismicIndex {
@@ -682,7 +708,7 @@ impl SeismicIndex {
         touched: &mut Vec<u32>,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if !self.any_long && std::arch::is_x86_feature_detected!("avx2") {
+        if !self.any_long && seismic_backend() == SimdTier::Avx2 {
             assert_eq!(scores.len(), end - start);
             if TOUCH {
                 touched.reserve(term.postings.len());

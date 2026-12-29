@@ -7,6 +7,8 @@
 //! - `AVX2` (`_mm256_shuffle_epi8` 4-bit nibble lookup tables)
 //! - `Scalar` (portable reference)
 
+use crate::simd::SimdTier;
+
 /// Irreducible polynomial `x^8 + x^4 + x^3 + x + 1` (low 8 bits = `0x1B`).
 pub const GF256_POLY: u8 = 0x1B;
 
@@ -475,30 +477,32 @@ pub fn xor_assign(dst: &mut [u8], src: &[u8]) {
     xor_assign_scalar(dst, src);
 }
 
+/// What [`gf256_mul_acc`] runs on this CPU.
+#[inline]
+pub(crate) fn gf256_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let gfni = std::arch::is_x86_feature_detected!("gfni");
+        if gfni && std::arch::is_x86_feature_detected!("avx512f") {
+            return SimdTier::Avx512Gfni;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return if gfni { SimdTier::Avx2Gfni } else { SimdTier::Avx2 };
+        }
+    }
+    SimdTier::Scalar
+}
+
 /// Runtime-dispatched `GF(2^8)` multiply-accumulate: `dst[i] ^= gf256_mul(src[i], coeff)`.
 #[inline]
 pub fn gf256_mul_acc(dst: &mut [u8], src: &[u8], coeff: u8) {
+    // SAFETY: `gf256_backend` only names a tier whose features it detected.
     #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("gfni")
-        {
-            // SAFETY: `avx512f` + `gfni` verified at runtime.
-            unsafe { gf256_mul_acc_avx512_gfni(dst, src, coeff) };
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("gfni")
-        {
-            // SAFETY: `avx2` + `gfni` verified at runtime.
-            unsafe { gf256_mul_acc_avx2_gfni(dst, src, coeff) };
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: `avx2` verified at runtime.
-            unsafe { gf256_mul_acc_avx2(dst, src, coeff) };
-            return;
-        }
+    match gf256_backend() {
+        SimdTier::Avx512Gfni => return unsafe { gf256_mul_acc_avx512_gfni(dst, src, coeff) },
+        SimdTier::Avx2Gfni => return unsafe { gf256_mul_acc_avx2_gfni(dst, src, coeff) },
+        SimdTier::Avx2 => return unsafe { gf256_mul_acc_avx2(dst, src, coeff) },
+        _ => {}
     }
     gf256_mul_acc_scalar(dst, src, coeff);
 }

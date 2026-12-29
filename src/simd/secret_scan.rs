@@ -22,6 +22,11 @@
 //! which has the bytes of every needle for each way it can lie across those places. Only where
 //! that hits, and at masks like `...`, the needle itself is compared.
 
+use crate::{
+    hardware::{ComputeGeometry, HardwareProfile, SimdTier},
+    wipe::{Wipe, wipe_vec},
+};
+
 /// Shortest token the high-entropy rule looks at (`RANDOM_MIN_LEN` in `secret_scrub`).
 pub(crate) const MIN_RUN: usize = 24;
 
@@ -245,6 +250,7 @@ pub(crate) struct KnownFilter {
 }
 
 /// A needle to look for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Form<'a> {
     /// At least [`MIN_FORM`] bytes.
     Plain(&'a [u8]),
@@ -263,16 +269,25 @@ const BULLET: &[u8; 3] = "•".as_bytes().first_chunk().unwrap();
 const BULLETS: u32 = u32::MAX;
 
 /// Some bytes of a needle.
+#[derive(Clone, Copy)]
 struct Gram {
     bytes: u64,
     offset: u32,
     needle: u32,
 }
 
+// SAFETY: it only has integers.
+unsafe impl Wipe for Gram {}
+
 /// The grams of many needles, by hash.
 struct Grams {
     /// For each gram two bits of one word. The top bits of its hash say which word, the next five
     /// how far down from the top the first bit is, and five more the same for the second.
+    ///
+    /// There are one or two words for each gram, as long as the table stays within its share of
+    /// the L2 cache. Fewer words are slower even where that keeps them in the L1d: with 5000
+    /// secrets, a cap of 32 KiB took 1.3 times as long on cores with 48 KiB, and 1.2 times as long
+    /// on those with 32 KiB. False hits cost more than the way to the L2.
     words: Vec<u32>,
     word_bits: u32,
     /// Sorted by hash, so that equal ones are next to each other.
@@ -289,15 +304,14 @@ fn hash(gram: u64) -> u32 {
 }
 
 impl Grams {
-    fn new(mut grams: Vec<Gram>) -> Self {
+    /// `words` get up to `most` bytes, a power of two.
+    fn new(mut grams: Vec<Gram>, most: usize) -> Self {
         grams.sort_unstable_by_key(|g| (hash(g.bytes), g.bytes));
         let equal = grams.windows(2).filter(|w| w[0].bytes == w[1].bytes);
         let different = grams.len() - equal.count();
-        // Between one and two words for each. Up to 500 secrets or so they fit in the L1 cache.
-        let word_bits = (different + 1)
-            .next_power_of_two()
-            .trailing_zeros()
-            .clamp(6, 18);
+        let wanted = (different + 1).next_power_of_two().trailing_zeros().max(6);
+        // `bits` takes ten more bits of the hash.
+        let word_bits = wanted.min((most / size_of::<u32>()).ilog2()).min(22);
         let mut out = Self {
             words: vec![0; 1 << word_bits],
             word_bits,
@@ -343,13 +357,19 @@ impl Grams {
                     .is_some_and(|start| found(g.needle as usize, start))
         })
     }
+
+    /// All of it tells something about the secrets. A gram can be computed from its hash, and
+    /// `words` and `first` have most bits of every hash.
+    fn wipe(&mut self) {
+        wipe_vec(&mut self.grams);
+        wipe_vec(&mut self.words);
+        wipe_vec(&mut self.first);
+    }
 }
 
 impl Drop for Grams {
     fn drop(&mut self) {
-        // They are parts of secrets.
-        self.grams.iter_mut().for_each(|g| g.bytes = 0);
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.wipe();
     }
 }
 
@@ -408,6 +428,14 @@ fn five(bytes: &[u8], at: usize) -> Option<u64> {
 
 impl KnownFilter {
     pub(crate) fn new<'a>(needles: impl Iterator<Item = Form<'a>> + Clone) -> Self {
+        Self::for_caches(needles, &HardwareProfile::get().geometry)
+    }
+
+    /// Together the tables stay within [`ComputeGeometry::l2_hot_bytes`].
+    fn for_caches<'a>(
+        needles: impl Iterator<Item = Form<'a>> + Clone,
+        geometry: &ComputeGeometry,
+    ) -> Self {
         let shortest = needles.clone().filter_map(|n| match n {
             Form::Plain(needle) => Some(needle.len()),
             Form::Masked(..) => None,
@@ -463,12 +491,18 @@ impl KnownFilter {
                 .iter()
                 .all(|b| b"*.".contains(b))
         };
-        Self {
-            rows: masked.iter().any(in_row),
-            samples: Grams::new(samples),
-            stride,
-            masked: Grams::new(masked),
-        }
+        let rows = masked.iter().any(in_row);
+        // Every needle has several samples and at most one mask, and masks are looked up less.
+        let most = geometry.l2_tile_bytes;
+        let masked = Grams::new(masked, most / 4);
+        let samples = Grams::new(samples, most);
+        Self { samples, stride, masked, rows }
+    }
+
+    /// How much of the filter a scan reads for text without any of the needles.
+    #[cfg(test)]
+    fn hot_bytes(&self) -> usize {
+        size_of_val(&self.samples.words[..]) + size_of_val(&self.masked.words[..])
     }
 
     /// Calls `found` with a needle and where it would have to start, for every place that has the
@@ -568,9 +602,58 @@ impl KnownFilter {
     }
 }
 
+/// What [`scan`] and [`KnownFilter::scan`] run on this CPU.
+pub(crate) fn secret_scan_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::available() {
+        return SimdTier::Avx2;
+    }
+    SimdTier::Scalar
+}
+
+/// For the report of [`crate::simd::manifest`]: whether [`KnownFilter::scan`] finds what the
+/// portable code does.
+pub(crate) fn matches_scalar() -> bool {
+    let needles = ["kestrel-4417", "q7Rt9w", "zz...yy"];
+    let [long, short, masked] = needles.map(str::as_bytes);
+    let forms = [Form::Plain(long), Form::Plain(short), Form::Masked(masked, 2)];
+    let filter = KnownFilter::new(forms.into_iter());
+    let text = "some words, then kestrel-4417 and q7Rt9w, and a mask zz...yy at the end. ".repeat(3);
+    let places = |portable: bool| {
+        let mut places = Vec::new();
+        let mut found = |needle: usize, at: usize| {
+            if text.as_bytes()[at..].starts_with(needles[needle].as_bytes()) {
+                places.push((needle, at));
+            }
+            false
+        };
+        if portable {
+            filter.scan_portable(text.as_bytes(), &mut found);
+        } else {
+            filter.scan(text.as_bytes(), found);
+        }
+        places.sort_unstable();
+        places.dedup();
+        places
+    };
+    let fast = places(false);
+    fast.len() == 9 && fast == places(true)
+}
+
+/// Moves bit `i` of the lowest 16 to bit `4 * i`, like `pdep` with `0x1111_1111_1111_1111`.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline]
+const fn spread_fours(m: u64) -> u64 {
+    let m = (m | m << 24) & 0x0000_00FF_0000_00FF;
+    let m = (m | m << 12) & 0x000F_000F_000F_000F;
+    let m = (m | m << 6) & 0x0303_0303_0303_0303;
+    (m | m << 3) & 0x1111_1111_1111_1111
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
+    use crate::hardware::has_fast_bmi2;
     use std::{
         arch::x86_64::*,
         sync::atomic::{AtomicU8, Ordering},
@@ -1145,17 +1228,23 @@ mod avx2 {
                     }
                 }
             } else {
-                // Spreading the bits is slow on some CPUs, but there rarely are any.
+                let spread = |m| {
+                    if has_fast_bmi2() {
+                        _pdep_u64(m, 0x1111_1111_1111_1111)
+                    } else {
+                        spread_fours(m)
+                    }
+                };
                 let m = u64::from(signs(look_up(a))) | u64::from(signs(look_up(b))) << 8;
                 if m != 0 {
-                    hits = _pdep_u64(m, 0x1111_1111_1111_1111);
+                    hits = spread(m);
                 }
                 if filter.stride == 2 {
                     // SAFETY: `i + 66 <= len`.
                     let (a, b) = unsafe { (load(bytes, i + 2), load(bytes, i + 34)) };
                     let m = u64::from(signs(look_up(a))) | u64::from(signs(look_up(b))) << 8;
                     if m != 0 {
-                        hits |= _pdep_u64(m, 0x4444_4444_4444_4444);
+                        hits |= spread(m) << 2;
                     }
                 }
             }
@@ -1232,6 +1321,8 @@ mod tests {
         let mut random = Random(7);
         let mut strides = [0; 9];
         let mut places = 0;
+        let (mut tiny, mut crowded) = (false, 0);
+        let geometry = HardwareProfile::get().geometry;
         for _ in 0..if cfg!(debug_assertions) {
             3_000
         } else {
@@ -1251,10 +1342,20 @@ mod tests {
                     needles.push((random.text(chars), None));
                 }
             }
-            let filter = KnownFilter::new(needles.iter().map(|(needle, mask)| match mask {
+            let forms = needles.iter().map(|(needle, mask)| match mask {
                 Some(mask) => Form::Masked(needle.as_bytes(), *mask),
                 None => Form::Plain(needle.as_bytes()),
-            }));
+            });
+            // Every other filter gets caches so small that its tables are capped.
+            tiny = !tiny;
+            let filter = if tiny {
+                let geometry =
+                    ComputeGeometry { l2_tile_bytes: 128, l2_hot_bytes: 1024, ..geometry };
+                KnownFilter::for_caches(forms, &geometry)
+            } else {
+                KnownFilter::new(forms)
+            };
+            crowded += usize::from(filter.samples.grams.len() > filter.samples.words.len());
             strides[filter.stride] += 1;
 
             let mut text = String::new();
@@ -1291,5 +1392,62 @@ mod tests {
         }
         assert!([2, 4, 8].iter().all(|&stride| strides[stride] > 20));
         assert!(places > 3_000);
+        assert!(crowded > 100, "only {crowded} filters had more grams than words");
+    }
+
+    #[test]
+    fn tables_together_stay_within_their_share_of_the_l2() {
+        let mut random = Random(11);
+        for l2 in [32 << 10, 96 << 10, 256 << 10, 2 << 20] {
+            let geometry = ComputeGeometry {
+                l2_tile_bytes: 1 << (l2 / 2_usize).ilog2(),
+                l2_hot_bytes: l2 / 4 * 3,
+                ..HardwareProfile::get().geometry
+            };
+            for secrets in [0, 1, 80, 3_000] {
+                let needles: Vec<_> = (0..secrets)
+                    .map(|_| {
+                        let mut random = || format!("{:08x}", random.below(1 << 32));
+                        (random() + &random() + &random(), random())
+                    })
+                    .collect();
+                let masked: Vec<_> =
+                    needles.iter().map(|(_, r)| format!("{}...{}", &r[..4], &r[4..])).collect();
+                let forms = needles.iter().map(|(n, _)| Form::Plain(n.as_bytes()));
+                let forms = forms.chain(masked.iter().map(|m| Form::Masked(m.as_bytes(), 4)));
+                let filter = KnownFilter::for_caches(forms, &geometry);
+                assert!(filter.hot_bytes() <= geometry.l2_hot_bytes, "{l2} {secrets}");
+                // With room for them there are at least as many words as grams, and no more
+                // than twice as many. Otherwise as many as fit.
+                let samples = &filter.samples;
+                let words = samples.words.len();
+                assert!(
+                    words == 64
+                        || words > samples.grams.len() / 2 && words <= 2 * samples.grams.len()
+                        || words * 4 == geometry.l2_tile_bytes,
+                    "{l2} {secrets} {words}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_wiped_filter() {
+        let forms = [Form::Plain(b"kestrel-4417-osprey"), Form::Masked(b"kest...prey", 4)];
+        let mut filter = KnownFilter::new(forms.into_iter());
+        for grams in [&mut filter.samples, &mut filter.masked] {
+            assert!(grams.words.iter().any(|&w| w != 0) && grams.first.iter().any(|&f| f != 0));
+            grams.wipe();
+            assert!(grams.words.iter().chain(&grams.first).all(|&w| w == 0));
+            assert!(grams.grams.iter().all(|g| (g.bytes, g.offset, g.needle) == (0, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn bits_spread_without_pdep_as_with_it() {
+        for m in 0..1u64 << 16 {
+            let expected = (0..16).fold(0, |all, i| all | (m >> i & 1) << (4 * i));
+            assert_eq!(spread_fours(m), expected);
+        }
     }
 }

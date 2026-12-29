@@ -7,6 +7,8 @@
 //! - bits  32..40  ( 8 bits): `len_class` (`u8`, log2/bucket hint for value length)
 //! - bits   0..32  (32 bits): `check_bits` (`u32`, keyed integrity tag)
 
+use crate::simd::SimdTier;
+
 /// 128-bit self-locating minted key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
@@ -127,6 +129,16 @@ impl MemoryId {
     }
 }
 
+/// What [`fast_crc32`] and the checksum of WAL frames run on this CPU.
+#[inline]
+pub(crate) fn crc32c_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        return SimdTier::Sse42;
+    }
+    SimdTier::Scalar
+}
+
 /// Fast deterministic CRC32C (Castagnoli) over a byte slice.
 ///
 /// Uses hardware `crc32` (`sse4.2`) on x86-64 when available, with a 100%
@@ -135,7 +147,7 @@ impl MemoryId {
 pub fn fast_crc32(data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("sse4.2") {
+        if crc32c_backend() == SimdTier::Sse42 {
             // SAFETY: `sse4.2` verified at runtime.
             return unsafe { crc32c_sse42(data) };
         }

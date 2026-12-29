@@ -7,10 +7,11 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::lease::{random_bytes, random_id};
 use super::{TrustTier, strip_terminal_escapes};
+use crate::wipe::wipe_array;
 
 const DEFAULT_MAX_CONSUMED_CACHE: usize = 16_384;
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -107,8 +108,7 @@ impl fmt::Debug for CapabilityTokenService {
 
 impl Drop for CapabilityTokenService {
     fn drop(&mut self) {
-        self.key.fill(0);
-        compiler_fence(Ordering::SeqCst);
+        wipe_array(&mut self.key);
     }
 }
 

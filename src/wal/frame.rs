@@ -2,10 +2,11 @@
 //! and record serialization.
 
 use crate::algebra::HlcStamp;
+use crate::hardware::FormatBlock;
 use crate::manifold::{MemoryId, fast_crc32};
 
-/// Fixed 4 KiB WAL frame size (matches 4 KiB NVMe/filesystem sector).
-pub const FRAME_SIZE: usize = 4096;
+/// Size of a WAL frame. It is part of the file format, whatever the page size of the machine is.
+pub const FRAME_SIZE: usize = FormatBlock::WAL_FRAME.bytes();
 /// Fixed 48-byte frame header.
 pub const FRAME_HEADER_LEN: usize = 48;
 /// Maximum payload bytes inside a single 4 KiB frame.
@@ -363,7 +364,7 @@ pub struct FrameHeader {
 #[inline]
 pub fn compute_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("sse4.2") {
+    if crate::manifold::memory_id::crc32c_backend() == crate::simd::SimdTier::Sse42 {
         // SAFETY: runtime feature detection guards every CRC instruction.
         return unsafe { parallel_frame_crc(frame) };
     }
