@@ -13,11 +13,10 @@
 //!   entry would have been revoked before its memory was free for another. A [`Member`] is a box
 //!   that never gives away what is in it, so it cannot move either.
 //!
-//! What a thread keeps of a revoked entry is the addresses, until it needs the place for another
-//! one or ends.
+//! What a thread keeps of a revoked entry is the addresses, until it uses a new value or ends.
 
 use std::{
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     ops::Deref,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -25,6 +24,14 @@ use std::{
     },
     thread::LocalKey,
 };
+
+/// How many slices with a member in common can take turns without having their values made again.
+const KEPT: usize = 16;
+/// How many values a thread can find without a lock, a power of two. Many more than it mostly uses,
+/// so that they rarely want the same slot.
+const SLOTS: usize = 64;
+/// In how many slots a value can be.
+const PROBES: usize = 8;
 
 /// Something with a [`Member`] in it.
 pub(crate) trait HasMember {
@@ -60,16 +67,18 @@ impl<D, V> Member<D, V> {
         (&raw const *self.0).addr()
     }
 
-    /// Adds `entry`, and stops keeping the others that have this member. Without that, members
-    /// that are added one by one, with a value made after each, would leave one for every number of
-    /// them. A thread that has one of the others in its cache can go on using it.
+    /// Adds `entry`, and stops keeping the oldest others with this member if there are too many.
+    /// Without that, members that are added one by one, with a value made after each, would leave
+    /// one for every number of them. A thread that has one in its cache can use it until it adds
+    /// another.
     fn join(&self, entry: &Arc<Entry<V>>) {
         let mut entries = lock(&self.0.entries);
         entries.retain(|other| other.strong_count() > 0);
-        let others: Vec<_> = entries.iter().filter_map(Weak::upgrade).collect();
         entries.push(Arc::downgrade(entry));
+        let old = entries.len().saturating_sub(KEPT);
+        let old: Vec<_> = entries[..old].iter().filter_map(Weak::upgrade).collect();
         drop(entries);
-        others.iter().for_each(|other| other.let_go());
+        old.iter().for_each(|old| old.let_go());
     }
 }
 
@@ -163,18 +172,56 @@ impl<V> Entry<V> {
     }
 }
 
-/// The entries a thread used last. Which one goes where depends on the first member.
-pub(crate) struct Cache<V>([RefCell<Option<Arc<Entry<V>>>>; 4]);
+/// The entries a thread used last.
+pub(crate) struct Cache<V>([Slot<V>; SLOTS]);
+
+struct Slot<V> {
+    /// Tells most entries apart without looking at them.
+    key: Cell<u64>,
+    /// Borrowed while something looks at the value.
+    entry: RefCell<Option<Arc<Entry<V>>>>,
+}
 
 impl<V> Cache<V> {
     pub(crate) const fn new() -> Self {
-        Self([const { RefCell::new(None) }; 4])
+        Self([const { Slot { key: Cell::new(0), entry: RefCell::new(None) } }; SLOTS])
     }
 
+    /// Slices that share the first member mostly end with another one.
     #[inline]
-    fn slot(&self, first: usize) -> &RefCell<Option<Arc<Entry<V>>>> {
-        // The upper bits of the product depend on all bits of the address.
-        &self.0[((first as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62) as usize]
+    fn key<S: HasMember<Value = V>>(first: &S, last: &S) -> u64 {
+        let ends = first.member().address() ^ last.member().address().rotate_left(20);
+        (ends as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// The slots where the entry with `key` can be, the best one first.
+    #[inline]
+    fn slots(&self, key: u64) -> impl Iterator<Item = &Slot<V>> {
+        // The upper bits of the product depend on all bits of both addresses.
+        let start = (key >> 32) as usize;
+        (0..PROBES).map(move |i| &self.0[(start + i) % SLOTS])
+    }
+
+    /// Also drops the entries that are not kept any more, which this thread was the last to need.
+    fn insert(&self, key: u64, entry: Arc<Entry<V>>) {
+        let mut dropped = Vec::new();
+        for slot in &self.0 {
+            if let Ok(mut old) = slot.entry.try_borrow_mut()
+                && old.as_ref().is_some_and(|old| lock(&old.kept).is_none())
+            {
+                dropped.push(old.take());
+            }
+        }
+        let is_free = |slot: &&Slot<V>| slot.entry.try_borrow().is_ok_and(|old| old.is_none());
+        let slot = self.slots(key).find(is_free).or_else(|| self.slots(key).next());
+        if let Some(slot) = slot
+            && let Ok(mut old) = slot.entry.try_borrow_mut()
+        {
+            slot.key.set(key);
+            dropped.push(old.replace(entry));
+        }
+        // Now that no slot is borrowed.
+        drop(dropped);
     }
 }
 
@@ -187,24 +234,21 @@ pub(crate) fn with_value<S: HasMember, R>(
     make: impl FnOnce() -> S::Value,
     look: impl FnOnce(&S::Value) -> R,
 ) -> Option<R> {
-    let first = members.first()?.member().address();
+    let key = Cache::key(members.first()?, members.last()?);
     let mut look = Some(look);
-    // There is no cache while the thread ends, and none to use from within `look`.
+    // There is no cache while the thread ends.
     let result = cache.try_with(|cache| {
-        let slot = cache.slot(first).try_borrow().ok()?;
-        let value = slot.as_ref()?.value_for(members)?;
-        look.take().map(|look| look(value))
+        cache.slots(key).filter(|slot| slot.key.get() == key).find_map(|slot| {
+            let entry = slot.entry.try_borrow().ok()?;
+            let value = entry.as_ref()?.value_for(members)?;
+            look.take().map(|look| look(value))
+        })
     });
     if let Ok(Some(result)) = result {
         return Some(result);
     }
     let entry = find_or_make(members, make);
-    let _ = cache.try_with(|cache| {
-        let slot = cache.slot(first).try_borrow_mut();
-        let before = slot.ok().and_then(|mut slot| slot.replace(Arc::clone(&entry)));
-        // Dropped without borrowing the slot.
-        drop(before);
-    });
+    let _ = cache.try_with(|cache| cache.insert(key, Arc::clone(&entry)));
     let value = entry.value_for(members)?;
     look.map(|look| look(value))
 }
@@ -309,7 +353,9 @@ mod tests {
         assert_eq!(sum(&numbers), (210, false));
         numbers.swap(3, 9);
         assert_eq!(sum(&numbers), (210, true));
-        assert_eq!(live(), 1, "one was replaced");
+        assert_eq!(live(), 2);
+        numbers.swap(3, 9);
+        assert_eq!(sum(&numbers), (210, false), "both are kept");
         drop(numbers.remove(5));
         assert_eq!(live(), 0, "without waiting for the next call");
         assert_eq!(sum(&numbers), (204, true));
@@ -326,9 +372,24 @@ mod tests {
         for n in 0..50 {
             one.push(number(n));
             assert!(sum(&one).1);
-            assert_eq!(live(), 1);
+            assert!(live() <= KEPT + 1, "this thread has one that is not kept until the next call");
         }
         drop(one);
+        assert_eq!(live(), 0);
+
+        // Slices that take turns, with and without members in common.
+        let numbers: Vec<_> = (0..KEPT * 20).map(number).collect();
+        for step in [1, 20] {
+            for turn in 0..5 {
+                for i in 0..KEPT {
+                    let slice = &numbers[i * step..][..20];
+                    let (total, made) = sum(slice);
+                    assert_eq!(total, slice.iter().map(|n| *n.0).sum());
+                    assert!(!made || turn == 0, "slice {i} of step {step} was made again");
+                }
+            }
+        }
+        drop(numbers);
         assert_eq!(live(), 0);
 
         // Another thread has it in its cache, does not end, and does nothing.

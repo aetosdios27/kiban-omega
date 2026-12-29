@@ -5,6 +5,7 @@
 //! taskset -c 2 target/release/examples/secret_scan_bench            # every case, CSV on stdout
 //! taskset -c 2 target/release/examples/secret_scan_bench known      # by number of known secrets
 //! taskset -c 2 target/release/examples/secret_scan_bench hot        # one buffer over and over
+//! taskset -c 2 target/release/examples/secret_scan_bench turns      # several slices of secrets
 //! taskset -c 2 target/release/examples/secret_scan_bench loop detect code 4096 0 benign 3000
 //! ```
 //!
@@ -385,6 +386,31 @@ fn measure(cases: &[Case], hot: bool) {
     }
 }
 
+/// One text and several slices of 83 secrets, a different one for every call.
+fn turns() {
+    let sets: Vec<_> = (0..32).map(|_| known_secrets(83).1).collect();
+    let text = &SENTENCES[0][..64];
+    println!("slices,count,ns_min");
+    for count in [1, 2, 4, 8, 16, 32] {
+        let separate: Vec<_> = sets[..count].iter().map(|set| &set[..]).collect();
+        let same_first: Vec<_> = (0..count).map(|i| &sets[0][..83 - i]).collect();
+        for (name, slices) in [("separate", separate), ("same_first", same_first)] {
+            // More than 16 that share a secret are made again every time.
+            if name == "same_first" && count > 16 {
+                continue;
+            }
+            let ns = (0..RUNS).map(|_| {
+                let start = Instant::now();
+                for known in slices.iter().cycle().take(20_000) {
+                    black_box(contains_secret_with_known(black_box(text), black_box(known)));
+                }
+                start.elapsed().as_secs_f64() * 1e9 / 20_000.
+            });
+            println!("{name},{count},{:.2}", ns.fold(f64::MAX, f64::min));
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map_or("all", String::as_str);
@@ -461,6 +487,7 @@ fn main() {
                 });
             }
         }
+        "turns" => return turns(),
         // One case for a fixed time, to look at with `perf stat` or `perf record`.
         "loop" => {
             let [_, op, corpus, size, known, text, ms] = &args[..] else {

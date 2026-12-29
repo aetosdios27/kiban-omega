@@ -384,8 +384,9 @@ impl std::fmt::Debug for SecretRegistry {
 
 /// Calls `look` with the list for `known`, which is made now if there is none.
 ///
-/// The list goes as soon as one of the secrets does. Slices that start with the same secret and take
-/// turns get a new list each time, and are better off with a [`SecretRegistry`] each.
+/// The list goes as soon as one of the secrets does. If more than 16 slices take turns that have a
+/// secret in common, they get a new list each time, and are better off with a [`SecretRegistry`]
+/// each.
 #[inline]
 fn with_list<R>(known: &[KnownSecret], look: impl FnOnce(Known<'_>) -> R) -> Option<R> {
     thread_local! {
@@ -1824,16 +1825,17 @@ mod tests {
         for i in 0..20 {
             known.push(secret(i));
             assert!(has(i, &known) && has(0, &known) && !has(i + 1, &known));
-            assert_eq!(lists(&known, 0), (1, 1), "with {i} secrets");
+            assert_eq!(lists(&known, 0).1, (i + 1).min(16), "with {} secrets", i + 1);
         }
         for at in [7, 18, 0] {
-            // It is gone with the secret, not only with the next scan.
+            // They are gone with the secret, not only with the next scan. All lists start with the
+            // first secret, so those with one after `at` had that one too.
             known.remove(at);
-            assert!((0..known.len()).all(|i| lists(&known, i) == (0, 0)), "without secret {at}");
+            assert!((at..known.len()).all(|i| lists(&known, i) == (0, 0)), "without secret {at}");
             assert!(has(3, &known));
         }
-        // Lists that share a secret are not both kept, but both stay in the cache of the thread.
-        assert!(has(3, &known[1..]) && has(3, &known) && lists(&known, 5).1 == 1);
+        // Lists that share a secret are both kept.
+        assert!(has(3, &known[1..]) && has(3, &known) && lists(&known, 5) == (2, 2));
         // A clone starts without one, and does not end that of the original.
         let clone = known.clone();
         assert!(lists(&clone, 0) == (0, 0) && has(3, &clone));
