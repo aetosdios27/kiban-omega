@@ -114,7 +114,6 @@ The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 * **CoW memory branches & crash-atomic merges.** Fork an agent's memory in `O(1)` (`fork_memory_branch` / `fork_memory_branches`, 262,144 live forks in 2.0 ms / `7.6 ns` each, 14 MB RAM), isolate speculative subagent writes, discard losers in nanoseconds (`0.145 µs` p50), and merge winners durably to disk (`522 µs` p50, or `17.5–34 µs/branch` in a batch) with exact `btx:m`/`btx:d`/`btx:ok` crash recovery. Unmerged branches live in RAM and vanish on crash.
 * **Pre-WAL secret guard & taint quarantine.** A single-pass AVX2 scanner (`44 ps/byte` on 4 KB prose, `190–293 ps/byte` on `snake_case` code with up to 500 registered secrets; scalar fallback on ARM/macOS) screens cognitive text and metadata before WAL writes in `Redact` or fail-closed `Reject` mode. Untrusted inputs (`put_memory_quarantined`) land in a tainted branch that cannot merge into `main` without explicit promotion (`PromotionGate`). Note: this is a pre-write DLP scrubber, not encryption at rest, and `KPR1` provenance uses a symmetric keyed-BLAKE3 MAC rather than asymmetric signatures.
 * **Portable `.kbn` archives, `O(Δ)` IBLT sync & local UI.** Export/import keyed-BLAKE3 `KBN1` snapshots, reconcile peers via Rateless IBLT + incremental `LtHash` (`sync_agents_iblt`), and inspect a local store in the browser with `kiban-cli ui` (loopback-only, hash-CSP, CSRF token).
-* **500-question LongMemEval-S & chaos bench board.** See [`tools/bench_board/`](tools/bench_board/README.md) for full unmodified 500q text (`97.6%` R@5, `99.0%` R@10, `0.321 ms` p99 vs SQLite FTS5 `1.336 ms`) and 120q dense (`88.3%` R@1, `96.7%` R@5, `0.919` MRR, `0.312 ms` p99 vs `sqlite-vec` `1.777 ms`) results, plus [`tools/kiban_chaos/`](tools/kiban_chaos/README.md).
 * **It can run in little RAM.** With `low_memory: true` the texts and the exact embeddings stay in a file, and searches return the same results. 100,000 memories with 384-dimensional embeddings then take 88 MiB of RAM instead of 341. The store needs more than twice the disk while it is open.
 
 ### How it compares
@@ -138,7 +137,16 @@ How well does the combined search work on real questions? [HERB](https://arxiv.o
 
 All three got the same text and vectors. After an earlier run, the way the signals are combined was changed to a standard formula (reciprocal rank fusion), with nothing fitted to these questions. Later, words began to match in any form (`benchmarks` finds `benchmark`). That was done for short notes; here it found more in the top 10 (37.1% to 39.5%) and a little less in the top 50 (71.4% to 69.6%).
 
-On 60 questions from LongMemEval, a benchmark of long chats, kiban-omega had the right session in its top 5 for 95.0%, against 93.3% for vectors and 91.7% for vectors and BM25, but 60 questions are too few to call that a win. These numbers are about finding the right memories. How much better a model answers with them is not measured yet.
+[LongMemEval-S](https://arxiv.org/abs/2410.10813) asks 500 questions, each about its own history of some 48 long chats. How often a chat with the answer was among the results, by words alone:
+
+| 500 questions | first | in the top 5 | in the top 10 | search, p50 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| kiban-omega | 86.6% | **97.6%** | 99.0% | **0.20 ms** | **0.32 ms** |
+| SQLite FTS5 | **87.2%** | 97.2% | 99.0% | 0.43 ms | 1.34 ms |
+
+That is a tie at finding the chat, as 0.4 points are 2 questions, and a win on speed. SQLite takes in the chats about twice as fast. With vectors as well, on 120 of the questions, kiban-omega had the chat in its top 5 for 96.7% and SQLite with sqlite-vec for 95.0%, but SQLite had all of them in its top 10, against 97.5%. The [bench board](tools/bench_board/README.md) has every number and how to repeat them.
+
+These results are about finding the right memories. How much better a model answers with them is not measured yet.
 
 ### From Python, or any MCP client
 
