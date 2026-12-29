@@ -64,6 +64,94 @@ global options, before or after the command:
 HOST_RETRY_SECS = 5.0
 MAX_K = 1000
 
+_LOGO_ROWS = (
+    "....345565....",
+    "..3479999887..",
+    ".3599....9898.",
+    ".489......899.",
+    "459........895",
+    "569........795",
+    "579........896",
+    "379........993",
+    ".599......696.",
+    "..7796..3499..",
+    "566799..579779",
+    "899999..999999",
+)
+_ORANGE = (0xFF, 0x47, 0x19)
+_EMBER = (0x90, 0x2C, 0x12)
+_MUTED = (0x8E, 0x8E, 0x93)
+_DIM = (0x6C, 0x6C, 0x70)
+_GREEN = (0x3F, 0xAE, 0x78)
+_AMBER = (0xE3, 0xB0, 0x4B)
+_VERSION = "0.4.1"
+
+
+def _is_for_people(as_json: bool = False) -> bool:
+    if as_json:
+        return False
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM") == "dumb":
+        return False
+    isatty = getattr(sys.stdout, "isatty", None)
+    return bool(isatty and isatty())
+
+
+def _fg(rgb: Tuple[int, int, int]) -> str:
+    return f"\x1b[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+
+
+def _bg(rgb: Tuple[int, int, int]) -> str:
+    return f"\x1b[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+
+
+def _logo_tone(ch: str) -> Optional[Tuple[int, int, int]]:
+    if not ("0" <= ch <= "9"):
+        return None
+    level = ord(ch) - ord("0")
+    return (
+        (_EMBER[0] * (9 - level) + _ORANGE[0] * level) // 9,
+        (_EMBER[1] * (9 - level) + _ORANGE[1] * level) // 9,
+        (_EMBER[2] * (9 - level) + _ORANGE[2] * level) // 9,
+    )
+
+
+def _half_blocks(top: str, bottom: str) -> str:
+    parts: List[str] = []
+    for t_ch, b_ch in zip(top, bottom):
+        t_rgb = _logo_tone(t_ch)
+        b_rgb = _logo_tone(b_ch)
+        if t_rgb is None and b_rgb is None:
+            parts.append(" ")
+        elif t_rgb is not None and b_rgb is None:
+            parts.append(f"{_fg(t_rgb)}▀\x1b[0m")
+        elif t_rgb is None and b_rgb is not None:
+            parts.append(f"{_fg(b_rgb)}▄\x1b[0m")
+        elif t_rgb == b_rgb:
+            parts.append(f"{_fg(t_rgb)}█\x1b[0m")
+        else:
+            assert t_rgb is not None and b_rgb is not None
+            parts.append(f"{_fg(t_rgb)}{_bg(b_rgb)}▀\x1b[0m")
+    return "".join(parts)
+
+
+def render_omega_header(subtitle: str = "local agent memory · zero cloud · git-native") -> str:
+    lines = [
+        "",
+        f"\x1b[1mkiban\x1b[0m {_fg(_MUTED)}{_VERSION}\x1b[0m",
+        f"{_fg(_MUTED)}{sanitize_terminal(subtitle)}\x1b[0m",
+        f"{_fg(_DIM)}kiban writes files; git moves them\x1b[0m",
+        "",
+        "",
+    ]
+    out = [""]
+    for i in range(0, len(_LOGO_ROWS), 2):
+        art = _half_blocks(_LOGO_ROWS[i], _LOGO_ROWS[i + 1])
+        text = lines[i // 2]
+        out.append(f"{art}   {text}".rstrip())
+    return "\n".join(out) + "\n\n"
+
 _TERMINAL_ESCAPES = re.compile(
     r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?"
     r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f]).*?(?:\x07|\x9c|\x1b\\|\Z)"
@@ -90,6 +178,8 @@ def sanitize_terminal(value: Any) -> str:
 
 
 def print_help() -> None:
+    if _is_for_people(False):
+        sys.stdout.write(render_omega_header())
     sys.stdout.write(HELP_TEXT)
 
 
@@ -403,26 +493,51 @@ def _cmd_search(
     if args.as_json:
         _emit_json({"hits": rows})
     else:
+        pretty = _is_for_people(False)
         for row in rows:
             content = row.get("content")
             content_text = "" if content is None else sanitize_terminal(content)
             score = row.get("score")
             score_text = f"{score:.4f}" if isinstance(score, (int, float)) else "-"
             vis = row.get("visibility")
+            mid = sanitize_terminal(row.get("memory_id"))
             if vis == "repo":
-                tags = ["repo"]
-                if row.get("staleness") not in (None, "none", "fresh"):
-                    tags.append(str(row["staleness"]))
-                if row.get("disagreement"):
-                    tags.append("disagreement")
-                tag_str = " ".join(f"[{sanitize_terminal(t)}]" for t in tags)
-                sys.stdout.write(
-                    f"{score_text} {sanitize_terminal(row.get('memory_id'))} {tag_str} :: {content_text}\n"
-                )
+                stale = row.get("staleness")
+                if pretty:
+                    badges = [f"{_fg(_ORANGE)}[repo]\x1b[0m"]
+                    if stale == "fresh":
+                        badges.append(f"{_fg(_GREEN)}[fresh]\x1b[0m")
+                    elif stale not in (None, "none"):
+                        badges.append(f"{_fg(_AMBER)}[{sanitize_terminal(stale)}]\x1b[0m")
+                    if row.get("disagreement"):
+                        badges.append(f"{_fg(_AMBER)}[disagreement]\x1b[0m")
+                    scope_key = ""
+                    if row.get("scope") and row.get("key"):
+                        scope_key = f" {_fg(_MUTED)}{sanitize_terminal(row['scope'])}/{sanitize_terminal(row['key'])}\x1b[0m"
+                    sys.stdout.write(
+                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid[:12]}\x1b[0m {' '.join(badges)}{scope_key}\n"
+                        f"  {content_text}\n"
+                    )
+                else:
+                    tags = ["repo"]
+                    if stale not in (None, "none", "fresh"):
+                        tags.append(str(stale))
+                    if row.get("disagreement"):
+                        tags.append("disagreement")
+                    tag_str = " ".join(f"[{sanitize_terminal(t)}]" for t in tags)
+                    sys.stdout.write(
+                        f"{score_text} {mid} {tag_str} :: {content_text}\n"
+                    )
             else:
-                sys.stdout.write(
-                    f"{score_text} {sanitize_terminal(row.get('memory_id'))} :: {content_text}\n"
-                )
+                if pretty:
+                    sys.stdout.write(
+                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid[:12]}\x1b[0m {_fg(_DIM)}[private]\x1b[0m\n"
+                        f"  {content_text}\n"
+                    )
+                else:
+                    sys.stdout.write(
+                        f"{score_text} {mid} :: {content_text}\n"
+                    )
     return 0
 
 
@@ -713,6 +828,8 @@ def _cmd_doctor(store_dir: str, as_json: bool) -> int:
     if as_json:
         _emit_json(report)
     else:
+        if _is_for_people(False):
+            sys.stdout.write(render_omega_header("store & host diagnostics"))
         store = report["store"]
         host = report["host"]
         lock = report["lock"]
