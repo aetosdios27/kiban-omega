@@ -129,8 +129,8 @@ impl MemoryId {
 
 /// Fast deterministic CRC32C (Castagnoli) over a byte slice.
 ///
-/// Uses hardware `crc32` (`sse4.2`) on x86-64 when available, with a 100%
-/// bit-identical portable scalar table fallback.
+/// Uses hardware `crc32` (`sse4.2`) on x86-64 and `crc32c` on aarch64 when
+/// available, with a 100% bit-identical portable scalar table fallback.
 #[inline]
 pub fn fast_crc32(data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
@@ -138,6 +138,13 @@ pub fn fast_crc32(data: &[u8]) -> u32 {
         if std::arch::is_x86_feature_detected!("sse4.2") {
             // SAFETY: `sse4.2` verified at runtime.
             return unsafe { crc32c_sse42(data) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: `crc` verified at runtime.
+            return unsafe { crc32c_armv8(data) };
         }
     }
     crc32c_scalar(data)
@@ -173,4 +180,28 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
         crc32 = _mm_crc32_u8(crc32, b);
     }
     !crc32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_armv8(data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+
+    let mut crc: u32 = !0;
+    let (chunks, mut rem) = data.as_chunks::<8>();
+    for ch in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(*ch));
+    }
+    if let Some((word, rest)) = rem.split_first_chunk::<4>() {
+        crc = __crc32cw(crc, u32::from_le_bytes(*word));
+        rem = rest;
+    }
+    if let Some((half, rest)) = rem.split_first_chunk::<2>() {
+        crc = __crc32ch(crc, u16::from_le_bytes(*half));
+        rem = rest;
+    }
+    if let Some(&byte) = rem.first() {
+        crc = __crc32cb(crc, byte);
+    }
+    !crc
 }
