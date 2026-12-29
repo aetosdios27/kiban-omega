@@ -12,6 +12,11 @@ The host greets with `GREETING`. Then every line is a JSON-RPC 2.0 request and g
 - `diff` (`branch_id`): what a branch would change, with both sides
 - `blame` (`memory_id`, `agent_id`): a memory with its provenance and entities
 - `activity` (`recent`): counts for each day and the last entries of `activity.log`
+- `search` (`query`, `agent_id`, `k`, optional `as_of_valid`/`as_of_tx`): lexical/time-travel search
+- `fact_history` (`fact_key`, `agent_id`): every version of a fact, newest first
+- `stats`: storage statistics
+- `forget` (`memory_ids`, `agent_id`): delete memory ids and purge their bytes from disk
+- `forget_fact` (`fact_key`, `agent_id`): erase every version of a fact from disk
 
 While somebody is connected, the host stays.
 """
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import socket
 import threading
@@ -35,6 +41,9 @@ from .sessions import Roster
 INSPECT_SOCKET = "inspect.sock"
 GREETING = b"kiban-omega-inspect 1\n"
 MAX_REQUEST = 64 * 1024
+MAX_CONNECTIONS = 16
+MAX_FORGET_IDS = 1000
+CALL_TIMEOUT_SECS = 10.0
 NOT_FOUND = -32001
 
 
@@ -52,10 +61,12 @@ class Inspector:
         roster: Roster,
         activity: ActivityLog,
         info: Dict[str, Any],
+        write_guard: Callable[[], ContextManager[Any]] = contextlib.nullcontext,
     ) -> None:
         """`branches` has what the host knows of each live branch, and it may change any time."""
         self.db, self.branches, self.roster, self.activity = db, branches, roster, activity
         self.info = info
+        self.write_guard = write_guard
         self.methods: Dict[str, Callable[[Dict[str, Any]], Any]] = {
             "status": self._status,
             "clients": lambda _: {"clients": roster.describe()},
@@ -66,6 +77,11 @@ class Inspector:
                 "host_session_id": activity.host_session_id,
                 **activity.summary(_int(params, "recent", MAX_RECENT + 1, 50)),
             },
+            "search": self._search,
+            "fact_history": self._fact_history,
+            "stats": lambda _: self.db.stats(),
+            "forget": self._forget,
+            "forget_fact": self._forget_fact,
         }
 
     def answer(self, line: bytes) -> bytes:
@@ -124,6 +140,73 @@ class Inspector:
             raise KeyError(memory_id)
         return report
 
+    def _search(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _int(params, "agent_id", 2**32, 0)
+        query = _string(params, "query", allow_empty=True)
+        k = _int(params, "k", 1001, 10)
+        if k <= 0:
+            raise _BadParams("k must be between 1 and 1000")
+        as_of_valid = _finite_or_none(params, "as_of_valid")
+        as_of_tx = _finite_or_none(params, "as_of_tx")
+        hits = self.db.search_cognitive(
+            agent_id,
+            query,
+            k=k,
+            as_of_valid=as_of_valid,
+            as_of_tx=as_of_tx,
+        )
+        rows = []
+        for hit in hits:
+            raw = self.db.get_id(hit["memory_id"])
+            rows.append(
+                {
+                    "memory_id": hit["memory_id"].to_hex(),
+                    "score": round(hit["score"], 4),
+                    "superseded": hit["superseded"],
+                    "content": None if raw is None else raw.decode("utf-8", errors="replace"),
+                }
+            )
+        return {"hits": rows}
+
+    def _fact_history(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _int(params, "agent_id", 2**32, 0)
+        fact_key = _fact_key(params)
+        return {"fact_key": fact_key, "versions": self.db.fact_history(agent_id, fact_key)}
+
+    def _forget(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _int(params, "agent_id", 2**32, 0)
+        raw_ids = params.get("memory_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise _BadParams("memory_ids must be a non-empty list")
+        if len(raw_ids) > MAX_FORGET_IDS:
+            raise _BadParams(f"memory_ids must have at most {MAX_FORGET_IDS} entries")
+        ids: List[MemoryId] = []
+        for raw in raw_ids:
+            if not isinstance(raw, str) or "\0" in raw:
+                raise _BadParams("memory_ids must be 32 hex digit strings")
+            try:
+                ids.append(MemoryId.from_hex(raw))
+            except ValueError:
+                raise _BadParams("memory_ids must be 32 hex digit strings") from None
+        forgotten, not_found = [], []
+        with self.write_guard():
+            for mem_id in ids:
+                if self.db.delete_memory(agent_id, mem_id) is None:
+                    not_found.append(mem_id.to_hex())
+                else:
+                    forgotten.append(mem_id.to_hex())
+            self.db.purge_deleted()
+            self.db.sync_all()
+        return {"forgotten": forgotten, "not_found": not_found}
+
+    def _forget_fact(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _int(params, "agent_id", 2**32, 0)
+        fact_key = _fact_key(params)
+        with self.write_guard():
+            deleted = self.db.forget_fact(agent_id, fact_key)
+            self.db.sync_all()
+        return {"fact_key": fact_key, "deleted": [mid.to_hex() for mid in deleted]}
+
 
 def _int(params: Dict[str, Any], name: str, end: int, default: Optional[int] = None) -> int:
     value = params.get(name, default)
@@ -132,15 +215,44 @@ def _int(params: Dict[str, Any], name: str, end: int, default: Optional[int] = N
     return value
 
 
+def _string(params: Dict[str, Any], name: str, *, allow_empty: bool = False) -> str:
+    value = params.get(name)
+    if not isinstance(value, str) or "\0" in value:
+        raise _BadParams(f"{name} must be a string without NUL bytes")
+    if not allow_empty and not value.strip():
+        raise _BadParams(f"{name} must be a non-empty string")
+    return value
+
+
+def _fact_key(params: Dict[str, Any]) -> str:
+    return _string(params, "fact_key").strip()
+
+
+def _finite_or_none(params: Dict[str, Any], name: str) -> Optional[float]:
+    value = params.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _BadParams(f"{name} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise _BadParams(f"{name} must be a finite number")
+    return number
+
+
 def _error(code: int, message: str) -> Dict[str, Any]:
     return {"error": {"code": code, "message": message}}
 
 
 class InspectionServer:
-    """Has a thread for each connection. Close it before the store."""
+    """Has a thread for each connection, at most `MAX_CONNECTIONS`. Close before the store."""
 
     def __init__(
-        self, inspector: Inspector, directory: str, socket_path: Callable[..., ContextManager[str]]
+        self,
+        inspector: Inspector,
+        directory: str,
+        socket_path: Callable[..., ContextManager[str]],
+        max_connections: int = MAX_CONNECTIONS,
     ) -> None:
         self.inspector = inspector
         self._path = os.path.join(directory, INSPECT_SOCKET)
@@ -148,6 +260,7 @@ class InspectionServer:
         self._closed = False
         self._lock = threading.Lock()  # For `_conns`.
         self._conns: Dict[socket.socket, threading.Thread] = {}
+        self._slots = threading.BoundedSemaphore(max_connections)
         self._listener = socket.socket(socket.AF_UNIX)
         try:
             with contextlib.suppress(FileNotFoundError):
@@ -179,10 +292,14 @@ class InspectionServer:
                     return
                 time.sleep(0.05)  # Too many open files, perhaps. That passes.
                 continue
+            if not self._slots.acquire(blocking=False):
+                conn.close()  # Too many watchers already.
+                continue
             thread = threading.Thread(target=self._serve, args=(conn,), daemon=True)
             with self._lock:
                 if self._closed:
                     conn.close()
+                    self._slots.release()
                     return
                 self._conns[conn] = thread
                 thread.start()
@@ -205,6 +322,7 @@ class InspectionServer:
             with self._lock:
                 self._conns.pop(conn, None)
             conn.close()
+            self._slots.release()
 
     def close(self) -> None:
         """Nobody here uses the store any more when this returns."""
@@ -236,10 +354,14 @@ class InspectionClient:
     """`with InspectionClient(directory) as host: host.call("diff", branch_id=1)`. Raises an
     `OSError` if no host has the store open."""
 
-    def __init__(self, directory: str) -> None:
+    def __init__(self, directory: str, timeout: float = CALL_TIMEOUT_SECS) -> None:
         from .shared import socket_path
 
+        if timeout <= 0 or not math.isfinite(timeout):
+            raise ValueError("timeout must be a positive finite number")
+        self.timeout = float(timeout)
         self._sock = socket.socket(socket.AF_UNIX)
+        self._sock.settimeout(self.timeout)
         try:
             with socket_path(directory, INSPECT_SOCKET) as path:
                 self._sock.connect(path)
@@ -259,8 +381,14 @@ class InspectionClient:
 
     def call(self, method: str, **params: Any) -> Any:
         req = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-        self._sock.sendall(json.dumps(req).encode() + b"\n")
-        line = self._replies.readline()
+        self._sock.settimeout(self.timeout)
+        try:
+            self._sock.sendall(json.dumps(req).encode() + b"\n")
+            line = self._replies.readline()
+        except TimeoutError:
+            raise TimeoutError(
+                f"inspection host did not answer {method!r} within {self.timeout:g}s"
+            ) from None
         if not line.endswith(b"\n"):
             raise ConnectionError("the host stopped")
         reply = json.loads(line)
