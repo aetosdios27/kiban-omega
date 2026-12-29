@@ -351,9 +351,32 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                     self.assertNotIn(b"Residence is Berlin.", raw)
                     self.assertNotIn(b"Residence is Oslo.", raw)
 
-            git_out = run_json("git-branch", "--repo", str(Path(__file__).resolve().parents[3]))
-            self.assertEqual(git_out["git_branch"], "feat/hyperion-security-core")
-            self.assertTrue(git_out["kiban_scope"].endswith(f":{git_out['git_branch']}"))
+            demo_repo = Path(tmp) / "demo-repo"
+            demo_repo.mkdir()
+            subprocess.run(
+                ["git", "init", "-q", "-b", "feat/demo-branch"],
+                cwd=demo_repo,
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=kiban-test",
+                    "-c",
+                    "user.email=test@kiban.local",
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "init",
+                ],
+                cwd=demo_repo,
+                check=True,
+            )
+            git_out = run_json("git-branch", "--repo", str(demo_repo))
+            self.assertEqual(git_out["git_branch"], "feat/demo-branch")
+            self.assertEqual(git_out["kiban_scope"], "demo-repo:feat/demo-branch")
 
     def test_mcp_session_over_stdio(self) -> None:
         """What a client like Claude does: the real process, text only, no embeddings."""
