@@ -1,4 +1,4 @@
-//! Overwrites memory that held parts of secrets before the allocator gets it back.
+//! Overwrites memory that held secrets, or parts of them, before something else gets it.
 //!
 //! A plain `fill(0)` right before a `drop` is a dead store, which the compiler may leave out. A
 //! fence does not change that for memory whose address never left the function. Volatile writes
@@ -18,6 +18,12 @@ unsafe impl Wipe for u8 {}
 unsafe impl Wipe for u32 {}
 // SAFETY: as above.
 unsafe impl Wipe for u64 {}
+
+/// Zeroes `values`, where they are. Copies that were made of them before stay.
+pub(crate) fn wipe_array<T: Wipe, const N: usize>(values: &mut [T; N]) {
+    // SAFETY: the array is borrowed for writing, and zeros are valid for its elements.
+    unsafe { zero(values.as_mut_ptr().cast(), size_of::<[T; N]>()) }
+}
 
 /// Zeroes all of the memory `values` owns, also what is not in use, where removed elements can be.
 pub(crate) fn wipe_vec<T: Wipe>(values: &mut Vec<T>) {
@@ -65,6 +71,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn arrays_are_wiped_whole_and_alone() {
+        // 13 is no multiple of the eight bytes that are written at once.
+        let mut keys = [[7_u8; 13]; 3];
+        wipe_array(&mut keys[1]);
+        assert_eq!(keys, [[7; 13], [0; 13], [7; 13]]);
+        let mut words = [u32::MAX; 5];
+        wipe_array(&mut words);
+        assert_eq!(words, [0; 5]);
     }
 
     #[test]
