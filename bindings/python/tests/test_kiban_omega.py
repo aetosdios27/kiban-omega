@@ -408,7 +408,13 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
 
                 hits = c.tool("search", query="where does Jonas live")["hits"]
                 self.assertEqual(hits[0]["content"], "Jonas moved to Oslo. \u2603")
-                self.assertEqual({h["memory_id"]: h["superseded"] for h in hits}[old["memory_id"]], True)
+                self.assertNotIn(old["memory_id"], {h["memory_id"] for h in hits})
+                with_old = c.tool(
+                    "search", query="where does Jonas live", include_superseded=True
+                )["hits"]
+                self.assertEqual(
+                    {h["memory_id"]: h["superseded"] for h in with_old}[old["memory_id"]], True
+                )
                 self.assertFalse(any("secret" in h["content"] for h in hits))
                 self.assertEqual(
                     c.tool("search", query="cargo")["hits"][0]["content"],

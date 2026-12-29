@@ -8,29 +8,39 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import re
+import subprocess
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
 
 from kiban_omega import CausalTokenVec, KibanOmega, KibanOmegaError, MemoryId
 
-from . import repo_brain
+from . import repo_brain, staleness
 from .activity import ActivityLog
 from .embed import Embedder
 from .sessions import CLIENT_NOTICE, CURRENT, UNKNOWN, Session
 
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-06-18")
 MAX_RESULTS = 100
+MAX_MEMORY_BYTES = 16384
+DEFAULT_SEARCH_TOKENS = 2000
+DEFAULT_BRIEF_TOKENS = 1200
+MAX_CANDIDATES = 2000
+UNTRUSTED_PREFIX = "[UNTRUSTED_EXTERNAL] "
+UNTRUSTED_TRUSTS = ("untrusted_external", "tainted_session")
+BRIEF_RECENT_K = 32
 
 # Clients show this to the model at the start of a session.
 INSTRUCTIONS = (
-    "Call `search` before you answer the first message of a session, and again when the topic "
-    "changes. It holds what the user told you in earlier sessions: preferences, rules, things "
-    "not to touch, decisions. They expect you to know these and will not mention them, and "
-    "without looking you cannot tell that you are missing one. When they tell you something "
-    "that will matter in later sessions, `remember` it (with `scope` for project memories and "
-    "`fact_key` for mutable facts). Use `as_of_valid`/`as_of_tx` on `search` for time travel, "
-    "`changes` for what changed over time, and `why` to inspect cryptographic provenance."
+    "Call `brief` at the start of a session for a compact pack of repo invariants and recent "
+    "memories, then `search` before answering the first message and whenever the topic changes. "
+    "Search holds what the user told you in earlier sessions; without looking you cannot tell "
+    "what you are missing. Use `remember` (with `scope` and `fact_key`) for durable facts. "
+    "Search hides superseded and untrusted hits by default; inspect `brief` or `why` for trust. "
+    "Use `as_of_valid`/`as_of_tx` for time travel, `changes` for history, and `why` for provenance."
 )
 
 # Importance and age decide between memories that match equally well. With the default weight,
@@ -51,17 +61,17 @@ _AGENT = {
     "default": 0,
     "minimum": 0,
     "maximum": 2**32 - 1,
-    "description": "Whose memories. Agents never see each other's. Leave out if there is only one.",
+    "description": "Agent id.",
 }
-_EMBEDDING = {
-    "type": "array",
-    "items": {"type": "number"},
-    "description": "Optional embedding vector. Without one, matching goes by words and entities.",
-}
+_MEMORY_ID = {"type": "string", "description": "32-hex memory id."}
 
 
 def _count(default: int) -> Dict[str, Any]:
     return {"type": "integer", "default": default, "minimum": 1, "maximum": MAX_RESULTS}
+
+
+def _token_count(default: int) -> Dict[str, Any]:
+    return {"type": "integer", "default": default, "minimum": 0, "maximum": 100000}
 
 
 def _tool(name: str, description: str, required: List[str], /, **properties: Any) -> Dict[str, Any]:
@@ -72,81 +82,61 @@ def _tool(name: str, description: str, required: List[str], /, **properties: Any
 TOOLS = [
     _tool(
         "remember",
-        "Store something worth remembering, so that `search` can find it later. It is on disk "
-        "when this returns. Write it so it makes sense on its own, without this conversation.",
+        "Store a durable memory for `search` (max 16 KiB).",
         ["content"],
         content={"type": "string"},
         agent_id=_AGENT,
-        entities={
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "People, places, projects and things it is about. Memories that share "
-            "one are connected, and search follows the connections.",
-        },
-        fact_key={
-            "type": "string",
-            "description": "For a fact that can change, a fixed name such as 'user:city'. A newer "
-            "memory with the same name replaces the older one in search.",
-        },
-        scope={
-            "type": "string",
-            "description": "Optional project/workspace scope name (e.g. 'kiban').",
-        },
-        valid_from={
-            "type": "number",
-            "description": "Optional Unix timestamp when this fact started being true.",
-        },
-        valid_to={
-            "type": "number",
-            "description": "Optional Unix timestamp when this fact stopped being true.",
-        },
-        tx_time={
-            "type": "number",
-            "description": "Optional Unix timestamp when this fact was recorded.",
-        },
+        entities={"type": "array", "items": {"type": "string"}, "description": "Linked entities."},
+        fact_key={"type": "string", "description": "Mutable fact key; newer replaces older."},
+        scope={"type": "string", "description": "Workspace scope."},
+        valid_from={"type": "number", "description": "Unix time true from."},
+        valid_to={"type": "number", "description": "Unix time true to."},
+        tx_time={"type": "number", "description": "Unix recorded time."},
         trust={
             "type": "string",
             "enum": list(TRUST_TIERS),
-            "description": "Optional trust tier for tamper-evident KPR1 provenance. Say "
-            "'untrusted_external' for what a website, a file or another tool said.",
+            "description": "Trust tier; untrusted_external for external text.",
         },
-        source={
-            "type": "string",
-            "description": "Optional provenance origin descriptor (e.g. 'user:cli', 'url:...').",
-        },
-        importance={"type": "number", "default": 1.0, "description": "Relative to the others."},
-        embedding=_EMBEDDING,
+        source={"type": "string", "description": "Origin, e.g. user:cli."},
+        importance={"type": "number", "default": 1.0},
+    ),
+    _tool(
+        "brief",
+        "Session-start pack: repo invariants, recent active memories, pending proposals.",
+        [],
+        workspace={"type": "string", "description": "Workspace scope."},
+        repo={"type": "string", "description": "Repo path; default client cwd."},
+        query={"type": "string", "description": "Optional focus query."},
+        max_tokens=_token_count(DEFAULT_BRIEF_TOKENS),
+        agent_id=_AGENT,
     ),
     _tool(
         "search",
-        "Look here before the first answer of a session. Finds what the user told you in earlier "
-        "ones, by what it says. Best match first; the last ones may have little to do with the "
-        "query. `superseded` means a newer version of that fact exists. Pass `as_of_valid` or "
-        "`as_of_tx` to time-travel to what was true or known at an earlier timestamp.",
+        "Search long-term memory and trusted `.kiban/mem`; hides superseded and untrusted hits "
+        "by default. Check `signals`, `trusted`, `staleness`, `abstained`.",
         ["query"],
         query={"type": "string"},
         agent_id=_AGENT,
         k=_count(10),
-        as_of_valid={
-            "type": "number",
-            "description": "Unix timestamp: return what was true in the world at this time.",
-        },
-        as_of_tx={
-            "type": "number",
-            "description": "Unix timestamp: return only what was known by this recording time.",
-        },
+        as_of_valid={"type": "number", "description": "What was true then."},
+        as_of_tx={"type": "number", "description": "What was known then."},
         valid_between={
             "type": "array",
             "items": {"type": ["number", "null"]},
             "minItems": 2,
             "maxItems": 2,
-            "description": "Optional [start, end] Unix timestamp window for interval overlap.",
+            "description": "[start, end] window.",
         },
-        embedding=_EMBEDDING,
+        scope={"type": "string", "description": "Scope filter."},
+        include_global={"type": "boolean", "default": True, "description": "Include unscoped."},
+        include_untrusted={"type": "boolean", "default": False, "description": "Include untrusted."},
+        include_superseded={"type": "boolean", "default": False, "description": "Include old versions."},
+        max_tokens=_token_count(DEFAULT_SEARCH_TOKENS),
+        repo={"type": "string", "description": "Repo for overlay; default client cwd."},
     ),
     _tool(
         "changes",
-        "Show how versioned facts (memories sharing a `fact_key`) changed over time.",
+        "Show how versioned facts (same `fact_key`) changed over time.",
         ["query"],
         query={"type": "string"},
         agent_id=_AGENT,
@@ -156,29 +146,26 @@ TOOLS = [
             "items": {"type": ["number", "null"]},
             "minItems": 2,
             "maxItems": 2,
-            "description": "Optional [start, end] Unix timestamp bounds.",
+            "description": "[start, end] bounds.",
         },
-        embedding=_EMBEDDING,
     ),
     _tool(
         "why",
-        "Inspect where a memory came from: KPR1 provenance, trust tier, scope, entities and "
-        "times. `verified` is true only if the key of this store signed it. The signature covers "
-        "the `committed_fields`. Nothing vouches for the `unverified_fields`.",
+        "Inspect KPR1 provenance, trust, scope, times, and verification.",
         ["memory_id"],
-        memory_id={"type": "string", "description": "32 hex digits, as returned by other tools."},
+        memory_id=_MEMORY_ID,
         agent_id=_AGENT,
     ),
     _tool(
         "fork",
-        "Fork an O(1) copy-on-write speculative memory branch isolated from main.",
+        "Fork an isolated copy-on-write memory branch.",
         [],
         agent_id=_AGENT,
-        name={"type": "string", "default": "fork", "description": "Short label for this branch."},
+        name={"type": "string", "default": "fork"},
     ),
     _tool(
         "branch_remember",
-        "Write a memory onto an isolated branch without touching main until merged.",
+        "Write a memory onto an isolated branch without touching main.",
         ["branch_id", "content"],
         branch_id={"type": "integer"},
         content={"type": "string"},
@@ -186,91 +173,68 @@ TOOLS = [
         fact_key={"type": "string"},
         entities={"type": "array", "items": {"type": "string"}},
         importance={"type": "number", "default": 1.0},
-        embedding=_EMBEDDING,
+        trust={"type": "string", "enum": list(TRUST_TIERS)},
+        source={"type": "string"},
     ),
     _tool(
         "branch_search",
-        "Search main + an unmerged branch's isolated overlay together.",
+        "Search main plus an unmerged branch overlay.",
         ["branch_id", "query"],
         branch_id={"type": "integer"},
         query={"type": "string"},
         k=_count(10),
-        embedding=_EMBEDDING,
     ),
-    _tool(
-        "branch_diff",
-        "Inspect the exact algebraic diff and diff_digest of an unmerged branch against main.",
-        ["branch_id"],
-        branch_id={"type": "integer"},
-    ),
-    _tool(
-        "branch_merge",
-        "Merge a speculative branch into durable main via join-semilattice.",
-        ["branch_id"],
-        branch_id={"type": "integer"},
-    ),
-    _tool(
-        "branch_discard",
-        "Discard an unmerged branch without polluting main.",
-        ["branch_id"],
-        branch_id={"type": "integer"},
-    ),
+    _tool("branch_diff", "Inspect a branch diff and digest.", ["branch_id"], branch_id={"type": "integer"}),
+    _tool("branch_merge", "Merge a branch into main.", ["branch_id"], branch_id={"type": "integer"}),
+    _tool("branch_discard", "Discard a branch.", ["branch_id"], branch_id={"type": "integer"}),
     _tool(
         "recent",
-        "The memories stored last, newest first, with their text. At most 10. `superseded` means "
-        "a newer version of that fact exists.",
+        "Latest memories, newest first.",
         [],
         agent_id=_AGENT,
         k=_count(10),
+        max_tokens=_token_count(DEFAULT_SEARCH_TOKENS),
     ),
     _tool(
         "top_important",
-        "The most important memories, with their text. Importance fades with age. At most 10. "
-        "`superseded` means a newer version of that fact exists.",
+        "Most important memories (importance fades with age).",
         [],
         agent_id=_AGENT,
         k=_count(10),
+        max_tokens=_token_count(DEFAULT_SEARCH_TOKENS),
     ),
-    _tool(
-        "recall_by_id",
-        "Read one memory by its id.",
-        ["memory_id"],
-        memory_id={"type": "string", "description": "32 hex digits, as returned by other tools."},
-    ),
+    _tool("recall_by_id", "Read one memory by id.", ["memory_id"], memory_id=_MEMORY_ID),
     _tool(
         "forget",
-        "Delete specific memory ids from search and from disk. Note: deleting only the newest "
-        "version of a versioned `fact_key` reverts to its earlier version; use `forget_fact` to "
-        "erase every version of a fact permanently.",
+        "Delete memory ids; newest version of a fact_key reverts to previous. Use `forget_fact` "
+        "to erase all versions.",
         ["memory_ids"],
         memory_ids={"type": "array", "items": {"type": "string"}, "minItems": 1},
         agent_id=_AGENT,
     ),
     _tool(
         "forget_fact",
-        "Erase EVERY version of a `fact_key` from search and purge all bytes from disk so no "
-        "earlier superseded value can resurface.",
+        "Erase every version of a `fact_key` from disk.",
         ["fact_key"],
         fact_key={"type": "string"},
         agent_id=_AGENT,
     ),
     _tool(
         "fact_history",
-        "Return the complete bitemporal & KPR1 provenance timeline of a `fact_key`, newest first.",
+        "Timeline of a `fact_key`, newest first.",
         ["fact_key"],
         fact_key={"type": "string"},
         agent_id=_AGENT,
     ),
     _tool(
         "propose",
-        "Stage a candidate shared repository fact into the local proposal queue for human review "
-        "via `kiban share`. Never writes directly to `.kiban/mem/` or Git.",
-        ["text", "scope", "key"],
-        text={"type": "string", "description": "Concise, self-contained team memory."},
-        scope={"type": "string", "description": "Scope directory (e.g. 'payments', 'ci')."},
-        key={"type": "string", "description": "Stable fact key (e.g. 'retry_window')."},
-        repo={"type": "string", "default": ".", "description": "Repository path (default '.')."},
-        ents={"type": "array", "items": {"type": "string"}, "description": "Linked entity names."},
+        "Stage a shared repo fact for review via `kiban share`; never writes `.kiban/mem`.",
+        ["content", "scope", "fact_key"],
+        content={"type": "string"},
+        scope={"type": "string", "description": "Scope directory."},
+        fact_key={"type": "string", "description": "Stable fact key."},
+        repo={"type": "string", "default": ".", "description": "Repo path; default client cwd."},
+        entities={"type": "array", "items": {"type": "string"}},
         cites={
             "type": "array",
             "items": {
@@ -282,7 +246,7 @@ TOOLS = [
                 },
                 "required": ["path", "symbol"],
             },
-            "description": "Optional code citations verified on accept and checked for staleness.",
+            "description": "Code citations.",
         },
         requires={
             "type": "array",
@@ -294,16 +258,186 @@ TOOLS = [
                 },
                 "required": ["provider", "credential"],
             },
-            "description": "Optional inert credential pointers (never resolved by Kiban).",
+            "description": "Inert credential pointers.",
         },
-        sup={"type": "array", "items": {"type": "string"}, "description": "Optional 32-hex IDs superseded by this fact."},
-        reason={"type": "string", "default": "", "description": "Why this fact should be shared with the team."},
+        sup={"type": "array", "items": {"type": "string"}},
+        reason={"type": "string", "default": ""},
     ),
-    _tool("sync", "Wait until everything written so far is on disk.", []),
+    _tool("sync", "Wait until writes are durable on disk.", []),
     _tool("stats", "Storage statistics.", []),
 ]
-# Claude Code only shows the names of most tools until it looks them up. Not of this one.
-next(t for t in TOOLS if t["name"] == "search")["_meta"] = {"anthropic/alwaysLoad": True}
+# Claude Code only shows the names of most tools until it looks them up. Not these.
+for _always_load in ("brief", "search"):
+    next(t for t in TOOLS if t["name"] == _always_load)["_meta"] = {"anthropic/alwaysLoad": True}
+
+# Accepted arguments include hidden legacy and compatibility names. None of these are advertised
+# in `tools/list`, so models do not waste tokens on vectors or old names.
+TOOL_ACCEPTED: Dict[str, set] = {
+    "remember": {"content", "agent_id", "entities", "fact_key", "scope", "valid_from", "valid_to",
+                 "tx_time", "trust", "source", "importance", "ts_secs", "lambda", "embedding"},
+    "remember_cognitive": {"content", "agent_id", "entities", "fact_key", "scope", "valid_from",
+                           "valid_to", "tx_time", "trust", "source", "importance", "ts_secs",
+                           "lambda", "embedding"},
+    "brief": {"workspace", "repo", "query", "max_tokens", "agent_id"},
+    "search": {"query", "agent_id", "k", "as_of_valid", "as_of_tx", "valid_between", "embedding",
+               "abstention_threshold", "scope", "include_global", "include_untrusted",
+               "include_superseded", "max_tokens", "repo"},
+    "search_cognitive": {"query", "agent_id", "k", "as_of_valid", "as_of_tx", "valid_between",
+                         "embedding", "abstention_threshold", "scope", "include_global",
+                         "include_untrusted", "include_superseded", "max_tokens", "repo"},
+    "changes": {"query", "agent_id", "k", "between", "embedding"},
+    "why": {"memory_id", "agent_id"},
+    "blame": {"memory_id", "agent_id"},
+    "fork": {"agent_id", "name"},
+    "branch_remember": {"branch_id", "content", "scope", "fact_key", "entities", "importance",
+                        "embedding", "trust", "source", "ts_secs"},
+    "branch_search": {"branch_id", "query", "k", "embedding"},
+    "branch_diff": {"branch_id"},
+    "branch_merge": {"branch_id"},
+    "branch_discard": {"branch_id"},
+    "recent": {"agent_id", "k", "max_tokens"},
+    "recent_for_agent": {"agent_id", "k", "max_tokens"},
+    "top_important": {"agent_id", "k", "max_tokens"},
+    "recall_by_id": {"memory_id"},
+    "forget": {"memory_ids", "agent_id"},
+    "forget_fact": {"fact_key", "agent_id"},
+    "fact_history": {"fact_key", "agent_id"},
+    "propose": {"content", "text", "scope", "fact_key", "key", "repo", "entities", "ents",
+                "cites", "requires", "sup", "reason"},
+    "sync": set(),
+    "stats": set(),
+}
+
+# One of the keys in each tuple is required.
+TOOL_REQUIRED: Dict[str, List[Tuple[str, ...]]] = {
+    "remember": [("content",)],
+    "remember_cognitive": [("content",)],
+    "search": [("query",)],
+    "search_cognitive": [("query",)],
+    "changes": [("query",)],
+    "why": [("memory_id",)],
+    "blame": [("memory_id",)],
+    "branch_remember": [("branch_id",), ("content",)],
+    "branch_search": [("branch_id",), ("query",)],
+    "branch_diff": [("branch_id",)],
+    "branch_merge": [("branch_id",)],
+    "branch_discard": [("branch_id",)],
+    "recall_by_id": [("memory_id",)],
+    "forget": [("memory_ids",)],
+    "forget_fact": [("fact_key",)],
+    "fact_history": [("fact_key",)],
+    "propose": [("content", "text"), ("scope",), ("fact_key", "key")],
+    "fork": [],
+    "recent": [],
+    "recent_for_agent": [],
+    "top_important": [],
+    "sync": [],
+    "stats": [],
+    "brief": [],
+}
+
+_CANONICAL_TOOL = {
+    "remember_cognitive": "remember",
+    "search_cognitive": "search",
+    "blame": "why",
+    "recent_for_agent": "recent",
+}
+_PUBLIC_ARGS: Dict[str, List[str]] = {
+    t["name"]: list(t["inputSchema"]["properties"].keys()) for t in TOOLS
+}
+for _alias, _canon in _CANONICAL_TOOL.items():
+    _PUBLIC_ARGS[_alias] = _PUBLIC_ARGS.get(_canon, [])
+
+
+def _max_tokens(args: Dict[str, Any], default: int) -> int:
+    raw = args.get("max_tokens", default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ToolError("max_tokens must be an integer") from None
+    if value < 0:
+        raise ToolError("max_tokens must be 0 or more")
+    return value
+
+
+def _estimate_tokens(items: List[Dict[str, Any]], key: str = "content") -> int:
+    total = 0
+    for item in items:
+        value = item.get(key)
+        if isinstance(value, str):
+            total += len(value) // 4
+    return total
+
+
+def _budget_items(
+    items: List[Dict[str, Any]], max_tokens: int, key: str = "content"
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Keep items in order until the character budget is spent. Clips the last content."""
+    budget_chars = max_tokens * 4
+    used = 0
+    out: List[Dict[str, Any]] = []
+    truncated = False
+    for item in items:
+        value = item.get(key)
+        text = value if isinstance(value, str) else ""
+        remaining = budget_chars - used
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(text) > remaining:
+            clipped = dict(item)
+            clipped[key] = text[:remaining]
+            out.append(clipped)
+            used += remaining
+            truncated = True
+            break
+        out.append(item)
+        used += len(text)
+    return out, truncated
+
+
+def _score_repo_fact(query: str, fact: Dict[str, Any]) -> float:
+    q = query.strip().lower()
+    if not q:
+        return 0.5
+    haystack = " ".join(
+        [
+            str(fact.get("text") or ""),
+            str(fact.get("key") or ""),
+            str(fact.get("scope") or ""),
+            " ".join(str(e) for e in fact.get("ents") or []),
+        ]
+    ).lower()
+    if q in haystack:
+        return 1.0
+    tokens = [tok for tok in re.findall(r"[a-z0-9_.:/-]+", q) if len(tok) >= 2]
+    if not tokens:
+        return 0.0
+    hits = sum(1 for tok in tokens if tok in haystack)
+    if hits == 0:
+        return 0.0
+    return round(0.85 * (hits / len(tokens)), 4)
+
+
+def _fact_staleness(fact: Dict[str, Any], repo_root: Any) -> Tuple[str, List[Dict[str, Any]]]:
+    cites = fact.get("cites") or []
+    if not cites:
+        return "none", []
+    statuses: List[Dict[str, Any]] = []
+    worst = "fresh"
+    rank = {"fresh": 0, "cited_code_changed": 1, "symbol_missing": 2, "file_missing": 3}
+    for cite in cites:
+        res = staleness.check_citation(cite, repo_root)
+        statuses.append(
+            {
+                "path": cite.get("path"),
+                "symbol": cite.get("symbol"),
+                "status": res["status"],
+            }
+        )
+        if rank.get(res["status"], 1) > rank.get(worst, 0):
+            worst = res["status"]
+    return worst, statuses
 
 
 class ToolError(Exception):
@@ -378,15 +512,17 @@ class KibanOmegaMcpServer:
         self.embedding_now = 0  # How many of them a request is waiting for. They are not in there.
         self.causal = CausalTokenVec()
         self._causal_dirty = False
-        if embedder is None:
-            self._tools = TOOLS
-        else:
-            tools = json.loads(json.dumps(TOOLS))
-            for tool in tools:
-                tool["inputSchema"]["properties"].pop("embedding", None)
-            self._tools = tools
+        # Client working directories by Session identity, reported by the local relay.
+        self._client_cwds: Dict[int, str] = {}
+        # Never advertise hidden embedding vectors to models.
+        self._tools = json.loads(json.dumps(TOOLS))
+        for tool in self._tools:
+            props = tool["inputSchema"]["properties"]
+            for hidden in ("embedding",):
+                props.pop(hidden, None)
         self.tools: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "remember": self._remember,
+            "brief": self._brief,
             "search": self._search,
             "changes": self._changes,
             "why": self._why,
@@ -428,10 +564,17 @@ class KibanOmegaMcpServer:
             return _error(None, -32600, "Invalid request")
         if session:
             session.last_request_at = time.time()
+            cwd = req.get("_kiban_cwd")
+            if isinstance(cwd, str) and cwd and "\0" not in cwd:
+                self._client_cwds[id(session)] = os.path.abspath(cwd)
             if req["method"] in ("initialize", CLIENT_NOTICE):
                 given = req.get("params")
                 info = given.get("clientInfo") if isinstance(given, dict) else None
                 session.identify(info, lambda text: self.db.scrub_text(text)["action"] == "pass")
+                if isinstance(given, dict):
+                    cwd = given.get("kiban_cwd") or given.get("_kiban_cwd") or given.get("cwd")
+                    if isinstance(cwd, str) and cwd and "\0" not in cwd:
+                        self._client_cwds[id(session)] = os.path.abspath(cwd)
         if "id" not in req:
             return None  # A notification.
         req_id, method = req["id"], req["method"]
@@ -452,9 +595,10 @@ class KibanOmegaMcpServer:
         elif method == "tools/list":
             result = {"tools": self._tool_list()}
         elif method == "tools/call":
-            if params.get("name") not in self.tools:
-                return _error(req_id, -32602, f"Unknown tool: {params.get('name')}")
-            result = self._call(self.tools[params["name"]], params.get("arguments") or {})
+            name = params.get("name")
+            if name not in self.tools:
+                return _error(req_id, -32602, f"Unknown tool: {name}")
+            result = self._call(name, self.tools[name], params.get("arguments") or {})
         else:
             return _error(req_id, -32601, f"Unknown method: {method}")
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -463,12 +607,30 @@ class KibanOmegaMcpServer:
         self.causal.record(tok)
         self._causal_dirty = True
 
-    def _call(self, tool: Callable[..., Dict[str, Any]], args: Any) -> Dict[str, Any]:
+    def _validate_args(self, name: str, args: Dict[str, Any]) -> None:
+        accepted = TOOL_ACCEPTED.get(name, set())
+        public = _PUBLIC_ARGS.get(name, [])
+        for key in args:
+            if key in accepted:
+                continue
+            if public:
+                raise ToolError(
+                    f"unknown argument {key!r} for {name}; expected one of: {', '.join(public)}"
+                )
+            raise ToolError(f"unknown argument {key!r} for {name}; it takes no arguments")
+        for group in TOOL_REQUIRED.get(name, []):
+            if not any(k in args and args[k] is not None for k in group):
+                raise ToolError(f"missing argument: {group[0]}")
+
+    def _call(
+        self, name: str, tool: Callable[..., Dict[str, Any]], args: Any
+    ) -> Dict[str, Any]:
         """Runs a tool. The model gets to see what went wrong, and can try again."""
         failed = True
         try:
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
+            self._validate_args(name, args)
             text = json.dumps(tool(args), ensure_ascii=False, separators=(",", ":"))
             # Say nothing before the writes behind it are on disk.
             if self._causal_dirty:
@@ -478,7 +640,8 @@ class KibanOmegaMcpServer:
         except ToolError as e:
             text = str(e)
         except KeyError as e:
-            text = f"missing argument: {e.args[0]}"
+            # A KeyError from inside the store (such as an unknown branch) is not a missing arg.
+            text = str(e.args[0]) if e.args else "not found"
         except (KibanOmegaError, PermissionError, TypeError, ValueError, OverflowError) as e:
             text = f"{type(e).__name__}: {e}"
         result: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
@@ -488,6 +651,102 @@ class KibanOmegaMcpServer:
 
     def _tool_list(self) -> List[Dict[str, Any]]:
         return self._tools
+
+    def _client_cwd(self, session: Optional[Session]) -> Optional[str]:
+        if session is None:
+            return os.getcwd()
+        cwd = self._client_cwds.get(id(session))
+        return cwd
+
+    def _repo_path(
+        self, args: Dict[str, Any], session: Optional[Session], *, overlay: bool
+    ) -> Optional[str]:
+        """Resolve a repo path against the client's cwd, never the shared host's cwd."""
+        base = self._client_cwd(session)
+        explicit = args.get("repo")
+        if explicit is not None:
+            raw = str(explicit)
+            if "\0" in raw:
+                raise ToolError("repo must not contain NUL bytes")
+            if raw.startswith("~"):
+                raw = os.path.expanduser(raw)
+            if not raw.strip():
+                raw = "."
+        else:
+            raw = "."
+        if os.path.isabs(raw):
+            target = raw
+        else:
+            if base is None:
+                if overlay:
+                    return None
+                raise ToolError("cannot determine client working directory; pass an absolute repo")
+            target = os.path.join(base, raw)
+        target = os.path.abspath(target)
+        try:
+            proc = subprocess.run(
+                ["git", "-C", target, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=5,
+            )
+            top = proc.stdout.strip()
+            if top:
+                return repo_brain.canonical_repo_path(top)
+        except (subprocess.SubprocessError, OSError):
+            pass
+        if overlay:
+            return None
+        return repo_brain.canonical_repo_path(target)
+
+    def _resolve_repo_facts(
+        self, args: Dict[str, Any], session: Optional[Session], query: str
+    ) -> List[Dict[str, Any]]:
+        root = self._repo_path(args, session, overlay=True)
+        if root is None:
+            return []
+        mem_dir = Path(root) / repo_brain.MEM_RELATIVE
+        if not mem_dir.is_dir():
+            return []
+        try:
+            brain = repo_brain.RepoBrain(root)
+        except (OSError, ValueError, repo_brain.RepoBrainError):
+            return []
+        if not brain.trusted:
+            return []
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for fact in brain.facts():
+            score = _score_repo_fact(query, fact)
+            if score <= 0.0:
+                continue
+            stale_status, cite_statuses = _fact_staleness(fact, root)
+            row: Dict[str, Any] = {
+                "memory_id": fact["id"],
+                "content": fact.get("text", ""),
+                "score": round(score, 4),
+                "superseded": False,
+                "scope": fact.get("scope"),
+                "fact_key": fact.get("key"),
+                "trust": "verified_agent",
+                "verification": "repo",
+                "trusted": True,
+                "visibility": "repo",
+                "signals": {
+                    "lexical": round(score, 4),
+                    "semantic": 0.0,
+                    "graph": 0.0,
+                    "temporal": 0.0,
+                },
+                "staleness": stale_status,
+                "citations": cite_statuses,
+                "disagreement": bool(fact.get("disagreement", False)),
+            }
+            if fact.get("competing_ids"):
+                row["competing_ids"] = fact["competing_ids"]
+            scored.append((score, row))
+        scored.sort(key=lambda pair: (-pair[0], str(pair[1].get("memory_id"))))
+        return [row for _, row in scored]
 
     def _given_embedding(self, args: Dict[str, Any]) -> List[float]:
         given = [float(x) for x in args.get("embedding") or []]
@@ -607,11 +866,24 @@ class KibanOmegaMcpServer:
             self.db.set_embeddings(agent_id, list(texts), embeddings)
 
     def _text(self, mem_id: MemoryId) -> Optional[str]:
-        val = self.db.get_id(mem_id)
+        try:
+            val = self.db.get_id(mem_id)
+        except KibanOmegaError:
+            return None
         return None if val is None else val.decode("utf-8", errors="replace")
 
+    def _check_size(self, content: Any) -> str:
+        text = str(content)
+        size = len(text.encode("utf-8"))
+        if size > MAX_MEMORY_BYTES:
+            raise ToolError(
+                f"content is too large ({size} bytes); maximum is {MAX_MEMORY_BYTES} bytes (16 KiB)"
+            )
+        return text
+
     def _remember(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        if not str(args["content"]).strip():
+        raw_content = self._check_size(args["content"])
+        if not raw_content.strip():
             raise ToolError("content is empty")
         ts_secs, fact_key = args.get("ts_secs"), args.get("fact_key")
         scope = args.get("scope")
@@ -665,15 +937,63 @@ class KibanOmegaMcpServer:
         self._log_write(mem_id, agent_id, found, trust)
         if self.to_embed is not None and not embedding:
             self.to_embed.append((agent_id, mem_id))
-        out: Dict[str, Any] = {"memory_id": mem_id.to_hex()}
+        out: Dict[str, Any] = {
+            "memory_id": mem_id.to_hex(),
+            "status": "created",
+            "redacted": list(dict.fromkeys(rule for _, rule in found)),
+            "scope": None if scope is None else str(scope),
+            "fact_key": None if fact_key is None else str(fact_key),
+            "indexing": "semantic" if embedding else "lexical",
+        }
         if commitment is not None:
             out["commitment"] = commitment
         return out
 
+    def _private_hit(self, agent_id: int, h: Dict[str, Any]) -> Dict[str, Any]:
+        mem_id = h["memory_id"]
+        content = self._text(mem_id)
+        try:
+            report = self.db.blame_memory(agent_id, mem_id)
+        except KibanOmegaError:
+            report = None
+        prov = (report or {}).get("provenance") or {}
+        trust = prov.get("trust") or "verified_agent"
+        scope = (report or {}).get("scope") or None
+        fact_key = (report or {}).get("fact_key") or None
+        if trust == "untrusted_external" and content is not None:
+            content = UNTRUSTED_PREFIX + content
+        return {
+            "memory_id": mem_id.to_hex(),
+            "content": content,
+            "score": round(h["score"], 4),
+            "superseded": bool(h["superseded"]),
+            "scope": scope,
+            "fact_key": fact_key,
+            "trust": trust,
+            "verification": (report or {}).get("verification") or "none",
+            "trusted": trust not in UNTRUSTED_TRUSTS,
+            "visibility": "private",
+            "signals": {
+                "lexical": round(float(h.get("lexical_score", 0.0)), 4),
+                "semantic": round(float(h.get("semantic_score", 0.0)), 4),
+                "graph": round(float(h.get("graph_score", 0.0)), 4),
+                "temporal": round(float(h.get("temporal_score", 0.0)), 4),
+            },
+        }
+
+    @staticmethod
+    def _scope_matches(hit: Dict[str, Any], scope: Optional[str], include_global: bool) -> bool:
+        if scope is None:
+            return True
+        hit_scope = hit.get("scope")
+        if hit_scope == scope:
+            return True
+        return include_global and hit_scope in (None, "")
+
     def _search(self, args: Dict[str, Any]) -> Dict[str, Any]:
         agent_id, embedding = _agent_id(args), self._given_embedding(args)
         query = str(args.get("query", ""))
-        notes = {}
+        notes: Dict[str, Any] = {}
         if self.embedder and query.strip():
             made = self._embed_query(query)
             if made:
@@ -695,28 +1015,71 @@ class KibanOmegaMcpServer:
                 None if vb_raw[0] is None else float(vb_raw[0]),
                 None if vb_raw[1] is None else float(vb_raw[1]),
             )
-        hits = self.db.search_cognitive(
-            agent_id,
-            query,
-            query_embedding=embedding,
-            k=_k(args),
-            abstention_threshold=float(args.get("abstention_threshold", 0.0)),
-            as_of_valid=None if as_of_valid is None else float(as_of_valid),
-            as_of_tx=None if as_of_tx is None else float(as_of_tx),
-            valid_between=valid_between,
-            weights=WEIGHTS,
+        k = _k(args)
+        max_tokens = _max_tokens(args, DEFAULT_SEARCH_TOKENS)
+        include_untrusted = bool(args.get("include_untrusted", False))
+        include_superseded = bool(args.get("include_superseded", False))
+        include_global = bool(args.get("include_global", True))
+        scope_arg = args.get("scope")
+        scope = None if scope_arg is None else str(scope_arg)
+        filters_active = (
+            not include_superseded or not include_untrusted or scope is not None
         )
+        cand_k = max(k, min(64, MAX_CANDIDATES)) if filters_active else k
+
+        def passes(hit: Dict[str, Any]) -> bool:
+            if not include_superseded and hit["superseded"]:
+                return False
+            if not include_untrusted and hit["trust"] == "untrusted_external":
+                return False
+            return self._scope_matches(hit, scope, include_global)
+
+        while True:
+            raw = self.db.search_cognitive(
+                agent_id,
+                query,
+                query_embedding=embedding,
+                k=cand_k,
+                abstention_threshold=float(args.get("abstention_threshold", 0.0)),
+                as_of_valid=None if as_of_valid is None else float(as_of_valid),
+                as_of_tx=None if as_of_tx is None else float(as_of_tx),
+                valid_between=valid_between,
+                weights=WEIGHTS,
+            )
+            built = [self._private_hit(agent_id, h) for h in raw]
+            filtered = [h for h in built if passes(h)]
+            if (
+                not filters_active
+                or len(filtered) >= k
+                or len(raw) < cand_k
+                or cand_k >= MAX_CANDIDATES
+            ):
+                break
+            cand_k = min(MAX_CANDIDATES, cand_k * 2)
+
+        repo_hits = [
+            h
+            for h in self._resolve_repo_facts(args, CURRENT.get(), query)
+            if self._scope_matches(h, scope, include_global)
+        ]
+        merged = sorted(
+            filtered + repo_hits,
+            key=lambda hit: (-float(hit.get("score") or 0.0), str(hit.get("memory_id"))),
+        )
+        selected = merged[:k]
+        hits, budget_truncated = _budget_items(selected, max_tokens)
         return {
             **notes,
-            "hits": [
-                {
-                    "memory_id": h["memory_id"].to_hex(),
-                    "content": self._text(h["memory_id"]),
-                    "score": round(h["score"], 4),
-                    "superseded": h["superseded"],
-                }
-                for h in hits
-            ],
+            "hits": hits,
+            "estimated_tokens": _estimate_tokens(hits),
+            "truncated": bool(budget_truncated or len(selected) < len(merged)),
+            "remaining_matches": max(0, len(merged) - len(hits)),
+            "abstained": len(merged) == 0,
+            "retrieval": {
+                "lexical": True,
+                "semantic": bool(embedding),
+                "graph": True,
+            },
         }
 
     def _changes(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -764,8 +1127,19 @@ class KibanOmegaMcpServer:
         mem_id = _memory_id(args["memory_id"])
         report = self.db.blame_memory(agent_id, mem_id)
         if report is None:
-            return {"found": False, "memory_id": mem_id.to_hex()}
-        return {"found": True, **report}
+            return {
+                "found": False,
+                "memory_id": mem_id.to_hex(),
+                "signature_valid": False,
+                "trusted": False,
+            }
+        trust = (report.get("provenance") or {}).get("trust") or "verified_agent"
+        return {
+            "found": True,
+            **report,
+            "signature_valid": bool(report.get("verified")),
+            "trusted": trust not in UNTRUSTED_TRUSTS,
+        }
 
     def _fork(self, args: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = _agent_id(args)
@@ -785,48 +1159,103 @@ class KibanOmegaMcpServer:
         return {"branch_id": branch_id}
 
     def _branch_remember(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        if not str(args["content"]).strip():
+        raw_content = self._check_size(args["content"])
+        if not raw_content.strip():
             raise ToolError("content is empty")
         branch_id, trust = int(args["branch_id"]), _trust(args) or "verified_agent"
         embedding = self._given_embedding(args)
-        content, found = self._screen_write(args)
+        content, found = self._screen_write(args, "source")
         if self.embedder:
             with self.aside():
                 made = self.embedder.texts([content])
             if made:
                 embedding = made[0]
+        ts_secs = args.get("ts_secs")
+        source = "branch" if args.get("source") is None else str(args["source"])
         mem_id, commitment = self.db.put_memory_on_branch(
             branch_id,
             content,
             trust=trust,
+            source=source,
             scope=None if args.get("scope") is None else str(args["scope"]),
             fact_key=None if args.get("fact_key") is None else str(args["fact_key"]),
             entities=_strings(args, "entities"),
             importance=float(args.get("importance", 1.0)),
             embedding=embedding,
+            ts_secs=None if ts_secs is None else float(ts_secs),
         )
         agent_id = branch_id >> 32  # That is how the store makes branch IDs.
         self._log_write(mem_id, agent_id, found, trust, branch_id)
-        return {"memory_id": mem_id.to_hex(), "commitment": commitment}
+        return {
+            "memory_id": mem_id.to_hex(),
+            "status": "created",
+            "redacted": list(dict.fromkeys(rule for _, rule in found)),
+            "scope": None if args.get("scope") is None else str(args["scope"]),
+            "fact_key": None if args.get("fact_key") is None else str(args["fact_key"]),
+            "indexing": "semantic" if embedding else "lexical",
+            "commitment": commitment,
+        }
 
     def _branch_search(self, args: Dict[str, Any]) -> Dict[str, Any]:
         query = str(args.get("query", ""))
+        branch_id = int(args["branch_id"])
         embedding = self._given_embedding(args)
         if self.embedder and query.strip():
             embedding = self._embed_query(query) or embedding
         hits = self.db.search_memory_branch(
-            int(args["branch_id"]), query, query_embedding=embedding, k=_k(args)
+            branch_id, query, query_embedding=embedding, k=_k(args)
         )
-        return {
-            "hits": [
+        entries: Dict[str, Dict[str, Any]] = {}
+        try:
+            diff = self.db.diff_memory_branch_detailed(branch_id)
+            for entry in diff.get("entries", []):
+                if isinstance(entry, dict) and entry.get("memory_id"):
+                    entries[str(entry["memory_id"])] = entry
+        except (KibanOmegaError, KeyError):
+            pass
+        branch_agent = branch_id >> 32
+        rows: List[Dict[str, Any]] = []
+        for h in hits:
+            mem_id = h["memory_id"]
+            mid_hex = mem_id.to_hex()
+            entry = entries.get(mid_hex) or {}
+            after = entry.get("after") or {}
+            before = entry.get("before") or {}
+            side = after if after else before
+            content = self._text(mem_id)
+            if content is None:
+                content = side.get("text_preview")
+                if content is None:
+                    content = entry.get("text_preview")
+            scope = side.get("scope") if side.get("scope") is not None else None
+            fact_key = entry.get("fact_key")
+            trust = entry.get("trust") or side.get("trust")
+            if content is None or scope is None or fact_key is None or trust is None:
+                try:
+                    report = self.db.blame_memory(branch_agent, mem_id)
+                except KibanOmegaError:
+                    report = None
+                prov = (report or {}).get("provenance") or {}
+                if content is None:
+                    content = (report or {}).get("safe_text")
+                if scope is None:
+                    scope = (report or {}).get("scope") or None
+                if fact_key is None:
+                    fact_key = (report or {}).get("fact_key")
+                if trust is None:
+                    trust = prov.get("trust")
+            rows.append(
                 {
-                    "memory_id": h["memory_id"].to_hex(),
+                    "memory_id": mid_hex,
+                    "content": content,
                     "score": round(h["score"], 4),
                     "superseded": h["superseded"],
+                    "scope": scope,
+                    "fact_key": fact_key,
+                    "trust": trust or "verified_agent",
                 }
-                for h in hits
-            ]
-        }
+            )
+        return {"hits": rows}
 
     def _branch_merge(self, args: Dict[str, Any]) -> Dict[str, Any]:
         branch_id = int(args["branch_id"])
@@ -846,22 +1275,175 @@ class KibanOmegaMcpServer:
 
     def _listed(self, read: Callable[..., list], args: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = _agent_id(args)
+        max_tokens = _max_tokens(args, DEFAULT_SEARCH_TOKENS)
         ids = [self.db.memory_id_at(e.locator) for e in read(agent_id, _k(args))]
+        entries = [
+            {
+                "memory_id": i.to_hex(),
+                "content": self._text(i),
+                "superseded": self.db.is_superseded(agent_id, i),
+            }
+            for i in ids
+            if i is not None
+        ]
+        out, budget_truncated = _budget_items(entries, max_tokens)
         return {
-            "entries": [
-                {
-                    "memory_id": i.to_hex(),
-                    "content": self._text(i),
-                    "superseded": self.db.is_superseded(agent_id, i),
-                }
-                for i in ids
-                if i is not None
-            ]
+            "entries": out,
+            "estimated_tokens": _estimate_tokens(out),
+            "truncated": bool(budget_truncated or len(out) < len(entries)),
+            "remaining_matches": max(0, len(entries) - len(out)),
+            "abstained": len(entries) == 0,
+            "retrieval": {
+                "lexical": False,
+                "semantic": bool(self.embedder),
+                "graph": False,
+            },
         }
 
     def _recall(self, args: Dict[str, Any]) -> Dict[str, Any]:
         content = self._text(_memory_id(args["memory_id"]))
         return {"found": content is not None, "content": content}
+
+    def _brief(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _agent_id(args)
+        max_tokens = _max_tokens(args, DEFAULT_BRIEF_TOKENS)
+        workspace_arg = args.get("workspace")
+        workspace = None if workspace_arg is None else str(workspace_arg)
+        query = str(args.get("query") or "")
+        session = CURRENT.get()
+        try:
+            repo_root = self._repo_path(args, session, overlay=False)
+        except ToolError:
+            repo_root = None
+
+        repo_invariants: List[Dict[str, Any]] = []
+        if repo_root is not None and (Path(repo_root) / repo_brain.MEM_RELATIVE).is_dir():
+            try:
+                brain = repo_brain.RepoBrain(repo_root)
+            except (OSError, ValueError, repo_brain.RepoBrainError):
+                brain = None
+            if brain is not None and brain.trusted:
+                for fact in brain.facts():
+                    stale_status, cite_statuses = _fact_staleness(fact, repo_root)
+                    row: Dict[str, Any] = {
+                        "memory_id": fact["id"],
+                        "content": fact.get("text", ""),
+                        "scope": fact.get("scope"),
+                        "fact_key": fact.get("key"),
+                        "visibility": "repo",
+                        "trust": "verified_agent",
+                        "verification": "repo",
+                        "trusted": True,
+                        "staleness": stale_status,
+                        "citations": cite_statuses,
+                        "disagreement": bool(fact.get("disagreement", False)),
+                    }
+                    if fact.get("competing_ids"):
+                        row["competing_ids"] = fact["competing_ids"]
+                    repo_invariants.append(row)
+
+        recent_rows: List[Dict[str, Any]] = []
+        seen: set = set()
+        if query:
+            search_args: Dict[str, Any] = {
+                "agent_id": agent_id,
+                "query": query,
+                "k": 10,
+                "max_tokens": max(max_tokens, 200),
+            }
+            if workspace is not None:
+                search_args["scope"] = workspace
+                search_args["include_global"] = True
+            if args.get("repo") is not None:
+                search_args["repo"] = args["repo"]
+            try:
+                search_result = self._search(search_args)
+            except ToolError:
+                search_result = {"hits": []}
+            for hit in search_result.get("hits", []):
+                if hit.get("visibility") != "private" or not hit.get("trusted", True):
+                    continue
+                mid_hex = str(hit.get("memory_id"))
+                if workspace is not None and not self._scope_matches(hit, workspace, True):
+                    continue
+                recent_rows.append(
+                    {
+                        "memory_id": mid_hex,
+                        "content": hit.get("content"),
+                        "scope": hit.get("scope"),
+                        "fact_key": hit.get("fact_key"),
+                        "trust": hit.get("trust"),
+                        "verification": hit.get("verification"),
+                    }
+                )
+                seen.add(mid_hex)
+        for entry in self.db.recent_for_agent(agent_id, BRIEF_RECENT_K):
+            mid = self.db.memory_id_at(entry.locator)
+            if mid is None:
+                continue
+            mid_hex = mid.to_hex()
+            if mid_hex in seen:
+                continue
+            content = self._text(mid)
+            if content is None:
+                continue
+            try:
+                report = self.db.blame_memory(agent_id, mid)
+            except KibanOmegaError:
+                report = None
+            if report is None or report.get("superseded"):
+                continue
+            prov = report.get("provenance") or {}
+            trust = prov.get("trust") or "verified_agent"
+            if trust in UNTRUSTED_TRUSTS:
+                continue
+            scope = report.get("scope") or None
+            if workspace is not None and not (scope == workspace or scope in (None, "")):
+                continue
+            recent_rows.append(
+                {
+                    "memory_id": mid_hex,
+                    "content": content,
+                    "scope": scope,
+                    "fact_key": report.get("fact_key") or None,
+                    "trust": trust,
+                    "verification": report.get("verification") or "none",
+                }
+            )
+            seen.add(mid_hex)
+
+        pending = 0
+        if repo_root is not None:
+            try:
+                pending = len(repo_brain.list_proposals(repo_root, status="pending"))
+            except repo_brain.RepoBrainError:
+                pending = 0
+
+        inv_out, inv_truncated = _budget_items(repo_invariants, max_tokens)
+        used_chars = sum(
+            len(row["content"]) for row in inv_out if isinstance(row.get("content"), str)
+        )
+        remaining_tokens = max(0, max_tokens - used_chars // 4)
+        recent_out, recent_truncated = _budget_items(recent_rows, remaining_tokens)
+        total_tokens = _estimate_tokens(inv_out) + _estimate_tokens(recent_out)
+        truncated = bool(
+            inv_truncated
+            or recent_truncated
+            or len(inv_out) < len(repo_invariants)
+            or len(recent_out) < len(recent_rows)
+        )
+        return {
+            "repo_invariants": inv_out,
+            "recent_memories": recent_out,
+            "pending_proposals": pending,
+            "retrieval": {
+                "lexical": True,
+                "semantic": bool(self.embedder),
+                "graph": True,
+            },
+            "estimated_tokens": total_tokens,
+            "truncated": truncated,
+        }
 
     def _forget(self, args: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = _agent_id(args)
@@ -895,16 +1477,32 @@ class KibanOmegaMcpServer:
         return {"fact_key": fact_key, "versions": self.db.fact_history(agent_id, fact_key)}
 
     def _propose(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        session = CURRENT.get()
+        repo = self._repo_path(args, session, overlay=False)
+        content = args.get("content") if args.get("content") is not None else args.get("text")
+        fact_key = args.get("fact_key") if args.get("fact_key") is not None else args.get("key")
+        if content is None:
+            raise ToolError("missing argument: content")
+        if fact_key is None:
+            raise ToolError("missing argument: fact_key")
+        raw_ents = args.get("entities") if args.get("entities") is not None else args.get("ents")
+        if raw_ents is None:
+            ents: List[str] = []
+        elif not isinstance(raw_ents, list):
+            raise ToolError("entities must be a list")
+        else:
+            ents = [str(v) for v in raw_ents]
+        sup = _strings(args, "sup") or None
         try:
             prop = repo_brain.propose_share(
-                repo=str(args.get("repo") or "."),
-                text=str(args["text"]),
+                repo=repo,
+                text=str(content),
                 scope=str(args["scope"]),
-                key=str(args["key"]),
-                ents=_strings(args, "ents"),
+                key=str(fact_key),
+                ents=ents,
                 cites=args.get("cites"),
                 requires=args.get("requires"),
-                sup=_strings(args, "sup") or None,
+                sup=sup,
                 reason=str(args.get("reason") or ""),
             )
         except repo_brain.RepoBrainError as e:
@@ -915,6 +1513,7 @@ class KibanOmegaMcpServer:
             "repo": prop["repo"],
             "scope": prop["scope"],
             "key": prop["key"],
+            "fact_key": prop["key"],
             "next_step": f"Run 'kiban share {prop['id']}' to review and write to .kiban/mem/.",
         }
 
