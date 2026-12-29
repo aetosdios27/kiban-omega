@@ -6,7 +6,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,6 +149,50 @@ impl ColdExtentMeta {
 fn sync_dir(dir: &Path) -> io::Result<()> {
     let d = File::open(dir)?;
     d.sync_all()
+}
+
+/// Name of the exclusive per-store lock file. It is never unlinked; closing the
+/// handle or the process releases the OS lock.
+const STORE_LOCK_FILE: &str = "kiban.lock";
+const STORE_LOCKED_MESSAGE: &str = "store is locked by another process (kiban.lock)";
+
+/// Acquires an exclusive non-blocking OS lock on `dir/kiban.lock` and checks that
+/// the locked descriptor still names the file at that path (guards against another
+/// process unlinking or replacing it between open and lock).
+fn acquire_store_lock(dir: &Path) -> io::Result<File> {
+    let path = dir.join(STORE_LOCK_FILE);
+    loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        // SAFETY: `flock` takes a valid open descriptor and plain flags.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return match err.kind() {
+                io::ErrorKind::WouldBlock => {
+                    Err(io::Error::new(io::ErrorKind::WouldBlock, STORE_LOCKED_MESSAGE))
+                }
+                io::ErrorKind::Interrupted => continue,
+                _ => Err(err),
+            };
+        }
+        let file_meta = file.metadata()?;
+        match std::fs::metadata(&path) {
+            Ok(path_meta)
+                if path_meta.dev() == file_meta.dev() && path_meta.ino() == file_meta.ino() =>
+            {
+                return Ok(file);
+            }
+            // The path disappeared or now names another inode: retry on the new file.
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Durably replaces `dir/name` with `bytes`: the old or the new content survives a crash.
@@ -719,6 +764,9 @@ struct SealedLaneSlot {
 /// hot segment (`wal_lane_XX.seal.{log,par}`) for non-blocking compaction.
 pub struct FileBackend {
     dir: PathBuf,
+    /// Exclusive lock on `<dir>/kiban.lock`, held for the whole lifetime of the backend.
+    /// Never unlinked; dropping the file releases the OS lock.
+    _lock: File,
     lanes: Vec<Mutex<Arc<File>>>,
     parities: Vec<Mutex<Arc<File>>>,
     cold: Vec<Mutex<ColdLaneSlot>>,
@@ -765,6 +813,9 @@ impl FileBackend {
     /// `fsync`-ing the directory so newly created WAL entries survive power loss.
     pub fn open(dir: &Path, num_lanes: usize) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
+        // Take the store lock before reading metadata, recovering WAL files, or
+        // touching any staging files.
+        let lock = acquire_store_lock(dir)?;
         let meta_path = dir.join("kiban_omega.meta");
         let mut third_slot = false;
         if meta_path.exists() {
@@ -929,6 +980,7 @@ impl FileBackend {
         sync_dir(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            _lock: lock,
             lanes,
             parities,
             cold,

@@ -210,6 +210,10 @@ pub struct KibanOmegaOptions {
     pub known_secrets: Vec<KnownSecret>,
     /// Optional 32-byte signing key for keyed BLAKE3 provenance commitments (`KPR1` / `blame_memory`).
     pub signing_key: Option<SigningKey>,
+    /// Create the store directory and metadata files when they are missing (default: true).
+    /// When false, opening a missing or uninitialized store returns `NotFound` without
+    /// creating any directory, metadata, lock, or WAL files.
+    pub create_if_missing: bool,
 }
 
 impl Default for KibanOmegaOptions {
@@ -232,6 +236,7 @@ impl Default for KibanOmegaOptions {
             secret_guard: SecretGuardMode::default(),
             known_secrets: Vec::new(),
             signing_key: None,
+            create_if_missing: true,
         }
     }
 }
@@ -2284,10 +2289,26 @@ pub struct KibanOmega<B: StorageBackend> {
 impl KibanOmega<FileBackend> {
     /// Opens (or creates and recovers) a `KibanOmega` database backed by real files in `dir`.
     pub fn open(dir: &Path, opts: KibanOmegaOptions) -> io::Result<Self> {
+        if !opts.create_if_missing {
+            Self::ensure_existing_store(dir)?;
+        }
         let backend = Arc::new(FileBackend::open(dir, opts.num_lanes)?);
         let db = Self::open_with_backend(backend, opts)?;
         db.wal.start_background_flusher();
         Ok(db)
+    }
+
+    /// Checks that `dir` already holds an initialized store without creating or
+    /// modifying anything on disk.
+    fn ensure_existing_store(dir: &Path) -> io::Result<()> {
+        match std::fs::metadata(dir.join("kiban_omega.meta")) {
+            Ok(meta) if meta.is_file() => Ok(()),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::NotFound, "store does not exist")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(io::Error::new(io::ErrorKind::NotFound, "store does not exist"))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -5925,9 +5946,10 @@ impl<B: StorageBackend> KibanOmega<B> {
                 deleted.push(id);
             }
         }
-        if !deleted.is_empty() {
-            self.purge_deleted()?;
-        }
+        // Always purge, even when this call deleted nothing: a previous attempt may
+        // have deleted the facts and been interrupted before `purge_deleted` scrubbed
+        // their bytes from disk.
+        self.purge_deleted()?;
         Ok(deleted)
     }
 
