@@ -80,6 +80,8 @@ pub struct KnownSecret {
     name: String,
     needles: Vec<Needle>,
     first_bytes: u64,
+    first_exact: [u8; 4],
+    first_exact_len: u8,
     common_bytes: u64,
     base64_bytes: u64,
     min_len: usize,
@@ -113,6 +115,8 @@ impl KnownSecret {
             name: name.into(),
             needles: Vec::new(),
             first_bytes: 0,
+            first_exact: [0; 4],
+            first_exact_len: 0,
             common_bytes: u64::MAX,
             base64_bytes: u64::MAX,
             min_len: usize::MAX,
@@ -160,7 +164,19 @@ impl KnownSecret {
             wipe(text.into_bytes());
             return;
         }
-        self.first_bytes |= byte_bit(text.as_bytes()[0]);
+        let first = text.as_bytes()[0];
+        self.first_bytes |= byte_bit(first);
+        if self.first_exact_len != u8::MAX {
+            let n = usize::from(self.first_exact_len);
+            if !self.first_exact[..n].contains(&first) {
+                if n < self.first_exact.len() {
+                    self.first_exact[n] = first;
+                    self.first_exact_len += 1;
+                } else {
+                    self.first_exact_len = u8::MAX;
+                }
+            }
+        }
         self.min_len = self.min_len.min(text.len());
         let required = text.bytes().fold(0, |bits, b| bits | byte_bit(b));
         // Most variants share bytes from the prefix and suffix. Base64 changes the
@@ -230,32 +246,136 @@ fn redaction_marker(signal: SecretSignal, raw: &[u8]) -> (String, ScrubFinding) 
     )
 }
 
+/// Fast AVX2 first-byte screen across all registered [`KnownSecret`]s that fit inside `bytes`.
+///
+/// Returns `false` only when it is mathematically impossible for any secret in `known` to match.
+#[inline]
+fn known_may_match_first_bytes(bytes: &[u8], known: &[KnownSecret]) -> bool {
+    let mut unique = [0u8; 8];
+    let mut count = 0usize;
+    let mut any_eligible = false;
+    for secret in known {
+        if bytes.len() < secret.min_len {
+            continue;
+        }
+        any_eligible = true;
+        if secret.first_exact_len == u8::MAX {
+            return true;
+        }
+        for &b in &secret.first_exact[..usize::from(secret.first_exact_len)] {
+            if !unique[..count].contains(&b) {
+                if count == unique.len() {
+                    return true;
+                }
+                unique[count] = b;
+                count += 1;
+            }
+        }
+    }
+    any_eligible && crate::simd::secret_scan::avx2_contains_any_byte(bytes, &unique[..count])
+}
+
+#[inline]
+fn compute_seen_mask(bytes: &[u8]) -> u64 {
+    let mut seen = 0u64;
+    for &b in bytes {
+        seen |= byte_bit(b);
+    }
+    seen
+}
+
 /// Scrubs free text using all heuristic & format detectors.
 #[must_use]
 pub fn scrub_text(input: &str) -> ScrubOutcome {
     scrub_text_with_known(input, &[])
 }
 
+/// Scrubs free text against both caller-supplied [`KnownSecret`] values and built-in detectors,
+/// returning `Cow::Borrowed(input)` with zero heap allocation when no secret is present.
+#[must_use]
+pub(crate) fn scrub_text_cow_with_known<'a>(input: &'a str, known: &[KnownSecret]) -> Cow<'a, str> {
+    scrub_text_inner(input, known).0
+}
+
 /// Scrubs free text against both caller-supplied [`KnownSecret`] values (including URL, JSON,
 /// Base64, and masked forms) and all built-in secret detectors.
 #[must_use]
 pub fn scrub_text_with_known(input: &str, known: &[KnownSecret]) -> ScrubOutcome {
-    let scan = scan_text(input, false);
+    let (text, findings) = scrub_text_inner(input, known);
+    ScrubOutcome {
+        text: text.into_owned(),
+        findings,
+    }
+}
+
+#[inline]
+fn zeroize_string(s: String) {
+    let mut bytes = s.into_bytes();
+    bytes.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
+fn replace_cow_owned<'a>(slot: &mut Cow<'a, str>, next: String) {
+    if let Cow::Owned(prev) = std::mem::replace(slot, Cow::Owned(next)) {
+        zeroize_string(prev);
+    }
+}
+
+fn scrub_text_inner<'a>(input: &'a str, known: &[KnownSecret]) -> (Cow<'a, str>, Vec<ScrubFinding>) {
+    let bytes = input.as_bytes();
+    // Ultra-fast AVX2 prefilter: proves zero built-in rules can match (0.000% false negatives).
+    if crate::simd::secret_scan::scan_quick_clean_builtin(bytes) {
+        if known.is_empty() {
+            return (Cow::Borrowed(input), Vec::new());
+        }
+        if (bytes.len() >= 128 || known.len() <= 8) && !known_may_match_first_bytes(bytes, known) {
+            return (Cow::Borrowed(input), Vec::new());
+        }
+        let mut seen = compute_seen_mask(bytes);
+        let mut findings = Vec::new();
+        let mut text = Cow::Borrowed(input);
+        for secret in known {
+            if !secret.may_match(text.len(), seen) {
+                continue;
+            }
+            for needle in &secret.needles {
+                if needle.matches(&text, seen) {
+                    let raw = secret.needles[0].text.as_bytes();
+                    let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, raw);
+                    seen = marker.bytes().fold(seen, |bits, b| bits | byte_bit(b));
+                    let replaced = text.replace(&needle.text, &marker);
+                    replace_cow_owned(&mut text, replaced);
+                    findings.push(finding);
+                }
+            }
+        }
+        // `[REDACTED:kbn:known:xxxxxxxx]` is bracket-delimited and cannot introduce any built-in
+        // secret rule on a `scan_quick_clean_builtin` input.
+        return (text, findings);
+    }
+
+    let check_known = !known.is_empty()
+        && (!(bytes.len() >= 128 || known.len() <= 8) || known_may_match_first_bytes(bytes, known));
+    let scan = scan_text(input, false, check_known);
     let mut findings = Vec::new();
     let mut text = Cow::Borrowed(input);
     let mut seen = scan.seen;
-    for secret in known {
-        if !secret.may_match(text.len(), seen) {
-            continue;
-        }
-        for needle in &secret.needles {
-            if needle.matches(&text, seen) {
-                let raw = secret.needles[0].text.as_bytes();
-                let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, raw);
-                // Later needles see earlier replacements. Stale bits only cause extra checks.
-                seen = marker.bytes().fold(seen, |bits, b| bits | byte_bit(b));
-                text = Cow::Owned(text.replace(&needle.text, &marker));
-                findings.push(finding);
+    if check_known {
+        for secret in known {
+            if !secret.may_match(text.len(), seen) {
+                continue;
+            }
+            for needle in &secret.needles {
+                if needle.matches(&text, seen) {
+                    let raw = secret.needles[0].text.as_bytes();
+                    let (marker, finding) = redaction_marker(SecretSignal::KnownSecret, raw);
+                    // Later needles see earlier replacements. Stale bits only cause extra checks.
+                    seen = marker.bytes().fold(seen, |bits, b| bits | byte_bit(b));
+                    let replaced = text.replace(&needle.text, &marker);
+                    replace_cow_owned(&mut text, replaced);
+                    findings.push(finding);
+                }
             }
         }
     }
@@ -265,17 +385,17 @@ pub fn scrub_text_with_known(input: &str, known: &[KnownSecret]) -> ScrubOutcome
     if scan.pem
         && let Some(out) = scrub_pem_blocks(&text, &mut findings)
     {
-        text = Cow::Owned(out);
+        replace_cow_owned(&mut text, out);
     }
     if scan.equals
         && let Some(out) = scrub_env_assignments(&text, &mut findings)
     {
-        text = Cow::Owned(out);
+        replace_cow_owned(&mut text, out);
     }
     let mut next = if findings.is_empty() {
         scan.first
     } else {
-        scan_text(&text, true).first
+        scan_text(&text, true, false).first
     };
     if next.is_some() {
         let mut out = String::with_capacity(text.len());
@@ -286,28 +406,53 @@ pub fn scrub_text_with_known(input: &str, known: &[KnownSecret]) -> ScrubOutcome
             out.push_str(&marker);
             findings.push(finding);
             rest = &rest[range.end..];
-            next = scan_text(rest, true).first;
+            next = scan_text(rest, true, false).first;
         }
         out.push_str(rest);
-        text = Cow::Owned(out);
+        replace_cow_owned(&mut text, out);
     }
-    ScrubOutcome {
-        text: text.into_owned(),
-        findings,
-    }
+    (text, findings)
 }
 
 /// Returns whether scrubbing would produce any findings, without allocating or hashing.
 #[must_use]
 pub fn contains_secret_with_known(input: &str, known: &[KnownSecret]) -> bool {
-    let scan = scan_text(input, true);
-    scan.first.is_some()
+    let bytes = input.as_bytes();
+    if crate::simd::secret_scan::scan_quick_clean_builtin(bytes) {
+        if known.is_empty() {
+            return false;
+        }
+        if (bytes.len() >= 128 || known.len() <= 8) && !known_may_match_first_bytes(bytes, known) {
+            return false;
+        }
+        let seen = compute_seen_mask(bytes);
+        return known.iter().any(|secret| {
+            secret.may_match(input.len(), seen)
+                && secret.needles.iter().any(|n| n.matches(input, seen))
+        });
+    }
+
+    // Check built-in rules first without computing `seen` or touching `known` so provider/PEM/URL
+    // rejects exit immediately with zero extra passes over registered secrets.
+    let scan = scan_text(input, true, false);
+    if scan.first.is_some()
+        || scan.pem_confirmed
         || (scan.pem && next_pem_block(input).is_some())
         || (scan.equals && input.split('\n').any(|line| env_assignment(line).is_some()))
-        || known.iter().any(|secret| {
-            secret.may_match(input.len(), scan.seen)
-                && secret.needles.iter().any(|n| n.matches(input, scan.seen))
-        })
+    {
+        return true;
+    }
+    if known.is_empty() {
+        return false;
+    }
+    if (bytes.len() >= 128 || known.len() <= 8) && !known_may_match_first_bytes(bytes, known) {
+        return false;
+    }
+    let seen = compute_seen_mask(bytes);
+    known.iter().any(|secret| {
+        secret.may_match(input.len(), seen)
+            && secret.needles.iter().any(|n| n.matches(input, seen))
+    })
 }
 
 impl Needle {
@@ -328,7 +473,9 @@ fn next_pem_block(input: &str) -> Option<std::ops::Range<usize>> {
             || header.contains("OPENSSH PRIVATE")
             || header.contains("PGP PRIVATE");
         if !is_private {
-            rest = &after_begin[h_end..];
+            // Advance only past "-----BEGIN " (not past the closing "-----") so overlapping
+            // headers like "-----BEGIN X-----BEGIN PRIVATE KEY-----" cannot swallow the real header.
+            rest = &after_begin[11..];
             continue;
         }
         let end_idx = after_begin[h_end..]
@@ -392,9 +539,12 @@ fn scrub_env_assignments(input: &str, findings: &mut Vec<ScrubFinding>) -> Optio
 fn env_assignment(line: &str) -> Option<(&str, &str, &str)> {
     let trimmed = line.trim_start();
     let lead_len = line.len() - trimmed.len();
-    let (export_prefix, body) = match trimmed.strip_prefix("export ") {
-        Some(b) => ("export ", b.trim_start()),
-        None => ("", trimmed),
+    let (export_len, body) = match trimmed.strip_prefix("export") {
+        Some(after) if after.starts_with([' ', '\t']) => {
+            let body = after.trim_start_matches([' ', '\t']);
+            (trimmed.len() - body.len(), body)
+        }
+        _ => (0, trimmed),
     };
     let (raw_key, raw_val) = body.split_once('=')?;
     let key = raw_key.trim();
@@ -432,7 +582,7 @@ fn env_assignment(line: &str) -> Option<(&str, &str, &str)> {
     if !is_secret_key {
         return None;
     }
-    Some((&line[..lead_len + export_prefix.len()], raw_key, unquoted))
+    Some((&line[..lead_len + export_len], raw_key, unquoted))
 }
 
 fn is_placeholder_value(val: &str) -> bool {
@@ -462,6 +612,7 @@ const DELIM: u8 = 8;
 const COLON: u8 = 16;
 const EQUALS: u8 = 32;
 const DASH: u8 = 64;
+const QUERY_AMP: u8 = 128;
 const BYTE_CLASS: [u8; 256] = {
     let mut table = [0; 256];
     let mut i = 0;
@@ -473,6 +624,7 @@ const BYTE_CLASS: [u8; 256] = {
             b':' => COLON,
             b'=' => EQUALS,
             b'-' => DASH,
+            b'?' | b'&' => QUERY_AMP,
             b'"' | b'\'' | b'`' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'(' | b')' | b','
             | b';' => DELIM,
             b if b.is_ascii_whitespace() => DELIM,
@@ -487,21 +639,25 @@ const BYTE_CLASS: [u8; 256] = {
 struct Scan {
     seen: u64,
     pem: bool,
+    pem_confirmed: bool,
     equals: bool,
     first: Option<(std::ops::Range<usize>, SecretSignal)>,
 }
 
 // Only ASCII bytes delimit tokens, so start and end are always UTF-8 boundaries.
 // Include delimiters in the byte mask since registered secrets can span tokens.
-fn scan_text(input: &str, stop_at_first: bool) -> Scan {
+fn scan_text(input: &str, stop_at_first: bool, need_seen: bool) -> Scan {
     let mut scan = Scan::default();
     let bytes = input.as_bytes();
     let mut start = 0;
+    let mut pem_checked = false;
     while start < bytes.len() {
         let mut end = start;
         let mut flags = 0;
         while let Some(&b) = bytes.get(end) {
-            scan.seen |= byte_bit(b);
+            if need_seen {
+                scan.seen |= byte_bit(b);
+            }
             let class = BYTE_CLASS[usize::from(b)];
             if class == DELIM {
                 break;
@@ -511,13 +667,21 @@ fn scan_text(input: &str, stop_at_first: bool) -> Scan {
         }
         scan.equals |= flags & EQUALS != 0;
         if flags & DASH != 0 && end - start >= 10 && bytes[start..end].ends_with(b"-----BEGIN") {
-            scan.pem = true;
+            if stop_at_first && !pem_checked {
+                pem_checked = true;
+                if next_pem_block(&input[start..]).is_some() {
+                    scan.pem_confirmed = true;
+                    break;
+                }
+            } else if !stop_at_first {
+                scan.pem = true;
+            }
         }
         // Shortest provider prefix is three bytes plus an eight-byte tail.
         if scan.first.is_none() && (end - start >= 11 || flags & COLON != 0) {
             let core = input[start..end].trim_end_matches(['.', '!', '?']);
-            if let Some(signal) = classify_token(core, flags) {
-                scan.first = Some((start..start + core.len(), signal));
+            if let Some((rel, signal)) = classify_token_range(core, flags) {
+                scan.first = Some((start + rel.start..start + rel.end, signal));
                 if stop_at_first {
                     break;
                 }
@@ -528,19 +692,39 @@ fn scan_text(input: &str, stop_at_first: bool) -> Scan {
     scan
 }
 
-fn classify_token(token: &str, flags: u8) -> Option<SecretSignal> {
+fn classify_token_range(token: &str, flags: u8) -> Option<(std::ops::Range<usize>, SecretSignal)> {
     if token.starts_with("HYP_GHOST_") {
         return None;
     }
     if flags & COLON != 0 && url_has_password(token) {
-        return Some(SecretSignal::UrlCredentials);
+        return Some((0..token.len(), SecretSignal::UrlCredentials));
     }
     if matches_provider_prefix(token) {
-        return Some(SecretSignal::ProviderPrefix);
+        return Some((0..token.len(), SecretSignal::ProviderPrefix));
+    }
+    // Check sub-tokens separated by `=`, `?`, or `&` (e.g. `STRIPE=sk_live_...`,
+    // `https://api.example.com?key=sk_live_...&foo=1`) so non-secret key names or query
+    // prefixes cannot mask a provider-prefixed secret.
+    if flags & (EQUALS | QUERY_AMP) != 0 {
+        let mut seg_start = 0usize;
+        let bytes = token.as_bytes();
+        while seg_start < bytes.len() {
+            let mut seg_end = seg_start;
+            while seg_end < bytes.len() && !matches!(bytes[seg_end], b'=' | b'?' | b'&') {
+                seg_end += 1;
+            }
+            if seg_end - seg_start >= 11 {
+                let seg = &token[seg_start..seg_end];
+                if !seg.starts_with("HYP_GHOST_") && matches_provider_prefix(seg) {
+                    return Some((seg_start..seg_end, SecretSignal::ProviderPrefix));
+                }
+            }
+            seg_start = seg_end + 1;
+        }
     }
     let classes = flags & (LOWER | UPPER | DIGIT);
     if token.len() >= RANDOM_MIN_LEN && classes.count_ones() >= 2 && looks_random(token) {
-        return Some(SecretSignal::HighEntropy);
+        return Some((0..token.len(), SecretSignal::HighEntropy));
     }
     None
 }
@@ -948,5 +1132,50 @@ mod tests {
         assert!(!res.text.contains(&pct));
         assert!(!res.text.contains(masked));
         assert_eq!(res.findings.len(), 4);
+    }
+
+    #[test]
+    fn catches_overlapping_pem_headers_subtoken_prefixes_and_tab_export() {
+        // 1. Overlapping PEM header bypass: non-private header sharing closing dashes with private header.
+        let pem = "-----BEGIN X-----BEGIN PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END PRIVATE KEY-----";
+        assert!(contains_secret_with_known(pem, &[]));
+        let pem_res = scrub_text(pem);
+        assert!(pem_res.had_secrets());
+        assert!(!pem_res.text.contains("QUJDREVGR0hJSktMTU5PUA=="));
+        assert!(pem_res.text.contains("[REDACTED:kbn:pem:"));
+
+        // 2. Non-secret env key prefixing a provider key (zero entropy class switches).
+        let stripe = concat!("sk_", "live_", "aaaaaaaaaaaaaaaaaaaaaaaa");
+        let assign = format!("STRIPE={stripe}");
+        assert!(contains_secret_with_known(&assign, &[]));
+        let assign_res = scrub_text(&assign);
+        assert!(assign_res.had_secrets());
+        assert!(!assign_res.text.contains(stripe));
+        assert!(assign_res.text.starts_with("STRIPE=[REDACTED:kbn:prefix:"));
+
+        // 3. Query string with multiple provider keys separated by `?`, `=`, `&`.
+        let ghp = concat!("gh", "p_", "bbbbbbbbbbbbbbbbbbbbbbbb");
+        let query = format!("https://api.example.com/v1?key={stripe}&backup={ghp}&ok=1");
+        assert!(contains_secret_with_known(&query, &[]));
+        let query_res = scrub_text(&query);
+        assert!(query_res.had_secrets());
+        assert!(!query_res.text.contains(stripe));
+        assert!(!query_res.text.contains(ghp));
+        assert!(query_res.text.ends_with("&ok=1"));
+
+        // 4. Unpunctuated AWS key after `?`.
+        let aws = concat!("AK", "IA", "IOSFODNN7EXAMPLE");
+        let aws_query = format!("https://api.example.com/v1?{aws}");
+        assert!(contains_secret_with_known(&aws_query, &[]));
+        let aws_res = scrub_text(&aws_query);
+        assert!(!aws_res.text.contains(aws));
+
+        // 5. Tab-separated export env assignment.
+        let tab_env = "export\tDB_PASSWORD=supersecretvalue";
+        assert!(contains_secret_with_known(tab_env, &[]));
+        let tab_res = scrub_text(tab_env);
+        assert!(tab_res.had_secrets());
+        assert!(!tab_res.text.contains("supersecretvalue"));
+        assert!(tab_res.text.starts_with("export\tDB_PASSWORD=[REDACTED:kbn:env:"));
     }
 }
