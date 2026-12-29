@@ -526,6 +526,13 @@ _DEFAULT_SECRET_RULES = [
     ),
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("stripe_live_key", re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b")),
+    ("openai_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b")),
+    (
+        "env_secret",
+        re.compile(
+            r"(?i)\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|AUTH_TOKEN|PRIVATE_KEY)\s*=\s*[^\s\"']{8,}"
+        ),
+    ),
 ]
 
 
@@ -909,6 +916,48 @@ def accept_proposal(
         return result
 
 
+def reject_proposal(
+    proposal_id: str,
+    *,
+    reason: str = "rejected by reviewer",
+    repo: Any = None,
+    queue_dir: Any = None,
+) -> Dict[str, Any]:
+    """Reject a pending proposal and wipe its text from the local queue."""
+    if repo is not None:
+        path = proposals_path(repo, queue_dir)
+    else:
+        path = _locate_queue(proposal_id, queue_dir)[0]
+
+    with _queue_lock(path):
+        queue_repo = repo if repo is not None else _read_queue(path, path.parent).get("repo", ".")
+        queue = _read_queue(path, queue_repo)
+        prop: Optional[Dict[str, Any]] = None
+        for candidate in queue["proposals"]:
+            if isinstance(candidate, dict) and candidate.get("id") == proposal_id:
+                prop = candidate
+                break
+        if prop is None:
+            raise ProposalNotFound(f"no proposal with id {proposal_id}")
+        if prop.get("status") != "pending":
+            raise RepoBrainError(
+                f"proposal {proposal_id} is not pending (status={prop.get('status')})"
+            )
+        kept = {
+            "id": prop.get("id"),
+            "status": "rejected",
+            "created_at": prop.get("created_at"),
+            "repo": prop.get("repo"),
+            "reject_reason": [reason] if reason else ["rejected"],
+            "rejected_at": int(time.time() * 1000),
+            "text": "",
+        }
+        prop.clear()
+        prop.update(kept)
+        _write_queue(path, queue)
+        return copy.deepcopy(prop)
+
+
 def unshare_fact(
     repo: Any,
     scope: str,
@@ -966,9 +1015,11 @@ def check_repo(repo: Any, secret_scanner: Any = None) -> Dict[str, Any]:
             errors.append(f"{rel}: cannot read UTF-8 JSON: {exc}")
             continue
 
+        file_ok = True
         findings = scan_secret_findings(raw_text, secret_scanner)
         if findings:
             errors.append(f"{rel}: detected secret ({', '.join(findings)})")
+            file_ok = False
 
         try:
             record = json.loads(raw_text)
@@ -992,14 +1043,17 @@ def check_repo(repo: Any, secret_scanner: Any = None) -> Dict[str, Any]:
                 f"{rel}: scope/directory mismatch: scope {record['scope']!r} expects "
                 f"{expected_dir}/, found {'/'.join(parts[:-1]) or '.'}"
             )
+            file_ok = False
 
         expected_hash = record_hash(record)
         if not _HASH_RE.match(path.stem) or path.stem != expected_hash:
             errors.append(
                 f"{rel}: filename hash mismatch: expected {expected_hash}.json"
             )
+            file_ok = False
 
-        records.append(record)
+        if file_ok:
+            records.append(record)
 
     resolved = resolve_records(records)
     for (scope, key), heads in sorted(resolved["groups"].items()):

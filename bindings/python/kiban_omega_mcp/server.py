@@ -14,6 +14,7 @@ from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
 
 from kiban_omega import CausalTokenVec, KibanOmega, KibanOmegaError, MemoryId
 
+from . import repo_brain
 from .activity import ActivityLog
 from .embed import Embedder
 from .sessions import CLIENT_NOTICE, CURRENT, UNKNOWN, Session
@@ -260,6 +261,44 @@ TOOLS = [
         fact_key={"type": "string"},
         agent_id=_AGENT,
     ),
+    _tool(
+        "propose",
+        "Stage a candidate shared repository fact into the local proposal queue for human review "
+        "via `kiban share`. Never writes directly to `.kiban/mem/` or Git.",
+        ["text", "scope", "key"],
+        text={"type": "string", "description": "Concise, self-contained team memory."},
+        scope={"type": "string", "description": "Scope directory (e.g. 'payments', 'ci')."},
+        key={"type": "string", "description": "Stable fact key (e.g. 'retry_window')."},
+        repo={"type": "string", "default": ".", "description": "Repository path (default '.')."},
+        ents={"type": "array", "items": {"type": "string"}, "description": "Linked entity names."},
+        cites={
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "digest": {"type": "string"},
+                },
+                "required": ["path", "symbol"],
+            },
+            "description": "Optional code citations verified on accept and checked for staleness.",
+        },
+        requires={
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "provider": {"type": "string"},
+                    "credential": {"type": "string"},
+                },
+                "required": ["provider", "credential"],
+            },
+            "description": "Optional inert credential pointers (never resolved by Kiban).",
+        },
+        sup={"type": "array", "items": {"type": "string"}, "description": "Optional 32-hex IDs superseded by this fact."},
+        reason={"type": "string", "default": "", "description": "Why this fact should be shared with the team."},
+    ),
     _tool("sync", "Wait until everything written so far is on disk.", []),
     _tool("stats", "Storage statistics.", []),
 ]
@@ -364,6 +403,7 @@ class KibanOmegaMcpServer:
             "forget": self._forget,
             "forget_fact": self._forget_fact,
             "fact_history": self._fact_history,
+            "propose": self._propose,
             "sync": self._sync,
             "stats": lambda args: self.db.stats(),
             # Earlier names.
@@ -853,6 +893,30 @@ class KibanOmegaMcpServer:
         if not fact_key:
             raise ToolError("fact_key is empty")
         return {"fact_key": fact_key, "versions": self.db.fact_history(agent_id, fact_key)}
+
+    def _propose(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            prop = repo_brain.propose_share(
+                repo=str(args.get("repo") or "."),
+                text=str(args["text"]),
+                scope=str(args["scope"]),
+                key=str(args["key"]),
+                ents=_strings(args, "ents"),
+                cites=args.get("cites"),
+                requires=args.get("requires"),
+                sup=_strings(args, "sup") or None,
+                reason=str(args.get("reason") or ""),
+            )
+        except repo_brain.RepoBrainError as e:
+            raise ToolError(str(e)) from None
+        return {
+            "proposal_id": prop["id"],
+            "status": prop["status"],
+            "repo": prop["repo"],
+            "scope": prop["scope"],
+            "key": prop["key"],
+            "next_step": f"Run 'kiban share {prop['id']}' to review and write to .kiban/mem/.",
+        }
 
     def _sync(self, args: Dict[str, Any]) -> Dict[str, Any]:
         self.db.sync_all()

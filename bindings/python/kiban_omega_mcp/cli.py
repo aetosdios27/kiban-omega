@@ -33,16 +33,20 @@ from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 from kiban_omega import KibanOmega, KibanOmegaError, MemoryId
 
-from . import shared
+from . import repo_brain, shared, staleness
 from .inspection import CALL_TIMEOUT_SECS, NOT_FOUND, InspectionClient, InspectionError
 from .keys import signing_key_or_none
 
 HELP_TEXT = """kiban: local agent memory
 
 usage:
-  kiban search <QUERY|-> [--k N] [--as-of TS] [--as-of-tx TS]
+  kiban search <QUERY|-> [--k N] [--as-of TS] [--as-of-tx TS] [--repo PATH]
   kiban show <ID> | --fact KEY
-  kiban forget <ID> | --fact KEY
+  kiban forget <ID> | --fact KEY [--repo PATH]
+  kiban init [--repo PATH]
+  kiban share [PROPOSAL_ID] [--repo PATH] [--accept-all-safe] [--reject ID]
+  kiban unshare <RECORD_ID> --scope SCOPE [--repo PATH]
+  kiban check [--repo PATH]
   kiban doctor
   kiban draft
   kiban ui [--port N] [--no-open]
@@ -254,40 +258,148 @@ def _format_hits(db: KibanOmega, hits: List[dict]) -> dict:
     return {"hits": rows}
 
 
-def _cmd_search(
-    args: argparse.Namespace, store_dir: str, query: str
-) -> int:
-    params = {
-        "agent_id": args.agent_id,
-        "query": query,
-        "k": args.k,
-        "as_of_valid": args.as_of_valid,
-        "as_of_tx": args.as_of_tx,
-    }
-
-    def host_fn(host: InspectionClient) -> dict:
-        return host.call("search", **params)
-
-    def offline_fn(db: KibanOmega) -> dict:
-        hits = db.search_cognitive(
-            args.agent_id,
-            query,
-            k=args.k,
-            as_of_valid=args.as_of_valid,
-            as_of_tx=args.as_of_tx,
-        )
-        return _format_hits(db, hits)
-
+def _resolve_repo_root(repo: Optional[str], *, allow_cwd_git: bool = True) -> Optional[Path]:
+    """Resolve a repository root for `.kiban/mem/`. Returns None if not inside a repo."""
+    target = repo if repo is not None else ("." if allow_cwd_git else None)
+    if target is None:
+        return None
     try:
-        result = _with_store(store_dir, args.num_lanes, host_fn, offline_fn)
-    except shared.StoreError as e:
-        return _fail(str(e), e.code)
-    except InspectionError as e:
-        return _fail(str(e), _inspection_exit_code(e))
-    except (KibanOmegaError, OSError, PermissionError) as e:
-        return _fail(f"search failed: {e}", 4)
+        proc = subprocess.run(
+            ["git", "-C", target, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        top = proc.stdout.strip()
+        if top:
+            return Path(repo_brain.canonical_repo_path(top))
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    if repo is not None:
+        return Path(repo_brain.canonical_repo_path(repo))
+    return None
 
-    rows = result.get("hits", [])
+
+def _score_repo_fact(query: str, fact: dict[str, Any]) -> float:
+    q = query.strip().lower()
+    if not q:
+        return 0.5
+    haystack = " ".join(
+        [
+            str(fact.get("text") or ""),
+            str(fact.get("key") or ""),
+            str(fact.get("scope") or ""),
+            " ".join(str(e) for e in fact.get("ents") or []),
+        ]
+    ).lower()
+    if q in haystack:
+        return 1.0
+    tokens = [tok for tok in re.findall(r"[a-z0-9_.:/-]+", q) if len(tok) >= 2]
+    if not tokens:
+        return 0.0
+    hits = sum(1 for tok in tokens if tok in haystack)
+    if hits == 0:
+        return 0.0
+    return round(0.85 * (hits / len(tokens)), 4)
+
+
+def _fact_staleness(fact: dict[str, Any], repo_root: Path) -> Tuple[str, List[dict[str, Any]]]:
+    cites = fact.get("cites") or []
+    if not cites:
+        return "none", []
+    statuses: List[dict[str, Any]] = []
+    worst = "fresh"
+    rank = {"fresh": 0, "cited_code_changed": 1, "symbol_missing": 2, "file_missing": 3}
+    for cite in cites:
+        res = staleness.check_citation(cite, repo_root)
+        statuses.append(
+            {
+                "path": cite.get("path"),
+                "symbol": cite.get("symbol"),
+                "status": res["status"],
+            }
+        )
+        if rank.get(res["status"], 1) > rank.get(worst, 0):
+            worst = res["status"]
+    return worst, statuses
+
+
+def _search_repo_overlay(repo_root: Path, query: str, k: int) -> List[dict[str, Any]]:
+    brain = repo_brain.RepoBrain(repo_root)
+    if not brain.trusted:
+        return []
+    scored: List[Tuple[float, dict[str, Any]]] = []
+    for fact in brain.facts():
+        score = _score_repo_fact(query, fact)
+        if score <= 0.0:
+            continue
+        stale_status, cite_statuses = _fact_staleness(fact, repo_root)
+        row: dict[str, Any] = {
+            "memory_id": fact["id"],
+            "score": round(score, 4),
+            "superseded": False,
+            "content": fact.get("text", ""),
+            "visibility": "repo",
+            "scope": fact.get("scope"),
+            "key": fact.get("key"),
+            "disagreement": bool(fact.get("disagreement", False)),
+            "staleness": stale_status,
+        }
+        if cite_statuses:
+            row["citations"] = cite_statuses
+        if fact.get("competing_ids"):
+            row["competing_ids"] = fact["competing_ids"]
+        scored.append((score, row))
+    scored.sort(key=lambda pair: (-pair[0], str(pair[1].get("memory_id"))))
+    return [row for _, row in scored[:k]]
+
+
+def _cmd_search(
+    args: argparse.Namespace, store_dir: Optional[str], query: str, repo_root: Optional[Path] = None
+) -> int:
+    rows: List[dict[str, Any]] = []
+    if store_dir is not None:
+        params = {
+            "agent_id": args.agent_id,
+            "query": query,
+            "k": args.k,
+            "as_of_valid": args.as_of_valid,
+            "as_of_tx": args.as_of_tx,
+        }
+
+        def host_fn(host: InspectionClient) -> dict:
+            return host.call("search", **params)
+
+        def offline_fn(db: KibanOmega) -> dict:
+            hits = db.search_cognitive(
+                args.agent_id,
+                query,
+                k=args.k,
+                as_of_valid=args.as_of_valid,
+                as_of_tx=args.as_of_tx,
+            )
+            return _format_hits(db, hits)
+
+        try:
+            result = _with_store(store_dir, args.num_lanes, host_fn, offline_fn)
+        except shared.StoreError as e:
+            return _fail(str(e), e.code)
+        except InspectionError as e:
+            return _fail(str(e), _inspection_exit_code(e))
+        except (KibanOmegaError, OSError, PermissionError) as e:
+            return _fail(f"search failed: {e}", 4)
+
+        for row in result.get("hits", []):
+            item = dict(row)
+            item.setdefault("visibility", "private")
+            rows.append(item)
+
+    if repo_root is not None:
+        repo_rows = _search_repo_overlay(repo_root, query, args.k)
+        rows.extend(repo_rows)
+        rows.sort(key=lambda r: -(float(r.get("score") or 0.0)))
+        rows = rows[: args.k]
+
     if args.as_json:
         _emit_json({"hits": rows})
     else:
@@ -296,9 +408,21 @@ def _cmd_search(
             content_text = "" if content is None else sanitize_terminal(content)
             score = row.get("score")
             score_text = f"{score:.4f}" if isinstance(score, (int, float)) else "-"
-            sys.stdout.write(
-                f"{score_text} {sanitize_terminal(row.get('memory_id'))} :: {content_text}\n"
-            )
+            vis = row.get("visibility")
+            if vis == "repo":
+                tags = ["repo"]
+                if row.get("staleness") not in (None, "none", "fresh"):
+                    tags.append(str(row["staleness"]))
+                if row.get("disagreement"):
+                    tags.append("disagreement")
+                tag_str = " ".join(f"[{sanitize_terminal(t)}]" for t in tags)
+                sys.stdout.write(
+                    f"{score_text} {sanitize_terminal(row.get('memory_id'))} {tag_str} :: {content_text}\n"
+                )
+            else:
+                sys.stdout.write(
+                    f"{score_text} {sanitize_terminal(row.get('memory_id'))} :: {content_text}\n"
+                )
     return 0
 
 
@@ -692,11 +816,161 @@ def _add_global_options(parser: argparse.ArgumentParser, *, suppress: bool) -> N
     )
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    if _has_nul(args.repo):
+        return _fail("--repo must not contain NUL bytes")
+    repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
+    if repo_root is None:
+        repo_root = Path(repo_brain.canonical_repo_path(args.repo or "."))
+    if not repo_root.is_dir():
+        return _fail(f"repository directory does not exist: {repo_root}", 2)
+    mem_dir = repo_root / repo_brain.MEM_RELATIVE
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    gitattrs = repo_brain.ensure_gitattributes(repo_root)
+    trusted_path = repo_brain.trust_repo(repo_root)
+    payload = {
+        "repo": trusted_path,
+        "mem_dir": str(mem_dir),
+        "gitattributes": str(gitattrs),
+        "trusted": True,
+    }
+    if args.as_json:
+        _emit_json(payload)
+    else:
+        sys.stdout.write(
+            f"initialized {sanitize_terminal(trusted_path)}\n"
+            f"  shared memory: {sanitize_terminal(mem_dir)}\n"
+            f"  gitattributes: {sanitize_terminal(gitattrs)}\n"
+            "  trusted: yes (kiban writes files; git moves them)\n"
+        )
+    return 0
+
+
+def _cmd_share(args: argparse.Namespace) -> int:
+    if _has_nul(args.repo, args.proposal_id, args.reject_id):
+        return _fail("arguments must not contain NUL bytes")
+    repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
+    if repo_root is None:
+        repo_root = Path(repo_brain.canonical_repo_path(args.repo or "."))
+
+    if args.reject_id:
+        try:
+            rejected = repo_brain.reject_proposal(args.reject_id, repo=repo_root)
+        except repo_brain.ProposalNotFound as e:
+            return _fail(str(e), 1)
+        except repo_brain.RepoBrainError as e:
+            return _fail(str(e), 4)
+        if args.as_json:
+            _emit_json({"rejected": rejected})
+        else:
+            sys.stdout.write(f"rejected proposal {sanitize_terminal(rejected['id'])}\n")
+        return 0
+
+    if args.proposal_id:
+        try:
+            accepted = repo_brain.accept_proposal(args.proposal_id, repo=repo_root)
+        except repo_brain.ProposalNotFound as e:
+            return _fail(str(e), 1)
+        except repo_brain.SecretRejected as e:
+            return _fail(str(e), 4)
+        except (repo_brain.CitationError, repo_brain.ValidationError) as e:
+            return _fail(str(e), 2)
+        except repo_brain.RepoBrainError as e:
+            return _fail(str(e), 4)
+        if args.as_json:
+            _emit_json(accepted)
+        else:
+            sys.stdout.write(
+                f"shared {sanitize_terminal(accepted['id'])} -> {sanitize_terminal(accepted['path'])}\n"
+            )
+        return 0
+
+    pending = repo_brain.list_proposals(repo_root, status="pending")
+    if args.accept_all_safe:
+        accepted_list: List[dict[str, Any]] = []
+        failed_list: List[dict[str, Any]] = []
+        for prop in pending:
+            pid = prop["id"]
+            try:
+                accepted_list.append(repo_brain.accept_proposal(pid, repo=repo_root))
+            except repo_brain.RepoBrainError as e:
+                failed_list.append({"proposal_id": pid, "error": str(e)})
+        if args.as_json:
+            _emit_json({"accepted": accepted_list, "failed": failed_list})
+        else:
+            for item in accepted_list:
+                sys.stdout.write(
+                    f"shared {sanitize_terminal(item['id'])} -> {sanitize_terminal(item['path'])}\n"
+                )
+            for err in failed_list:
+                print(
+                    f"rejected {sanitize_terminal(err['proposal_id'])}: {sanitize_terminal(err['error'])}",
+                    file=sys.stderr,
+                )
+        return 4 if failed_list else 0
+
+    if args.as_json:
+        _emit_json({"repo": str(repo_root), "proposals": pending})
+    elif not pending:
+        sys.stdout.write("no pending proposals\n")
+    else:
+        for prop in pending:
+            sys.stdout.write(
+                f"{sanitize_terminal(prop['id'])} [{sanitize_terminal(prop['scope'])}/{sanitize_terminal(prop['key'])}] "
+                f":: {sanitize_terminal(prop['text'])}\n"
+            )
+    return 0
+
+
+def _cmd_unshare(args: argparse.Namespace) -> int:
+    if _has_nul(args.repo, args.record_id, args.scope):
+        return _fail("arguments must not contain NUL bytes")
+    repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
+    if repo_root is None:
+        repo_root = Path(repo_brain.canonical_repo_path(args.repo or "."))
+    try:
+        res = repo_brain.unshare_fact(repo_root, args.scope, args.record_id)
+    except repo_brain.ValidationError as e:
+        return _fail(str(e), 2)
+    except repo_brain.RepoBrainError as e:
+        return _fail(str(e), 4)
+    if args.as_json:
+        _emit_json(res)
+    else:
+        sys.stdout.write(
+            f"retracted {sanitize_terminal(args.record_id)} -> {sanitize_terminal(res['path'])}\n"
+            f"{sanitize_terminal(res['notice'])}\n"
+        )
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    if _has_nul(args.repo):
+        return _fail("--repo must not contain NUL bytes")
+    repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
+    if repo_root is None:
+        repo_root = Path(repo_brain.canonical_repo_path(args.repo or "."))
+    report = repo_brain.check_repo(repo_root)
+    if args.as_json:
+        _emit_json(report)
+    else:
+        for warning in report["warnings"]:
+            print(f"warning: {sanitize_terminal(warning)}", file=sys.stderr)
+        for error in report["errors"]:
+            print(f"error: {sanitize_terminal(error)}", file=sys.stderr)
+        if report["ok"]:
+            sys.stdout.write(
+                f"ok: {report['files']} shared record(s) checked, {len(report['warnings'])} warning(s)\n"
+            )
+    return 0 if report["ok"] else 1
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="kiban", description="Kiban agent memory CLI")
     _add_global_options(p, suppress=False)
     sub = p.add_subparsers(
-        dest="cmd", metavar="{search,show,forget,doctor,draft,ui,git-branch}"
+        dest="cmd",
+        metavar="{search,show,forget,init,share,unshare,check,doctor,draft,ui,git-branch}",
     )
 
     p_search = sub.add_parser("search", help="Hybrid or bitemporal time-travel search")
@@ -705,6 +979,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--k", type=int, default=10)
     p_search.add_argument("--as-of", dest="as_of_valid", type=float, default=None)
     p_search.add_argument("--as-of-tx", dest="as_of_tx", type=float, default=None)
+    p_search.add_argument("--repo", default=None, help="Repository path for shared .kiban/mem overlay")
 
     p_show = sub.add_parser("show", help="Show provenance by ID or fact history by key")
     _add_global_options(p_show, suppress=True)
@@ -725,10 +1000,32 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_global_options(p_forget, suppress=True)
     p_forget.add_argument("memory_id", nargs="?")
     p_forget.add_argument("--fact", dest="fact_key", default=None)
+    p_forget.add_argument("--repo", default=None, help="Repository path to guard against forgetting shared IDs")
 
     p_ff = sub.add_parser("forget-fact")
     _add_global_options(p_ff, suppress=True)
     p_ff.add_argument("fact_key")
+
+    p_init = sub.add_parser("init", help="Initialize and trust .kiban/mem in a repository")
+    _add_global_options(p_init, suppress=True)
+    p_init.add_argument("--repo", default=None, help="Repository root path (default: current git repo)")
+
+    p_share = sub.add_parser("share", help="Review and promote staged proposals into .kiban/mem")
+    _add_global_options(p_share, suppress=True)
+    p_share.add_argument("proposal_id", nargs="?", default=None, help="Proposal ID to accept")
+    p_share.add_argument("--repo", default=None, help="Repository root path")
+    p_share.add_argument("--accept-all-safe", action="store_true", help="Accept all pending proposals that pass secret and citation checks")
+    p_share.add_argument("--reject", dest="reject_id", default=None, help="Reject and wipe a pending proposal by ID")
+
+    p_unshare = sub.add_parser("unshare", help="Write an add-only retraction for a shared repo record")
+    _add_global_options(p_unshare, suppress=True)
+    p_unshare.add_argument("record_id", help="32-hex shared record ID to retract")
+    p_unshare.add_argument("--scope", required=True, help="Scope of the shared record")
+    p_unshare.add_argument("--repo", default=None, help="Repository root path")
+
+    p_check = sub.add_parser("check", help="Validate .kiban/mem records, secrets, hashes and citations")
+    _add_global_options(p_check, suppress=True)
+    p_check.add_argument("--repo", default=None, help="Repository root path")
 
     p_doctor = sub.add_parser("doctor", help="Check store, host, lock, disk and embedder")
     _add_global_options(p_doctor, suppress=True)
@@ -821,6 +1118,18 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         except (KibanOmegaError, OSError, PermissionError) as e:
             return _fail(f"cannot open store {store_dir}: {e}", 4)
 
+    if args.cmd == "init":
+        return _cmd_init(args)
+
+    if args.cmd == "share":
+        return _cmd_share(args)
+
+    if args.cmd == "unshare":
+        return _cmd_unshare(args)
+
+    if args.cmd == "check":
+        return _cmd_check(args)
+
     # All arguments are validated before touching the store, so usage errors are always 2.
     if args.cmd == "search":
         if args.k <= 0 or args.k > MAX_K:
@@ -828,6 +1137,8 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         for name, value in (("--as-of", args.as_of_valid), ("--as-of-tx", args.as_of_tx)):
             if value is not None and not math.isfinite(value):
                 return _fail(f"{name} must be a finite number")
+        if _has_nul(args.repo):
+            return _fail("--repo must not contain NUL bytes")
         query = args.query
         if query == "-":
             try:
@@ -837,13 +1148,19 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             query = query.rstrip("\r\n")
         if _has_nul(query):
             return _fail("query must not contain NUL bytes")
+        repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
+        trusted_repo = repo_root if (repo_root is not None and repo_brain.is_trusted_repo(repo_root)) else None
+        store_dir: Optional[str] = None
         try:
             store_dir = shared.resolve_store(
                 args.store_dir, create=False, require_store=True
             )
         except shared.StoreError as e:
-            return _fail(str(e), e.code)
-        return _cmd_search(args, store_dir, query)
+            if e.code == 3 and args.store_dir is None and trusted_repo is not None:
+                store_dir = None
+            else:
+                return _fail(str(e), e.code)
+        return _cmd_search(args, store_dir, query, repo_root=trusted_repo)
 
     if args.cmd in ("show", "why"):
         memory_id = args.memory_id
@@ -896,11 +1213,22 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         if (memory_id is None) == (fact_key is None):
             return _fail("forget takes exactly one of <ID> or --fact KEY")
         if memory_id is not None:
-            if _has_nul(memory_id):
+            if _has_nul(memory_id, getattr(args, "repo", None)):
                 return _fail("memory id must not contain NUL bytes")
             mid = _validate_memory_id(memory_id)
             if mid is None:
                 return 2
+            repo_root = _resolve_repo_root(getattr(args, "repo", None), allow_cwd_git=True)
+            if repo_root is not None and repo_brain.is_trusted_repo(repo_root):
+                mid_hex = mid.to_hex()
+                for fact in repo_brain.RepoBrain(repo_root).facts():
+                    if fact.get("id") == mid_hex:
+                        scope = fact.get("scope", "general")
+                        return _fail(
+                            f"{mid_hex} is a shared repository memory in .kiban/mem/ (scope '{scope}'); "
+                            f"use 'kiban unshare {mid_hex} --scope {scope}' instead",
+                            2,
+                        )
             try:
                 store_dir = shared.resolve_store(
                     args.store_dir, create=False, require_store=True
