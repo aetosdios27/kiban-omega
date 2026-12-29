@@ -53,6 +53,7 @@ unsafe fn toggle_pclmul(words: &mut [u64], x: u64) {
 
 // One carryless multiply reduced modulo `x^64 + x^4 + x^3 + x + 1`.
 #[cfg(target_arch = "aarch64")]
+#[inline]
 #[target_feature(enable = "neon,aes")]
 unsafe fn gf64_mul_pmull(a: u64, b: u64) -> u64 {
     use std::arch::aarch64::vmull_p64;
