@@ -350,8 +350,8 @@ const SLACK: f32 = 1.05;
 const HUB: u32 = if cfg!(test) { 4 } else { 256 };
 /// Takes more off a bound than rounding can have.
 const ROUNDING: f32 = 0.999;
-/// Graphs with at least this many nodes on a side do not fit in the L2 cache. Smaller ones gain
-/// nothing from the code for large ones.
+/// The masses of at least this many memories or shared entities do not fit well in the L2 cache.
+/// Fewer gain nothing from `push_large`, `pull_large` and `spread_large`.
 const LARGE: usize = if cfg!(test) { 64 } else { 200_000 };
 /// How many links ahead a node is prefetched.
 const AHEAD: usize = 16;
@@ -365,21 +365,6 @@ unsafe fn prefetch_ahead(base: *const f32, links: &[u32], i: usize) {
     if i + AHEAD < links.len() {
         // SAFETY: the caller's promise, and a prefetch does not fault.
         unsafe { prefetch_read(base.add(links[i + AHEAD] as usize)) };
-    }
-}
-
-/// Adds `share` to every node in `links`.
-///
-/// # Safety
-/// Every link is below `at.len()`.
-#[inline(always)]
-unsafe fn push(links: &[u32], share: f32, at: &mut [f32]) {
-    if at.len() >= LARGE {
-        // SAFETY: the caller's promise.
-        unsafe { push_large(links, share, at) }
-    } else {
-        // SAFETY: the caller's promise.
-        unsafe { push_small(links, share, at) }
     }
 }
 
@@ -431,21 +416,6 @@ unsafe fn push_large(links: &[u32], share: f32, at: &mut [f32]) {
             prefetch_ahead(base.cast_const(), links, i + k);
             *base.add(l as usize) += share;
         }
-    }
-}
-
-/// The sum over all nodes in `links`.
-///
-/// # Safety
-/// Every link is below `at.len()`.
-#[inline(always)]
-unsafe fn pull(links: &[u32], at: &[f32]) -> f32 {
-    if at.len() >= LARGE {
-        // SAFETY: the caller's promise.
-        unsafe { pull_large(links, at) }
-    } else {
-        // SAFETY: the caller's promise.
-        unsafe { pull_small(links, at) }
     }
 }
 
@@ -576,16 +546,18 @@ impl Mass {
         *at += mass;
     }
 
-    /// Adds `share` to every node in `links`.
+    /// Adds `share` to every node in `links`. `FAR` is for [`LARGE`] graphs, and gives the same.
     ///
     /// # Safety
     /// Every link is a node.
     #[inline(always)]
-    unsafe fn spread(&mut self, links: &[u32], share: f32) {
+    unsafe fn spread<const FAR: bool>(&mut self, links: &[u32], share: f32) {
         if self.everywhere {
             // SAFETY: the caller's promise.
-            unsafe { push(links, share, &mut self.at) }
-        } else if self.nodes >= LARGE {
+            unsafe {
+                if FAR { push_large(links, share, &mut self.at) } else { push_small(links, share, &mut self.at) }
+            }
+        } else if FAR {
             // SAFETY: the caller's promise.
             unsafe { spread_large(&mut self.at, &mut self.touched, links, share) }
         } else {
@@ -1154,7 +1126,14 @@ impl HippoRagGraph {
             })
             .collect();
 
-        self.walk_from(view, seeds, &lone, &shared, k, iterations, alpha, w)
+        // Decided here and not at every memory, so that small graphs do no more work for it.
+        let walk = match (self.mem_ext_ids.len() >= LARGE, self.entity_links.len() >= LARGE) {
+            (false, false) => Self::walk_from::<false, false>,
+            (false, true) => Self::walk_from::<false, true>,
+            (true, false) => Self::walk_from::<true, false>,
+            (true, true) => Self::walk_from::<true, true>,
+        };
+        walk(self, view, seeds, &lone, &shared, k, iterations, alpha, w)
             .into_iter()
             .map(|(m, score)| PprHit { memory_id: self.mem_ext_ids.at(m as usize), score })
             .collect()
@@ -1170,7 +1149,7 @@ impl HippoRagGraph {
     /// rest. The memories whose bound reaches `EPS` then ask all their entities what they really
     /// get. Seeds do that in every round, and count as nothing in `memories`.
     #[allow(clippy::too_many_arguments)]
-    fn walk_from(
+    fn walk_from<const FAR_MEMORIES: bool, const FAR_ENTITIES: bool>(
         &self,
         mut view: View,
         mut seeds: Vec<Seed>,
@@ -1195,7 +1174,9 @@ impl HippoRagGraph {
         };
         // SAFETY (for all of `push`, `pull` and `spread` below): links are only ever made to
         // memories and shared entities that exist, and every array has room for all of them.
-        let asked = |m: u32, share: &[f32]| unsafe { pull(self.links_of(m), share) };
+        let asked = |m: u32, share: &[f32]| unsafe {
+            if FAR_ENTITIES { pull_large(self.links_of(m), share) } else { pull_small(self.links_of(m), share) }
+        };
         // What a memory with mass `x` gives to each of its entities, and what lone ones return.
         let gives = |m: u32, x: f32| if x >= EPS { stay * x / total(m).max(1.0) } else { 0.0 };
         let returns = |lone: f32, x: f32| if x >= EPS { lone * (stay * x) } else { 0.0 };
@@ -1218,7 +1199,7 @@ impl HippoRagGraph {
             for s in &mut seeds {
                 s.gives = gives(s.memory, s.weight);
                 if s.gives > 0.0 {
-                    unsafe { entities.spread(self.links_of(s.memory), s.gives) };
+                    unsafe { entities.spread::<FAR_ENTITIES>(self.links_of(s.memory), s.gives) };
                 }
             }
             held = hold(held);
@@ -1284,7 +1265,7 @@ impl HippoRagGraph {
                     if let Some(&(next, _)) = risen.get(i + 4) {
                         prefetch_read(self.entity_links[next as usize].as_ptr());
                     }
-                    unsafe { memories.spread(&self.entity_links[e as usize], more) };
+                    unsafe { memories.spread::<FAR_MEMORIES>(&self.entity_links[e as usize], more) };
                 }
             } else {
                 let links = if hubs.is_empty() { links } else { links - left_out };
@@ -1302,7 +1283,7 @@ impl HippoRagGraph {
                         prefetch_read(self.entity_links[next as usize].as_ptr());
                     }
                     if !hubs.contains(&e) {
-                        unsafe { memories.spread(&self.entity_links[e as usize], share[e as usize]) };
+                        unsafe { memories.spread::<FAR_MEMORIES>(&self.entity_links[e as usize], share[e as usize]) };
                     }
                 }
             }
@@ -1333,7 +1314,7 @@ impl HippoRagGraph {
                 memories.at[m as usize] = x;
                 if gives > 0.0 {
                     let links = self.links_of(m);
-                    unsafe { entities.spread(links, gives) };
+                    unsafe { entities.spread::<FAR_ENTITIES>(links, gives) };
                     last_links += links.len();
                     let returns = returns(self.mem_span[m as usize].lone as f32, gives);
                     if returns > 0.0 {
@@ -1346,7 +1327,7 @@ impl HippoRagGraph {
             for s in &mut seeds {
                 s.gives = gives(s.memory, held * s.weight + s.back + asked(s.memory, share));
                 if s.gives > 0.0 {
-                    unsafe { entities.spread(self.links_of(s.memory), s.gives) };
+                    unsafe { entities.spread::<FAR_ENTITIES>(self.links_of(s.memory), s.gives) };
                 }
             }
             held = hold(held);
@@ -1974,7 +1955,11 @@ mod tests {
                     };
                     // SAFETY: every link is below `nodes`, which is at most `at.len()`.
                     unsafe {
-                        fast.spread(&links, share);
+                        if nodes >= LARGE {
+                            fast.spread::<true>(&links, share);
+                        } else {
+                            fast.spread::<false>(&links, share);
+                        }
                         plain_spread(&mut plain, &links, share);
                     }
                     assert_eq!(fast.at.len(), plain.at.len());
@@ -2025,12 +2010,8 @@ mod tests {
                 };
                 let links: Vec<u32> = (0..len).map(|_| below(nodes) as u32).collect();
                 // SAFETY: every link is below `nodes`, which is `at.len()`.
-                let (fast, plain) = unsafe { (pull(&links, &at), plain_pull(&links, &at)) };
-                assert_eq!(
-                    fast.to_bits(),
-                    plain.to_bits(),
-                    "nodes = {nodes}, call = {call}, len = {len}"
-                );
+                let sums = unsafe { [pull_small(&links, &at), pull_large(&links, &at), plain_pull(&links, &at)] };
+                assert_eq!(sums.map(f32::to_bits), [sums[2].to_bits(); 3], "nodes = {nodes}, call = {call}, len = {len}");
             }
         }
     }
