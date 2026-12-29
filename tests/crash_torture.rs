@@ -2789,7 +2789,7 @@ fn random_write(eng: &SegEngine, hist: &Mutex<History>, rng: &mut Rng, keys: u64
 #[test]
 fn cold_segments_survive_random_histories_with_writes_during_cleaning() {
     let seeds = sweep_seeds(12);
-    let workers = thread::available_parallelism().map_or(4, |n| (n.get() / 2).min(8)) as u64;
+    let workers = thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8)) as u64;
     let cleaned = AtomicUsize::new(0);
     thread::scope(|scope| {
         for w in 0..workers {

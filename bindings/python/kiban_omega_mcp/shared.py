@@ -22,6 +22,8 @@ import threading
 import time
 from typing import Any, BinaryIO, Dict, Iterator, Optional
 
+from .sessions import CLIENT_NOTICE, MAX_LOOK, Roster
+
 LOCK, SOCKET, LOG = "mcp.lock", "mcp.sock", "mcp.log"
 GREETING = b"kiban-omega 1\n"
 STOPPING = b"stopping\n"  # Instead of a reply: the request was not carried out.
@@ -33,16 +35,16 @@ _POLL_MAX_SECS = 0.05
 
 
 @contextlib.contextmanager
-def _socket_path(directory: str) -> Iterator[str]:
-    """A name for the socket that fits the limit of about 100 bytes, however long the path is."""
+def socket_path(directory: str, name: str = SOCKET) -> Iterator[str]:
+    """A name for a socket that fits the limit of about 100 bytes, however long the path is."""
     if not sys.platform.startswith("linux"):
         with tempfile.TemporaryDirectory(prefix="kiban-") as tmp:
             os.symlink(os.path.abspath(directory), os.path.join(tmp, "d"))
-            yield os.path.join(tmp, "d", SOCKET)
+            yield os.path.join(tmp, "d", name)
         return
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        yield f"/proc/self/fd/{fd}/{SOCKET}"
+        yield f"/proc/self/fd/{fd}/{name}"
     finally:
         os.close(fd)
 
@@ -55,7 +57,10 @@ def host(directory: str) -> int:
     import fcntl
     import signal
     from kiban_omega import KibanOmega
+    from .activity import ActivityLog
     from .embed import Embedder
+    from .inspection import InspectionServer, Inspector
+    from .keys import signing_key_or_none
     from .server import KibanOmegaMcpServer, Stopped, answer
 
     idle_secs = float(os.environ.get("KIBAN_OMEGA_MCP_IDLE_SECS", "10"))
@@ -71,7 +76,8 @@ def host(directory: str) -> int:
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 
-    with KibanOmega(directory) as db, socket.socket(socket.AF_UNIX) as listener:
+    key = signing_key_or_none(directory, create=True)
+    with KibanOmega(directory, signing_key=key) as db, socket.socket(socket.AF_UNIX) as listener:
         busy = threading.Lock()  # Held by whoever uses the store, or anything below.
         clients: Dict[socket.socket, threading.Thread] = {}
         # Held from when a request has been carried out until its reply is sent.
@@ -89,9 +95,22 @@ def host(directory: str) -> int:
                 if closed:
                     raise Stopped
 
-        srv = KibanOmegaMcpServer(db, Embedder.from_env(), aside)
+        activity = ActivityLog(directory, host_session_id=os.urandom(8).hex())
+        embedder = Embedder.from_env()
+        srv = KibanOmegaMcpServer(db, embedder, aside, activity)
+        roster = Roster()
+        info = {
+            "host_session_id": activity.host_session_id,
+            "pid": os.getpid(),
+            "started_at": time.time(),
+            "secret_guard": "redact",
+            "signer_id": key[0] if key else None,
+            "embedding_model": embedder.model if embedder else None,
+        }
+        inspector: Optional[InspectionServer] = None
 
         def serve(conn: socket.socket, turn: threading.Lock) -> None:
+            session = roster.join()
             try:
                 with conn.makefile("rb") as requests:
                     conn.sendall(GREETING)
@@ -101,7 +120,7 @@ def host(directory: str) -> int:
                         with busy:
                             if closed:
                                 break  # The client is told below.
-                            reply = answer(srv, line)
+                            reply = answer(srv, line, session)
                             turn.acquire()  # Nobody else takes it before the store is `closed`.
                         try:
                             conn.sendall(reply + b"\n")
@@ -110,12 +129,13 @@ def host(directory: str) -> int:
             except (OSError, Stopped):
                 pass  # The client is gone, or is told below.
             finally:
+                roster.leave(session)
                 with busy:
                     if not closed:  # Else that is done below, once the client was told.
                         del clients[conn], replying[conn]
                         conn.close()
 
-        with _socket_path(directory) as path:
+        with socket_path(directory) as path:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)  # Left by a crash: we have the lock.
             mask = os.umask(0o177)  # The user's memories are nobody else's.
@@ -126,13 +146,19 @@ def host(directory: str) -> int:
             listener.listen(64)
             listener.settimeout(max(0.05, min(idle_secs / 4, 1.0)))
             try:
+                try:
+                    inspector = InspectionServer(
+                        Inspector(db, srv.branches, roster, activity, info), directory, socket_path
+                    )
+                except OSError as e:  # The agents can do without.
+                    print(f"kiban-omega: no inspection socket: {e}", file=sys.stderr)
                 idle_since = time.monotonic()
                 while not stopping.is_set():
                     try:
                         conn, _ = listener.accept()
                     except TimeoutError:
                         with busy:
-                            if clients:
+                            if clients or (inspector and inspector.connections):
                                 idle_since = time.monotonic()
                         if time.monotonic() - idle_since >= idle_secs:
                             # Whoever connects from here on gets no greeting and tries again.
@@ -147,9 +173,12 @@ def host(directory: str) -> int:
                         clients[conn].start()
                 return 0
             finally:
-                os.unlink(path)
+                with contextlib.suppress(FileNotFoundError):  # Somebody deleted the directory.
+                    os.unlink(path)
                 with busy:
                     closed = True
+                if inspector:
+                    inspector.close()
                 # From here on no request is carried out, nor any that still waits for the model.
                 # The clients have to be told: a request may have arrived that nobody read, and
                 # macOS throws those away on a shutdown.
@@ -166,6 +195,7 @@ def host(directory: str) -> int:
                 for conn, thread in clients.items():
                     thread.join(timeout=max(0.0, give_up - time.monotonic()))
                     conn.close()
+                activity.close()
 
 
 # The clients
@@ -186,7 +216,7 @@ class Connection:
     def open(cls, directory: str) -> Optional["Connection"]:
         sock = socket.socket(socket.AF_UNIX)
         try:
-            with _socket_path(directory) as path:
+            with socket_path(directory) as path:
                 sock.connect(path)
             conn = cls(sock)
             if conn.replies.readline() == GREETING:
@@ -240,15 +270,31 @@ def connect(directory: str) -> Connection:
 def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
     """Passes `requests` on to the host, and its answers back."""
     conn: Optional[Connection] = connect(directory)
+    notice = b""  # Tells a later host who the client is, as that does not say it again.
+
+    def reconnect() -> Connection:
+        new = connect(directory)
+        if notice:
+            try:
+                new.sock.sendall(notice)
+                if new.replies.readline() != b"\n":
+                    raise ConnectionError("the host stops")
+            except OSError:
+                new.close()
+                raise
+        return new
+
     for line in requests:
         if not line.strip():
             continue
         line = line.rstrip(b"\r\n") + b"\n"
+        if b'"initialize"' in line:
+            notice = _client_notice(line) or notice
         reply = b""
         give_up = math.inf  # The model may take its time before a host stops.
         while time.monotonic() < give_up:
             try:
-                conn = conn or connect(directory)
+                conn = conn or reconnect()
                 conn.sock.sendall(line)
             except OSError:
                 # The host was gone, and has not acted on this. Another one can.
@@ -281,6 +327,23 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
             replies.flush()
     if conn:
         conn.close()
+
+
+def _client_notice(line: bytes) -> bytes:
+    """What to tell a new host about the client that sent this `initialize`. A host that is older
+    than this ignores it, like any notification it does not know."""
+    import json
+
+    try:
+        req: Any = json.loads(line)
+        if req["method"] != "initialize":
+            return b""
+        given = req["params"]["clientInfo"]
+        info = {k: given[k][:MAX_LOOK] for k in ("name", "version") if isinstance(given.get(k), str)}
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return b""
+    notice = {"jsonrpc": "2.0", "method": CLIENT_NOTICE, "params": {"clientInfo": info}}
+    return json.dumps(notice, separators=(",", ":")).encode() + b"\n"
 
 
 def _failure(line: bytes, message: str) -> bytes:

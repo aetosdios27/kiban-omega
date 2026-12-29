@@ -25,12 +25,13 @@ Kiban-Ω is an embedded Rust (2024 edition, Unix-first) key-value storage engine
 
 5. **Security Primitives (`src/security/`, `src/simd/secret_scan.rs`)**
    - `#![forbid(unsafe_code)]` across `src/security/`; all AVX2 `unsafe` code is isolated in `src/simd/`.
-   - Single-pass AVX2 candidate prefilter (`src/simd/secret_scan.rs`) + exact multi-encoding secret scrubber (`src/security/secret_scrub.rs`) covering cognitive text and metadata (`scope`, `fact_key`, `entities`, `provenance.source`) before WAL writes. Not encryption at rest.
-   - Storage-enforced taint quarantine (`put_memory_quarantined`, `promote_tainted_branch_with_gate`), symmetric keyed-BLAKE3 `KPR1` provenance chains (`src/security/provenance.rs`), and terminal escape/bidi sanitization (`src/security/untrusted.rs`).
+   - Single-pass AVX2 candidate prefilter (`src/simd/secret_scan.rs`) + exact multi-encoding secret scrubber (`src/security/secret_scrub.rs`) covering cognitive text and metadata (`scope`, `fact_key`, `entities`, `provenance.source`) before WAL writes. Not encryption at rest. Redaction markers are keyed per store (`marker.key`, mode `0600`).
+   - Storage-enforced taint quarantine (`put_memory_quarantined`, `promote_tainted_branch_with_gate`), symmetric keyed-BLAKE3 `KPR1` provenance chains (`src/security/provenance.rs`, where `COMMITTED_FIELDS` and `UNVERIFIED_FIELDS` say what they cover), and terminal escape/bidi sanitization (`src/security/untrusted.rs`).
    - Optional standalone building blocks (`LeaseStore`, `TrustedPolicies`) are exported in `src/security/` for callers and not enforced automatically by `KibanOmega`.
 
 6. **FFI, Python, MCP & Local UI (`crates/kiban-omega-ffi/`, `bindings/python/`)**
-   - C ABI (`57 ko_*` exports), Python `ctypes` bindings, shared-host stdio MCP server (`kiban-omega-mcp`), CLI (`kiban-cli`), and loopback-only local inspector (`kiban-cli ui`).
+   - C ABI (`59 ko_*` exports), Python `ctypes` bindings, shared-host stdio MCP server (`kiban-omega-mcp`), CLI (`kiban-cli`), and loopback-only local inspector (`kiban-cli ui`).
+   - The shared host (`shared.py`) screens every text with the store's guard before it asks the embedding model, signs with `signing.key`, writes `activity.log`, and answers read-only requests on `inspect.sock` (`inspection.py`).
 
 ## Experimental Research Modules (`--features experimental`)
 

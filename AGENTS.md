@@ -42,12 +42,29 @@ Each of these has happened here, most of them more than once. `tools/release-che
 
 **Tests**
 
-- **[guard] Assert the order of events, not how long they took.** Shared CI machines, the Intel Macs above all, stall for longer than any tight limit. Hold the other side at a known point with a channel or a paused backend, then check what has happened by then. A deadline may only stop a hang, so make it 10 seconds or more, for one step and not for the whole loop. If a short one really is safe, say why in a `// timing-ok: <reason>` comment.
+- **[guard] Assert the order of events, not how long they took.** Shared CI machines, the Intel Macs above all, stall for longer than any tight limit. Hold the other side at a known point with a channel or a paused backend, then check what has happened by then. A deadline may only stop a hang, so make it 10 seconds or more, for one step and not for the whole loop. If a short one really is safe, say why in a `// timing-ok: <reason>` comment on the same line or the one before. A marker without a reason, or inside a string, does not count.
 - **Don't expect a background thread to have run, or not to have run.** "One more drain moves something" and "there were at least N checkpoints by now" both failed in CI. Loop until it happened, or check a result that holds either way.
 - **Don't assume Linux on ext4 or btrfs.** Hole punching, block counts, sockets and `io_uring` differ on macOS. CI runs the library and the Python tests there.
 - **A flaky test is a bug until you know better.** Find the cause before you loosen or rerun it: `checkpoints_under_load` looked like a slow machine and was a log writer that never synced.
 
+**Hardware**
+
+`src/hardware.rs` is the only place that looks at the machine. `cargo run --example kiban_doctor` shows what it found and which version of each kernel runs. With `--strict` it fails if one runs as scalar code.
+
+- **[guard] No `align(64)` or `align(4096)` outside `src/hardware.rs`.** Lines have 128 bytes on Apple Silicon and pages 16 KiB. Use `CachePadded` to keep threads apart, and `PageSize`, `FsBlock` or `DirectIoAlign` for I/O. If a type needs the number itself, add it to `tools/silicon_overrides.json` with a reason and a test or assertion that proves it. An entry is for one version of the type: change the type and the guard asks again.
+- **[guard] Ask `has_fast_bmi2()` before `_pdep_u64` or `_pext_u64`**, not only for `bmi2`. AMD before Zen 3 has them in microcode.
+- **[guard] End a share of the CPUs with `.max(1)`**, or use `WorkerCount`. `available_parallelism() / 2` is 0 on a machine with one CPU, and a test that starts 0 threads passes.
+- **A size in a file is a `FormatBlock`.** It does not follow the page size of the machine.
+- **A new kernel dispatches on a `*_backend()` function, and `src/simd/manifest.rs` lists it.** Then the report cannot name one version while another runs.
+- **Measure before you make a table smaller to fit a cache.** Capping the filter for registered secrets at the L1d made it 1.2 to 1.3 times slower with 5000 of them.
+
+**Benchmarks**
+
+- **`tools/bench_board/run_bench.py` refuses binaries and chaos reports that may be from another build.** Build again. `--allow-stale` publishes the doubts with the results.
+
 **CI**
+
+- **[guard] `guards.yml` has no path filter.** It runs for every change, and for a pull request also with the guards from `master`.
 
 - **[guard] `ci.yml` and `release.yml` change together.** Runners, `CARGO_INCREMENTAL`, caching and concurrency. Name the macOS version: jobs on `macos-latest` sat in the queue until they were cancelled.
 - **Run Clippy from the newest stable Rust.** CI installs it afresh each time, so new lints fail code nobody touched. Fix them in a commit of their own. `release-check.sh --clippy` warns if yours is older.

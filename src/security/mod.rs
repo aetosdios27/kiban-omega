@@ -41,9 +41,13 @@ pub use promotion::{
     CapabilityTokenService, PromotionError, PromotionGate, PromotionReceipt, PromotionStatus,
     PromotionTicket, TokenError, VerifiedToken,
 };
-pub use provenance::{BlameReport, Provenance, ProvenanceDraft, SigningKey, TrustTier};
+pub use provenance::{
+    BlameReport, COMMITTED_FIELDS, Provenance, ProvenanceDraft, SigningKey, TrustTier, UNVERIFIED_FIELDS,
+    Verification,
+};
 pub use secret_scrub::{
-    KnownSecret, ScrubFinding, ScrubOutcome, SecretGuardMode, SecretSignal,
+    GuardAction, GuardedText, KnownSecret, MarkerKey, ScrubFinding, ScrubOutcome, SecretGuardMode,
+    SecretRegistry, SecretSignal,
     contains_secret_with_known, scrub_text, scrub_text_with_known,
 };
 pub use untrusted::{

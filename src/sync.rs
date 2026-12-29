@@ -13,9 +13,7 @@ use crate::branch::{BranchId, BranchRecord};
 use crate::db::KibanOmega;
 use crate::integrity::{LtHash, RatelessIbltDecoder, RatelessIbltEncoder};
 use crate::manifold::MemoryId;
-use crate::security::{
-    Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier, scrub_text_with_known,
-};
+use crate::security::{Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier};
 use crate::wal::StorageBackend;
 
 pub const KBN_MAGIC: &[u8; 4] = b"KBN1";
@@ -232,7 +230,7 @@ fn digest(records: &[BranchRecord]) -> [u8; 32] {
 fn guard_signer_id<B: StorageBackend>(db: &KibanOmega<B>, id: &str) -> io::Result<()> {
     if !id.is_empty()
         && db.secret_guard_mode() != SecretGuardMode::Off
-        && scrub_text_with_known(id, db.known_secrets()).had_secrets()
+        && db.secrets().contains_secret(id)
     {
         return Err(denied("secret guard rejected KBN1 signer ID"));
     }
@@ -248,7 +246,7 @@ pub(crate) fn guard_record<B: StorageBackend>(
         return Ok(());
     }
     let scrub = |s: &mut String| -> io::Result<bool> {
-        let result = scrub_text_with_known(s, db.known_secrets());
+        let result = db.redact(s);
         if !result.had_secrets() {
             return Ok(false);
         }

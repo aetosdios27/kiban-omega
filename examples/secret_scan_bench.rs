@@ -5,15 +5,21 @@
 //! taskset -c 2 target/release/examples/secret_scan_bench            # every case, CSV on stdout
 //! taskset -c 2 target/release/examples/secret_scan_bench known      # by number of known secrets
 //! taskset -c 2 target/release/examples/secret_scan_bench hot        # one buffer over and over
+//! taskset -c 2 target/release/examples/secret_scan_bench turns      # several slices of secrets
 //! taskset -c 2 target/release/examples/secret_scan_bench loop detect code 4096 0 benign 3000
 //! ```
 //!
 //! Each case walks 64 different texts, so the branch predictor cannot learn one buffer by heart.
 //! `hot` does repeat a single one, for comparison with older numbers taken that way.
 //! `read32` is the same walk with nothing but 32-byte loads, as the floor for this machine.
-//! It uses only the public API, so the same file builds against older versions of the crate.
+//!
+//! `detect` and `scrub` pass the secrets as a slice, which gets compared with the one before for
+//! every text. `registry` and `registry-scrub` are the same with a `SecretRegistry`, as the database
+//! has it. It uses only the public API. Without these two it builds against older versions.
 
-use kiban_omega::security::{KnownSecret, contains_secret_with_known, scrub_text_with_known};
+use kiban_omega::security::{
+    KnownSecret, SecretRegistry, contains_secret_with_known, scrub_text_with_known,
+};
 use std::{hint::black_box, time::Instant};
 
 const TEXTS: usize = 64;
@@ -274,13 +280,28 @@ struct Case {
     secret: bool,
 }
 
-fn run(op: &str, texts: &[String], known: &[KnownSecret], rounds: usize) -> u64 {
+fn run(op: &str, texts: &[String], registry: &SecretRegistry, rounds: usize) -> u64 {
     let mut acc = 0;
+    let known = registry.secrets();
     match op {
+        "registry" => {
+            for _ in 0..rounds {
+                for t in texts {
+                    acc += u64::from(registry.contains_secret(black_box(t)));
+                }
+            }
+        }
         "detect" => {
             for _ in 0..rounds {
                 for t in texts {
                     acc += u64::from(contains_secret_with_known(black_box(t), known));
+                }
+            }
+        }
+        "registry-scrub" => {
+            for _ in 0..rounds {
+                for t in texts {
+                    acc += black_box(registry.scrub_text(black_box(t))).text.len() as u64;
                 }
             }
         }
@@ -313,8 +334,11 @@ fn run(op: &str, texts: &[String], known: &[KnownSecret], rounds: usize) -> u64 
 }
 
 fn measure(cases: &[Case], hot: bool) {
-    let sets: Vec<_> = [0, 83, 500]
-        .map(|n| (n, known_secrets(n)))
+    let sets: Vec<_> = [0, 83, 500, 5_000]
+        .map(|n| {
+            let (raw, known) = known_secrets(n);
+            (n, (raw, SecretRegistry::new(known)))
+        })
         .into_iter()
         .collect();
     let set = |n: usize| &sets.iter().find(|(m, _)| *m == n).unwrap().1;
@@ -322,7 +346,7 @@ fn measure(cases: &[Case], hot: bool) {
         .iter()
         .map(|c| {
             let (raw, known) = set(c.known);
-            let mut t = texts(c.corpus, c.size, raw, known, c.secret);
+            let mut t = texts(c.corpus, c.size, raw, known.secrets(), c.secret);
             if hot {
                 t.truncate(1);
             }
@@ -359,6 +383,31 @@ fn measure(cases: &[Case], hot: bool) {
             ns[RUNS - 1],
             ns[RUNS / 2] * 1000. / c.size as f64
         );
+    }
+}
+
+/// One text and several slices of 83 secrets, a different one for every call.
+fn turns() {
+    let sets: Vec<_> = (0..32).map(|_| known_secrets(83).1).collect();
+    let text = &SENTENCES[0][..64];
+    println!("slices,count,ns_min");
+    for count in [1, 2, 4, 8, 16, 32] {
+        let separate: Vec<_> = sets[..count].iter().map(|set| &set[..]).collect();
+        let same_first: Vec<_> = (0..count).map(|i| &sets[0][..83 - i]).collect();
+        for (name, slices) in [("separate", separate), ("same_first", same_first)] {
+            // More than 16 that share a secret are made again every time.
+            if name == "same_first" && count > 16 {
+                continue;
+            }
+            let ns = (0..RUNS).map(|_| {
+                let start = Instant::now();
+                for known in slices.iter().cycle().take(20_000) {
+                    black_box(contains_secret_with_known(black_box(text), black_box(known)));
+                }
+                start.elapsed().as_secs_f64() * 1e9 / 20_000.
+            });
+            println!("{name},{count},{:.2}", ns.fold(f64::MAX, f64::min));
+        }
     }
 }
 
@@ -399,15 +448,17 @@ fn main() {
         }
         "known" => {
             for corpus in CORPORA {
-                for known in [0, 83, 500] {
-                    for size in SIZES {
-                        cases.push(Case {
-                            op: "detect",
-                            corpus,
-                            size,
-                            known,
-                            secret: false,
-                        });
+                for known in [0, 83, 500, 5_000] {
+                    for op in ["detect", "registry"] {
+                        for size in SIZES {
+                            cases.push(Case {
+                                op,
+                                corpus,
+                                size,
+                                known,
+                                secret: false,
+                            });
+                        }
                     }
                 }
             }
@@ -436,6 +487,7 @@ fn main() {
                 });
             }
         }
+        "turns" => return turns(),
         // One case for a fixed time, to look at with `perf stat` or `perf record`.
         "loop" => {
             let [_, op, corpus, size, known, text, ms] = &args[..] else {
@@ -449,6 +501,7 @@ fn main() {
                 &known,
                 text == "secret",
             );
+            let known = SecretRegistry::new(known);
             let ms: u128 = ms.parse().unwrap();
             let (start, mut rounds) = (Instant::now(), 0u64);
             while start.elapsed().as_millis() < ms {

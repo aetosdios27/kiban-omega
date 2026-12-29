@@ -273,6 +273,15 @@ impl Drop for Shared {
     }
 }
 
+/// One half of a session journal for `entries`, or `None` if its buffers or mapping
+/// would overflow.
+fn journal_half(entries: usize) -> Option<usize> {
+    const HUGE: usize = 2 << 20;
+    let half = entries.checked_mul(size_of::<JEntry>())?.checked_next_multiple_of(4096)?.max(4096);
+    let total = half.checked_mul(2)?.checked_add(2 * HUGE)?;
+    (total <= isize::MAX as usize).then_some(half)
+}
+
 impl Shared {
     pub fn request_seal(&self) {
         if !self.seal.load(Relaxed)
@@ -310,7 +319,7 @@ impl Shared {
             return None;
         }
         let n = if self.cfg.path.is_some() { self.cfg.journal_cap } else { 0 };
-        let half = (n * size_of::<JEntry>()).next_multiple_of(4096).max(4096);
+        let half = journal_half(n).expect("checked in Engine::open");
         let mem = Region::new(2 * half, self.cfg.huge_pages && half >= 1 << 20).expect("session buffers");
         let ctx = self.ctxs[i].get_or_init(|| Box::new(Ctx::new(mem, half)));
         self.n_ctx.store(i + 1, Release);
@@ -417,6 +426,9 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "needs AVX2 and CMPXCHG16B"));
         }
         assert!(cfg.journal_cap > 2 * SLACK, "journal_cap too small");
+        if journal_half(cfg.journal_cap).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "journal_cap too large"));
+        }
         cfg.pocket_bits = cfg.pocket_bits.max(MIN_POCKET_BITS);
         cfg.max_pocket_bits = cfg.max_pocket_bits.clamp(cfg.pocket_bits, MAX_POCKET_BITS);
         cfg.helpers = cfg.helpers.max(1);
@@ -738,6 +750,10 @@ const LINE: usize = 64;
 const SLOW: Duration = Duration::from_millis(80);
 /// 512 KiB L2/L3-resident bit-filter (4,194,304 bits) in front of `ChaseTable`.
 const FILTER_WORDS: usize = 1 << 16;
+/// Bit position the filter index is taken from in `mix_slot`.
+const FILTER_SHIFT: u32 = 42;
+// The unchecked filter reads in `ChaseTable::get` rely on every index fitting `FILTER_WORDS`.
+const _: () = assert!(FILTER_WORDS * 64 == 1 << (u64::BITS - FILTER_SHIFT));
 
 /// Read-only open-addressed lookup table of slots missed during `Gather`, fronted by a
 /// 512 KiB bit-filter that rejects >95% of non-matching `e + 1` journal entries in L2.
@@ -754,7 +770,7 @@ impl ChaseTable {
     }
     #[inline(always)]
     fn filter_bit(slot: u64) -> usize {
-        (Self::mix_slot(slot) >> 42) as usize
+        (Self::mix_slot(slot) >> FILTER_SHIFT) as usize
     }
     fn build(&mut self, open: &[Missed]) {
         if self.filter.is_empty() {
@@ -1354,4 +1370,92 @@ impl Committer<'_> {
 pub(crate) fn live_add(a: &AtomicI64, d: i64) {
     // Only the owning session writes it.
     a.store(a.load(Relaxed) + d, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Engine, journal_half};
+    use crate::session::{JEntry, SLACK};
+    use std::io;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp_dir(name: &str) -> TempDir {
+        let d = std::env::temp_dir().join(format!("kiban-pocket-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        TempDir(d)
+    }
+    fn open_err(cfg: Config) -> io::Error {
+        match Engine::open(cfg) {
+            Ok(_) => panic!("expected open to fail"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn journal_half_matches_the_old_formula_and_rejects_overflow() {
+        for n in [0, 1, 255, 256, 257, 4096, 1 << 16] {
+            let want = (n * size_of::<JEntry>()).next_multiple_of(4096).max(4096);
+            assert_eq!(journal_half(n), Some(want), "{n}");
+        }
+        for n in
+            [usize::MAX, usize::MAX / 16, usize::MAX / 16 + 1, usize::MAX / 32, isize::MAX as usize / 32]
+        {
+            if let Some(half) = journal_half(n) {
+                let bytes = n.checked_mul(size_of::<JEntry>()).expect("a half that fits its entries");
+                assert!(half >= bytes, "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn journal_cap_overflow_is_rejected_before_creating_anything() {
+        let d = temp_dir("journal-overflow");
+        let caps = [usize::MAX / 16 + 2 * SLACK + 1, usize::MAX / 32 + 2 * SLACK + 1, usize::MAX - SLACK];
+        for (i, &journal_cap) in caps.iter().enumerate() {
+            let store = d.0.join(format!("store{i}"));
+            let cfg = Config { path: Some(store.clone()), journal_cap, huge_pages: false, ..Config::default() };
+            let err = open_err(cfg);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), "journal_cap too large");
+            assert!(!store.exists());
+        }
+        let existing = d.0.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        let cfg = Config { path: Some(existing.clone()), journal_cap: caps[0], huge_pages: false, ..Config::default() };
+        let err = open_err(cfg);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_dir(&existing).unwrap().count(), 0);
+        let cfg = Config { path: None, journal_cap: caps[0], huge_pages: false, ..Config::default() };
+        let err = open_err(cfg);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "journal_cap too large");
+    }
+
+    #[test]
+    fn a_normal_config_still_opens_writes_and_reads() {
+        let d = temp_dir("normal-cap");
+        let cfg = Config {
+            path: Some(d.0.clone()),
+            pocket_bits: 15,
+            arena_bytes: 1 << 30,
+            huge_pages: false,
+            journal_cap: 4096,
+            direct_io: false,
+            checkpoint_log_bytes: None,
+            seed: Some(0x1234_5678_9abc_def1),
+            ..Config::default()
+        };
+        let eng = Engine::open(cfg).unwrap();
+        let mut s = eng.session();
+        s.put(b"key", b"value").unwrap();
+        assert_eq!(s.get(b"key").as_deref(), Some(&b"value"[..]));
+        s.sync().unwrap();
+    }
 }

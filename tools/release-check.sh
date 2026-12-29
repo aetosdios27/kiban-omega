@@ -110,6 +110,7 @@ run_guards() {
     section "Agent guards"
     python3 tools/agent-guards.py --self-test
     python3 tools/agent-guards.py
+    python3 tools/bench_board/test_run_bench.py
 }
 
 run_clippy() {
@@ -221,10 +222,7 @@ run_bindings() {
     section "Python byte-compile and unittest suite"
     python3 -m py_compile \
         bindings/python/kiban_omega/__init__.py \
-        bindings/python/kiban_omega_mcp/__init__.py \
-        bindings/python/kiban_omega_mcp/embed.py \
-        bindings/python/kiban_omega_mcp/server.py \
-        bindings/python/kiban_omega_mcp/shared.py
+        bindings/python/kiban_omega_mcp/*.py
     KIBAN_OMEGA_LIB="$lib_path" PYTHONPATH="$ROOT/bindings/python" \
         python3 -m unittest discover -s bindings/python/tests -v
 

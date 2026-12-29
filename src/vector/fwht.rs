@@ -13,6 +13,8 @@
 //! Gaussian distribution with variance `||x||_2^2 / d_pad`), enabling zero-training
 //! online scalar quantization (TurboQuant + QJL).
 
+use crate::simd::SimdTier;
+
 /// Deterministic `±1` sign bit for coordinate `i` under `seed`.
 #[inline]
 pub fn sign_bit(seed: u64, i: usize) -> bool {
@@ -20,6 +22,16 @@ pub fn sign_bit(seed: u64, i: usize) -> bool {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     ((x ^ (x >> 31)) & 1) != 0
+}
+
+/// What [`fwht_in_place`] runs on this CPU for 8 values or more.
+#[inline]
+pub(crate) fn fwht_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return SimdTier::Avx2;
+    }
+    SimdTier::Scalar
 }
 
 /// In-place unnormalized Fast Walsh–Hadamard Transform.
@@ -31,7 +43,7 @@ pub fn fwht_in_place(buf: &mut [f32]) {
     let n = buf.len();
     assert!(n.is_power_of_two(), "FWHT length must be power of two, got {n}");
     #[cfg(target_arch = "x86_64")]
-    if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+    if n >= 8 && fwht_backend() == SimdTier::Avx2 {
         // SAFETY: AVX2 is there.
         return unsafe { fwht_avx2(buf) };
     }

@@ -7,6 +7,8 @@
 //! - bits  32..40  ( 8 bits): `len_class` (`u8`, log2/bucket hint for value length)
 //! - bits   0..32  (32 bits): `check_bits` (`u32`, keyed integrity tag)
 
+use crate::simd::SimdTier;
+
 /// 128-bit self-locating minted key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
@@ -127,17 +129,38 @@ impl MemoryId {
     }
 }
 
+/// What [`fast_crc32`] and the checksum of WAL frames run on this CPU.
+#[inline]
+pub(crate) fn crc32c_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        return SimdTier::Sse42;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        return SimdTier::ArmCrc;
+    }
+    SimdTier::Scalar
+}
+
 /// Fast deterministic CRC32C (Castagnoli) over a byte slice.
 ///
-/// Uses hardware `crc32` (`sse4.2`) on x86-64 when available, with a 100%
-/// bit-identical portable scalar table fallback.
+/// Uses hardware `crc32` (`sse4.2`) on x86-64 and `crc32c` on aarch64 when
+/// available, with a 100% bit-identical portable scalar table fallback.
 #[inline]
 pub fn fast_crc32(data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("sse4.2") {
+        if crc32c_backend() == SimdTier::Sse42 {
             // SAFETY: `sse4.2` verified at runtime.
             return unsafe { crc32c_sse42(data) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crc32c_backend() == SimdTier::ArmCrc {
+            // SAFETY: `crc` verified at runtime.
+            return unsafe { crc32c_armv8(data) };
         }
     }
     crc32c_scalar(data)
@@ -173,4 +196,28 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
         crc32 = _mm_crc32_u8(crc32, b);
     }
     !crc32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_armv8(data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+
+    let mut crc: u32 = !0;
+    let (chunks, mut rem) = data.as_chunks::<8>();
+    for ch in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(*ch));
+    }
+    if let Some((word, rest)) = rem.split_first_chunk::<4>() {
+        crc = __crc32cw(crc, u32::from_le_bytes(*word));
+        rem = rest;
+    }
+    if let Some((half, rest)) = rem.split_first_chunk::<2>() {
+        crc = __crc32ch(crc, u16::from_le_bytes(*half));
+        rem = rest;
+    }
+    if let Some(&byte) = rem.first() {
+        crc = __crc32cb(crc, byte);
+    }
+    !crc
 }

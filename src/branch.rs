@@ -184,6 +184,39 @@ pub struct BranchDiff {
     pub iblt_symbols_used: usize,
 }
 
+/// One side of a [`DetailedBranchDiffEntry`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchDiffSide {
+    pub memory_id: MemoryId,
+    pub agent_id: u32,
+    /// Like the source and the text, without terminal escapes and invisible characters.
+    pub scope: String,
+    pub bitemporal: Bitemporal,
+    pub source: Option<String>,
+    pub text_preview: String,
+    pub trust: Option<TrustTier>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailedBranchDiffEntry {
+    pub entry: BranchDiffEntry,
+    /// What the target has now. `None` if the branch adds this.
+    pub before: Option<BranchDiffSide>,
+    /// What the branch has instead. `None` if it removes this.
+    pub after: Option<BranchDiffSide>,
+}
+
+/// A [`BranchDiff`] with both sides of every entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailedBranchDiff {
+    pub source_branch: BranchId,
+    pub target_branch: BranchId,
+    pub entries: Vec<DetailedBranchDiffEntry>,
+    /// The same as [`BranchDiff::diff_digest`].
+    pub diff_digest: [u8; 32],
+    pub iblt_symbols_used: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchMergeOutcome {
     pub branch_id: BranchId,
@@ -957,6 +990,61 @@ impl AgentBranches {
     }
 
     pub(crate) fn diff(&self, left: BranchId, right: BranchId) -> io::Result<BranchDiff> {
+        self.diff_with(left, right, |_, _| Ok(()))
+    }
+
+    pub(crate) fn diff_detailed(&self, left: BranchId, right: BranchId) -> io::Result<DetailedBranchDiff> {
+        let mut sides = Vec::new();
+        let diff = self.diff_with(left, right, |before, after| {
+            sides.push((before.map(BranchRecord::decode).transpose()?, after.map(BranchRecord::decode).transpose()?));
+            Ok(())
+        })?;
+        let mut entries = Vec::with_capacity(sides.len());
+        for (entry, (before, after)) in diff.entries.into_iter().zip(sides) {
+            let side = |rec: BranchRecord| -> io::Result<BranchDiffSide> {
+                Ok(BranchDiffSide {
+                    memory_id: self.shown_id(left, right, &entry.key, rec.memory_id)?,
+                    agent_id: rec.agent_id,
+                    scope: strip_terminal_escapes(&rec.scope),
+                    bitemporal: rec.bitemporal,
+                    source: rec.provenance.as_ref().map(|p| strip_terminal_escapes(&p.source)),
+                    text_preview: strip_terminal_escapes(&rec.text),
+                    trust: rec.provenance.map(|p| p.trust),
+                })
+            };
+            let (before, after) = (before.map(side).transpose()?, after.map(side).transpose()?);
+            entries.push(DetailedBranchDiffEntry { entry, before, after });
+        }
+        Ok(DetailedBranchDiff {
+            source_branch: diff.source_branch,
+            target_branch: diff.target_branch,
+            entries,
+            diff_digest: diff.diff_digest,
+            iblt_symbols_used: diff.iblt_symbols_used,
+        })
+    }
+
+    /// The ID to show for the memory `id`. After a merge, main has the branch's record, and that
+    /// has the ID the memory had there. The one it has in the log is what others can use.
+    fn shown_id(&self, left: BranchId, right: BranchId, key: &[u8], id: MemoryId) -> io::Result<MemoryId> {
+        let is_local = |branch| -> io::Result<bool> {
+            Ok(branch != MAIN_BRANCH_ID
+                && self.overlay(branch)?.is_some_and(|o| o.local_keys.contains_key(&id)))
+        };
+        if id.len_class() == 255 && !is_local(left)? && !is_local(right)? {
+            return Ok(self.physical.get(key).copied().unwrap_or(id));
+        }
+        Ok(id)
+    }
+
+    /// `look` gets the encoded records of both sides of each entry, first the target's and then
+    /// the source's.
+    fn diff_with(
+        &self,
+        left: BranchId,
+        right: BranchId,
+        mut look: impl FnMut(Option<&[u8]>, Option<&[u8]>) -> io::Result<()>,
+    ) -> io::Result<BranchDiff> {
         // An unwritten branch has the same differences as one with an empty overlay.
         let open = |id| -> io::Result<_> {
             let slot = self.forks.get(id)?;
@@ -968,9 +1056,6 @@ impl AgentBranches {
         let a: Cow<ShadowClone> = open(left)?;
         let b = (right != MAIN_BRANCH_ID).then(|| open(right)).transpose()?;
         let (a, b) = (&*a, b.as_deref());
-        let is_local = |id, memory| -> io::Result<bool> {
-            Ok(id != MAIN_BRANCH_ID && self.overlay(id)?.is_some_and(|o| o.local_keys.contains_key(&memory)))
-        };
         let (keys, symbols) = if let Some(b) = b {
             // Different fork times can mean different snapshots. Compare only
             // the overlays, as both branches search against today's main.
@@ -1041,14 +1126,8 @@ impl AgentBranches {
                 hash.update(data);
             }
             let rec = BranchRecord::decode(bytes)?;
-            let memory_id = if rec.memory_id.len_class() == 255
-                && !is_local(left, rec.memory_id)?
-                && !is_local(right, rec.memory_id)?
-            {
-                self.physical.get(&key).copied().unwrap_or(rec.memory_id)
-            } else {
-                rec.memory_id
-            };
+            let memory_id = self.shown_id(left, right, &key, rec.memory_id)?;
+            look(value(target), value(source))?;
             entries.push(BranchDiffEntry {
                 key,
                 memory_id,

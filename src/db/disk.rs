@@ -31,6 +31,7 @@
 
 use super::hot::{Big, Entries, Plain};
 use super::*;
+use crate::simd::SimdTier;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -44,7 +45,10 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Condvar, OnceLock, Weak};
 use std::thread::JoinHandle;
 
+/// 4096 bytes is part of the on-disk format and must never change, whatever the page
+/// or sector size of the machine.
 const BLOCK: usize = 4096;
+const _: () = assert!(BLOCK == 4096);
 const GONE: u32 = u32::MAX;
 /// Current format: 4 KiB-padded blocks with restart points, in-block 64-bit checksum, and compact index.
 const MAGIC_3: &[u8; 8] = b"KIBANRN3";
@@ -284,11 +288,26 @@ unsafe fn raw_block_checksum64_avx2(payload: &[u8]) -> u64 {
     finalize_xxh64(acc, tail, payload.len())
 }
 
+/// What the checksum of a block of [`BLOCK`] bytes runs on this CPU.
+#[inline]
+pub(crate) fn block_checksum_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return SimdTier::Avx2;
+    }
+    SimdTier::Scalar
+}
+
+/// For the report of [`crate::simd::manifest`].
+pub(crate) fn block_checksum_matches_scalar(payload: &[u8]) -> bool {
+    raw_block_checksum64(payload) == raw_block_checksum64_scalar(payload)
+}
+
 /// Hardware-accelerated 64-bit checksum over a v3 block payload (all bytes except the trailing 8-byte checksum).
 #[inline]
 fn raw_block_checksum64(payload: &[u8]) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    if payload.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+    if payload.len() >= 64 && block_checksum_backend() == SimdTier::Avx2 {
         // SAFETY: `avx2` verified at runtime.
         return unsafe { raw_block_checksum64_avx2(payload) };
     }

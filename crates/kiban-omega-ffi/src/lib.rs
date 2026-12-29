@@ -18,7 +18,10 @@ use kiban_omega::retrieval::anchor_verify::{
     AbstentionDecision, ConstraintSchema, PredicateRule, Reason,
 };
 use kiban_omega::retrieval::session_burst::TypedCoverageConfig;
-use kiban_omega::security::{ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier};
+use kiban_omega::branch::{BranchDiffEntry, BranchDiffSide, DiffKind};
+use kiban_omega::security::{
+    COMMITTED_FIELDS, GuardAction, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier, UNVERIFIED_FIELDS,
+};
 use kiban_omega::wal::{CausalTokenVec, Durability, DurabilityToken, FileBackend, MAX_CAUSAL_LANES};
 
 /// Opaque database handle exposed over the C ABI.
@@ -1543,63 +1546,8 @@ pub unsafe extern "C" fn ko_blame_memory_json(
         let Some(report) = db.inner.blame_memory(agent_id, id.into()) else {
             return KoStatus::NotFound;
         };
-        use std::fmt::Write;
         let mut json = String::with_capacity(256);
-        let _ = write!(
-            json,
-            "{{\"agent_id\":{},\"memory_id\":\"{:032x}\",\"safe_text\":",
-            report.agent_id, report.memory_id.0
-        );
-        push_json_str(&mut json, &report.safe_text);
-        json.push_str(",\"scope\":");
-        push_json_str(&mut json, &report.scope);
-        json.push_str(",\"fact_key\":");
-        match &report.fact_key {
-            Some(fk) => push_json_str(&mut json, fk),
-            None => json.push_str("null"),
-        }
-        let fmt_f64 = |v: f64| {
-            if v.is_finite() {
-                format!("{v}")
-            } else {
-                "null".to_string()
-            }
-        };
-        let _ = write!(
-            json,
-            ",\"valid_from\":{},\"valid_to\":{},\"tx_time\":{},\"superseded\":{},\"commitment_valid\":",
-            fmt_f64(report.bitemporal.valid_from),
-            fmt_f64(report.bitemporal.valid_to),
-            fmt_f64(report.bitemporal.tx_time),
-            report.superseded
-        );
-        match report.commitment_valid {
-            Some(v) => json.push_str(if v { "true" } else { "false" }),
-            None => json.push_str("null"),
-        }
-        json.push_str(",\"provenance\":");
-        match &report.provenance {
-            Some(p) => {
-                let _ = write!(
-                    json,
-                    "{{\"trust\":\"{}\",\"tainted\":{},\"branch_id\":{},\"source\":",
-                    trust_name(p.trust),
-                    p.trust.is_tainted(),
-                    p.branch_id
-                );
-                push_json_str(&mut json, &p.source);
-                let _ = write!(
-                    json,
-                    ",\"source_hash\":\"{}\",\"parent_hash\":\"{}\",\"signer_id\":",
-                    hex32(&p.source_hash),
-                    hex32(&p.parent_hash)
-                );
-                push_json_str(&mut json, &p.signer_id);
-                let _ = write!(json, ",\"commitment\":\"{}\"}}", hex32(&p.commitment));
-            }
-            None => json.push_str("null"),
-        }
-        json.push('}');
+        push_blame_report_json(&mut json, &report);
         export_bytes(json.into_bytes(), out_ptr, out_len);
         KoStatus::Ok
     })
@@ -1811,48 +1759,124 @@ pub unsafe extern "C" fn ko_diff_memory_branch_json(
             Ok(d) => d,
             Err(e) => return map_io_err(&e),
         };
-        use kiban_omega::branch::DiffKind;
-        use std::fmt::Write;
         let mut json = String::with_capacity(256);
-        let _ = write!(
-            json,
-            "{{\"source_branch\":{},\"target_branch\":{},\"diff_digest\":\"{}\",\"iblt_symbols_used\":{},\"entries\":[",
-            diff.source_branch,
-            diff.target_branch,
-            hex32(&diff.diff_digest),
-            diff.iblt_symbols_used
+        push_diff_head_json(
+            &mut json, diff.source_branch, diff.target_branch, &diff.diff_digest, diff.iblt_symbols_used,
         );
-        for (i, e) in diff.entries.iter().enumerate() {
-            if i > 0 {
-                json.push(',');
-            }
-            let kind = match e.kind {
-                DiffKind::Added => "added",
-                DiffKind::Removed => "removed",
-                DiffKind::Modified => "modified",
-            };
-            let _ = write!(
-                json,
-                "{{\"memory_id\":\"{:032x}\",\"kind\":\"{}\",\"text_preview\":",
-                e.memory_id.0, kind
-            );
-            push_json_str(&mut json, &e.text_preview);
-            json.push_str(",\"fact_key\":");
-            match &e.fact_key {
-                Some(fk) => push_json_str(&mut json, fk),
-                None => json.push_str("null"),
-            }
-            json.push_str(",\"trust\":");
-            match e.trust {
-                Some(t) => push_json_str(&mut json, trust_name(t)),
-                None => json.push_str("null"),
-            }
+        for (i, entry) in diff.entries.iter().enumerate() {
+            json.push_str(if i > 0 { ",{" } else { "{" });
+            push_diff_entry_json(&mut json, entry);
             json.push('}');
         }
         json.push_str("]}");
         export_bytes(json.into_bytes(), out_ptr, out_len);
         KoStatus::Ok
     })
+}
+
+/// Like [`ko_diff_memory_branch_json`], and every entry also has `before` and `after`: the memory on
+/// `main` now and the branch's, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_diff_memory_branch_detailed_json(
+    db: *mut KoDb,
+    branch_id: u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let diff = match db.inner.diff_memory_branch_detailed(branch_id) {
+            Ok(d) => d,
+            Err(e) => return map_io_err(&e),
+        };
+        let mut json = String::with_capacity(512);
+        push_diff_head_json(
+            &mut json, diff.source_branch, diff.target_branch, &diff.diff_digest, diff.iblt_symbols_used,
+        );
+        for (i, e) in diff.entries.iter().enumerate() {
+            json.push_str(if i > 0 { ",{" } else { "{" });
+            push_diff_entry_json(&mut json, &e.entry);
+            json.push_str(",\"before\":");
+            push_diff_side_json(&mut json, e.before.as_ref());
+            json.push_str(",\"after\":");
+            push_diff_side_json(&mut json, e.after.as_ref());
+            json.push('}');
+        }
+        json.push_str("]}");
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
+    })
+}
+
+/// Up to the start of the entries.
+fn push_diff_head_json(json: &mut String, source: u64, target: u64, digest: &[u8; 32], symbols: usize) {
+    use std::fmt::Write;
+    let _ = write!(
+        json,
+        "{{\"source_branch\":{source},\"target_branch\":{target},\"diff_digest\":\"{}\",\"iblt_symbols_used\":{symbols},\"entries\":[",
+        hex32(digest)
+    );
+}
+
+/// The fields of an entry, without the braces.
+fn push_diff_entry_json(json: &mut String, e: &BranchDiffEntry) {
+    use std::fmt::Write;
+    let kind = match e.kind {
+        DiffKind::Added => "added",
+        DiffKind::Removed => "removed",
+        DiffKind::Modified => "modified",
+    };
+    let _ = write!(
+        json,
+        "\"memory_id\":\"{:032x}\",\"kind\":\"{kind}\",\"text_preview\":",
+        e.memory_id.0
+    );
+    push_json_str(json, &e.text_preview);
+    json.push_str(",\"fact_key\":");
+    push_json_opt(json, e.fact_key.as_deref());
+    json.push_str(",\"trust\":");
+    push_json_opt(json, e.trust.map(trust_name));
+}
+
+fn push_diff_side_json(json: &mut String, side: Option<&BranchDiffSide>) {
+    use std::fmt::Write;
+    let Some(side) = side else {
+        return json.push_str("null");
+    };
+    let _ = write!(
+        json,
+        "{{\"memory_id\":\"{:032x}\",\"agent_id\":{},\"scope\":",
+        side.memory_id.0, side.agent_id
+    );
+    push_json_str(json, &side.scope);
+    let _ = write!(
+        json,
+        ",\"valid_from\":{},\"valid_to\":{},\"tx_time\":{},\"source\":",
+        json_f64(side.bitemporal.valid_from),
+        json_f64(side.bitemporal.valid_to),
+        json_f64(side.bitemporal.tx_time)
+    );
+    push_json_opt(json, side.source.as_deref());
+    json.push_str(",\"text_preview\":");
+    push_json_str(json, &side.text_preview);
+    json.push_str(",\"trust\":");
+    push_json_opt(json, side.trust.map(trust_name));
+    json.push('}');
+}
+
+fn push_json_opt(json: &mut String, value: Option<&str>) {
+    match value {
+        Some(value) => push_json_str(json, value),
+        None => json.push_str("null"),
+    }
+}
+
+/// JSON has no infinity.
+fn json_f64(v: f64) -> String {
+    if v.is_finite() { format!("{v}") } else { "null".to_owned() }
 }
 
 /// Merges a speculative branch into `main` via join-semilattice and returns outcome JSON.
@@ -1969,23 +1993,13 @@ fn push_blame_report_json(json: &mut String, report: &kiban_omega::security::Bla
     json.push_str(",\"scope\":");
     push_json_str(json, &report.scope);
     json.push_str(",\"fact_key\":");
-    match &report.fact_key {
-        Some(fk) => push_json_str(json, fk),
-        None => json.push_str("null"),
-    }
-    let fmt_f64 = |v: f64| {
-        if v.is_finite() {
-            format!("{v}")
-        } else {
-            "null".to_string()
-        }
-    };
+    push_json_opt(json, report.fact_key.as_deref());
     let _ = write!(
         json,
         ",\"valid_from\":{},\"valid_to\":{},\"tx_time\":{},\"superseded\":{},\"commitment_valid\":",
-        fmt_f64(report.bitemporal.valid_from),
-        fmt_f64(report.bitemporal.valid_to),
-        fmt_f64(report.bitemporal.tx_time),
+        json_f64(report.bitemporal.valid_from),
+        json_f64(report.bitemporal.valid_to),
+        json_f64(report.bitemporal.tx_time),
         report.superseded
     );
     match report.commitment_valid {
@@ -2014,7 +2028,70 @@ fn push_blame_report_json(json: &mut String, report: &kiban_omega::security::Bla
         }
         None => json.push_str("null"),
     }
+    let _ = write!(
+        json,
+        ",\"verification\":\"{}\",\"verified\":{}",
+        report.verification.tag(),
+        report.verification.is_verified()
+    );
+    json.push_str(",\"entities\":");
+    push_json_strs(json, report.entities.iter().map(String::as_str));
+    json.push_str(",\"committed_fields\":");
+    push_json_strs(json, COMMITTED_FIELDS.iter().copied());
+    json.push_str(",\"unverified_fields\":");
+    push_json_strs(json, UNVERIFIED_FIELDS.iter().copied());
     json.push('}');
+}
+
+fn push_json_strs<'a>(json: &mut String, items: impl Iterator<Item = &'a str>) {
+    json.push('[');
+    for (i, item) in items.enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        push_json_str(json, item);
+    }
+    json.push(']');
+}
+
+/// Asks the store's secret guard about a text without storing it. The answer is caller-freed UTF-8
+/// JSON (`ko_free_buf`): `action` is `pass`, `redact` or `reject`, `text` is what a write would
+/// store, or null if it is rejected, and `rules` are the tags of the rules that found something.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_scrub_text_json(
+    db: *mut KoDb,
+    text_ptr: *const u8,
+    text_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || (text_len > 0 && text_ptr.is_null()) || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let guarded = unsafe { &*db }.inner.scrub_text(text);
+        let mut json = String::with_capacity(guarded.text.len() + 64);
+        json.push_str("{\"action\":");
+        push_json_str(&mut json, guarded.action.tag());
+        json.push_str(",\"text\":");
+        match guarded.action {
+            GuardAction::Reject => json.push_str("null"),
+            _ => push_json_str(&mut json, &guarded.text),
+        }
+        json.push_str(",\"rules\":");
+        push_json_strs(&mut json, guarded.rules.iter().map(|rule| rule.tag()));
+        json.push('}');
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
+    })
 }
 
 /// Deletes EVERY version of `fact_key` for `agent_id` and purges disk bytes (no resurrection).

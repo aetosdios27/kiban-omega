@@ -42,14 +42,14 @@ unsafe fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
 
 /// Parallel bit extract (`PEXT`) on `u64`.
 ///
-/// Uses hardware `BMI2` (`_pext_u64`) on `x86_64` CPUs that support it,
+/// Uses `BMI2` (`_pext_u64`) on `x86_64` CPUs that have it in hardware, not in microcode,
 /// transparently falling back to [`pext_u64_scalar`] otherwise.
 #[inline]
 pub fn pext_u64(src: u64, mask: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("bmi2") {
-            // SAFETY: Runtime feature detection verified BMI2 availability.
+        if crate::hardware::has_fast_bmi2() {
+            // SAFETY: Only true on CPUs with BMI2.
             return unsafe { pext_u64_bmi2(src, mask) };
         }
     }

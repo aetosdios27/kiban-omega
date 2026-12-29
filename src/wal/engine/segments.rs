@@ -806,7 +806,7 @@ impl<B: StorageBackend> WalEngine<B> {
 /// Runs `f` for each of `items`, several at a time, and returns the results in order.
 pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     // Leave at least half of the hardware threads to foreground work.
-    let threads = thread::available_parallelism().map_or(4, |n| n.get() / 2).min(items.len());
+    let threads = thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(1)).min(items.len());
     if threads <= 1 {
         return items.iter().map(f).collect();
     }

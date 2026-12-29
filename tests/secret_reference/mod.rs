@@ -1,6 +1,10 @@
 //! The secret scrubber as it was before the vector scan (commit a1acc71), one byte at a time and
 //! without its AVX2 shortcuts. The differential tests in `src/security/secret_scrub.rs` compare
 //! against it, so leave it alone unless a rule is meant to change.
+//!
+//! Two were: markers have a keyed hash now, and assignments in the middle of a line count. For the
+//! second this asks the scanner's own rule about every `=`, so what it checks is that no `=` gets
+//! lost and that finding and replacing agree. The rule itself has tests of its own.
 
 #![allow(clippy::pedantic)]
 
@@ -171,7 +175,7 @@ const RANDOM_MIN_BITS_PER_CHAR: f64 = 4.0;
 const RANDOM_CHARS_PER_SWITCH: usize = 5;
 
 fn short_fp(raw: &[u8]) -> String {
-    let h = blake3::hash(raw);
+    let h = blake3::keyed_hash(&super::TEST_KEY, raw);
     let b = h.as_bytes();
     format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
 }
@@ -264,7 +268,8 @@ fn scrub_text_inner<'a>(
     let mut next = if findings.is_empty() {
         scan.first
     } else {
-        scan_text(&text, true, false).first
+        // Not just up to a PEM block: a rewrite can make one appear that nobody will replace.
+        scan_text(&text, false, false).first
     };
     if next.is_some() {
         let mut out = String::with_capacity(text.len());
@@ -275,7 +280,7 @@ fn scrub_text_inner<'a>(
             out.push_str(&marker);
             findings.push(finding);
             rest = &rest[range.end..];
-            next = scan_text(rest, true, false).first;
+            next = scan_text(rest, false, false).first;
         }
         out.push_str(rest);
         replace_cow_owned(&mut text, out);
@@ -292,7 +297,10 @@ pub fn contains_secret_with_known(input: &str, known: &[KnownSecret]) -> bool {
     if scan.first.is_some()
         || scan.pem_confirmed
         || (scan.pem && next_pem_block(input).is_some())
-        || (scan.equals && input.split('\n').any(|line| env_assignment(line).is_some()))
+        || (scan.equals && input.split('\n').any(|line| {
+            env_assignment(line).is_some()
+                || line.match_indices('=').any(|(at, _)| super::inline_assignment(line, at).is_some())
+        }))
     {
         return true;
     }
@@ -376,6 +384,19 @@ fn scrub_env_assignments(input: &str, findings: &mut Vec<ScrubFinding>) -> Optio
             out.push_str(&marker);
             findings.push(finding);
             copied = end;
+        } else {
+            for (at, _) in line.match_indices('=') {
+                if start + at >= copied
+                    && let Some(value) = super::inline_assignment(line, at)
+                {
+                    let raw = line[value.clone()].as_bytes();
+                    let (marker, finding) = redaction_marker(SecretSignal::EnvKeyName, raw);
+                    out.push_str(&input[copied..start + value.start]);
+                    out.push_str(&marker);
+                    findings.push(finding);
+                    copied = start + value.end;
+                }
+            }
         }
         start = end + 1;
     }

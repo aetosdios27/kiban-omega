@@ -4,6 +4,7 @@
 //! Every SIMD kernel is dynamically dispatched via `is_x86_feature_detected!` and
 //! verified against its scalar reference in differential tests.
 
+use crate::simd::SimdTier;
 #[cfg(target_arch = "x86_64")]
 use crate::simd::pocket::prefetch_read;
 
@@ -321,7 +322,7 @@ unsafe fn dot_f16_f32_4x_avx2_f16c(
     next: Option<[*const u16; 4]>,
 ) -> [f32; 4] {
     use std::arch::x86_64::{
-        __m128i, _MM_HINT_T0, _mm_loadu_si128, _mm_prefetch, _mm256_cvtph_ps, _mm256_fmadd_ps,
+        __m128i, _mm_loadu_si128, _mm256_cvtph_ps, _mm256_fmadd_ps,
         _mm256_loadu_ps, _mm256_setzero_ps,
     };
 
@@ -343,7 +344,7 @@ unsafe fn dot_f16_f32_4x_avx2_f16c(
             && i.is_multiple_of(32)
         {
             for row in next {
-                _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(i).cast());
+                prefetch_read(row.wrapping_add(i));
             }
         }
         let vq0 = unsafe { _mm256_loadu_ps(qp.add(i)) };
@@ -750,6 +751,16 @@ unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
     total
 }
 
+/// What [`dot_f32`] runs on this CPU.
+#[inline]
+pub(crate) fn dot_f32_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        return SimdTier::Avx2;
+    }
+    SimdTier::Scalar
+}
+
 /// Hardware-dispatched `f32` dot product (`AVX2 + FMA` on x86-64, scalar fallback).
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -762,10 +773,8 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     );
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            // SAFETY: AVX2 and FMA verified by runtime feature detection, and
+        if dot_f32_backend() == SimdTier::Avx2 {
+            // SAFETY: AVX2 and FMA verified by `dot_f32_backend`, and
             // `a.len() == b.len()` is asserted above in all build profiles.
             return unsafe { dot_f32_avx2_fma(a, b) };
         }
@@ -1056,6 +1065,20 @@ fastscan_4bit_small_lut_32!(fastscan_4bit_small_lut_32_gfni, "avx2,gfni", |codes
     _mm256_gf2p8affine_epi64_epi8::<0>(codes, _mm256_set1_epi64x(0x1020_4080_0000_0000))
 });
 
+/// What [`fastscan_4bit_small_lut_32`] runs on this CPU.
+#[inline]
+pub(crate) fn fastscan_backend() -> SimdTier {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return if std::arch::is_x86_feature_detected!("gfni") {
+            SimdTier::Avx2Gfni
+        } else {
+            SimdTier::Avx2
+        };
+    }
+    SimdTier::Scalar
+}
+
 /// [`fastscan_4bit_lut_32`] for tables with so small entries that those for one vector from eight
 /// tables in a row, starting at a multiple of eight, never add up to more than 255. Most of the
 /// adding is done with bytes then. It also has the CPU fetch the codes it will be called with
@@ -1069,14 +1092,16 @@ pub(crate) fn fastscan_4bit_small_lut_32(
 ) {
     assert_eq!(packed_codes.len(), luts.len() * 16, "fastscan_4bit_small_lut_32: 32 codes of two halves");
     assert!(luts.len().is_multiple_of(2), "fastscan_4bit_small_lut_32: 32 codes of two halves");
+    // SAFETY: `fastscan_backend` only names a tier whose features it detected.
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        if std::arch::is_x86_feature_detected!("gfni") {
-            // SAFETY: AVX2 and GFNI verified at runtime.
+    match fastscan_backend() {
+        SimdTier::Avx2Gfni => {
             return unsafe { fastscan_4bit_small_lut_32_gfni(packed_codes, next, luts, out) };
         }
-        // SAFETY: AVX2 verified at runtime.
-        return unsafe { fastscan_4bit_small_lut_32_avx2(packed_codes, next, luts, out) };
+        SimdTier::Avx2 => {
+            return unsafe { fastscan_4bit_small_lut_32_avx2(packed_codes, next, luts, out) };
+        }
+        _ => {}
     }
     fastscan_4bit_lut_32_scalar(packed_codes, luts, out);
 }

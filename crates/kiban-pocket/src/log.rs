@@ -61,11 +61,29 @@ pub fn open_rw(path: &Path, direct: bool) -> io::Result<File> {
     // Direct writes to copy-on-write files are far slower than buffered ones.
     if direct
         && (!is_btrfs(&f) || flags(&f) & NOCOW != 0)
+        && direct_align(&f).is_none_or(|(mem, offset)| direct_fits(mem, offset))
         && let Ok(f) = o.custom_flags(libc::O_DIRECT).open(path)
     {
         return Ok(f);
     }
     Ok(f)
+}
+/// Whether direct I/O works for writes of `BLOCK` bytes at `BLOCK`-aligned offsets
+/// from memory aligned to `mem_align`. Zero means the file does not support direct I/O.
+fn direct_fits(mem_align: u32, offset_align: u32) -> bool {
+    let fits = |a: u32| a != 0 && a.is_power_of_two() && BLOCK.is_multiple_of(a as usize);
+    fits(mem_align) && fits(offset_align)
+}
+/// Direct I/O alignment the kernel reports for `f`, or `None` if it does not say.
+fn direct_align(f: &File) -> Option<(u32, u32)> {
+    // SAFETY: all fields of `statx` are plain integers or padding.
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: an empty path with AT_EMPTY_PATH asks about the open descriptor.
+    let r = unsafe { libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_DIOALIGN, &mut stx) };
+    if r != 0 || stx.stx_mask & libc::STATX_DIOALIGN == 0 {
+        return None;
+    }
+    Some((stx.stx_dio_mem_align, stx.stx_dio_offset_align))
 }
 const NOCOW: libc::c_int = 0x0080_0000;
 fn flags(f: &File) -> libc::c_int {
@@ -568,5 +586,73 @@ impl Checkpoint {
     pub(crate) fn chunk_slice(&self, chunk: usize) -> &[u8] {
         let (from, to) = self.chunks[chunk];
         &self.map.bytes()[from..to]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create, direct_fits, open_rw};
+    use crate::format::{BLOCK, Buf};
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp_dir(name: &str) -> TempDir {
+        let d = std::env::temp_dir().join(format!("kiban-pocket-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        TempDir(d)
+    }
+    fn block(seed: u8) -> Buf {
+        let mut b = Buf::default();
+        let bytes = b.grow(BLOCK);
+        for (i, x) in bytes.iter_mut().enumerate() {
+            *x = (i as u8).wrapping_mul(31).wrapping_add(seed);
+        }
+        b
+    }
+    fn round_trip(f: &std::fs::File, path: &Path, seed: u8) {
+        let write = block(seed);
+        f.write_all_at(write.bytes(), 0).unwrap();
+        let mut read = Buf::default();
+        read.grow(BLOCK);
+        f.read_exact_at(read.bytes_mut(), 0).unwrap();
+        assert_eq!(read.bytes(), write.bytes(), "{path:?}");
+    }
+
+    #[test]
+    fn direct_fits_accepts_only_powers_of_two_that_divide_block() {
+        for (mem, offset) in [(512, 512), (4, 512), (4096, 4096), (1, 1)] {
+            assert!(direct_fits(mem, offset), "{mem}, {offset}");
+        }
+        for (mem, offset) in
+            [(4096, 8192), (8192, 4096), (512, 16384), (0, 0), (0, 512), (512, 0), (3, 512)]
+        {
+            assert!(!direct_fits(mem, offset), "{mem}, {offset}");
+        }
+    }
+
+    #[test]
+    fn create_and_open_rw_round_trip_a_block_both_ways() {
+        for direct in [false, true] {
+            let d = temp_dir(&format!("direct-{direct}"));
+            let path = d.0.join("block");
+            let f = create(&path, direct, false).unwrap();
+            round_trip(&f, &path, 7);
+            drop(f);
+            let f = open_rw(&path, direct).unwrap();
+            round_trip(&f, &path, 19);
+            drop(f);
+            let f = open_rw(&path, direct).unwrap();
+            let mut read = Buf::default();
+            read.grow(BLOCK);
+            f.read_exact_at(read.bytes_mut(), 0).unwrap();
+            assert_eq!(read.bytes(), block(19).bytes(), "{path:?}");
+        }
     }
 }

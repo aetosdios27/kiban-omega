@@ -46,6 +46,8 @@ DENSE = ("kiban-dense", "kiban-lowmem-dense", "sqlite-fts5-vec")
 RRF_K = 60
 FORK_BASES = (1000, 10000, 100000)
 FORK_RUNS = 5
+# What the engine is built from.
+ENGINE = ("src", "crates", "Cargo.toml", "Cargo.lock")
 TOKEN = re.compile(r"[^\W_]+")
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "bindings/python"))
@@ -438,6 +440,62 @@ def publish(results):
     print(f"Wrote {output} and refreshed {html}")
 
 
+def git(where, *args):
+    return subprocess.run(["git", *args], cwd=where, text=True, capture_output=True, check=True).stdout.strip()
+
+
+def engine_commit(where, commit):
+    """The last commit up to `commit` that changed the engine."""
+    return git(where, "log", "-1", "--format=%H", commit, "--", *ENGINE)
+
+
+def built_from(binary, commit, crate=None):
+    """Why `binary` may not be the engine of `commit`, or None.
+
+    A binary does not say what it was built from. So it has to be in a worktree of that commit with
+    no changes to the engine, and be newer than all of its sources. `crate` is the folder of a
+    crate around the engine that the binary is built from."""
+    if not binary.is_file():
+        return f"{binary} does not exist"
+    try:
+        tree = Path(git(binary.parent, "rev-parse", "--show-toplevel"))
+    except subprocess.CalledProcessError:
+        return f"{binary} is not in a git worktree, so there is no telling what it was built from"
+    wanted, there = engine_commit(ROOT, commit), engine_commit(tree, "HEAD")
+    if wanted != there:
+        return f"{binary} is in a worktree with the engine of {there[:12]}, and --commit has that of {wanted[:12]}"
+    paths = [*ENGINE, *([crate] if crate else [])]
+    if changes := git(tree, "status", "--porcelain", "--", *paths):
+        return f"{tree} has uncommitted changes to the engine:\n{changes}"
+    built = binary.stat().st_mtime
+    for name in git(tree, "ls-files", "--", *paths).splitlines():
+        source = tree / name
+        if (source.suffix in (".rs", ".toml", ".lock") and not {"tests", "benches", "examples"} & set(Path(name).parts)
+                and source.stat().st_mtime > built):
+            return f"{binary} is older than {source}, build it again"
+    return None
+
+
+def chaos_origin(chaos):
+    """Where the hash of the program that wrote a chaos report is kept."""
+    return chaos.with_name(chaos.name + ".binary-sha256")
+
+
+def stale_chaos(chaos, binary):
+    """Why the report `chaos` may not be from `binary`, or None."""
+    origin = chaos_origin(chaos)
+    if not origin.exists():
+        return f"nothing says which program wrote {chaos}"
+    if origin.read_text().split() != [sha(binary), sha(chaos)]:
+        return f"{chaos} was changed, or is from another build than {binary}"
+    return None
+
+
+def run_chaos(chaos, binary):
+    subprocess.run([binary, "--base-memories", "10000", "--json", chaos.resolve()], cwd=CACHE, check=True)
+    chaos_origin(chaos).write_text(f"{sha(binary)} {sha(chaos)}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dense-questions", type=int, help="Fixed stratified count (default: probe)")
@@ -448,6 +506,8 @@ def main():
     parser.add_argument("--commit", default="HEAD", help="Commit the library was built from")
     parser.add_argument("--chaos-bin", type=lambda p: Path(p).resolve(), default=CHAOS)
     parser.add_argument("--chaos", type=Path, default=Path("/tmp/kiban_chaos_after.json"))
+    parser.add_argument("--allow-stale", action="store_true",
+                        help="Publish with a chaos report or binaries that may be from another build. The results say so")
     parser.add_argument("--kani-log", type=Path, help="Use an existing Kani security run")
     args = parser.parse_args()
     if args.dense_questions is not None and not len(TYPES) <= args.dense_questions <= 500:
@@ -460,15 +520,18 @@ def main():
     if not (HERE / "index.html").exists():
         parser.error("index.html is missing, the runner refreshes its snapshot")
     start = perf_counter()
-    git_sha = subprocess.check_output(["git", "rev-parse", "--verify", args.commit + "^{commit}"], cwd=ROOT, text=True).strip()
-    engine_commit = subprocess.check_output(
-        ["git", "log", "-1", "--format=%H", git_sha, "--", "src", "crates", "Cargo.toml", "Cargo.lock"],
-        cwd=ROOT, text=True).strip()
+    git_sha = git(ROOT, "rev-parse", "--verify", args.commit + "^{commit}")
+    doubts = [built_from(args.lib, git_sha), built_from(args.chaos_bin, git_sha, "tools/kiban_chaos")]
+    if args.chaos.exists() and args.chaos_bin.is_file():
+        if doubt := stale_chaos(args.chaos, args.chaos_bin):
+            doubts.append(f"{doubt}. Delete it to measure again")
+    doubts = [d for d in doubts if d]
+    if doubts and not args.allow_stale:
+        parser.error("\n".join([*doubts, "Pass --allow-stale to publish anyway."]))
     lib_sha = sha(args.lib)
     data = dataset()
     if not args.chaos.exists():
-        subprocess.run([args.chaos_bin, "--base-memories", "10000", "--json", args.chaos.resolve()],
-                       cwd=CACHE, check=True)
+        run_chaos(args.chaos, args.chaos_bin)
     chaos = json.loads(args.chaos.read_text())
     kani = proofs(args.kani_log)
     selected, embeddings, info = prepare_dense(data, args.dense_questions, args.budget_seconds)
@@ -483,7 +546,8 @@ def main():
     command = ["python3", "-B", "tools/bench_board/run_bench.py", "--dense-questions", str(len(selected)),
                "--passes", str(args.passes), "--cpu", str(args.cpu)]
     results = dict(schema_version=1, measured_utc=datetime.now(timezone.utc).isoformat(),
-                   reproduce_cmd=f"PYTHONPATH={CACHE}/py " + shlex.join(command), git_sha=git_sha, engine_commit=engine_commit, ffi_sha256=lib_sha,
+                   reproduce_cmd=f"PYTHONPATH={CACHE}/py " + shlex.join(command), git_sha=git_sha,
+                   engine_commit=engine_commit(ROOT, git_sha), origin_doubts=doubts, ffi_sha256=lib_sha,
                    ffi_profile="ci-release", store_filesystem=filesystem(CACHE),
                    cpu_model=re.search(r"model name\s+: (.+)", Path("/proc/cpuinfo").read_text())[1],
                    cpu=args.cpu, python=platform.python_version(), sqlite=sqlite3.sqlite_version,

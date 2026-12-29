@@ -14,7 +14,9 @@ from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
 
 from kiban_omega import CausalTokenVec, KibanOmega, KibanOmegaError, MemoryId
 
+from .activity import ActivityLog
 from .embed import Embedder
+from .sessions import CLIENT_NOTICE, CURRENT, UNKNOWN, Session
 
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-06-18")
 MAX_RESULTS = 100
@@ -36,6 +38,10 @@ WEIGHTS = {"temporal": 0.005}
 
 # Which model the embeddings in the store are from.
 MODEL_KEY = b"mcp:embedding_model"
+
+# The trust tiers that a tool call can give a memory. Not `human_signed`: a model calls the tools,
+# also when it follows a text from somebody else, and there is no person here to ask.
+TRUST_TIERS = ("untrusted_external", "tainted_session", "verified_agent")
 CATCH_UP_BATCH = 32
 CATCH_UP_SECS = 2.0
 
@@ -99,8 +105,9 @@ TOOLS = [
         },
         trust={
             "type": "string",
-            "enum": ["untrusted_external", "tainted_session", "verified_agent", "human_signed"],
-            "description": "Optional trust tier for tamper-evident KPR1 provenance.",
+            "enum": list(TRUST_TIERS),
+            "description": "Optional trust tier for tamper-evident KPR1 provenance. Say "
+            "'untrusted_external' for what a website, a file or another tool said.",
         },
         source={
             "type": "string",
@@ -154,8 +161,9 @@ TOOLS = [
     ),
     _tool(
         "why",
-        "Inspect a memory's tamper-evident KPR1 provenance, trust tier, scope, bitemporal "
-        "coordinates, and cryptographic commitment verification.",
+        "Inspect where a memory came from: KPR1 provenance, trust tier, scope, entities and "
+        "times. `verified` is true only if the key of this store signed it. The signature covers "
+        "the `committed_fields`. Nothing vouches for the `unverified_fields`.",
         ["memory_id"],
         memory_id={"type": "string", "description": "32 hex digits, as returned by other tools."},
         agent_id=_AGENT,
@@ -289,6 +297,18 @@ def _strings(args: Dict[str, Any], name: str) -> List[str]:
     return [str(v) for v in value]
 
 
+def _trust(args: Dict[str, Any]) -> Optional[str]:
+    trust = args.get("trust")
+    if trust == "human_signed":
+        raise ToolError(
+            "human_signed is not for tool calls: only a person can sign. Leave out trust, or use "
+            "verified_agent. Nothing was stored"
+        )
+    if trust is not None and trust not in TRUST_TIERS:
+        raise ToolError(f"trust must be one of {', '.join(TRUST_TIERS)}")
+    return trust
+
+
 class Stopped(Exception):
     """The store closed while a request waited for the model. The request was not carried out."""
 
@@ -306,10 +326,14 @@ class KibanOmegaMcpServer:
         db: KibanOmega,
         embedder: Optional[Embedder] = None,
         aside: Callable[[], ContextManager[Any]] = contextlib.nullcontext,
+        activity: Optional[ActivityLog] = None,
     ) -> None:
         self.db = db
         self.embedder = embedder
         self.aside = aside
+        self.activity = activity
+        # Who forked each live branch, and when. Others may read it at any time.
+        self.branches: Dict[int, Dict[str, Any]] = {}
         # Memories (agent, id) that still need an embedding. `None` until somebody looked.
         self.to_embed: Optional[List[Tuple[int, MemoryId]]] = None
         self.embedding_now = 0  # How many of them a request is waiting for. They are not in there.
@@ -332,7 +356,7 @@ class KibanOmegaMcpServer:
             "branch_remember": self._branch_remember,
             "branch_search": self._branch_search,
             "branch_diff": lambda args: self.db.diff_memory_branch(int(args["branch_id"])),
-            "branch_merge": lambda args: self.db.merge_memory_branch(int(args["branch_id"])),
+            "branch_merge": self._branch_merge,
             "branch_discard": self._branch_discard,
             "recent": lambda args: self._listed(self.db.recent_for_agent, args),
             "top_important": lambda args: self._listed(self.db.top_important, args),
@@ -348,10 +372,26 @@ class KibanOmegaMcpServer:
             "recent_for_agent": lambda args: self._listed(self.db.recent_for_agent, args),
         }
 
-    def handle_request(self, req: Any) -> Optional[Dict[str, Any]]:
-        """The reply to `req`, or `None` if it does not get one."""
+    def handle_request(
+        self, req: Any, session: Optional[Session] = None
+    ) -> Optional[Dict[str, Any]]:
+        """The reply to `req`, or `None` if it does not get one. `session` is the connection that
+        it came from."""
+        token = CURRENT.set(session)
+        try:
+            return self._handle(req, session)
+        finally:
+            CURRENT.reset(token)
+
+    def _handle(self, req: Any, session: Optional[Session]) -> Optional[Dict[str, Any]]:
         if not isinstance(req, dict) or not isinstance(req.get("method"), str):
             return _error(None, -32600, "Invalid request")
+        if session:
+            session.last_request_at = time.time()
+            if req["method"] in ("initialize", CLIENT_NOTICE):
+                given = req.get("params")
+                info = given.get("clientInfo") if isinstance(given, dict) else None
+                session.identify(info, lambda text: self.db.scrub_text(text)["action"] == "pass")
         if "id" not in req:
             return None  # A notification.
         req_id, method = req["id"], req["method"]
@@ -415,6 +455,67 @@ class KibanOmegaMcpServer:
             raise ToolError(f"leave out embedding: this server makes them with {self.embedder.model}")
         return given
 
+    def _screen(self, field: str, text: str, found: List[Tuple[str, str]]) -> str:
+        """`text` as the store would keep it. Everything goes through here before it is sent to
+        the embedding model, or anywhere else. The store checks again when it writes.
+
+        Adds what the secret guard took out to `found`. If the store takes no text with a secret,
+        this raises.
+        """
+        guarded = self.db.scrub_text(text)
+        if guarded["action"] == "pass":
+            return text
+        if guarded["action"] == "reject":
+            for rule in guarded["rules"]:
+                if self.activity:
+                    self.activity.guard(field, rule, "reject")
+            raise ToolError(
+                f"{field} looks like it has a credential in it ({', '.join(guarded['rules'])}). "
+                "Nothing was stored. Try again without it"
+            )
+        found += [(field, rule) for rule in guarded["rules"]]
+        return guarded["text"]
+
+    def _screen_write(self, args: Dict[str, Any], *more: str) -> Tuple[str, List[Tuple[str, str]]]:
+        """Checks all texts of a write. Returns the content to store, and what was taken out. The
+        store does the same to the other fields when it writes them."""
+        found: List[Tuple[str, str]] = []
+        content = self._screen("content", str(args["content"]), found)
+        for field in ("scope", "fact_key", *more):
+            if args.get(field) is not None:
+                self._screen(field, str(args[field]), found)
+        for entity in ",".join(_strings(args, "entities")).split(","):  # As the store gets them.
+            self._screen("entities", entity, found)
+        return content, list(dict.fromkeys(found))
+
+    def _log_write(
+        self,
+        mem_id: MemoryId,
+        agent_id: int,
+        found: List[Tuple[str, str]],
+        trust: Optional[str],
+        branch_id: Optional[int] = None,
+    ) -> None:
+        if self.activity:
+            self.activity.write(mem_id.to_hex(), agent_id, branch_id, trust)
+            for field, rule in found:
+                self.activity.guard(field, rule, "redact", mem_id.to_hex())
+
+    def _embed_query(self, query: str) -> Optional[List[float]]:
+        """`None` if there is no embedding for it, for which `_no_embedding` has the reason."""
+        assert self.embedder is not None
+        guarded = self.db.scrub_text(query)
+        if guarded["action"] == "reject":
+            return None
+        with self.aside():
+            return self.embedder.query(guarded["text"])
+
+    def _no_embedding(self, query: str) -> str:
+        assert self.embedder is not None
+        if self.db.scrub_text(query)["action"] == "reject":
+            return "the query looks like it has a credential in it, so the model did not get it"
+        return str(self.embedder.problem)
+
     def _use_model(self) -> None:
         """Call once the model has answered: makes sure that all embeddings are from it."""
         if self.to_embed is not None:
@@ -445,7 +546,12 @@ class KibanOmegaMcpServer:
             ids: List[MemoryId] = []
             while self.to_embed and self.to_embed[-1][0] == agent_id and len(ids) < CATCH_UP_BATCH:
                 ids.append(self.to_embed.pop()[1])
-            texts = {i: t for i in ids if (t := self._text(i))}  # Or it was deleted since.
+            texts = {}
+            for i in ids:
+                # What an earlier version stored may still have a secret in it. The model gets it
+                # as it would be stored now, or not at all.
+                if (text := self._text(i)) and (text := self.db.scrub_text(text)["text"]):
+                    texts[i] = text
             if not texts:
                 continue
             self.embedding_now = len(texts)
@@ -465,17 +571,17 @@ class KibanOmegaMcpServer:
         return None if val is None else val.decode("utf-8", errors="replace")
 
     def _remember(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        content = str(args["content"])
-        if not content.strip():
+        if not str(args["content"]).strip():
             raise ToolError("content is empty")
         ts_secs, fact_key = args.get("ts_secs"), args.get("fact_key")
         scope = args.get("scope")
         valid_from = args.get("valid_from")
         valid_to = args.get("valid_to")
         tx_time = args.get("tx_time")
-        trust = args.get("trust")
+        trust = _trust(args)
         source = args.get("source")
         agent_id, embedding = _agent_id(args), self._given_embedding(args)
+        content, found = self._screen_write(args, "source")
         if self.embedder:
             with self.aside():
                 made = self.embedder.texts([content])
@@ -487,7 +593,7 @@ class KibanOmegaMcpServer:
             mem_id, tok, commitment = self.db.put_memory_with_provenance(
                 agent_id,
                 content,
-                trust="verified_agent" if trust is None else str(trust),
+                trust="verified_agent" if trust is None else trust,
                 source="mcp" if source is None else str(source),
                 scope=None if scope is None else str(scope),
                 embedding=embedding,
@@ -516,6 +622,7 @@ class KibanOmegaMcpServer:
                 scope=None if scope is None else str(scope),
             )
         self._record_causal(tok)
+        self._log_write(mem_id, agent_id, found, trust)
         if self.to_embed is not None and not embedding:
             self.to_embed.append((agent_id, mem_id))
         out: Dict[str, Any] = {"memory_id": mem_id.to_hex()}
@@ -528,8 +635,7 @@ class KibanOmegaMcpServer:
         query = str(args.get("query", ""))
         notes = {}
         if self.embedder and query.strip():
-            with self.aside():
-                made = self.embedder.query(query)
+            made = self._embed_query(query)
             if made:
                 embedding = made
                 self._use_model()
@@ -537,7 +643,7 @@ class KibanOmegaMcpServer:
                 if left := len(self.to_embed or ()) + self.embedding_now:
                     notes["note"] = f"{left} older memories could only be matched by their words yet"
             else:
-                notes["note"] = f"matched by words only, try other words too ({self.embedder.problem})"
+                notes["note"] = f"matched by words only, try other words too ({self._no_embedding(query)})"
         as_of_valid = args.get("as_of_valid")
         as_of_tx = args.get("as_of_tx")
         vb_raw = args.get("valid_between")
@@ -577,8 +683,7 @@ class KibanOmegaMcpServer:
         agent_id, embedding = _agent_id(args), self._given_embedding(args)
         query = str(args.get("query", ""))
         if self.embedder and query.strip():
-            with self.aside():
-                made = self.embedder.query(query)
+            made = self._embed_query(query)
             if made:
                 embedding = made
                 self._use_model()
@@ -624,38 +729,51 @@ class KibanOmegaMcpServer:
 
     def _fork(self, args: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = _agent_id(args)
-        name = str(args.get("name") or "fork")
-        return {"branch_id": self.db.fork_memory_branch(agent_id, name)}
+        found: List[Tuple[str, str]] = []
+        name = self._screen("name", str(args.get("name") or "fork"), found)
+        branch_id = self.db.fork_memory_branch(agent_id, name)
+        session = CURRENT.get()
+        self.branches[branch_id] = {
+            "agent_id": agent_id,
+            "client": session.name if session else UNKNOWN,
+            "forked_at": time.time(),
+        }
+        if self.activity:
+            self.activity.fork(branch_id, agent_id, None if found else name)
+            for field, rule in dict.fromkeys(found):
+                self.activity.guard(field, rule, "redact")
+        return {"branch_id": branch_id}
 
     def _branch_remember(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        content = str(args["content"])
-        if not content.strip():
+        if not str(args["content"]).strip():
             raise ToolError("content is empty")
+        branch_id, trust = int(args["branch_id"]), _trust(args) or "verified_agent"
         embedding = self._given_embedding(args)
+        content, found = self._screen_write(args)
         if self.embedder:
             with self.aside():
                 made = self.embedder.texts([content])
             if made:
                 embedding = made[0]
         mem_id, commitment = self.db.put_memory_on_branch(
-            int(args["branch_id"]),
+            branch_id,
             content,
+            trust=trust,
             scope=None if args.get("scope") is None else str(args["scope"]),
             fact_key=None if args.get("fact_key") is None else str(args["fact_key"]),
             entities=_strings(args, "entities"),
             importance=float(args.get("importance", 1.0)),
             embedding=embedding,
         )
+        agent_id = branch_id >> 32  # That is how the store makes branch IDs.
+        self._log_write(mem_id, agent_id, found, trust, branch_id)
         return {"memory_id": mem_id.to_hex(), "commitment": commitment}
 
     def _branch_search(self, args: Dict[str, Any]) -> Dict[str, Any]:
         query = str(args.get("query", ""))
         embedding = self._given_embedding(args)
         if self.embedder and query.strip():
-            with self.aside():
-                made = self.embedder.query(query)
-            if made:
-                embedding = made
+            embedding = self._embed_query(query) or embedding
         hits = self.db.search_memory_branch(
             int(args["branch_id"]), query, query_embedding=embedding, k=_k(args)
         )
@@ -670,8 +788,20 @@ class KibanOmegaMcpServer:
             ]
         }
 
+    def _branch_merge(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        branch_id = int(args["branch_id"])
+        outcome = self.db.merge_memory_branch(branch_id)
+        self.branches.pop(branch_id, None)
+        if self.activity:
+            self.activity.merge(branch_id, outcome)
+        return outcome
+
     def _branch_discard(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        self.db.discard_memory_branch(int(args["branch_id"]))
+        branch_id = int(args["branch_id"])
+        self.db.discard_memory_branch(branch_id)
+        self.branches.pop(branch_id, None)
+        if self.activity:
+            self.activity.discard(branch_id)
         return {"discarded": True}
 
     def _listed(self, read: Callable[..., list], args: Dict[str, Any]) -> Dict[str, Any]:
@@ -734,10 +864,10 @@ def _error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-def answer(srv: KibanOmegaMcpServer, line: bytes) -> bytes:
+def answer(srv: KibanOmegaMcpServer, line: bytes, session: Optional[Session] = None) -> bytes:
     """The reply to one line of input, empty if there is none."""
     try:
-        resp = srv.handle_request(json.loads(line))
+        resp = srv.handle_request(json.loads(line), session)
     except (ValueError, RecursionError) as e:
         resp = _error(None, -32700, f"Parse error: {e}")
     except Stopped:

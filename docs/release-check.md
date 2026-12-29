@@ -29,10 +29,12 @@ bash tools/release-check.sh --strict
 
 | Job | Command | What it verifies |
 | --- | --- | --- |
-| `clippy` | `bash tools/release-check.sh --guards --clippy` | `tools/agent-guards.py` (short time limits in tests, `ci.yml` and `release.yml` out of step; see [`AGENTS.md`](../AGENTS.md)), then `cargo clippy --workspace --all-targets -- -D warnings` and standalone `tools/longmemeval` clippy. |
+| `clippy` | `bash tools/release-check.sh --guards --clippy` | `tools/agent-guards.py` (short time limits in tests, unexplained hardware assumptions, `ci.yml` and `release.yml` out of step; see [`AGENTS.md`](../AGENTS.md)) and `tools/bench_board/test_run_bench.py`, then `cargo clippy --workspace --all-targets -- -D warnings` and standalone `tools/longmemeval` clippy. |
 | `release-test` | `bash tools/release-check.sh --test` | Workspace tests with `--profile ci-release` (using `cargo-nextest` when installed to serialize crash-kill suites via `.config/nextest.toml`, plus `KIBAN_TEST_COLD_ON_DISK=1` for `pocket_l0`, and doc-tests). Run separately from debug builds to avoid scheduler timing contention noted in [`docs/crash-testing.md`](crash-testing.md). |
 | `bindings-smoke` | `bash tools/release-check.sh --bindings` | Release build of `libkiban_omega_ffi.so`, `ko_*` symbol parity (`lib.rs` vs `.so` vs Python vs `kiban_omega.h`), Python byte-compile and `unittest` suite, stdio MCP `initialize`/`tools/list` smoke check, C11/C++17 header syntax checks, and C ABI compile/link/run smoke binary (`ko_open`/`ko_stats`/`ko_close`). |
 | `packaging` | `bash tools/release-check.sh --packaging` | Root `LICENSE` check, local `cargo package` verification of `kiban-pocket` and `kiban-omega` together into a temp target dir (no publish), `kiban-omega-ffi` packageability probe, `bindings/python/pyproject.toml` parse check, and local Python sdist/wheel build (with `python3 -m build` in CI). |
+
+[`.github/workflows/guards.yml`](../.github/workflows/guards.yml) runs the guards for every push to `master`/`main` and every pull request, also for those that `ci.yml` skips. For a pull request it also runs the copy of `tools/agent-guards.py` from `master`.
 
 No job publishes artifacts or requires privileged access.
 
@@ -49,7 +51,7 @@ Environment: `rustc 1.100+`, `Python 3.14.10`, `cc`/`c++`.
 
 ## Follow-up validation
 
-The MIT license is present, `kiban_omega.h` declares all 57 exports, and workspace packaging verifies `kiban-pocket` and `kiban-omega` together before publication. Publish `kiban-pocket` first if releasing to crates.io.
+The MIT license is present, `kiban_omega.h` declares all 59 exports, and workspace packaging verifies `kiban-pocket` and `kiban-omega` together before publication. Publish `kiban-pocket` first if releasing to crates.io.
 
 The wheels from `tools/build-wheel.sh` bring the native library. The Linux x86-64 wheel was installed in an empty `python:3.12-slim` container, with no Rust or C compiler, and `tools/check-wheel.py` passed: one session remembered something and the next one found it. The macOS and ARM wheels are only built here. The *Release* workflow runs them on their own platforms.
 
