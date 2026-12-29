@@ -208,16 +208,18 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                 self.assertEqual(past["hits"][0]["memory_id"], m1["memory_id"])
                 self.assertIn("eu-north-1", past["hits"][0]["content"])
 
-                # `changes` surfaces the transition
+                # An untrusted external write cannot supersede the verified current version,
+                # so no supersession transition is reported.
                 ch = call("changes", agent_id=3, query="Deploy region", between=[50.0, 250.0])
-                self.assertEqual(len(ch["changes"]), 1)
-                self.assertEqual(ch["changes"][0]["before"], m1["memory_id"])
-                self.assertEqual(ch["changes"][0]["after"], m2["memory_id"])
+                self.assertEqual(len(ch["changes"]), 0)
+                self.assertFalse(db.is_superseded(3, MemoryId.from_hex(m1["memory_id"])))
 
                 # `why` verifies KPR1 commitment, strips ANSI, and confirms secret was scrubbed pre-WAL
                 why2 = call("why", agent_id=3, memory_id=m2["memory_id"])
                 self.assertTrue(why2["found"])
                 self.assertTrue(why2["commitment_valid"])
+                self.assertTrue(why2["signature_valid"])
+                self.assertFalse(why2["trusted"])
                 self.assertEqual(why2["scope"], "kiban")
                 self.assertEqual(why2["provenance"]["trust"], "untrusted_external")
                 self.assertTrue(why2["provenance"]["tainted"])

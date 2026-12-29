@@ -161,7 +161,21 @@ fn overlay_masks_facts_and_tombstones_on_a_recovered_base() {
     let dir = Dir::new();
     let db = dir.open();
     let gone = base(&db, "erase obsolete", None);
-    let old = base(&db, "capital london", Some("city"));
+    let old = db
+        .put_memory_scoped(
+            AGENT,
+            "atlas",
+            "capital london",
+            &[1., 0.],
+            &["place"],
+            0.,
+            1.,
+            0.,
+            Some("city"),
+            BT,
+        )
+        .unwrap()
+        .0;
     drop(db);
     let db = dir.open();
     let b = db.fork_memory_branch(AGENT, "revision");

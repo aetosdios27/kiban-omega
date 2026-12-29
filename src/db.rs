@@ -2280,6 +2280,9 @@ pub struct KibanOmega<B: StorageBackend> {
     frames_healed_on_open: usize,
     loaded_from_checkpoint: bool,
     compactions: std::sync::atomic::AtomicU64,
+    /// Lock-free logical write counters for cognitive memory records.
+    cognitive_logical_writes: std::sync::atomic::AtomicU64,
+    cognitive_logical_bytes: std::sync::atomic::AtomicU64,
     /// See `tiered`.
     hot: Option<Arc<Hot>>,
     /// The cold tier for keys that come from the hot one, if it is not in memory.
@@ -2511,6 +2514,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             frames_healed_on_open,
             loaded_from_checkpoint: false,
             compactions: std::sync::atomic::AtomicU64::new(0),
+            cognitive_logical_writes: std::sync::atomic::AtomicU64::new(0),
+            cognitive_logical_bytes: std::sync::atomic::AtomicU64::new(0),
             hot: None,
             disk: None,
         };
@@ -2683,9 +2688,14 @@ impl<B: StorageBackend> KibanOmega<B> {
                     &rec, &text, &rec.encode_with(&extras),
                 );
                 let ent_refs: Vec<&str> = rec.entities.iter().map(|s| s.as_str()).collect();
+                let trust = extras
+                    .provenance
+                    .as_ref()
+                    .map_or(TrustTier::VerifiedAgent, |prov| prov.trust);
                 let idx = db.cognitive.index_of(&mut cog_map, rec.agent_id);
-                idx.insert_bitemporal(
+                idx.insert_bitemporal_scoped(
                     rec.memory_id,
+                    &extras.scope,
                     &text,
                     &rec.embedding,
                     &ent_refs,
@@ -2694,9 +2704,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                     rec.t0,
                     rec.fact_key.as_deref(),
                     rec.bitemporal,
+                    trust,
                 );
                 idx.set_revision(rec.memory_id, place.revision);
-                idx.set_scope(rec.memory_id, &extras.scope);
                 if let Some(prov) = extras.provenance {
                     idx.set_provenance(rec.memory_id, prov);
                 }
@@ -3086,6 +3096,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             frames_healed_on_open,
             loaded_from_checkpoint: true,
             compactions: std::sync::atomic::AtomicU64::new(0),
+            cognitive_logical_writes: std::sync::atomic::AtomicU64::new(0),
+            cognitive_logical_bytes: std::sync::atomic::AtomicU64::new(0),
             hot: None,
             disk: None,
         };
@@ -4408,9 +4420,17 @@ impl<B: StorageBackend> KibanOmega<B> {
     }
 
     /// Returns A6 `DedupManifold` statistics (measured WA, exact/near-dup hit rates).
-    /// All zero unless [`KibanOmegaOptions::enable_dedup`] applies.
+    /// Logical write counters also include cognitive memory writes; device bytes and
+    /// dedup hit counters stay zero unless [`KibanOmegaOptions::enable_dedup`] applies.
     pub fn dedup_stats(&self) -> crate::manifold::DedupStats {
-        self.aux.lock().unwrap().dedup.stats()
+        let mut stats = self.aux.lock().unwrap().dedup.stats();
+        stats.logical_writes += self
+            .cognitive_logical_writes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        stats.logical_bytes_written += self
+            .cognitive_logical_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        stats
     }
 
     /// Phase V3 — Stores a cognitive agent memory through the Light-Cone WAL + `GF(2^8)` parity
@@ -4506,10 +4526,10 @@ impl<B: StorageBackend> KibanOmega<B> {
             extras,
             None,
             |idx, id, scrubbed, _| {
-                idx.insert_bitemporal(
-                    id, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt,
+                idx.insert_bitemporal_scoped(
+                    id, scope, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt,
+                    TrustTier::VerifiedAgent,
                 );
-                idx.set_scope(id, scope);
             },
             Some(&|id, scrubbed, _| {
                 let embedding = embedding.to_vec();
@@ -4517,8 +4537,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                 let (fact_key, scope) = (fact_key.map(str::to_owned), scope.to_owned());
                 Box::new(move |idx| {
                     let entities: Vec<&str> = entities.iter().map(String::as_str).collect();
-                    idx.insert_bitemporal(
+                    idx.insert_bitemporal_scoped(
                         id,
+                        &scope,
                         &scrubbed,
                         &embedding,
                         &entities,
@@ -4527,8 +4548,8 @@ impl<B: StorageBackend> KibanOmega<B> {
                         t0,
                         fact_key.as_deref(),
                         bt,
+                        TrustTier::VerifiedAgent,
                     );
-                    idx.set_scope(id, &scope);
                 })
             }),
         )?;
@@ -4589,10 +4610,10 @@ impl<B: StorageBackend> KibanOmega<B> {
             extras,
             Some(provenance),
             |idx, id, scrubbed, prov| {
-                idx.insert_bitemporal(
-                    id, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt,
+                let trust = prov.as_ref().map_or(TrustTier::VerifiedAgent, |p| p.trust);
+                idx.insert_bitemporal_scoped(
+                    id, scope, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt, trust,
                 );
-                idx.set_scope(id, scope);
                 if let Some(p) = prov {
                     idx.set_provenance(id, p);
                 }
@@ -4603,8 +4624,10 @@ impl<B: StorageBackend> KibanOmega<B> {
                 let (fact_key, scope) = (fact_key.map(str::to_owned), scope.to_owned());
                 Box::new(move |idx| {
                     let entities: Vec<&str> = entities.iter().map(String::as_str).collect();
-                    idx.insert_bitemporal(
+                    let trust = prov.as_ref().map_or(TrustTier::VerifiedAgent, |p| p.trust);
+                    idx.insert_bitemporal_scoped(
                         id,
+                        &scope,
                         &scrubbed,
                         &embedding,
                         &entities,
@@ -4613,8 +4636,8 @@ impl<B: StorageBackend> KibanOmega<B> {
                         t0,
                         fact_key.as_deref(),
                         bt,
+                        trust,
                     );
-                    idx.set_scope(id, &scope);
                     if let Some(p) = prov {
                         idx.set_provenance(id, p);
                     }
@@ -4649,6 +4672,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             .flatten()
             .unwrap_or_else(|| indexed_text.as_bytes().to_vec());
         let verification = Verification::of(provenance.as_ref(), agent_id, id, &persisted_bytes, key);
+        let signature_valid = verification.is_verified();
+        let trusted = provenance.as_ref().is_none_or(|p| !p.trust.is_tainted());
         let display_source = String::from_utf8_lossy(&persisted_bytes);
         let safe_text = strip_terminal_escapes(&display_source);
         Some(BlameReport {
@@ -4663,6 +4688,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             provenance,
             commitment_valid: verification.commitment_valid(),
             verification,
+            signature_valid,
+            trusted,
+            verified: signature_valid,
         })
     }
 
@@ -4954,6 +4982,13 @@ impl<B: StorageBackend> KibanOmega<B> {
         let wal_key = CognitiveRecord::wal_key(agent_id, mem_id);
         let payload = rec.encode_with(&extras);
         let tok2 = self.put_sidecar(lane as u16, &wal_key, &payload)?;
+        let logical_bytes = text.len() + payload.len();
+        self.cognitive_logical_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cognitive_logical_bytes.fetch_add(
+            logical_bytes as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if merge.is_some() {
             self.crash_point();
         }
@@ -5931,8 +5966,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         self.branches.agent(agent_id).read().unwrap().list(agent_id)
     }
 
-    /// Deletes EVERY version of `fact_key` for `agent_id` and purges their bytes from disk
-    /// (`purge_deleted`) so an older superseded version is never silently resurrected.
+    /// Deletes EVERY version of `fact_key` for `agent_id` across all scopes and purges their bytes
+    /// from disk (`purge_deleted`) so an older superseded version is never silently resurrected.
     pub fn forget_fact(&self, agent_id: u32, fact_key: &str) -> io::Result<Vec<MemoryId>> {
         let ids = {
             let cog = self.cognitive.read();
@@ -5940,6 +5975,26 @@ impl<B: StorageBackend> KibanOmega<B> {
                 .map(|idx| idx.fact_chain_ids(fact_key))
                 .unwrap_or_default()
         };
+        self.forget_fact_ids(agent_id, ids)
+    }
+
+    /// Deletes every version of `fact_key` for `agent_id` within one scope.
+    pub fn forget_fact_in_scope(
+        &self,
+        agent_id: u32,
+        scope: &str,
+        fact_key: &str,
+    ) -> io::Result<Vec<MemoryId>> {
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(|idx| idx.fact_chain_ids_in_scope(fact_key, scope))
+                .unwrap_or_default()
+        };
+        self.forget_fact_ids(agent_id, ids)
+    }
+
+    fn forget_fact_ids(&self, agent_id: u32, ids: Vec<MemoryId>) -> io::Result<Vec<MemoryId>> {
         let mut deleted = Vec::with_capacity(ids.len());
         for id in ids {
             if self.delete_memory(agent_id, id)?.is_some() {
@@ -5953,7 +6008,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         Ok(deleted)
     }
 
-    /// Returns the complete bitemporal & provenance history of `fact_key` (newest version first).
+    /// Returns the complete bitemporal and provenance history of `fact_key` across all scopes
+    /// (newest version first).
     pub fn fact_history(&self, agent_id: u32, fact_key: &str) -> Vec<BlameReport> {
         let ids = {
             let cog = self.cognitive.read();
@@ -5961,6 +6017,26 @@ impl<B: StorageBackend> KibanOmega<B> {
                 .map(|idx| idx.fact_chain_ids(fact_key))
                 .unwrap_or_default()
         };
+        self.fact_history_ids(agent_id, ids)
+    }
+
+    /// Returns the bitemporal and provenance history of `fact_key` within one scope.
+    pub fn fact_history_in_scope(
+        &self,
+        agent_id: u32,
+        scope: &str,
+        fact_key: &str,
+    ) -> Vec<BlameReport> {
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(|idx| idx.fact_chain_ids_in_scope(fact_key, scope))
+                .unwrap_or_default()
+        };
+        self.fact_history_ids(agent_id, ids)
+    }
+
+    fn fact_history_ids(&self, agent_id: u32, ids: Vec<MemoryId>) -> Vec<BlameReport> {
         ids.into_iter()
             .filter_map(|id| self.blame_memory(agent_id, id))
             .collect()

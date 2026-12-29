@@ -128,8 +128,12 @@ impl BranchRecord {
 
     pub(crate) fn index(&self, idx: &mut AgentCognitiveIndex, id: MemoryId, provenance: Option<Provenance>) {
         let entities: Vec<_> = self.entities.iter().map(String::as_str).collect();
-        idx.insert_bitemporal(
+        let trust = provenance
+            .as_ref()
+            .map_or(TrustTier::VerifiedAgent, |p| p.trust);
+        idx.insert_bitemporal_scoped(
             id,
+            &self.scope,
             &self.text,
             &self.embedding,
             &entities,
@@ -138,8 +142,8 @@ impl BranchRecord {
             self.t0,
             self.fact_key.as_deref(),
             self.bitemporal,
+            trust,
         );
-        idx.set_scope(id, &self.scope);
         if let Some(p) = provenance {
             idx.set_provenance(id, p);
         }
