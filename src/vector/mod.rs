@@ -13,7 +13,8 @@ pub use hyperbolic::{
     poincare_distance, poincare_to_lorentz,
 };
 pub use mobius::{
-    MobiusConeIndex, MobiusConfig, lorentz_boost_from_origin, lorentz_boost_to_origin,
-    lorentz_distance_f64,
+    MobiusConeIndex, MobiusConfig, haversine_distance_f32, haversine_distance_f64,
+    lorentz_boost_from_origin, lorentz_boost_to_origin, lorentz_distance_f64,
+    polar_boost_from_origin,
 };
 pub use turboquant::{PreparedQuery, TurboQuantConfig, TurboQuantIndex, VectorHit};

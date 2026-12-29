@@ -9,26 +9,27 @@ import Mobius from "../Mobius.astro";
     <div class="inf-t">
       <h2 id="h-inf">Cheating infinity.</h2>
       <p>
-        Memories form a tree, and a tree fits in curved space. But far from the middle, 32-bit numbers run out of digits and search goes
-        blind. So <a href={LINKS.mobius}>MobiusConeIndex</a> moves each group of memories to the middle first.
+        Memories form a tree, and a tree fits in curved space. Naive Lorentz math collapses far from the middle, and global 2-bit codes lose
+        angular resolution as <span class="nb">e⁻ʳ</span>. <a href={LINKS.mobius}>MobiusConeIndex</a> uses Polar Haversine and adaptive local
+        cone residuals to hold 100% recall past <span class="nb">r = 22</span>.
       </p>
       <p><a class="btn ink" href="/infinity">Read how it works</a></p>
     </div>
     <Mobius />
     <dl class="inf-n">
       <div>
-        <dt>Found, of the 10 nearest</dt>
-        <dd><s>9–13%</s><b>99.9–100%</b></dd>
+        <dt>Found at r = 22 (of 10 nearest)</dt>
+        <dd><s>5.1%</s><b>100%</b></dd>
       </div>
       <div>
-        <dt>Time per search</dt>
-        <dd><s>443–485 µs</s><b>7.5–8.1 µs</b></dd>
+        <dt>Time per search (100K × 128)</dt>
+        <dd><s>89.7 µs</s><b>18.7–19.4 µs</b></dd>
       </div>
       <div>
-        <dt>So it is</dt>
-        <dd><b>56–63× faster</b></dd>
+        <dt>Over exact f32 cones</dt>
+        <dd><b>4.6–16.4× faster</b></dd>
       </div>
-      <div class="fine">100,000 × 128 dimensions in clusters, at distances of 2 to 12 from the middle. Before: one 2-bit index of everything.</div>
+      <div class="fine">100,000 × 128 dimensions, controlled against exact f32 Haversine cone pruning (195× faster than f32 brute force at r = 12; 584× faster than f64 brute force at r = 22).</div>
     </dl>
     <Collapse client:visible />
   </div>

@@ -15,7 +15,7 @@ use kiban_omega::db::{KibanOmega, KibanOmegaOptions};
 const DIM: usize = 32;
 const AGENT: u32 = 7;
 /// Radii are limited to this.
-const MOST: f64 = 16.0;
+const MOST: f64 = 30.0;
 
 fn opts() -> KibanOmegaOptions {
     KibanOmegaOptions { num_lanes: 2, arena_capacity: 256 * 1024, ..KibanOmegaOptions::default() }
@@ -189,7 +189,7 @@ fn a_checkpoint_has_the_radii() {
     let db = KibanOmega::open(&dir, opts()).unwrap();
     assert!(db.loaded_from_checkpoint());
     let queries: Vec<_> = live.values().step_by(17).cloned().collect();
-    for band in [None, Some((7.0, 7.5)), Some((15.5, 16.0))] {
+    for band in [None, Some((7.0, 7.5)), Some((29.5, 30.0))] {
         assert!(recall(&db, &live, &queries, band) >= 0.99, "{band:?}");
     }
     drop(db);

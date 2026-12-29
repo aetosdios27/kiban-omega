@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 
 use crate::simd::vector::dot_f32;
+use crate::vector::mobius::sq_diff_f32;
 use crate::vector::turboquant::{TurboQuantConfig, TurboQuantIndex};
 
 /// Safety margin away from the Poincaré ball boundary `c * ||u||^2 = 1` to avoid NaN/Inf.
@@ -676,19 +677,25 @@ pub struct ConeSearchStats {
     pub total_vectors: usize,
 }
 
-/// A single hyperbolic subtree cone storing its Lorentzian centroid, exact bounding radius,
-/// and member vector indices.
+/// A single hyperbolic subtree cone storing its centroid (both Lorentz and Polar),
+/// exact bounding radius, radial span, and member vector indices.
 #[derive(Clone, Debug)]
 pub struct HyperbolicCone {
     pub c0: f32,
     pub cs: Vec<f32>,
     pub max_radius: f32,
     pub members: Vec<usize>,
+    /// Scaled polar centroid `(r_c, sinh(r_c), u_c)` for cancellation-free `f32` Haversine.
+    c_r: f32,
+    c_sinh: f32,
+    c_u: Vec<f32>,
+    /// `[min_r, max_r]` scaled radial span for `O(1)` radial pruning.
+    r_span: [f32; 2],
 }
 
-/// Exact branch-and-bound Lorentz-Hyperbolic index partitioning points into hierarchical
-/// subtree cones and pruning via the hyperbolic triangle inequality:
-/// `d_H(q, x) >= max(0, d_H(q, c) - max_radius(c))`.
+/// Exact branch-and-bound Hyperbolic cone index partitioning points into hierarchical
+/// subtree cones and pruning via the hyperbolic triangle inequality and `O(1)` radial bounds,
+/// evaluated via the cancellation-free `f32` Hyperbolic Haversine identity.
 #[derive(Clone, Debug)]
 pub struct HyperbolicConeIndex {
     dim: usize,
@@ -698,8 +705,32 @@ pub struct HyperbolicConeIndex {
     x0: Vec<f32>,
     xs: Vec<Vec<f32>>,
     radii: Vec<f32>,
+    /// Scaled polar radius `sqrt(c) * r` and `sinh(sqrt(c) * r)` + unit directions in `f32`.
+    scaled_r: Vec<f32>,
+    sinh_r: Vec<f32>,
+    units: Vec<Vec<f32>>,
     cones: Vec<HyperbolicCone>,
     built: bool,
+}
+
+#[inline]
+fn lorentz_to_polar_f32(xs: &[f32], sqrt_c: f32) -> (f32, f32, Vec<f32>) {
+    let norm = xs.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+    let rho = norm * f64::from(sqrt_c);
+    if norm == 0.0 || rho == 0.0 {
+        return (0.0, 0.0, vec![0.0; xs.len()]);
+    }
+    let r = rho.asinh() as f32;
+    let s = rho as f32;
+    let inv = 1.0 / norm;
+    let u = xs.iter().map(|&v| (f64::from(v) * inv) as f32).collect();
+    (r, s, u)
+}
+
+#[inline]
+fn hav_f32(rq: f32, sq: f32, uq: &[f32], rx: f32, sx: f32, ux: &[f32]) -> f32 {
+    let dr = (0.5 * (rq - rx)).sinh();
+    dr * dr + 0.25 * sq * sx * sq_diff_f32(uq, ux)
 }
 
 impl HyperbolicConeIndex {
@@ -714,6 +745,9 @@ impl HyperbolicConeIndex {
             x0: Vec::new(),
             xs: Vec::new(),
             radii: Vec::new(),
+            scaled_r: Vec::new(),
+            sinh_r: Vec::new(),
+            units: Vec::new(),
             cones: Vec::new(),
             built: false,
         }
@@ -738,10 +772,15 @@ impl HyperbolicConeIndex {
     /// to partition points into cones for branch-and-bound pruning.
     pub fn insert_lorentz(&mut self, id: u64, x0: f32, xs: &[f32]) {
         assert_eq!(xs.len(), self.dim, "cone spatial dimension mismatch");
+        let sqrt_c = self.curvature.sqrt();
+        let (sr, sh, u) = lorentz_to_polar_f32(xs, sqrt_c);
         self.ids.push(id);
         self.x0.push(x0);
         self.xs.push(xs.to_vec());
-        self.radii.push(hyperbolic_radius(x0, self.curvature));
+        self.radii.push(sr / sqrt_c);
+        self.scaled_r.push(sr);
+        self.sinh_r.push(sh);
+        self.units.push(u);
         self.built = false;
     }
 
@@ -752,7 +791,7 @@ impl HyperbolicConeIndex {
     }
 
     /// Partitions all inserted points into up to `num_cones` tight hyperbolic cones using
-    /// deterministic farthest-first seeding followed by Lorentzian centroid (k-means) refinement.
+    /// deterministic farthest-first seeding followed by Polar Haversine Lloyd refinement.
     pub fn build(&mut self) {
         let n = self.ids.len();
         self.cones.clear();
@@ -762,47 +801,62 @@ impl HyperbolicConeIndex {
         }
 
         let k = self.num_cones.min(n);
+        let sqrt_c = self.curvature.sqrt();
 
-        // 1. Deterministic farthest-first traversal (Gonzalez 2-approx to hyperbolic k-center).
-        let mut centroids: Vec<(f32, Vec<f32>)> = Vec::with_capacity(k);
-        centroids.push((self.x0[0], self.xs[0].clone()));
+        // 1. Deterministic farthest-first traversal via cancellation-free Haversine.
+        let mut c_r: Vec<f32> = Vec::with_capacity(k);
+        let mut c_s: Vec<f32> = Vec::with_capacity(k);
+        let mut c_u: Vec<Vec<f32>> = Vec::with_capacity(k);
+        c_r.push(self.scaled_r[0]);
+        c_s.push(self.sinh_r[0]);
+        c_u.push(self.units[0].clone());
 
-        let mut min_dist = vec![f32::INFINITY; n];
+        let mut min_hav = vec![f32::INFINITY; n];
         for _ in 1..k {
-            let (last_c0, last_cs) = centroids.last().unwrap();
+            let last = c_r.len() - 1;
             let mut farthest_idx = 0usize;
-            let mut farthest_d = -1.0f32;
+            let mut farthest_h = -1.0f32;
             for i in 0..n {
-                let d = lorentz_distance(
-                    self.x0[i],
-                    &self.xs[i],
-                    *last_c0,
-                    last_cs,
-                    self.curvature,
+                let h = hav_f32(
+                    self.scaled_r[i],
+                    self.sinh_r[i],
+                    &self.units[i],
+                    c_r[last],
+                    c_s[last],
+                    &c_u[last],
                 );
-                if d < min_dist[i] {
-                    min_dist[i] = d;
+                if h < min_hav[i] {
+                    min_hav[i] = h;
                 }
-                if min_dist[i] > farthest_d {
-                    farthest_d = min_dist[i];
+                if min_hav[i] > farthest_h {
+                    farthest_h = min_hav[i];
                     farthest_idx = i;
                 }
             }
-            centroids.push((self.x0[farthest_idx], self.xs[farthest_idx].clone()));
+            c_r.push(self.scaled_r[farthest_idx]);
+            c_s.push(self.sinh_r[farthest_idx]);
+            c_u.push(self.units[farthest_idx].clone());
         }
 
-        // 2. Lorentzian Lloyd refinement iterations (exact closed-form hyperbolic centroid).
+        // 2. Polar Lloyd refinement iterations (cancellation-free at any depth).
         let mut assignments = vec![0usize; n];
         const MAX_ITERS: usize = 8;
         for _ in 0..MAX_ITERS {
             let mut changed = false;
             for i in 0..n {
                 let mut best_c = 0usize;
-                let mut best_score = f32::INFINITY;
-                for (ci, (c0, cs)) in centroids.iter().enumerate() {
-                    let score = -lorentz_inner(self.x0[i], &self.xs[i], *c0, cs);
-                    if score < best_score {
-                        best_score = score;
+                let mut best_h = f32::INFINITY;
+                for ci in 0..k {
+                    let h = hav_f32(
+                        self.scaled_r[i],
+                        self.sinh_r[i],
+                        &self.units[i],
+                        c_r[ci],
+                        c_s[ci],
+                        &c_u[ci],
+                    );
+                    if h < best_h {
+                        best_h = h;
                         best_c = ci;
                     }
                 }
@@ -816,18 +870,17 @@ impl HyperbolicConeIndex {
                 break;
             }
 
-            // Recompute Lorentzian centroid per non-empty cone:
-            // mu = sum(x_i), c = mu / sqrt(c_curv * (mu_0^2 - ||mu_s||^2))
-            let mut sum_x0 = vec![0.0f64; k];
-            let mut sum_xs = vec![vec![0.0f64; self.dim]; k];
+            let mut sum_r = vec![0.0f64; k];
+            let mut sum_u = vec![vec![0.0f64; self.dim]; k];
             let mut counts = vec![0usize; k];
-
             for i in 0..n {
                 let ci = assignments[i];
                 counts[ci] += 1;
-                sum_x0[ci] += self.x0[i] as f64;
-                for d in 0..self.dim {
-                    sum_xs[ci][d] += self.xs[i][d] as f64;
+                sum_r[ci] += f64::from(self.scaled_r[i]);
+                if self.scaled_r[i] > 0.0 {
+                    for d in 0..self.dim {
+                        sum_u[ci][d] += f64::from(self.units[i][d]);
+                    }
                 }
             }
 
@@ -835,25 +888,51 @@ impl HyperbolicConeIndex {
                 if counts[ci] == 0 {
                     continue;
                 }
-                let mu0 = sum_x0[ci];
-                let mu_s_sq: f64 = sum_xs[ci].iter().map(|&v| v * v).sum();
-                let lorentz_norm_sq = (mu0 * mu0 - mu_s_sq).max(1e-12);
-                let inv_scale = 1.0 / ((self.curvature as f64) * lorentz_norm_sq).sqrt();
-                let cs: Vec<f32> = sum_xs[ci].iter().map(|&v| (v * inv_scale) as f32).collect();
-                let c0 = (1.0 / self.curvature + dot_f32(&cs, &cs)).sqrt();
-                centroids[ci] = (c0, cs);
+                let mean_r = sum_r[ci] / counts[ci] as f64;
+                let norm = sum_u[ci].iter().map(|&v| v * v).sum::<f64>().sqrt();
+                if norm > 1e-12 {
+                    let inv = 1.0 / norm;
+                    for d in 0..self.dim {
+                        c_u[ci][d] = (sum_u[ci][d] * inv) as f32;
+                    }
+                    let mut half_var = 0.0f64;
+                    for i in 0..n {
+                        if assignments[i] == ci {
+                            half_var += if self.scaled_r[i] > 0.0 {
+                                0.5 * f64::from(sq_diff_f32(&self.units[i], &c_u[ci]))
+                            } else {
+                                1.0
+                            };
+                        }
+                    }
+                    half_var /= counts[ci] as f64;
+                    let r_new = crate::vector::mobius::frechet_centroid_radius(mean_r, half_var) as f32;
+                    c_r[ci] = r_new;
+                    c_s[ci] = r_new.sinh();
+                } else {
+                    c_r[ci] = 0.0;
+                    c_s[ci] = 0.0;
+                    c_u[ci].fill(0.0);
+                }
             }
         }
 
-        // 3. Final assignment & exact bounding radius per non-empty cone.
+        // 3. Final assignment, radial span, and exact bounding radius per non-empty cone.
         let mut members_by_cone: Vec<Vec<usize>> = vec![Vec::new(); k];
         for i in 0..n {
             let mut best_c = 0usize;
-            let mut best_score = f32::INFINITY;
-            for (ci, (c0, cs)) in centroids.iter().enumerate() {
-                let score = -lorentz_inner(self.x0[i], &self.xs[i], *c0, cs);
-                if score < best_score {
-                    best_score = score;
+            let mut best_h = f32::INFINITY;
+            for ci in 0..k {
+                let h = hav_f32(
+                    self.scaled_r[i],
+                    self.sinh_r[i],
+                    &self.units[i],
+                    c_r[ci],
+                    c_s[ci],
+                    &c_u[ci],
+                );
+                if h < best_h {
+                    best_h = h;
                     best_c = ci;
                 }
             }
@@ -864,30 +943,47 @@ impl HyperbolicConeIndex {
             if members.is_empty() {
                 continue;
             }
-            let (c0, cs) = centroids[ci].clone();
             let mut max_r = 0.0f32;
+            let mut r_min = f32::INFINITY;
+            let mut r_max = f32::NEG_INFINITY;
             for &idx in &members {
-                let d = lorentz_distance(c0, &cs, self.x0[idx], &self.xs[idx], self.curvature);
+                let h = hav_f32(
+                    c_r[ci],
+                    c_s[ci],
+                    &c_u[ci],
+                    self.scaled_r[idx],
+                    self.sinh_r[idx],
+                    &self.units[idx],
+                );
+                let d = 2.0 * h.max(0.0).sqrt().asinh() / sqrt_c;
                 if d > max_r {
                     max_r = d;
                 }
+                r_min = r_min.min(self.scaled_r[idx]);
+                r_max = r_max.max(self.scaled_r[idx]);
             }
+            let cs: Vec<f32> = c_u[ci].iter().map(|&v| v * (c_s[ci] / sqrt_c)).collect();
+            let c0 = c_r[ci].cosh() / sqrt_c;
             self.cones.push(HyperbolicCone {
                 c0,
                 cs,
                 max_radius: max_r + CONE_RADIUS_EPS,
                 members,
+                c_r: c_r[ci],
+                c_sinh: c_s[ci],
+                c_u: c_u[ci].clone(),
+                r_span: [r_min, r_max],
             });
         }
 
         self.built = true;
     }
 
-    /// Exact branch-and-bound top-`k` Lorentz search using the hyperbolic triangle inequality
-    /// `d_H(q, x) >= max(0, d_H(q, c) - max_radius(c))`.
+    /// Exact branch-and-bound top-`k` search using the hyperbolic triangle inequality and `O(1)`
+    /// radial pruning, evaluated via cancellation-free `f32` Hyperbolic Haversine.
     pub fn search_lorentz(
         &self,
-        q0: f32,
+        _q0: f32,
         qs: &[f32],
         k: usize,
     ) -> (Vec<HyperbolicHit>, ConeSearchStats) {
@@ -905,15 +1001,17 @@ impl HyperbolicConeIndex {
             );
         }
 
+        let sqrt_c = self.curvature.sqrt();
+        let (rq, sq, uq) = lorentz_to_polar_f32(qs, sqrt_c);
+
         if !self.built || self.cones.is_empty() {
-            // Fallback exact linear scan if build() has not yet been called.
             let mut hits: Vec<HyperbolicHit> = (0..total_vectors)
                 .map(|idx| {
-                    let score = -lorentz_inner(q0, qs, self.x0[idx], &self.xs[idx]);
+                    let h = hav_f32(rq, sq, &uq, self.scaled_r[idx], self.sinh_r[idx], &self.units[idx]);
                     HyperbolicHit {
                         id: self.ids[idx],
-                        distance: distance_from_positive_score(score, self.curvature),
-                        score,
+                        distance: 2.0 * h.max(0.0).sqrt().asinh() / sqrt_c,
+                        score: (1.0 + 2.0 * h) / self.curvature,
                         radius: self.radii[idx],
                     }
                 })
@@ -936,21 +1034,30 @@ impl HyperbolicConeIndex {
             );
         }
 
-        // Compute triangle-inequality lower bound for every cone and visit best-first.
+        // Compute combined triangle-inequality + radial lower bound for every cone, visit best-first.
         let mut cone_order: Vec<(usize, f32)> = self
             .cones
             .iter()
             .enumerate()
             .map(|(ci, cone)| {
-                let d_qc = lorentz_distance(q0, qs, cone.c0, &cone.cs, self.curvature);
-                let lb = (d_qc - cone.max_radius).max(0.0);
+                let h_qc = hav_f32(rq, sq, &uq, cone.c_r, cone.c_sinh, &cone.c_u);
+                let d_qc = 2.0 * h_qc.max(0.0).sqrt().asinh() / sqrt_c;
+                let rad_gap = if rq < cone.r_span[0] {
+                    (cone.r_span[0] - rq) / sqrt_c
+                } else if rq > cone.r_span[1] {
+                    (rq - cone.r_span[1]) / sqrt_c
+                } else {
+                    0.0
+                };
+                let lb = (d_qc - cone.max_radius).max(rad_gap);
                 (ci, lb)
             })
             .collect();
         cone_order.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         let mut top: Vec<HyperbolicHit> = Vec::with_capacity(k + 1);
-        let mut tau = f32::INFINITY;
+        let mut tau_dist = f32::INFINITY;
+        let mut tau_hav = f32::INFINITY;
         let mut stats = ConeSearchStats {
             cones_checked: 0,
             cones_pruned: 0,
@@ -959,17 +1066,24 @@ impl HyperbolicConeIndex {
         };
 
         for (pos, &(ci, lb)) in cone_order.iter().enumerate() {
-            if top.len() == k && lb > tau {
+            if top.len() == k && lb > tau_dist {
                 stats.cones_pruned += cone_order.len() - pos;
                 break;
             }
             stats.cones_checked += 1;
             let cone = &self.cones[ci];
             for &idx in &cone.members {
+                // O(1) per-point radial prune before touching vector coordinates.
+                let dr = (0.5 * (rq - self.scaled_r[idx])).sinh();
+                let rad_term = dr * dr;
+                if top.len() == k && rad_term > tau_hav {
+                    continue;
+                }
                 stats.vectors_scanned += 1;
-                let score = -lorentz_inner(q0, qs, self.x0[idx], &self.xs[idx]);
-                let distance = distance_from_positive_score(score, self.curvature);
-                if top.len() < k || distance < tau {
+                let h = rad_term + 0.25 * sq * self.sinh_r[idx] * sq_diff_f32(&uq, &self.units[idx]);
+                if top.len() < k || h < tau_hav {
+                    let distance = 2.0 * h.max(0.0).sqrt().asinh() / sqrt_c;
+                    let score = (1.0 + 2.0 * h) / self.curvature;
                     let hit = HyperbolicHit {
                         id: self.ids[idx],
                         distance,
@@ -987,7 +1101,9 @@ impl HyperbolicConeIndex {
                         top.pop();
                     }
                     if top.len() == k {
-                        tau = top[k - 1].distance;
+                        tau_dist = top[k - 1].distance;
+                        let half = 0.5 * sqrt_c * tau_dist;
+                        tau_hav = half.sinh().powi(2);
                     }
                 }
             }
@@ -1356,9 +1472,14 @@ mod tests {
         for qi in 0..30usize {
             let &(_, q0, ref qs, _) = &nodes[nodes.len() - 1 - qi * 5];
 
+            // Ground truth via exact f64 Haversine (zero f32 Minkowski cancellation).
+            let qs64: Vec<f64> = qs.iter().map(|&v| f64::from(v)).collect();
             let mut truth: Vec<(u64, f32)> = nodes
                 .iter()
-                .map(|&(id, x0, ref xs, _)| (id, lorentz_distance(q0, qs, x0, xs, c)))
+                .map(|&(id, _x0, ref xs, _)| {
+                    let xs64: Vec<f64> = xs.iter().map(|&v| f64::from(v)).collect();
+                    (id, crate::vector::mobius::lorentz_distance_f64(&qs64, &xs64, f64::from(c)) as f32)
+                })
                 .collect();
             truth.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             truth.truncate(k);

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use crate::vector::hyperbolic::HyperbolicHit;
-use crate::vector::mobius::{MAX_TANGENT_RADIUS, MobiusConeIndex, MobiusConfig, square_distance, tangent_factor};
+use crate::vector::mobius::{MAX_TANGENT_RADIUS, MobiusConeIndex, MobiusConfig, square_distance, tangent_polar};
 
 /// So many points may wait, which every search compares one by one.
 const MOST_WAITING: usize = 256;
@@ -29,22 +29,21 @@ const FEW_OF: usize = 64;
 struct Point {
     tangent: Box<[f32]>,
     radius: Option<f32>,
-    /// The spatial coordinates are the tangent vector times this.
-    times: f64,
-    x0: f64,
-    /// How far from the origin that is.
+    /// `1 / ||tangent||_2`, so `tangent * inv_norm` is the unit direction `u_hat`.
+    inv_norm: f64,
+    /// Scaled hyperbolic radius `r` in `f64` (exact up to `MAX_TANGENT_RADIUS = 30`).
+    r: f64,
+    /// Precomputed `sinh(r)` for cancellation-free Polar Haversine reranking.
+    sinh_r: f64,
+    /// How far from the origin that is (`f32` for band bucketing and `HyperbolicHit.radius`).
     distance: f32,
 }
 
 impl Point {
     fn new(tangent: &[f32], radius: Option<f32>) -> Self {
-        let times = tangent_factor(tangent, radius, 1.0);
-        let square: f64 = tangent.iter().map(|&x| (f64::from(x) * times).powi(2)).sum();
-        let distance = match radius {
-            Some(r) if square > 0.0 => r.min(MAX_TANGENT_RADIUS as f32),
-            _ => square.sqrt().asinh() as f32,
-        };
-        Self { tangent: tangent.into(), radius, times, x0: (1.0 + square).sqrt(), distance }
+        let (r, inv_norm) = tangent_polar(tangent, radius, 1.0);
+        let distance = r as f32;
+        Self { tangent: tangent.into(), radius, inv_norm, r, sinh_r: r.sinh(), distance }
     }
 
     /// Never less for a larger distance.
@@ -53,12 +52,15 @@ impl Point {
         ((part * RADIUS_BUCKETS as f32) as usize).min(RADIUS_BUCKETS - 1)
     }
 
-    /// `cosh` of the distance to a point, given by its coordinates.
-    fn cosh(&self, q0: f64, qs: &[f64]) -> f64 {
-        // The same as `q0 * x0 - <q, x>`, but far out that is a small difference of two large
-        // numbers, and for close points this is not.
-        let square = square_distance(&self.tangent, self.times, qs);
-        1.0 + 0.5 * (square - (q0 - self.x0).powi(2)).max(0.0)
+    /// Cancellation-free Hyperbolic Haversine `sinh^2(d / 2)` against polar query `(rq, sq, uq)`.
+    fn hav(&self, rq: f64, sq: f64, uq: &[f64]) -> f64 {
+        let dr = (0.5 * (rq - self.r)).sinh();
+        let diff_sq = if self.sinh_r == 0.0 || sq == 0.0 {
+            0.0
+        } else {
+            square_distance(&self.tangent, self.inv_norm, uq)
+        };
+        dr * dr + 0.25 * sq * self.sinh_r * diff_sq
     }
 }
 
@@ -119,7 +121,7 @@ impl LiveCones {
     pub(crate) fn insert(&mut self, id: usize, tangent: &[f32], radius: Option<f32>) {
         self.delete(id);
         let point = Point::new(tangent, radius);
-        if !point.x0.is_finite() {
+        if !point.r.is_finite() || !point.sinh_r.is_finite() || tangent.iter().any(|x| !x.is_finite()) {
             return;
         }
         if id >= self.points.len() {
@@ -234,17 +236,20 @@ impl LiveCones {
             let hits = self.index.search_tangent_in_band(query, radius, band, some, rerank);
             hits.iter().map(|hit| hit.id as u32).collect()
         });
-        let times = tangent_factor(query, radius, 1.0);
-        let query: Vec<f64> = query.iter().map(|&x| f64::from(x) * times).collect();
-        let q0 = (1.0 + query.iter().map(|x| x * x).sum::<f64>()).sqrt();
-        if !q0.is_finite() {
+        if query.iter().any(|x| !x.is_finite()) || radius.is_some_and(|r| !r.is_finite()) {
             return Vec::new();
         }
+        let (rq, inv_norm) = tangent_polar(query, radius, 1.0);
+        let sq = rq.sinh();
+        if !sq.is_finite() {
+            return Vec::new();
+        }
+        let uq: Vec<f64> = query.iter().map(|&x| f64::from(x) * inv_norm).collect();
         let mut hits: Vec<(f64, u32, f32)> = (candidates.into_iter())
             .filter_map(|id| {
                 let point = self.points[id as usize].as_deref()?;
                 let out = band.is_some_and(|(min, max)| point.distance < min || point.distance > max);
-                (!out).then(|| (point.cosh(q0, &query), id, point.distance))
+                (!out).then(|| (point.hav(rq, sq, &uq), id, point.distance))
             })
             .collect();
         let order = |a: &(f64, u32, f32), b: &(f64, u32, f32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
@@ -254,11 +259,14 @@ impl LiveCones {
         }
         hits.sort_unstable_by(order);
         (hits.into_iter())
-            .map(|(cosh, id, radius)| HyperbolicHit {
-                id: id.into(),
-                distance: cosh.acosh() as f32,
-                score: cosh as f32,
-                radius,
+            .map(|(hav, id, radius)| {
+                let h = hav.max(0.0);
+                HyperbolicHit {
+                    id: id.into(),
+                    distance: (2.0 * h.sqrt().asinh()) as f32,
+                    score: (1.0 + 2.0 * h) as f32,
+                    radius,
+                }
             })
             .collect()
     }
