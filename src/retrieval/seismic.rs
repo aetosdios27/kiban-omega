@@ -350,7 +350,8 @@ struct Term<'a> {
 /// # Safety
 /// The slots are rising, those still to do are at least `start`, there are at least `end - start`
 /// scores, no memory before `end` is too long for a posting, and `touched` has room for all
-/// postings if `TOUCH`.
+/// postings if `TOUCH`. `AROUND_LONG` changes nothing. It gives
+/// [`SeismicIndex::add_term_around_long`] its own copy, so that the usual one stays inlined.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn add_term_avx2<const TOUCH: bool, const AROUND_LONG: bool>(
@@ -593,37 +594,12 @@ impl SeismicIndex {
             Term { postings, weight: q_weight * idf * BM25_K1_PLUS_1, done: 0 }
         };
         let mut terms: Vec<Term> = scratch.q_terms.iter().map(term).collect();
-        #[cfg(target_arch = "x86_64")]
-        let around_long = self.goes_around_long();
-        #[cfg(not(target_arch = "x86_64"))]
-        let around_long = false;
-        let hits = if around_long {
-            self.best_around_long(&mut terms, k, among, &mut scratch, also)
-        } else {
-            self.best::<false>(&mut terms, k, among, &mut scratch, also)
-        };
+        let hits = self.best(&mut terms, k, among, &mut scratch, also);
         SCRATCH.set(scratch);
         hits
     }
 
-    /// [`Self::best`] for an index that [`Self::goes_around_long`]. Not inlined, because next to it
-    /// the compiler makes the usual one worse, and searches for rare words take 4% longer.
-    #[cold]
-    #[inline(never)]
-    fn best_around_long(
-        &self,
-        terms: &mut [Term],
-        k: usize,
-        among: Option<&dyn Fn(u64) -> bool>,
-        scratch: &mut Scratch,
-        also: &mut [(u64, f32)],
-    ) -> Vec<SparseHit> {
-        self.best::<true>(terms, k, among, scratch, also)
-    }
-
-    /// The search itself. `AROUND_LONG` is for an index that [`Self::goes_around_long`], and gives
-    /// the same. It is decided once, so that other indexes do no work for it.
-    fn best<const AROUND_LONG: bool>(
+    fn best(
         &self,
         terms: &mut [Term],
         k: usize,
@@ -650,19 +626,10 @@ impl SeismicIndex {
             let scores = &mut scores[..end - start];
             touched.clear();
             for term in &mut *terms {
-                #[cfg(target_arch = "x86_64")]
-                if AROUND_LONG {
-                    if few {
-                        self.add_term_around_long::<true>(term, (start, end), per_len, scores, touched);
-                    } else {
-                        self.add_term_around_long::<false>(term, (start, end), per_len, scores, touched);
-                    }
-                    continue;
-                }
                 if few {
-                    self.add_term::<true, false>(term, (start, end), per_len, scores, touched);
+                    self.add_term::<true>(term, (start, end), per_len, scores, touched);
                 } else {
-                    self.add_term::<false, false>(term, (start, end), per_len, scores, touched);
+                    self.add_term::<false>(term, (start, end), per_len, scores, touched);
                 }
             }
             for (id, score) in &mut *also {
@@ -716,9 +683,8 @@ impl SeismicIndex {
 
     /// Adds what a term gives to the scores of the memories from `start` to `end` that use it.
     /// `scores` begins with the one at `start`. With `TOUCH`, the places that had no score before
-    /// go into `touched`. `AROUND_LONG` changes nothing here. It gives [`Self::add_term_around_long`]
-    /// its own copy, because the compiler makes the usual one worse if it has other callers.
-    fn add_term<const TOUCH: bool, const AROUND_LONG: bool>(
+    /// go into `touched`.
+    fn add_term<const TOUCH: bool>(
         &self,
         term: &mut Term,
         (start, end): (usize, usize),
@@ -734,7 +700,9 @@ impl SeismicIndex {
             }
             // SAFETY: AVX2 is there. Slots are added in rising order, and those before `start`
             // are done. The rest was just made sure of.
-            unsafe { add_term_avx2::<TOUCH, AROUND_LONG>(term, (start, end), per_len, scores, touched) };
+            unsafe { add_term_avx2::<TOUCH, false>(term, (start, end), per_len, scores, touched) };
+        } else if self.any_long {
+            self.add_term_around_long::<TOUCH>(term, (start, end), per_len, scores, touched);
         }
         for posting in &term.postings[term.done..] {
             let slot = posting.slot as usize;
@@ -752,18 +720,11 @@ impl SeismicIndex {
         }
     }
 
-    /// Whether so few memories are too long for a [`Posting`] that AVX2 is worth it around them.
+    /// The part of [`Self::add_term`] that AVX2 can do if a few memories are too long for a
+    /// [`Posting`]: the kernel up to each of them, and one at a time for the eight that reach it.
+    /// To look for them in the loop over the eights would make all searches a quarter slower.
     #[cfg(target_arch = "x86_64")]
-    fn goes_around_long(&self) -> bool {
-        self.any_long
-            && self.long_slots.len() * LONG_ARE_FEW <= self.ext_ids.len()
-            && std::arch::is_x86_feature_detected!("avx2")
-    }
-
-    /// [`Self::add_term`] for an index with a few memories too long for a [`Posting`]: AVX2 up to
-    /// each of them, and one at a time for the eight that reach it. To look for them in the loop
-    /// over the eights would make all searches a quarter slower.
-    #[cfg(target_arch = "x86_64")]
+    #[cold]
     #[inline(never)]
     fn add_term_around_long<const TOUCH: bool>(
         &self,
@@ -773,7 +734,10 @@ impl SeismicIndex {
         scores: &mut [f32],
         touched: &mut Vec<u32>,
     ) {
-        assert!(self.goes_around_long() && scores.len() == end - start);
+        if self.long_slots.len() * LONG_ARE_FEW > self.ext_ids.len() || !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        assert_eq!(scores.len(), end - start);
         if TOUCH {
             touched.reserve(term.postings.len());
         }
@@ -791,13 +755,19 @@ impl SeismicIndex {
                 // `touched` for all postings, and each has taken one place at most.
                 unsafe { add_term_avx2::<TOUCH, true>(term, (start, stop), per_len, scores, touched) };
             } else {
-                let upto = &term.postings[..term.done + 8];
-                let mut eight = Term { postings: upto, weight: term.weight, done: term.done };
-                self.add_term::<TOUCH, true>(&mut eight, (start, end), per_len, scores, touched);
-                term.done = eight.done;
+                for posting in &term.postings[term.done..term.done + 8] {
+                    let slot = posting.slot as usize;
+                    let len = if posting.len < LONG { f32::from(posting.len) } else { self.doc_lens[slot] };
+                    let tf = f32::from(posting.tf);
+                    let score = &mut scores[slot - start];
+                    if TOUCH && *score == 0.0 {
+                        touched.push((slot - start) as u32);
+                    }
+                    *score += (term.weight * tf) / (tf + BM25_K1_ONE_MINUS_B + len * per_len);
+                }
+                term.done += 8;
             }
         }
-        self.add_term::<TOUCH, true>(term, (start, end), per_len, scores, touched);
     }
 }
 
@@ -1048,17 +1018,21 @@ mod tests {
             idx.insert(slot, &"ww ".repeat(if long.contains(&slot) { 65_535 + slot as usize } else { 1 + slot as usize % 5 }));
         }
         assert!(idx.long_slots.iter().map(|&slot| u64::from(slot)).eq(long));
-        assert!(idx.goes_around_long());
         let postings = &idx.postings[idx.terms.find("ww").unwrap() as usize][..];
         for (start, end) in [(0, 195), (0, 190), (0, 14), (0, 7)] {
             let mut scores = vec![0.0f32; end - start];
             let mut touched = Vec::with_capacity(195);
             let mut term = Term { postings, weight: 2.3, done: 0 };
             idx.add_term_around_long::<true>(&mut term, (start, end), 0.17, &mut scores, &mut touched);
+            assert_eq!(term.done, end / 8 * 8);
+            idx.add_term::<true>(&mut term, (start, end), 0.17, &mut scores, &mut touched);
             assert_eq!(term.done, end);
+            // One posting at a time never gives AVX2 its eight.
             let (mut plain, mut plain_touched) = (vec![0.0f32; end - start], Vec::new());
-            let mut term = Term { postings, weight: 2.3, done: 0 };
-            idx.add_term::<true, false>(&mut term, (start, end), 0.17, &mut plain, &mut plain_touched);
+            for done in 0..end {
+                let mut term = Term { postings: &postings[..=done], weight: 2.3, done };
+                idx.add_term::<true>(&mut term, (start, end), 0.17, &mut plain, &mut plain_touched);
+            }
             assert!(scores.iter().zip(&plain).all(|(a, b)| a.to_bits() == b.to_bits()));
             assert_eq!(touched, plain_touched);
         }
