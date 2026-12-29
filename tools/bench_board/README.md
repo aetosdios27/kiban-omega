@@ -106,6 +106,8 @@ Recall@5 by category:
 | Purged records found on disk | 0/200 (4.97 ms) |
 | Kani proofs verified | 7/7 |
 
+Reject is faster since `c24639c`: 0.125 µs per write, the median of 21 runs of the same suite, against 0.763 µs for the code before it in alternating runs. The 1.305 µs above was a single run.
+
 Fork cost against store size, 64 threads, median of 5 runs:
 
 | Memories | Fork p50 | Discard p50 | Merge p50 | Slowest merge of 4 |
