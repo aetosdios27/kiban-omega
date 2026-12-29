@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::Duration;
 
 use crate::algebra::{SeqlockTable, CoreHlc, HlcStamp, ValueLocator};
+use crate::branch::{
+    AgentBranches, BranchDiff, BranchId, BranchInfo, BranchManager, BranchMergeOutcome,
+    BranchRecord, MAIN_BRANCH_ID, Marker, QuarantinedWrite, agent_of, no_ids_left,
+};
 use crate::cognitive::{
     AgentCognitiveIndex, Bitemporal, COGNITIVE_WAL_PREFIX, CognitiveChange, CognitiveHit,
     CognitiveHyperbolicHit, CognitiveRecord, CognitiveSearchOutcome, Extras, HybridWeights, TimeTravel,
@@ -38,7 +42,88 @@ use crate::manifold::scratch::Scratch;
 use crate::manifold::{DedupManifold, ManifoldError, MemoryId, ValueManifold, fast_crc32};
 use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
 use crate::sched::PkIoScheduler;
+use crate::security::{
+    BlameReport, KnownSecret, Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier,
+    strip_terminal_escapes,
+};
+use crate::sync::AgentSyncIndex;
 use crate::transport::TransportIndex;
+
+pub(crate) const BTX_PREFIX: &[u8] = b"\x00btx:";
+
+pub(crate) fn is_reserved_internal_key(key: &[u8]) -> bool {
+    key.starts_with(COGNITIVE_WAL_PREFIX)
+        || key.starts_with(BTX_PREFIX)
+        || parse_agent_id(key).is_some()
+}
+const BTX_ITEM_PREFIX: &[u8] = b"\x00btx:m:";
+const BTX_DEL_PREFIX: &[u8] = b"\x00btx:d:";
+const BTX_OK_PREFIX: &[u8] = b"\x00btx:ok:";
+
+/// Names a memory by the number in its key, which is known before the memory is written.
+fn btx_item_key(tx_id: u64, agent_id: u32, global_seq: u64) -> [u8; 27] {
+    let mut k = [0u8; 27];
+    k[0..7].copy_from_slice(BTX_ITEM_PREFIX);
+    k[7..15].copy_from_slice(&tx_id.to_be_bytes());
+    k[15..19].copy_from_slice(&agent_id.to_be_bytes());
+    k[19..27].copy_from_slice(&global_seq.to_be_bytes());
+    k
+}
+
+fn btx_del_key(tx_id: u64, agent_id: u32, id: MemoryId) -> [u8; 35] {
+    let mut k = [0u8; 35];
+    k[0..7].copy_from_slice(BTX_DEL_PREFIX);
+    k[7..15].copy_from_slice(&tx_id.to_be_bytes());
+    k[15..19].copy_from_slice(&agent_id.to_be_bytes());
+    k[19..35].copy_from_slice(&id.0.to_be_bytes());
+    k
+}
+
+fn btx_ok_key(tx_id: u64) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k[0..8].copy_from_slice(BTX_OK_PREFIX);
+    k[8..16].copy_from_slice(&tx_id.to_be_bytes());
+    k
+}
+
+fn parse_btx_item_key(key: &[u8]) -> Option<(u64, u32, u64)> {
+    let rest = key.strip_prefix(BTX_ITEM_PREFIX)?;
+    if rest.len() != 20 {
+        return None;
+    }
+    let tx_id = u64::from_be_bytes(rest[0..8].try_into().ok()?);
+    let agent_id = u32::from_be_bytes(rest[8..12].try_into().ok()?);
+    let global_seq = u64::from_be_bytes(rest[12..20].try_into().ok()?);
+    Some((tx_id, agent_id, global_seq))
+}
+
+fn parse_btx_del_key(key: &[u8]) -> Option<(u64, u32, u128)> {
+    let rest = key.strip_prefix(BTX_DEL_PREFIX)?;
+    if rest.len() != 28 {
+        return None;
+    }
+    let tx_id = u64::from_be_bytes(rest[0..8].try_into().ok()?);
+    let agent_id = u32::from_be_bytes(rest[8..12].try_into().ok()?);
+    let mem_id = u128::from_be_bytes(rest[12..28].try_into().ok()?);
+    Some((tx_id, agent_id, mem_id))
+}
+
+fn parse_btx_ok_key(key: &[u8]) -> Option<u64> {
+    let rest = key.strip_prefix(BTX_OK_PREFIX)?;
+    if rest.len() != 8 {
+        return None;
+    }
+    Some(u64::from_be_bytes(rest.try_into().ok()?))
+}
+
+/// What a merge has logged so far.
+struct MergeLog {
+    tx_id: u64,
+    lane: u16,
+    markers: std::cell::RefCell<Vec<Marker>>,
+    new_ids: std::cell::RefCell<Vec<MemoryId>>,
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod disk;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -115,6 +200,13 @@ pub struct KibanOmegaOptions {
     ///
     /// Can be changed with every open. Has no effect on a backend without a directory.
     pub low_memory: bool,
+    /// Pre-WAL secret/credential guard applied to cognitive memory text before WAL/index writes.
+    /// Defaults to [`SecretGuardMode::Redact`] so credentials never hit disk raw.
+    pub secret_guard: SecretGuardMode,
+    /// Caller-registered secret values scrubbed across raw, URL, JSON, Base64, and masked forms.
+    pub known_secrets: Vec<KnownSecret>,
+    /// Optional 32-byte signing key for keyed BLAKE3 provenance commitments (`KPR1` / `blame_memory`).
+    pub signing_key: Option<SigningKey>,
 }
 
 impl Default for KibanOmegaOptions {
@@ -134,6 +226,9 @@ impl Default for KibanOmegaOptions {
             checkpoint_on_close: true,
             pocket_l0: None,
             low_memory: false,
+            secret_guard: SecretGuardMode::default(),
+            known_secrets: Vec::new(),
+            signing_key: None,
         }
     }
 }
@@ -2162,6 +2257,10 @@ pub struct KibanOmega<B: StorageBackend> {
     cold_sieve_cache: RwLock<SieveCache<MemoryId, Vec<u8>>>,
     /// Phase V3 per-agent cognitive retrieval indexes (lazily populated on `put_memory_cognitive`).
     cognitive: AgentIndexes,
+    branches: BranchManager,
+    /// Incremental per-agent canonical sync state (`O(1)` `LtHash` equality + `O(Δ)` disk fetch).
+    sync_indexes: RwLock<HashMap<u32, AgentSyncIndex>>,
+    next_btx_id: std::sync::atomic::AtomicU64,
     ordered: Arc<[OrderedShardSlot]>,
     ordered_mask: usize,
     aux: Arc<Mutex<ColdAuxiliaryState>>,
@@ -2198,6 +2297,9 @@ impl<B: StorageBackend> Drop for KibanOmega<B> {
             // Best effort: a missing or stale checkpoint only means the next open replays the WAL.
             let _ = self.flush_checkpoint();
         }
+        // Break the Arc<WalEngine> cycle held by the background flusher thread so WalEngine
+        // and all lane file descriptors are released deterministically on close.
+        self.wal.stop_background_flusher();
     }
 }
 
@@ -2207,6 +2309,9 @@ impl<B: StorageBackend> KibanOmega<B> {
     pub fn open_with_backend(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
         let mut db = Self::open_cold(backend, opts)?;
         db.open_hot()?;
+        if db.opts.secret_guard != SecretGuardMode::Off {
+            crate::security::secret_scrub::prepare_known(&db.opts.known_secrets);
+        }
         Ok(db)
     }
 
@@ -2298,7 +2403,7 @@ impl<B: StorageBackend> KibanOmega<B> {
                     stamp: entry.stamp,
                     locator: loc,
                 });
-            } else if !k.starts_with(COGNITIVE_WAL_PREFIX) {
+            } else if !k.starts_with(COGNITIVE_WAL_PREFIX) && !k.starts_with(BTX_PREFIX) {
                 let shard = &mut ordered[kh as usize % shard_count];
                 // Restore the exact value bytes from the recovered ValueManifold for `put_key` entries.
                 if let Some((_, raw_bytes, is_comp)) = recovered
@@ -2362,6 +2467,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot_shards,
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
+            branches: BranchManager::default(),
+            sync_indexes: RwLock::new(HashMap::new()),
+            next_btx_id: std::sync::atomic::AtomicU64::new(1),
             cognitive: AgentIndexes { scratch, ..Default::default() },
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
@@ -2391,6 +2499,20 @@ impl<B: StorageBackend> KibanOmega<B> {
             .ok_or_else(|| invalid("invalid cognitive record"))
     }
 
+    /// The live memory under the key that `global_seq` gives, if there is one.
+    fn memory_with_seq(&self, agent_id: u32, global_seq: u64) -> Option<MemoryId> {
+        let key = format_agent_key(&format_agent_prefix(agent_id), global_seq);
+        self.wal.with_shard(agent_id as usize % self.opts.num_lanes, |st| {
+            // From a checkpoint, not all of them are in the index.
+            let minted = || st.minted_log.iter().find(|m| m.agent_id == agent_id && m.global_seq == global_seq);
+            match st.live_keys.get(&key).filter(|e| !e.is_delete) {
+                Some(e) => Some(st.manifold.get_at_locator(e.locator.arena_id(), e.locator.offset())?.0),
+                None => minted().map(|m| m.memory_id),
+            }
+        })
+    }
+
+    /// Reads the search records, and finishes or undoes the merges that a crash cut short.
     fn rebuild_cognitive_indexes(
         db: &Self,
         owners: &HashMap<u128, Option<u32>>,
@@ -2398,10 +2520,32 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Only the places of the records, as all embeddings at once would take a lot of RAM.
         let mut latest: HashMap<u128, SidecarPlace> = HashMap::new();
         let mut orphans: Vec<Vec<u8>> = Vec::new();
+        let (mut markers, mut ok_markers): (Vec<Marker>, Vec<Marker>) = Default::default();
+        let mut committed_btx: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut btx_items: Vec<(u64, u32, u64)> = Vec::new();
+        let mut btx_deletes: Vec<(u64, u32, u128)> = Vec::new();
         let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
         for lane in 0..db.wal.num_lanes() {
             db.wal.with_shard(lane, |st| {
-                for (k, entry) in st.live_keys.iter().filter(|(k, e)| !e.is_delete && k.starts_with(COGNITIVE_WAL_PREFIX)) {
+                for (k, entry) in st.live_keys.iter().filter(|(_, e)| !e.is_delete) {
+                    if let Some(tx_id) = parse_btx_ok_key(k) {
+                        committed_btx.insert(tx_id);
+                        ok_markers.push((lane as u16, k.to_vec()));
+                        continue;
+                    }
+                    if let Some((tx_id, agent_id, global_seq)) = parse_btx_item_key(k) {
+                        btx_items.push((tx_id, agent_id, global_seq));
+                        markers.push((lane as u16, k.to_vec()));
+                        continue;
+                    }
+                    if let Some((tx_id, agent_id, mem_id)) = parse_btx_del_key(k) {
+                        btx_deletes.push((tx_id, agent_id, mem_id));
+                        markers.push((lane as u16, k.to_vec()));
+                        continue;
+                    }
+                    if !k.starts_with(COGNITIVE_WAL_PREFIX) {
+                        continue;
+                    }
                     let place = SidecarPlace {
                         lane,
                         locator: entry.locator,
@@ -2432,9 +2576,56 @@ impl<B: StorageBackend> KibanOmega<B> {
                 io::Result::Ok(())
             })?;
         }
+        // Merges a crash cut short, by the records that `publish_branch` describes:
+        // 1. Without a `btx:ok`, the memories named by `btx:m` go, together with their search
+        //    records. Nothing else does: what others wrote meanwhile looks just the same.
+        // 2. With one, the memories named by `btx:d` go, if they are still there.
+        // 3. These deletes are durable before the markers are erased, `btx:ok` last. So another
+        //    crash at any point leaves the next open with the same to do, or nothing.
+        let mut recovery_deletes: Vec<(u32, MemoryId)> = Vec::new();
+        for (tx_id, agent_id, global_seq) in btx_items {
+            let lane = agent_id as usize % db.opts.num_lanes;
+            {
+                // The memory itself may not have made it to the disk. The markers go before
+                // anybody can write, but a number that one of them names is not used again anyway.
+                let mut shard = db.hot_shards[lane].write().unwrap();
+                shard.seq = shard.seq.max(global_seq / db.opts.num_lanes as u64);
+            }
+            if !committed_btx.contains(&tx_id)
+                && let Some(id) = db.memory_with_seq(agent_id, global_seq)
+            {
+                if let Some(place) = latest.remove(&id.0) {
+                    orphans.push(CognitiveRecord::wal_key_of(agent_id, id, place.revision));
+                }
+                recovery_deletes.push((agent_id, id));
+            }
+        }
+        for (tx_id, agent_id, mem_id) in btx_deletes {
+            if committed_btx.contains(&tx_id) {
+                if let Some(place) = latest.remove(&mem_id) {
+                    orphans.push(CognitiveRecord::wal_key_of(
+                        agent_id,
+                        MemoryId(mem_id),
+                        place.revision,
+                    ));
+                }
+                recovery_deletes.push((agent_id, MemoryId(mem_id)));
+            }
+        }
+        let mut last_recovery_tok: Option<DurabilityToken> = None;
+        for (agent_id, mem_id) in recovery_deletes {
+            if let Some(tok) = db.delete_memory_inner(agent_id, mem_id)? {
+                last_recovery_tok = Some(tok);
+            }
+        }
+        if let Some(tok) = last_recovery_tok {
+            db.wal.wait_durable(tok);
+        }
         {
             let aux = db.aux.lock().unwrap();
             orphans.iter().try_for_each(|key| db.erase_sidecar(&aux, key))?;
+            markers.append(&mut ok_markers);
+            db.erase_btx_markers(&aux, markers)?;
         }
         if !latest.is_empty() {
             // Replay in the order of insertion, which decides between versions of a fact with
@@ -2455,6 +2646,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                             "missing or invalid cognitive text",
                         )
                     })?;
+                db.branches.agent(rec.agent_id).write().unwrap().mirror(
+                    &rec, &text, &rec.encode_with(&extras),
+                );
                 let ent_refs: Vec<&str> = rec.entities.iter().map(|s| s.as_str()).collect();
                 let idx = db.cognitive.index_of(&mut cog_map, rec.agent_id);
                 idx.insert_bitemporal(
@@ -2470,6 +2664,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                 );
                 idx.set_revision(rec.memory_id, place.revision);
                 idx.set_scope(rec.memory_id, &extras.scope);
+                if let Some(prov) = extras.provenance {
+                    idx.set_provenance(rec.memory_id, prov);
+                }
                 if let Some(radius) = extras.hyperbolic {
                     idx.place_hyperbolic(rec.memory_id, &rec.embedding, radius);
                 }
@@ -2635,6 +2832,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Version 1 had the search records here as well. The log's shards have them in any version.
         for shard in &mut ordered {
             shard.drop_prefix(COGNITIVE_WAL_PREFIX);
+            shard.drop_prefix(BTX_PREFIX);
         }
         let tail = match tail_res {
             Ok(t) => t,
@@ -2721,7 +2919,10 @@ impl<B: StorageBackend> KibanOmega<B> {
                             stamp: rec.stamp,
                             locator: ValueLocator::new(rec.memory_id.arena_id(), rec.memory_id.offset()),
                         });
-                    } else if is_last && !rec.key.starts_with(COGNITIVE_WAL_PREFIX) {
+                    } else if is_last
+                        && !rec.key.starts_with(COGNITIVE_WAL_PREFIX)
+                        && !rec.key.starts_with(BTX_PREFIX)
+                    {
                         let shard = &mut ordered[kh as usize % shard_count];
                         let val_bytes = if rec.compressed {
                             opts.lang_codec
@@ -2776,8 +2977,10 @@ impl<B: StorageBackend> KibanOmega<B> {
 
         // Only collect cognitive owners if there is at least one `\x00cog:` key.
         let mut owners: HashMap<u128, Option<u32>> = HashMap::new();
+        let mut merging = false;
         for lane in 0..num_lanes {
             let known = wal.with_shard(lane, |st| {
+                merging |= st.live_keys.iter().any(|(k, e)| !e.is_delete && k.starts_with(BTX_PREFIX));
                 st.live_keys.iter().filter(|(k, e)| !e.is_delete && k.starts_with(COGNITIVE_WAL_PREFIX)).all(
                     |(k, _)| match CognitiveRecord::parse_wal_key(k) {
                         Some((id, _)) => {
@@ -2837,6 +3040,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot_shards,
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
+            branches: BranchManager::default(),
+            sync_indexes: RwLock::new(HashMap::new()),
+            next_btx_id: std::sync::atomic::AtomicU64::new(1),
             cognitive: AgentIndexes::default(),
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
@@ -2848,7 +3054,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot: None,
             disk: None,
         };
-        if !owners.is_empty() && Self::rebuild_cognitive_indexes(&db, &owners).is_err() {
+        if (merging || !owners.is_empty()) && Self::rebuild_cognitive_indexes(&db, &owners).is_err() {
             return Ok(None);
         }
         Ok(Some(db))
@@ -3056,6 +3262,21 @@ impl<B: StorageBackend> KibanOmega<B> {
         ts_secs: f64,
         value: &[u8],
     ) -> io::Result<(MemoryId, DurabilityToken)> {
+        self.put_new_after(agent_id, importance_s0, ts_secs, value, |_| Ok(()))
+    }
+
+    /// [`Self::put_new`] with something to log just before the memory, given the number in its key.
+    /// If that fails, so does this. `before` runs with the agent's hot shard locked, and may take
+    /// the same locks as the write itself: `lane_compaction_locks`, the WAL's shard and its front.
+    #[inline]
+    fn put_new_after(
+        &self,
+        agent_id: u32,
+        importance_s0: f64,
+        ts_secs: f64,
+        value: &[u8],
+        before: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<(MemoryId, DurabilityToken)> {
         let shard_idx = agent_id as usize % self.opts.num_lanes;
         let lane_id = shard_idx as u16;
         let prefix = format_agent_prefix(agent_id);
@@ -3090,6 +3311,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         shard.seq += 1;
         // Globally unique key sequence with zero shared atomic counter!
         let global_seq = shard.seq * (self.opts.num_lanes as u64) + (shard_idx as u64);
+        before(global_seq)?;
         let stamp = shard.hlc.next(global_seq);
         let key = format_agent_key(&prefix, global_seq);
         shard.syndrome.toggle(hash_key_64(&key).max(1));
@@ -3138,6 +3360,22 @@ impl<B: StorageBackend> KibanOmega<B> {
         agent_id: u32,
         id: MemoryId,
     ) -> io::Result<Option<DurabilityToken>> {
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
+        let token = self.delete_memory_inner(agent_id, id)?;
+        if token.is_some() {
+            branches.forget(id);
+        }
+        Ok(token)
+    }
+
+    // Called with the agent's branch write lock held. During a merge the
+    // lattice join itself takes care of updating the main mirror.
+    fn delete_memory_inner(
+        &self,
+        agent_id: u32,
+        id: MemoryId,
+    ) -> io::Result<Option<DurabilityToken>> {
         let lane = agent_id as usize % self.opts.num_lanes;
         if id.arena_id() as usize % self.opts.num_lanes != lane {
             return Ok(None);
@@ -3173,6 +3411,9 @@ impl<B: StorageBackend> KibanOmega<B> {
         if let Some(idx) = self.cognitive.write().get_mut(&agent_id) {
             idx.delete(id);
         }
+        if let Some(sync_idx) = self.sync_indexes.write().unwrap().get_mut(&agent_id) {
+            sync_idx.record_delete(id);
+        }
         Ok(Some(tok))
     }
 
@@ -3189,6 +3430,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         agent_id: u32,
         embeddings: &[(MemoryId, &[f32])],
     ) -> io::Result<usize> {
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
         let lane = agent_id as usize % self.opts.num_lanes;
         // Keeps deletes out, as well as merges.
         let aux = self.aux.lock().unwrap();
@@ -3216,6 +3459,44 @@ impl<B: StorageBackend> KibanOmega<B> {
             }
             if extras.hyperbolic.is_some() {
                 self.sort_in_hyperbolic(agent_id);
+            }
+            branches.set_embedding(id, embedding)?;
+            if self.sync_indexes.read().unwrap().contains_key(&agent_id) {
+                let updated = self
+                    .get_id(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| String::from_utf8(raw).ok())
+                    .and_then(|text| {
+                        let mut rec_for_sync = BranchRecord {
+                            agent_id,
+                            memory_id: id,
+                            text,
+                            scope: extras.scope.clone(),
+                            fact_key: rec.fact_key.clone(),
+                            embedding: rec.embedding.clone(),
+                            entities: rec.entities.clone(),
+                            lambda: rec.lambda,
+                            s0: rec.s0,
+                            t0: rec.t0,
+                            bitemporal: rec.bitemporal,
+                            provenance: extras.provenance.clone(),
+                        };
+                        crate::sync::guard_record(self, &mut rec_for_sync)
+                            .ok()
+                            .map(|()| rec_for_sync)
+                    });
+                let mut sync_map = self.sync_indexes.write().unwrap();
+                match updated {
+                    Some(rec_for_sync) => {
+                        if let Some(sync_idx) = sync_map.get_mut(&agent_id) {
+                            sync_idx.record_insert(&rec_for_sync);
+                        }
+                    }
+                    None => {
+                        sync_map.remove(&agent_id);
+                    }
+                }
             }
             changed.push(old_key);
         }
@@ -3256,19 +3537,49 @@ impl<B: StorageBackend> KibanOmega<B> {
         top
     }
 
-    /// Removes the text of deleted memories from the store's files: compacts, which rewrites
-    /// the parts of the log holding it, and replaces the checkpoint if there is one.
+    /// Removes the text of deleted memories from the store's files: rewrites the parts of the log
+    /// holding it, and drops the checkpoint if that may have any. The next one is written when the
+    /// store is closed, or by [`Self::flush_checkpoint`].
     ///
     /// Covers every [`Self::delete_memory`] that returned before the call. Other copies are out
     /// of its reach: backups, file system snapshots, and blocks the drive has not reused yet.
     pub fn purge_deleted(&self) -> io::Result<CompactReport> {
-        let report = self.try_compact()?;
-        if let Some(dir) = self.wal.backend().checkpoint_dir()
-            && dir.join(crate::wal::checkpoint::CHECKPOINT_FILENAME).exists()
-        {
-            self.flush_checkpoint()?;
+        if !self.wal.can_purge() {
+            let report = self.try_compact()?;
+            if let Some(dir) = self.wal.backend().checkpoint_dir()
+                && dir.join(crate::wal::checkpoint::CHECKPOINT_FILENAME).exists()
+            {
+                self.flush_checkpoint()?;
+            }
+            return Ok(report);
         }
-        Ok(report)
+        let compress = self.opts.compression_policy == CompressionPolicy::HotRawColdRans;
+        let codec = self.opts.lang_codec.as_ref().filter(|_| compress);
+        let (cold, _) = self.pk_sched.run_background_slice(|| {
+            // As with any compaction, no other one and no delete runs meanwhile.
+            let _aux = self.aux.lock().unwrap();
+            self.wal.purge_erased(codec)
+        });
+        let cold = cold?;
+        let zero = LtHash::zero();
+        let proof =
+            CompactionProof::verify(&zero, &cold.in_lthash, &zero, &cold.out_lthash, &[], 0);
+        let ordered = self.ordered.iter().map(|shard| shard.state.read().unwrap().base.len());
+        Ok(CompactReport {
+            transport_keys_indexed: ordered.sum(),
+            cold_compressed_records: cold.compressed_records,
+            dedup_rebased_records: 0,
+            lthash_verified: proof.is_ok(),
+            crc_combine_verified: true,
+            lthash_entries_verified: 0,
+            lthash_shards_verified: 0,
+            lthash_shards_total: self.ordered.len(),
+            crc_blocks_verified: 0,
+            ordered_shards_rebuilt: 0,
+            ordered_keys_rebuilt: 0,
+            ordered_overwrites_absorbed: 0,
+            ordered_deltas_deferred: 0,
+        })
     }
 
     /// The id of the memory at `locator`, as found in [`Self::top_important`] and
@@ -3296,8 +3607,8 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// syncing a WAL lane does nothing for it.
     #[inline]
     pub fn put_key(&self, lane_id: u16, key: &[u8], value: &[u8]) -> io::Result<DurabilityToken> {
-        if key.starts_with(COGNITIVE_WAL_PREFIX) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved cognitive key"));
+        if is_reserved_internal_key(key) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved internal key"));
         }
         if let Some(hot) = &self.hot {
             return Self::put_hot(hot, key, value);
@@ -4129,34 +4440,76 @@ impl<B: StorageBackend> KibanOmega<B> {
         fact_key: Option<&str>,
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        let scope = scope.trim();
+        let scope_cow = self.guard_opt_str(scope.trim())?;
+        let scope = scope_cow.as_ref();
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
         let extras = Extras { scope: scope.to_string(), ..Default::default() };
-        self.put_memory_indexed(
-            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, bt, extras,
-            |idx, id| {
-                idx.insert_bitemporal(id, text, embedding, entities, lambda, s0, t0, fact_key, bt);
+        let (id, tok, _) = self.put_memory_indexed(
+            agent_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            extras,
+            None,
+            |idx, id, scrubbed, _| {
+                idx.insert_bitemporal(
+                    id, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt,
+                );
                 idx.set_scope(id, scope);
             },
-            Some(&|id| {
-                let (text, embedding) = (text.to_owned(), embedding.to_vec());
+            Some(&|id, scrubbed, _| {
+                let embedding = embedding.to_vec();
                 let entities: Vec<String> = entities.iter().map(|&e| e.to_owned()).collect();
                 let (fact_key, scope) = (fact_key.map(str::to_owned), scope.to_owned());
                 Box::new(move |idx| {
                     let entities: Vec<&str> = entities.iter().map(String::as_str).collect();
                     idx.insert_bitemporal(
-                        id, &text, &embedding, &entities, lambda, s0, t0, fact_key.as_deref(), bt,
+                        id,
+                        &scrubbed,
+                        &embedding,
+                        &entities,
+                        lambda,
+                        s0,
+                        t0,
+                        fact_key.as_deref(),
+                        bt,
                     );
                     idx.set_scope(id, &scope);
                 })
             }),
-        )
+        )?;
+        Ok((id, tok))
     }
 
-    /// Writes a memory and its search record, then has `index` add it to the agent's index.
+    /// Stores a scoped, bitemporal cognitive memory with tamper-evident `KPR1` cryptographic
+    /// provenance sealed over the exact persisted (post-secret-guard) bytes.
+    ///
+    /// If `provenance.parent_hash` is all zeros, it automatically chains from the previous
+    /// provenance commitment on `(agent_id, provenance.branch_id)`.
     #[allow(clippy::too_many_arguments)]
-    fn put_memory_indexed(
+    pub fn put_memory_with_provenance(
         &self,
         agent_id: u32,
+        scope: &str,
         text: &str,
         embedding: &[f32],
         entities: &[&str],
@@ -4165,10 +4518,186 @@ impl<B: StorageBackend> KibanOmega<B> {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
-        extras: Extras,
-        index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId),
-        later: Option<&dyn Fn(MemoryId) -> LateInsert>,
-    ) -> io::Result<(MemoryId, DurabilityToken)> {
+        mut provenance: ProvenanceDraft,
+    ) -> io::Result<(MemoryId, DurabilityToken, Provenance)> {
+        let scope_cow = self.guard_opt_str(scope.trim())?;
+        let scope = scope_cow.as_ref();
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
+        if let std::borrow::Cow::Owned(clean_src) = self.guard_opt_str(&provenance.source)? {
+            provenance.source = clean_src;
+        }
+        let extras = Extras { scope: scope.to_string(), ..Default::default() };
+        let (id, tok, sealed) = self.put_memory_indexed(
+            agent_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            extras,
+            Some(provenance),
+            |idx, id, scrubbed, prov| {
+                idx.insert_bitemporal(
+                    id, scrubbed, embedding, entities, lambda, s0, t0, fact_key, bt,
+                );
+                idx.set_scope(id, scope);
+                if let Some(p) = prov {
+                    idx.set_provenance(id, p);
+                }
+            },
+            Some(&|id, scrubbed, prov| {
+                let embedding = embedding.to_vec();
+                let entities: Vec<String> = entities.iter().map(|&e| e.to_owned()).collect();
+                let (fact_key, scope) = (fact_key.map(str::to_owned), scope.to_owned());
+                Box::new(move |idx| {
+                    let entities: Vec<&str> = entities.iter().map(String::as_str).collect();
+                    idx.insert_bitemporal(
+                        id,
+                        &scrubbed,
+                        &embedding,
+                        &entities,
+                        lambda,
+                        s0,
+                        t0,
+                        fact_key.as_deref(),
+                        bt,
+                    );
+                    idx.set_scope(id, &scope);
+                    if let Some(p) = prov {
+                        idx.set_provenance(id, p);
+                    }
+                })
+            }),
+        )?;
+        Ok((id, tok, sealed.expect("provenance draft always produces sealed provenance")))
+    }
+
+    /// `kiban why`: inspects a memory's full provenance chain, trust tier, terminal-sanitized
+    /// text, and verifies its `KPR1` commitment against the persisted bytes in the store using
+    /// `self.opts.signing_key`.
+    pub fn blame_memory(&self, agent_id: u32, id: MemoryId) -> Option<BlameReport> {
+        self.blame_memory_with_key(agent_id, id, self.opts.signing_key.as_ref())
+    }
+
+    /// Same as [`Self::blame_memory`], verifying signed `KPR1` commitments against an explicit
+    /// caller-provided [`SigningKey`].
+    pub fn blame_memory_with_key(
+        &self,
+        agent_id: u32,
+        id: MemoryId,
+        key: Option<&SigningKey>,
+    ) -> Option<BlameReport> {
+        let (indexed_text, scope, fact_key, bitemporal, superseded, provenance) = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)?.inspect_for_blame(id)?
+        };
+        let persisted_bytes = self
+            .get_id(id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| indexed_text.as_bytes().to_vec());
+        let commitment_valid = provenance
+            .as_ref()
+            .map(|p| p.verify(agent_id, id, &persisted_bytes, key));
+        let display_source = String::from_utf8_lossy(&persisted_bytes);
+        let safe_text = strip_terminal_escapes(&display_source);
+        Some(BlameReport {
+            agent_id,
+            memory_id: id,
+            safe_text,
+            scope,
+            fact_key,
+            bitemporal,
+            superseded,
+            provenance,
+            commitment_valid,
+        })
+    }
+
+    fn guard_memory_text<'a>(&self, text: &'a str) -> io::Result<std::borrow::Cow<'a, str>> {
+        match self.opts.secret_guard {
+            SecretGuardMode::Off => Ok(std::borrow::Cow::Borrowed(text)),
+            SecretGuardMode::Redact => Ok(
+                crate::security::secret_scrub::scrub_text_cow_with_known(
+                    text,
+                    &self.opts.known_secrets,
+                ),
+            ),
+            SecretGuardMode::Reject => {
+                if crate::security::secret_scrub::contains_secret_reject(
+                    text,
+                    &self.opts.known_secrets,
+                ) {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(std::borrow::Cow::Borrowed(text))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn guard_opt_str<'a>(&self, s: &'a str) -> io::Result<std::borrow::Cow<'a, str>> {
+        if s.is_empty() || self.opts.secret_guard == SecretGuardMode::Off {
+            return Ok(std::borrow::Cow::Borrowed(s));
+        }
+        self.guard_memory_text(s)
+    }
+
+    fn guard_entities(&self, entities: &[&str]) -> io::Result<Option<Vec<String>>> {
+        if entities.is_empty() || self.opts.secret_guard == SecretGuardMode::Off {
+            return Ok(None);
+        }
+        let mut owned: Option<Vec<String>> = None;
+        for (i, &ent) in entities.iter().enumerate() {
+            match self.guard_opt_str(ent)? {
+                std::borrow::Cow::Borrowed(_) => {
+                    if let Some(v) = &mut owned {
+                        v.push(ent.to_owned());
+                    }
+                }
+                std::borrow::Cow::Owned(redacted) => {
+                    let v = owned.get_or_insert_with(|| {
+                        entities[..i].iter().map(|&s| s.to_owned()).collect()
+                    });
+                    v.push(redacted);
+                }
+            }
+        }
+        Ok(owned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_cognitive(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        extras: &Extras,
+        provenance_draft: Option<&ProvenanceDraft>,
+    ) -> io::Result<()> {
         if bt.valid_from.is_nan()
             || bt.valid_to.is_nan()
             || bt.tx_time.is_nan()
@@ -4179,6 +4708,21 @@ impl<B: StorageBackend> KibanOmega<B> {
                 "invalid bitemporal interval",
             ));
         }
+        let signer_id_len = self.opts.signing_key.as_ref().map_or(0, |k| k.id().len());
+        let prov_wire_len = if let Some(draft) = provenance_draft {
+            if draft.source.len() > u16::MAX as usize || signer_id_len > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "provenance source or signer id exceeds u16 wire limit",
+                ));
+            }
+            // KPR1(4) + ver(1) + trust(1) + branch(8) + src_len(2) + src + src_hash(32)
+            // + parent_hash(32) + signer_len(2) + signer + commitment(32)
+            4 + 1 + 1 + 8 + 2 + draft.source.len() + 32 + 32 + 2 + signer_id_len + 32
+        } else {
+            0
+        };
+
         // Validate BOTH the text record and the cognitive sidecar record BEFORE mutating state.
         let prefix = format_agent_prefix(agent_id);
         WalRecord::validate_slices(
@@ -4204,13 +4748,17 @@ impl<B: StorageBackend> KibanOmega<B> {
             .saturating_add(2)
             .saturating_add(embedding.len().saturating_mul(4))
             .saturating_add(24)
-            .saturating_add(extras.len());
+            .saturating_add(extras.len())
+            .saturating_add(prov_wire_len);
         let dummy_wal_key = CognitiveRecord::wal_key(agent_id, MemoryId::from_le_bytes([0u8; 16]));
         let cog_wal_len = 44usize
             .saturating_add(b"kv:".len())
             .saturating_add(dummy_wal_key.len())
             .saturating_add(cog_encoded_len);
         if cog_wal_len > MAX_RECORD_BYTES
+            || fact_key.is_some_and(|s| s.len() > u16::MAX as usize)
+            || entities.len() > u16::MAX as usize
+            || entities.iter().any(|s| s.len() > u16::MAX as usize)
             || embedding.len() > u16::MAX as usize
             || extras.scope.len() > u16::MAX as usize
         {
@@ -4222,7 +4770,102 @@ impl<B: StorageBackend> KibanOmega<B> {
                 ),
             ));
         }
-        let (mem_id, _tok1) = self.put_new(agent_id, s0, t0, text.as_bytes())?;
+
+        Ok(())
+    }
+
+    /// Writes a memory and its search record, then has `index` add it to the agent's index.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn put_memory_indexed(
+        &self,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        extras: Extras,
+        provenance_draft: Option<ProvenanceDraft>,
+        index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId, &str, Option<Provenance>),
+        later: Option<&dyn Fn(MemoryId, String, Option<Provenance>) -> LateInsert>,
+    ) -> io::Result<(MemoryId, DurabilityToken, Option<Provenance>)> {
+        // Pre-WAL secret guard: scrub or fail closed BEFORE any WAL, manifold, or index mutation.
+        let scrubbed = self.guard_memory_text(text)?;
+        let text = scrubbed.as_ref();
+
+        self.validate_cognitive(
+            agent_id, text, embedding, entities, s0, t0, fact_key, bt, &extras, provenance_draft.as_ref(),
+        )?;
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
+        let provenance_draft = provenance_draft.map(|mut draft| {
+            if draft.parent_hash == [0u8; 32] {
+                let parent = self
+                    .cognitive
+                    .read()
+                    .get(&agent_id)
+                    .map_or([0u8; 32], |idx| idx.last_provenance_commitment(draft.branch_id));
+                draft.parent_hash = parent;
+            }
+            draft
+        });
+
+        self.persist_indexed(
+            Some(&mut branches), None, agent_id, text, embedding, entities, lambda, s0, t0, fact_key,
+            bt, extras, provenance_draft, index, later,
+        )
+    }
+
+    // The caller has already guarded and validated the exact bytes to persist.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn persist_indexed(
+        &self,
+        mirror: Option<&mut AgentBranches>,
+        merge: Option<&MergeLog>,
+        agent_id: u32,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        mut extras: Extras,
+        provenance_draft: Option<ProvenanceDraft>,
+        index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId, &str, Option<Provenance>),
+        later: Option<&dyn Fn(MemoryId, String, Option<Provenance>) -> LateInsert>,
+    ) -> io::Result<(MemoryId, DurabilityToken, Option<Provenance>)> {
+        let (mem_id, _tok1) = match merge {
+            None => self.put_new(agent_id, s0, t0, text.as_bytes())?,
+            Some(merge) => {
+                let mark = |seq| {
+                    self.mark(merge, &btx_item_key(merge.tx_id, agent_id, seq))?;
+                    self.fail_point("memory")
+                };
+                let written = self.put_new_after(agent_id, s0, t0, text.as_bytes(), mark)?;
+                merge.new_ids.borrow_mut().push(written.0);
+                self.crash_point();
+                self.fail_point("search record")?;
+                written
+            }
+        };
+        let sealed_prov = provenance_draft.map(|draft| {
+            Provenance::seal(
+                draft,
+                agent_id,
+                mem_id,
+                text.as_bytes(),
+                self.opts.signing_key.as_ref(),
+            )
+        });
+        if let Some(prov) = &sealed_prov {
+            extras.provenance = Some(prov.clone());
+        }
+
         let lane = (agent_id as usize) % self.opts.num_lanes;
         let rec = CognitiveRecord {
             agent_id,
@@ -4238,15 +4881,57 @@ impl<B: StorageBackend> KibanOmega<B> {
         let wal_key = CognitiveRecord::wal_key(agent_id, mem_id);
         let payload = rec.encode_with(&extras);
         let tok2 = self.put_sidecar(lane as u16, &wal_key, &payload)?;
+        if merge.is_some() {
+            self.crash_point();
+        }
 
         // Somebody may have found it in the recent list and have deleted it already.
         let is_there =
             || self.wal.with_id_shard(mem_id, |st| matches!(st.manifold.get_with_flags(mem_id), Ok(Some(_))));
-        let indexed = self.cognitive.insert(agent_id, mem_id, is_there, index, later);
+        let prov_for_index = sealed_prov.clone();
+        let later_adapter = later.map(|f| {
+            let owned_text = text.to_owned();
+            let owned_prov = sealed_prov.clone();
+            move |id: MemoryId| f(id, owned_text.clone(), owned_prov.clone())
+        });
+        let indexed = self.cognitive.insert(
+            agent_id,
+            mem_id,
+            is_there,
+            |idx, id| index(idx, id, text, prov_for_index),
+            later_adapter.as_ref().map(|f| f as &dyn Fn(MemoryId) -> LateInsert),
+        );
         if !indexed {
             self.erase_sidecar(&self.aux.lock().unwrap(), &wal_key)?;
+        } else {
+            if let Some(branches) = mirror {
+                branches.mirror(&rec, text, &payload);
+            }
+            if self.sync_indexes.read().unwrap().contains_key(&agent_id) {
+                let mut rec_for_sync = BranchRecord {
+                    agent_id,
+                    memory_id: mem_id,
+                    text: text.to_owned(),
+                    scope: extras.scope.clone(),
+                    fact_key: rec.fact_key.clone(),
+                    embedding: rec.embedding.clone(),
+                    entities: rec.entities.clone(),
+                    lambda,
+                    s0,
+                    t0,
+                    bitemporal: bt,
+                    provenance: sealed_prov.clone(),
+                };
+                if crate::sync::guard_record(self, &mut rec_for_sync).is_ok() {
+                    if let Some(sync_idx) = self.sync_indexes.write().unwrap().get_mut(&agent_id) {
+                        sync_idx.record_insert(&rec_for_sync);
+                    }
+                } else {
+                    self.sync_indexes.write().unwrap().remove(&agent_id);
+                }
+            }
         }
-        Ok((mem_id, tok2))
+        Ok((mem_id, tok2, sealed_prov))
     }
 
     /// Phase V3 — Hybrid cognitive search fusing 2-bit TurboQuant + `f16` rerank (semantic) + Seismic (lexical)
@@ -4353,17 +5038,53 @@ impl<B: StorageBackend> KibanOmega<B> {
         speakers: Vec<String>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         // In one step: context attached later throws away the caches that searches rely on.
-        self.put_memory_indexed(
-            agent_id, text, embedding, entities, lambda, s0, t0, fact_key, Bitemporal::point(t0),
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
+        let (id, tok, _) = self.put_memory_indexed(
+            agent_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            Bitemporal::point(t0),
             Extras::default(),
-            |idx, id| {
+            None,
+            |idx, id, scrubbed, _| {
                 idx.insert_with_context(
-                    id, text, embedding, entities, lambda, s0, t0, fact_key, channel, kind,
-                    is_external, typed_entities, speakers,
+                    id,
+                    scrubbed,
+                    embedding,
+                    entities,
+                    lambda,
+                    s0,
+                    t0,
+                    fact_key,
+                    channel,
+                    kind,
+                    is_external,
+                    typed_entities,
+                    speakers,
                 );
             },
             None,
-        )
+        )?;
+        Ok((id, tok))
     }
 
     /// Session-aware hybrid cognitive search combining chunk-level hybrid retrieval,
@@ -4466,17 +5187,44 @@ impl<B: StorageBackend> KibanOmega<B> {
         bt: Bitemporal,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let radius = abstraction_radius.map(|r| r.max(0.0));
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
         let extras = Extras { hyperbolic: Some(radius), ..Default::default() };
-        let done = self.put_memory_indexed(
-            agent_id, text, tangent_embedding, entities, lambda, s0, t0, fact_key, bt, extras,
-            |idx, id| {
-                idx.insert_bitemporal(id, text, tangent_embedding, entities, lambda, s0, t0, fact_key, bt);
+        let (id, tok, _) = self.put_memory_indexed(
+            agent_id,
+            text,
+            tangent_embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            extras,
+            None,
+            |idx, id, scrubbed, _| {
+                idx.insert_bitemporal(
+                    id, scrubbed, tangent_embedding, entities, lambda, s0, t0, fact_key, bt,
+                );
                 idx.place_hyperbolic(id, tangent_embedding, radius);
             },
             None,
         )?;
         self.sort_in_hyperbolic(agent_id);
-        Ok(done)
+        Ok((id, tok))
     }
 
     /// Does the upkeep of the agent's hyperbolic index that is due after a write to it.
@@ -4515,6 +5263,774 @@ impl<B: StorageBackend> KibanOmega<B> {
             ),
             None => Vec::new(),
         }
+    }
+}
+
+impl<B: StorageBackend> KibanOmega<B> {
+    /// Fork an empty speculative overlay in O(1) without copying the search
+    /// index or writing to the WAL. Unmerged branches end when this handle closes.
+    pub fn fork_memory_branch(&self, agent_id: u32, name: &str) -> BranchId {
+        // Not under the agent's lock, which a panic would poison.
+        self.branches.fork(agent_id, name, None).expect("branch IDs exhausted")
+    }
+
+    /// Forks `count` branches off the same state of main under one lock, for a few nanoseconds
+    /// each. They are called `name` and their place in the batch, from 0, and their IDs ascend.
+    ///
+    /// Fails without forking any if the agent has not enough branch IDs left. It gets 2³² - 1 of
+    /// them each time the store is opened.
+    pub fn fork_memory_branches(
+        &self,
+        agent_id: u32,
+        name: &str,
+        count: usize,
+    ) -> io::Result<Vec<BranchId>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let n = u32::try_from(count).map_err(|_| no_ids_left())?;
+        let name = name.into();
+        let first = self.branches.agent(agent_id).write().unwrap().fork_many(agent_id, name, n);
+        let first = first.ok_or_else(no_ids_left)?;
+        Ok((0..n).map(|i| first + u64::from(i)).collect())
+    }
+
+    /// Fork a quarantine which can only be published by explicit promotion.
+    pub fn fork_tainted_branch(
+        &self,
+        agent_id: u32,
+        name: &str,
+        trust: TrustTier,
+        source: &str,
+    ) -> io::Result<BranchId> {
+        if !trust.is_tainted() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a tainted trust tier",
+            ));
+        }
+        self.branches.fork(agent_id, name, Some((source.to_owned(), trust))).ok_or_else(no_ids_left)
+    }
+
+    /// Guard, seal and index a private memory. The returned ID is local to the
+    /// overlay. Use the merge outcome for the corresponding durable IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_on_branch(
+        &self,
+        branch_id: BranchId,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        mut provenance: ProvenanceDraft,
+    ) -> io::Result<(MemoryId, Provenance)> {
+        let agent = agent_of(branch_id);
+        let state = self.branches.locate(branch_id)?;
+        let record = self.prepare_branch_record(
+            agent,
+            scope,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            &mut provenance,
+        )?;
+        state
+            .write()
+            .unwrap()
+            .put(branch_id, record, provenance, self.opts.signing_key.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_branch_record(
+        &self,
+        agent_id: u32,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        draft: &mut ProvenanceDraft,
+    ) -> io::Result<BranchRecord> {
+        let text = self.guard_memory_text(text)?;
+        let scope_cow = self.guard_opt_str(scope.trim())?;
+        let fk_cow = match fact_key {
+            Some(fk) => Some(self.guard_opt_str(fk)?),
+            None => None,
+        };
+        let fact_key = fk_cow.as_deref();
+        let ent_owned = self.guard_entities(entities)?;
+        let ent_refs: Vec<&str> = match &ent_owned {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        let entities = if ent_owned.is_some() {
+            ent_refs.as_slice()
+        } else {
+            entities
+        };
+        if let std::borrow::Cow::Owned(clean_src) = self.guard_opt_str(&draft.source)? {
+            draft.source = clean_src;
+        }
+        let extras = Extras {
+            scope: scope_cow.into_owned(),
+            ..Default::default()
+        };
+        self.validate_cognitive(
+            agent_id,
+            &text,
+            embedding,
+            entities,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            &extras,
+            Some(draft),
+        )?;
+        Ok(BranchRecord {
+            agent_id,
+            memory_id: MemoryId::default(),
+            scope: extras.scope,
+            text: text.into_owned(),
+            embedding: embedding.to_vec(),
+            entities: entities.iter().map(|s| s.to_string()).collect(),
+            lambda,
+            s0,
+            t0,
+            fact_key: fact_key.map(str::to_owned),
+            bitemporal: bt,
+            provenance: None,
+        })
+    }
+
+    /// Route trusted input to main. Tainted input uses the draft's explicit
+    /// quarantine, or a session shared by this agent, source and trust tier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_memory_quarantined(
+        &self,
+        agent_id: u32,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        mut provenance: ProvenanceDraft,
+    ) -> io::Result<QuarantinedWrite> {
+        if !provenance.trust.is_tainted() {
+            let (memory_id, token, provenance) = self.put_memory_with_provenance(
+                agent_id,
+                scope,
+                text,
+                embedding,
+                entities,
+                lambda,
+                s0,
+                t0,
+                fact_key,
+                bt,
+                provenance.with_branch(MAIN_BRANCH_ID),
+            )?;
+            return Ok(QuarantinedWrite::Committed {
+                memory_id,
+                token,
+                provenance,
+            });
+        }
+        let record = self.prepare_branch_record(
+            agent_id,
+            scope,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            &mut provenance,
+        )?;
+        let state = self.branches.agent(agent_id);
+        let mut branches = state.write().unwrap();
+        let branch_id = branches.quarantine(agent_id, &provenance)?;
+        let (memory_id, provenance) =
+            branches.put(branch_id, record, provenance, self.opts.signing_key.as_ref())?;
+        Ok(QuarantinedWrite::Quarantined {
+            branch_id,
+            memory_id,
+            provenance,
+        })
+    }
+
+    /// Mask a visible memory until discard or publication of the tombstone.
+    pub fn delete_memory_on_branch(&self, branch_id: BranchId, memory_id: MemoryId) -> io::Result<()> {
+        self.branches
+            .locate(branch_id)?
+            .write()
+            .unwrap()
+            .delete(branch_id, memory_id)
+    }
+
+    /// Rank the live main view and this branch's private memories together.
+    pub fn search_memory_branch(
+        &self,
+        branch_id: BranchId,
+        query_text: &str,
+        query_embedding: &[f32],
+        now_t: f64,
+        k: usize,
+        weights: HybridWeights,
+    ) -> io::Result<Vec<CognitiveHit>> {
+        let state = self.branches.locate(branch_id)?;
+        let branches = state.read().unwrap();
+        let main = self.cognitive.read();
+        branches.search(
+            branch_id,
+            main.get(&agent_of(branch_id)),
+            query_text,
+            query_embedding,
+            now_t,
+            k,
+            weights,
+        )
+    }
+
+    /// Changes the branch proposes against current main, sorted by key.
+    pub fn diff_memory_branch(&self, branch_id: BranchId) -> io::Result<BranchDiff> {
+        self.diff_two_memory_branches(branch_id, MAIN_BRANCH_ID)
+    }
+
+    /// Compare two overlays of the same agent using rateless IBLT reconciliation.
+    /// Added entries belong to the left side. The right side may be main.
+    pub fn diff_two_memory_branches(&self, left: BranchId, right: BranchId) -> io::Result<BranchDiff> {
+        let state = self.branches.locate(left)?;
+        if right != MAIN_BRANCH_ID && agent_of(left) != agent_of(right) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "branches belong to different agents",
+            ));
+        }
+        state.read().unwrap().diff(left, right)
+    }
+
+    /// Join a speculative branch into main, persisting only winning changes.
+    /// Tainted branches require [explicit promotion](Self::promote_tainted_branch).
+    ///
+    /// Durable when this returns. Other threads can use the agent's branches during the wait, so
+    /// merges that come at the same time share an `fdatasync`.
+    pub fn merge_memory_branch(&self, branch_id: BranchId) -> io::Result<BranchMergeOutcome> {
+        self.publish_branch_durably(branch_id, None)
+    }
+
+    /// Merges many branches, of any agents, and makes them durable together: one `fdatasync` for
+    /// each WAL lane they are in, however many branches there are. An agent is in one lane.
+    ///
+    /// The results are in the order of `branch_ids`. This is a batch, not a transaction:
+    ///
+    /// - Every branch is merged or refused by itself, just as if [`Self::merge_memory_branch`]
+    ///   had been called for each in turn. One that is tainted, unknown or listed twice gets an
+    ///   error, stays as it is, and does not keep the others from merging.
+    /// - If several branches changed the same fact or memory, the newest change wins in any order.
+    ///   The others count it in [`BranchMergeOutcome::keys_superseded`].
+    /// - All branches with an `Ok` are durable when this returns. After a crash before that, each
+    ///   branch is there with all of its changes or with none. Of one agent's branches, those that
+    ///   are there come first in `branch_ids`.
+    pub fn merge_memory_branches(&self, branch_ids: &[BranchId]) -> Vec<io::Result<BranchMergeOutcome>> {
+        let mut newest = vec![None; self.opts.num_lanes];
+        let results = branch_ids
+            .iter()
+            .map(|&id| {
+                let (outcome, token) = self.publish_branch(id, None)?;
+                if let Some(token) = token {
+                    newest[token.lane_id as usize] = Some(token);
+                }
+                Ok(outcome)
+            })
+            .collect();
+        self.sweep_btx_markers();
+        // Lanes sync side by side in about the time of one.
+        let mut lanes = newest.into_iter().flatten();
+        let mine = lanes.next();
+        std::thread::scope(|scope| {
+            for token in lanes {
+                scope.spawn(move || self.wal.wait_durable(token));
+            }
+            if let Some(token) = mine {
+                self.wal.wait_durable(token);
+            }
+        });
+        results
+    }
+
+    /// Join a speculative branch into main via the Light-Cone WAL without blocking on
+    /// `wait_durable`, returning the [`DurabilityToken`] for batched [`Self::output_gate`]
+    /// group-commit across parallel agent branches.
+    /// Tainted branches require [explicit promotion](Self::promote_tainted_branch).
+    pub fn merge_memory_branch_async(
+        &self,
+        branch_id: BranchId,
+    ) -> io::Result<(BranchMergeOutcome, Option<DurabilityToken>)> {
+        let published = self.publish_branch(branch_id, None)?;
+        // Nobody may ever make a durable merge, which would do this.
+        if self.branches.settled() >= 64 {
+            self.sweep_btx_markers();
+        }
+        Ok(published)
+    }
+
+    /// Promote a reviewed quarantine. The approval must bind the current diff
+    /// and identify the approver. Each promoted commitment links to its original.
+    pub fn promote_tainted_branch(
+        &self,
+        branch_id: BranchId,
+        expected_diff_digest: [u8; 32],
+        promoted_trust: TrustTier,
+        approver: &str,
+    ) -> io::Result<BranchMergeOutcome> {
+        self.publish_branch_durably(branch_id, Some((expected_diff_digest, promoted_trust, approver)))
+    }
+
+    /// Promotes a quarantined tainted branch into `main` using a single-use, non-replayable
+    /// [`crate::security::PromotionGate`] capability token bound to the branch's live
+    /// `diff_digest` (preventing TOCTOU mutation between human review and merge).
+    pub fn promote_tainted_branch_with_gate(
+        &self,
+        gate: &crate::security::PromotionGate,
+        ticket_id: &str,
+        token: &str,
+        approver: &str,
+        now_ms: u64,
+    ) -> io::Result<(BranchMergeOutcome, crate::security::PromotionReceipt)> {
+        let ticket = gate
+            .get_ticket(ticket_id)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown promotion ticket"))?;
+        if ticket.status.is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "promotion ticket already decided",
+            ));
+        }
+        let diff = self.diff_memory_branch(ticket.source_branch_id)?;
+        let receipt = gate
+            .approve_with_token(ticket_id, token, diff.diff_digest, approver, now_ms)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        let outcome = self.promote_tainted_branch(
+            ticket.source_branch_id,
+            diff.diff_digest,
+            receipt.ticket().target_trust,
+            approver,
+        )?;
+        Ok((outcome, receipt))
+    }
+
+    fn publish_branch_durably(
+        &self,
+        branch_id: BranchId,
+        approval: Option<([u8; 32], TrustTier, &str)>,
+    ) -> io::Result<BranchMergeOutcome> {
+        let (outcome, token) = self.publish_branch(branch_id, approval)?;
+        if let Some(token) = token {
+            // First, so that what this logs is in the same `fdatasync`, and not in one of the
+            // background flusher's that the next merge has to wait for.
+            self.sweep_btx_markers();
+            self.wal.wait_durable(token);
+        }
+        Ok(outcome)
+    }
+
+    /// Merges a branch into main and logs that as one transaction. It is durable once the token
+    /// is, which is `None` if there was nothing to log.
+    ///
+    /// Everything goes to the agent's own lane, whose log survives a crash up to some point and
+    /// not at all beyond it. So the order of these records is all that recovery needs:
+    ///
+    /// 1. For each change a `btx:m`, which names the new memory by its key, then that memory and
+    ///    its search record, then a `btx:d` naming the old one. Without a `btx:ok` after it,
+    ///    recovery undoes this. Other threads' records may be in between, and stay.
+    /// 2. `btx:ok`. From here on, recovery finishes the merge instead.
+    /// 3. The deletes of the old memories.
+    /// 4. The deletes of the markers, `btx:ok` last: see [`Self::erase_btx_markers`].
+    fn publish_branch(
+        &self,
+        branch_id: BranchId,
+        approval: Option<([u8; 32], TrustTier, &str)>,
+    ) -> io::Result<(BranchMergeOutcome, Option<DurabilityToken>)> {
+        let state = self.branches.locate(branch_id)?;
+        let mut branches = state.write().unwrap();
+        let agent = agent_of(branch_id);
+        let lane = (agent as usize % self.opts.num_lanes) as u16;
+        let now_salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        let seq = self
+            .next_btx_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tx_id = ((now_salt & 0xFFFF_FFFF) << 32) | (seq & 0xFFFF_FFFF);
+        let log = MergeLog { tx_id, lane, markers: Default::default(), new_ids: Default::default() };
+        let mut pending_deletes: Vec<MemoryId> = Vec::new();
+        let mut committed = None;
+
+        let merged = branches.merge(
+            branch_id,
+            approval,
+            self.opts.signing_key.as_ref(),
+            |rec, draft| {
+                let entities: Vec<_> = rec.entities.iter().map(String::as_str).collect();
+                let extras = Extras {
+                    scope: rec.scope.clone(),
+                    ..Default::default()
+                };
+                self.validate_cognitive(
+                    agent,
+                    &rec.text,
+                    &rec.embedding,
+                    &entities,
+                    rec.s0,
+                    rec.t0,
+                    rec.fact_key.as_deref(),
+                    rec.bitemporal,
+                    &extras,
+                    Some(draft),
+                )
+            },
+            |write, previous| {
+                let mut new = None;
+                if let Some((rec, draft)) = write {
+                    let entities: Vec<_> = rec.entities.iter().map(String::as_str).collect();
+                    let extras = Extras {
+                        scope: rec.scope.clone(),
+                        ..Default::default()
+                    };
+                    let (id, _, _) = self.persist_indexed(
+                        None,
+                        Some(&log),
+                        agent,
+                        &rec.text,
+                        &rec.embedding,
+                        &entities,
+                        rec.lambda,
+                        rec.s0,
+                        rec.t0,
+                        rec.fact_key.as_deref(),
+                        rec.bitemporal,
+                        extras,
+                        Some(draft),
+                        |idx, id, _, p| rec.index(idx, id, p),
+                        None,
+                    )?;
+                    new = Some(id);
+                }
+                if let Some(old) = previous {
+                    // The old record itself goes after `btx:ok`, so an uncommitted crash never
+                    // loses prior main data.
+                    self.mark(&log, &btx_del_key(tx_id, agent, old))?;
+                    pending_deletes.push(old);
+                }
+                Ok(new)
+            },
+            || {
+                self.fail_point("commit")?;
+                if !log.markers.borrow().is_empty() {
+                    committed = Some(self.mark(&log, &btx_ok_key(tx_id))?);
+                }
+                Ok(())
+            },
+        );
+        let MergeLog { markers, new_ids, .. } = log;
+        let (markers, new_ids) = (markers.into_inner(), new_ids.into_inner());
+        let outcome = match merged {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Take back what is logged and indexed. Best-effort across every new record so
+                // one delete failure never leaves remaining ghosts behind.
+                for id in new_ids {
+                    let _ = self.delete_memory_inner(agent, id);
+                }
+                let _ = self.erase_btx_markers(&self.aux.lock().unwrap(), markers);
+                return Err(err);
+            }
+        };
+        let mut del_err: Option<io::Error> = None;
+        for old in pending_deletes {
+            match self.delete_memory_inner(agent, old) {
+                Ok(Some(token)) => committed = Some(token),
+                Ok(None) => {}
+                Err(e) if del_err.is_none() => del_err = Some(e),
+                Err(_) => {}
+            }
+            self.crash_point();
+        }
+        if let Some(err) = del_err {
+            return Err(err);
+        }
+        self.branches.settle(markers);
+        Ok((outcome, committed))
+    }
+
+    /// Logs a marker. It is on the list to erase even if that or what follows fails.
+    fn mark(&self, log: &MergeLog, key: &[u8]) -> io::Result<DurabilityToken> {
+        log.markers.borrow_mut().push((log.lane, key.to_vec()));
+        let token = self.put_sidecar(log.lane, key, &[])?;
+        self.crash_point();
+        Ok(token)
+    }
+
+    /// Erases the markers of finished merges, unless a compaction or a delete is under way.
+    /// Then a later call or the next open does it. They do no harm until then.
+    fn sweep_btx_markers(&self) {
+        if let Ok(aux) = self.aux.try_lock() {
+            // An error leaves the markers there for the next open.
+            let _ = self.erase_btx_markers(&aux, self.branches.take_settled());
+        }
+    }
+
+    /// Erases markers in the given order, in which a transaction's `btx:ok` has to come last: with
+    /// any other marker still there and no `btx:ok`, recovery would undo a finished merge. Nothing
+    /// has to be synced in between, as all of a transaction is in one lane.
+    fn erase_btx_markers(&self, _no_merge: &ColdAuxiliaryState, markers: Vec<Marker>) -> io::Result<()> {
+        for (lane, key) in markers {
+            let hash = hash_key_64(&key).max(1);
+            let id = self.wal.with_shard(lane as usize, |st| {
+                let e = st.live_keys.get_hashed(&key, hash).filter(|e| !e.is_delete)?;
+                Some(st.manifold.get_at_locator(e.locator.arena_id(), e.locator.offset())?.0)
+            });
+            if let Some(id) = id {
+                self.wal.erase(lane, b"kv:", &key, id, None)?;
+                self.crash_point();
+            }
+        }
+        Ok(())
+    }
+
+    /// Where tests look at what a crash would leave behind.
+    #[inline(always)]
+    fn crash_point(&self) {
+        #[cfg(test)]
+        tests::crash_point(&self.wal);
+    }
+
+    /// Where tests make a merge fail, as an I/O error would.
+    #[inline(always)]
+    fn fail_point(&self, _step: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if tests::FAIL_AT.get() == Some(_step) {
+            tests::FAIL_AT.set(None);
+            return Err(io::Error::other(format!("{_step} failed for a test")));
+        }
+        Ok(())
+    }
+
+    /// Drop an overlay without touching main or its WAL.
+    pub fn discard_memory_branch(&self, branch_id: BranchId) -> io::Result<()> {
+        let state = self.branches.locate(branch_id)?;
+        let gone = state.write().unwrap().discard(branch_id)?;
+        // Takes its time only now that the lock is free.
+        drop(gone);
+        Ok(())
+    }
+
+    /// Active, unmerged branches in creation order. Main is implicit.
+    pub fn list_memory_branches(&self, agent_id: u32) -> Vec<BranchInfo> {
+        self.branches.agent(agent_id).read().unwrap().list(agent_id)
+    }
+
+    /// Deletes EVERY version of `fact_key` for `agent_id` and purges their bytes from disk
+    /// (`purge_deleted`) so an older superseded version is never silently resurrected.
+    pub fn forget_fact(&self, agent_id: u32, fact_key: &str) -> io::Result<Vec<MemoryId>> {
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(|idx| idx.fact_chain_ids(fact_key))
+                .unwrap_or_default()
+        };
+        let mut deleted = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.delete_memory(agent_id, id)?.is_some() {
+                deleted.push(id);
+            }
+        }
+        if !deleted.is_empty() {
+            self.purge_deleted()?;
+        }
+        Ok(deleted)
+    }
+
+    /// Returns the complete bitemporal & provenance history of `fact_key` (newest version first).
+    pub fn fact_history(&self, agent_id: u32, fact_key: &str) -> Vec<BlameReport> {
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(|idx| idx.fact_chain_ids(fact_key))
+                .unwrap_or_default()
+        };
+        ids.into_iter()
+            .filter_map(|id| self.blame_memory(agent_id, id))
+            .collect()
+    }
+
+    /// Exports all live cognitive records of `agent_id` with full embeddings, entities, scope,
+    /// bitemporal coordinates, and `KPR1` provenance for `.kbn` archiving and IBLT sync.
+    pub(crate) fn export_agent_records(&self, agent_id: u32) -> io::Result<Vec<BranchRecord>> {
+        let lane = agent_id as usize % self.opts.num_lanes;
+        let ids = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id)
+                .map(AgentCognitiveIndex::live_ids_with_revisions)
+                .unwrap_or_default()
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, revision) in ids {
+            let key = CognitiveRecord::wal_key_of(agent_id, id, revision);
+            let Some(raw_sidecar) = self.sidecar(lane, &key)? else {
+                continue;
+            };
+            let Some((rec, extras)) = CognitiveRecord::decode_with(&raw_sidecar) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt cognitive sidecar during export",
+                ));
+            };
+            let Some(raw_text) = self
+                .get_id(id)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?
+            else {
+                continue;
+            };
+            let text = String::from_utf8(raw_text).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-utf8 cognitive text during export",
+                )
+            })?;
+            out.push(BranchRecord {
+                agent_id,
+                memory_id: id,
+                text,
+                scope: extras.scope,
+                fact_key: rec.fact_key,
+                embedding: rec.embedding,
+                entities: rec.entities,
+                lambda: rec.lambda,
+                s0: rec.s0,
+                t0: rec.t0,
+                bitemporal: rec.bitemporal,
+                provenance: extras.provenance,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Exports a single live cognitive record by `MemoryId` (for `O(Δ)` IBLT sync delta fetch).
+    pub(crate) fn export_agent_record(
+        &self,
+        agent_id: u32,
+        id: MemoryId,
+    ) -> io::Result<Option<BranchRecord>> {
+        let lane = agent_id as usize % self.opts.num_lanes;
+        let revision = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id).and_then(|idx| idx.revision(id))
+        };
+        let Some(revision) = revision else {
+            return Ok(None);
+        };
+        let key = CognitiveRecord::wal_key_of(agent_id, id, revision);
+        let Some(raw_sidecar) = self.sidecar(lane, &key)? else {
+            return Ok(None);
+        };
+        let Some((rec, extras)) = CognitiveRecord::decode_with(&raw_sidecar) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt cognitive sidecar during export",
+            ));
+        };
+        let Some(raw_text) = self
+            .get_id(id)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?
+        else {
+            return Ok(None);
+        };
+        let text = String::from_utf8(raw_text).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-utf8 cognitive text during export",
+            )
+        })?;
+        Ok(Some(BranchRecord {
+            agent_id,
+            memory_id: id,
+            text,
+            scope: extras.scope,
+            fact_key: rec.fact_key,
+            embedding: rec.embedding,
+            entities: rec.entities,
+            lambda: rec.lambda,
+            s0: rec.s0,
+            t0: rec.t0,
+            bitemporal: rec.bitemporal,
+            provenance: extras.provenance,
+        }))
+    }
+
+    /// Returns `agent_id`'s incremental canonical `LtHash` in `O(1)` without cloning maps.
+    pub(crate) fn sync_lthash_fast(
+        &self,
+        agent_id: u32,
+        prime: impl FnOnce() -> io::Result<Vec<BranchRecord>>,
+    ) -> io::Result<LtHash> {
+        if let Some(existing) = self.sync_indexes.read().unwrap().get(&agent_id) {
+            return Ok(existing.lthash().clone());
+        }
+        let records = prime()?;
+        let built = AgentSyncIndex::from_records(&records);
+        let lt = built.lthash().clone();
+        self.sync_indexes.write().unwrap().entry(agent_id).or_insert(built);
+        Ok(lt)
+    }
+
+    /// Returns a cloned snapshot of `agent_id`'s incremental sync index, priming it lazily once.
+    pub(crate) fn sync_index_snapshot(
+        &self,
+        agent_id: u32,
+        prime: impl FnOnce() -> io::Result<Vec<BranchRecord>>,
+    ) -> io::Result<AgentSyncIndex> {
+        if let Some(existing) = self.sync_indexes.read().unwrap().get(&agent_id) {
+            return Ok(existing.clone());
+        }
+        let records = prime()?;
+        let built = AgentSyncIndex::from_records(&records);
+        let mut map = self.sync_indexes.write().unwrap();
+        Ok(map.entry(agent_id).or_insert(built).clone())
+    }
+
+    pub(crate) fn signing_key(&self) -> Option<&SigningKey> {
+        self.opts.signing_key.as_ref()
+    }
+
+    pub(crate) fn secret_guard_mode(&self) -> SecretGuardMode {
+        self.opts.secret_guard
+    }
+
+    pub(crate) fn known_secrets(&self) -> &[KnownSecret] {
+        &self.opts.known_secrets
     }
 }
 
@@ -4858,7 +6374,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{KibanOmega, KibanOmegaOptions};
+    use super::{Bitemporal, KibanOmega, KibanOmegaOptions, ProvenanceDraft, TrustTier};
 
     /// Only for what is stuck for good if it fails: whatever it waits behind is held until the
     /// test lets go. So a slow machine gets all the time it needs.
@@ -4870,6 +6386,29 @@ mod tests {
     use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCoverageConfig};
     use crate::sim::SimBackend;
     use crate::wal::{CausalTokenVec, WalEngine};
+
+    type CrashHook = Box<dyn FnMut(&mut dyn FnMut())>;
+    thread_local! {
+        /// Called at each crash point on this thread, with a function that syncs the log.
+        static CRASH_HOOK: std::cell::RefCell<Option<CrashHook>> = const { std::cell::RefCell::new(None) };
+        /// Makes the next merge on this thread fail at this step.
+        pub(super) static FAIL_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn crash_point<B: crate::wal::StorageBackend>(wal: &crate::wal::WalEngine<B>) {
+        CRASH_HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                for lane in 0..wal.num_lanes() as u16 {
+                    wal.wait_written(wal.newest_token(lane)).unwrap();
+                }
+                hook(&mut || {
+                    for lane in 0..wal.num_lanes() as u16 {
+                        wal.flush_lane_for_commit(lane).unwrap();
+                    }
+                });
+            }
+        });
+    }
 
     /// The results are right either way, but a rebuild reads all of the agent's memories. The
     /// index has a test like this; here it is the path from the database to it.
@@ -8706,5 +10245,767 @@ mod tests {
             .sum();
         assert!(fresh <= 4 * 1025, "{fresh}");
         assert_eq!(db.scan(b"", None, usize::MAX).len(), 22_000);
+    }
+
+    #[test]
+    fn btx_crash_recovery_preserves_old_on_rollback_and_replays_deletes_on_commit() {
+        use super::{Bitemporal, Extras, ValueLocator, btx_del_key, btx_ok_key};
+
+        let sim = Arc::new(SimBackend::new(1));
+        let opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..Default::default()
+        };
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let agent = 7u32;
+        let loc_of = |id: MemoryId| ValueLocator::new(id.arena_id(), id.offset());
+
+        // 1. Seed a durable baseline record that a simulated branch merge wants to supersede.
+        let (old_id, _) = db
+            .put_memory_cognitive(
+                agent,
+                "baseline fact v1",
+                &[1.0, 0.0],
+                &[],
+                0.0,
+                1.0,
+                0.0,
+                Some("fact:city"),
+            )
+            .unwrap();
+
+        // 2. Simulate an UNCOMMITTED merge crash: new record + btx:m + btx:d on disk, NO btx:ok.
+        let tx_uncommitted = 0xDEAD_BEEFu64;
+        let log = |tx_id| super::MergeLog {
+            tx_id,
+            lane: 0,
+            markers: Default::default(),
+            new_ids: Default::default(),
+        };
+        let (uncommitted_new_id, tok_new, _) = db
+            .persist_indexed(
+                None,
+                Some(&log(tx_uncommitted)),
+                agent,
+                "uncommitted hallucination v2",
+                &[0.0, 1.0],
+                &[],
+                0.0,
+                1.0,
+                1.0,
+                Some("fact:city"),
+                Bitemporal::point(1.0),
+                Extras::default(),
+                None,
+                |idx, id, text, _| {
+                    idx.insert_bitemporal(
+                        id,
+                        text,
+                        &[0.0, 1.0],
+                        &[],
+                        0.0,
+                        1.0,
+                        1.0,
+                        Some("fact:city"),
+                        Bitemporal::point(1.0),
+                    );
+                },
+                None,
+            )
+            .unwrap();
+        let del_key = btx_del_key(tx_uncommitted, agent, old_id);
+        let tok_del = db.put_sidecar(0, &del_key, &[]).unwrap();
+        db.wal.wait_durable(tok_new);
+        db.wal.wait_durable(tok_del);
+
+        // Reboot after crash before btx:ok: old_id MUST survive, uncommitted_new_id MUST vanish
+        // from cognitive search, get_id, recent_for_agent, and top_important.
+        let sim2 = Arc::new(sim.crash_and_reboot(0xBEEF_0001));
+        let db2 = KibanOmega::open_with_backend(Arc::clone(&sim2), opts.clone()).unwrap();
+        assert_eq!(
+            db2.get_id(old_id).unwrap().as_deref(),
+            Some(b"baseline fact v1".as_slice())
+        );
+        assert_eq!(db2.get_id(uncommitted_new_id).unwrap(), None);
+        let recent = db2.recent_for_agent(agent, 16);
+        assert!(recent.iter().any(|item| item.locator == loc_of(old_id)));
+        assert!(!recent.iter().any(|item| item.locator == loc_of(uncommitted_new_id)));
+        let top = db2.top_important(agent, 16);
+        assert!(top.iter().any(|item| item.locator == loc_of(old_id)));
+        assert!(!top.iter().any(|item| item.locator == loc_of(uncommitted_new_id)));
+        let hits = db2.search_cognitive(
+            agent,
+            "uncommitted hallucination",
+            &[0.0, 1.0],
+            2.0,
+            8,
+            HybridWeights::default(),
+        );
+        assert!(!hits.iter().any(|h| h.memory_id == uncommitted_new_id));
+
+        // 3. Simulate a COMMITTED merge crash right after btx:ok (before pending_deletes ran).
+        let tx_committed = 0xCAFE_BABEu64;
+        let (committed_new_id, _, _) = db2
+            .persist_indexed(
+                None,
+                Some(&log(tx_committed)),
+                agent,
+                "committed fact v2",
+                &[0.0, 1.0],
+                &[],
+                0.0,
+                1.0,
+                2.0,
+                Some("fact:city"),
+                Bitemporal::point(2.0),
+                Extras::default(),
+                None,
+                |idx, id, text, _| {
+                    idx.insert_bitemporal(
+                        id,
+                        text,
+                        &[0.0, 1.0],
+                        &[],
+                        0.0,
+                        1.0,
+                        2.0,
+                        Some("fact:city"),
+                        Bitemporal::point(2.0),
+                    );
+                },
+                None,
+            )
+            .unwrap();
+        let del_key2 = btx_del_key(tx_committed, agent, old_id);
+        let _ = db2.put_sidecar(0, &del_key2, &[]).unwrap();
+        let ok_tok = db2.put_sidecar(0, &btx_ok_key(tx_committed), &[]).unwrap();
+        db2.wal.wait_durable(ok_tok);
+
+        // Reboot after crash post-btx:ok: committed_new_id MUST survive and old_id MUST be gone.
+        let sim3 = Arc::new(sim2.crash_and_reboot(0xBEEF_0002));
+        let db3 = KibanOmega::open_with_backend(sim3, opts).unwrap();
+        assert_eq!(db3.get_id(old_id).unwrap(), None);
+        assert_eq!(
+            db3.get_id(committed_new_id).unwrap().as_deref(),
+            Some(b"committed fact v2".as_slice())
+        );
+    }
+
+    /// Every memory of `agent` by its text, the way a reader sees them.
+    fn texts(db: &KibanOmega<SimBackend>, agent: u32) -> Vec<String> {
+        let ids = db.embedding_dims().into_iter().filter(|e| e.0 == agent).map(|e| e.1);
+        let mut texts: Vec<_> =
+            ids.map(|id| String::from_utf8(db.get_id(id).unwrap().unwrap()).unwrap()).collect();
+        texts.sort();
+        // Nothing without a search record either, which is what half a write looks like.
+        assert_eq!(db.recent_for_agent(agent, 64).len(), texts.len().min(64));
+        texts
+    }
+
+    fn put_on<B: crate::wal::StorageBackend>(db: &KibanOmega<B>, branch: u64, text: &str, fact: Option<&str>) {
+        db.put_memory_on_branch(
+            branch, "", text, &[1.0, 0.0], &[], 0.0, 1.0, 1.0, fact, Bitemporal::point(1.0),
+            ProvenanceDraft::new(TrustTier::VerifiedAgent, "test"),
+        )
+        .unwrap();
+    }
+
+    /// The disks that crashes at each crash point of `run` would leave: with everything up to it
+    /// synced, and with that part lost or torn which was written since the last sync.
+    fn disks_after_crashes(sim: &Arc<SimBackend>, run: impl FnOnce()) -> Vec<Arc<SimBackend>> {
+        let disks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (sim, seen) = (Arc::clone(sim), std::rc::Rc::clone(&disks));
+        CRASH_HOOK.set(Some(Box::new(move |sync| {
+            let mut disks = seen.borrow_mut();
+            for torn in 0..2 {
+                let seed = disks.len() as u64 * 7 + torn;
+                disks.push(Arc::new(sim.crash_and_reboot(seed)));
+            }
+            // Every other time only, for more than one record to be lost.
+            if disks.len() % 4 == 0 {
+                sync();
+                disks.push(Arc::new(sim.crash_and_reboot(0)));
+                disks.push(Arc::new(sim.kill()));
+            }
+        })));
+        run();
+        CRASH_HOOK.set(None);
+        disks.take()
+    }
+
+    /// Four branches which add, replace and delete memories, and what main has after each.
+    fn batch_of_four<B: crate::wal::StorageBackend>(db: &KibanOmega<B>, agent: u32) -> (Vec<u64>, Vec<Vec<String>>) {
+        let put = |text: &str| db.put_memory_cognitive(agent, text, &[1.0, 0.0], &[], 0.0, 1.0, 0.0, None);
+        let [first, second] = ["old one", "old two"].map(|text| put(text).unwrap().0);
+        db.sync_all().unwrap();
+        let ids = db.fork_memory_branches(agent, "winner", 4).unwrap();
+        put_on(db, ids[0], "a1", Some("shared"));
+        put_on(db, ids[0], "a2", None);
+        db.delete_memory_on_branch(ids[1], first).unwrap();
+        put_on(db, ids[1], "b1", None);
+        // Replaces a1, whose record goes.
+        put_on(db, ids[2], "c1", Some("shared"));
+        put_on(db, ids[2], "c2", None);
+        db.delete_memory_on_branch(ids[3], second).unwrap();
+        let states = [
+            &["old one", "old two"][..],
+            &["a1", "a2", "old one", "old two"],
+            &["a1", "a2", "b1", "old two"],
+            &["a2", "b1", "c1", "c2", "old two"],
+            &["a2", "b1", "c1", "c2"],
+        ];
+        (ids, states.iter().map(|s| s.iter().map(|t| t.to_string()).collect()).collect())
+    }
+
+    #[test]
+    fn a_crash_anywhere_in_a_batch_merge_leaves_whole_branches() {
+        let agent = 7;
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let sim = Arc::new(SimBackend::new(1));
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let (ids, states) = batch_of_four(&db, agent);
+        let disks = disks_after_crashes(&sim, || {
+            assert!(db.merge_memory_branches(&ids).iter().all(Result::is_ok));
+        });
+        assert_eq!(texts(&db, agent), states[4]);
+        // Durable once the call has returned.
+        let after = Arc::new(sim.crash_and_reboot(3));
+        assert!(disks.len() > 100, "{}", disks.len());
+
+        let mut reached = [0; 5];
+        for (i, disk) in disks.into_iter().chain([after]).enumerate() {
+            let db = KibanOmega::open_with_backend(Arc::clone(&disk), opts.clone()).unwrap();
+            let found = texts(&db, agent);
+            let state = states.iter().position(|s| *s == found);
+            reached[state.unwrap_or_else(|| panic!("crash {i} left {found:?}"))] += 1;
+            // What recovery did stays, and it keeps its hands off what comes later.
+            db.put_new(agent, 1.0, 9.0, b"plain").unwrap();
+            db.sync_all().unwrap();
+            drop(db);
+            let again = KibanOmega::open_with_backend(Arc::new(disk.crash_and_reboot(1)), opts.clone()).unwrap();
+            assert_eq!(again.recent_for_agent(agent, 64).len(), found.len() + 1, "crash {i}");
+            let kept = again.embedding_dims().len();
+            assert_eq!(kept, found.len(), "crash {i}");
+        }
+        assert!(reached.iter().all(|&n| n > 0), "{reached:?}");
+    }
+
+    /// The first branches of a batch may be durable long before the last.
+    #[test]
+    fn a_batch_merge_waits_for_its_last_branch_too() {
+        let agent = 7;
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let sim = Arc::new(SimBackend::new(1));
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let (ids, states) = batch_of_four(&db, agent);
+        let mut points = 0;
+        CRASH_HOOK.set(Some(Box::new(move |sync| {
+            points += 1;
+            // The first branch has six of these.
+            if points == 8 {
+                sync();
+            }
+        })));
+        assert!(db.merge_memory_branches(&ids).iter().all(Result::is_ok));
+        CRASH_HOOK.set(None);
+        let db = KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(2)), opts).unwrap();
+        assert_eq!(texts(&db, agent), states[4]);
+    }
+
+    /// Whether a crash left whole branches, none of a merge's own half-written records, and every
+    /// write of others which was `acked`. `others` may be there. Then writes one more.
+    fn check_after_crash<B: crate::wal::StorageBackend>(
+        db: &KibanOmega<B>,
+        agent: u32,
+        states: &[Vec<String>],
+        acked: &[MemoryId],
+        others: &[MemoryId],
+        what: &str,
+    ) -> MemoryId {
+        let mut found = Vec::new();
+        let mut plain = std::collections::BTreeSet::new();
+        let searchable: Vec<_> = db.embedding_dims().into_iter().map(|e| e.1).collect();
+        for e in db.wal.agent_memories(agent) {
+            let id = db.wal.with_shard(0, |st| {
+                st.manifold.get_at_locator(e.locator.arena_id(), e.locator.offset()).unwrap().0
+            });
+            if searchable.contains(&id) {
+                found.push(String::from_utf8(db.get_id(id).unwrap().unwrap()).unwrap());
+            } else {
+                assert!(others.contains(&id), "{what}: half of a merge is still there");
+                plain.insert(id);
+            }
+        }
+        found.sort();
+        assert!(states.contains(&found), "{what} left {found:?}");
+        for id in acked {
+            assert!(plain.contains(id), "{what} lost a confirmed write");
+        }
+        db.put_new(agent, 1.0, 1.0, b"a1").unwrap().0
+    }
+
+    /// `put_new` does not wait for a merge of the same agent, so its records can be anywhere
+    /// between those of the merge, and look just like them.
+    #[test]
+    fn a_crash_in_a_merge_keeps_what_others_wrote_meanwhile() {
+        type Seen = (Arc<SimBackend>, Vec<MemoryId>, Vec<MemoryId>);
+        let agent = 7;
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let sim = Arc::new(SimBackend::new(1));
+        let db = Arc::new(KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap());
+        let (ids, states) = batch_of_four(&db, agent);
+        let disks = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Seen>::new()));
+        let (seen, writer, disk) = (std::rc::Rc::clone(&disks), Arc::clone(&db), Arc::clone(&sim));
+        let (mut others, mut acked, mut point) = (Vec::new(), Vec::new(), 0u64);
+        CRASH_HOOK.set(Some(Box::new(move |sync| {
+            point += 1;
+            let image = |acked: &Vec<_>, others: &Vec<_>, seed| {
+                seen.borrow_mut().push((Arc::new(disk.crash_and_reboot(seed)), acked.clone(), others.clone()));
+            };
+            image(&acked, &others, point * 2);
+            // Between a marker and its record nobody else can write.
+            if writer.hot_shards[0].try_write().is_ok() {
+                let text: &[u8] = if point % 2 == 0 { b"a1" } else { b"a2" };
+                let write = || writer.put_new(agent, 1.0, 1.0, text).unwrap();
+                let (id, token) = std::thread::scope(|s| s.spawn(write).join().unwrap());
+                others.push(id);
+                if point % 3 != 0 {
+                    writer.wait_durable(token).unwrap();
+                    acked.clone_from(&others);
+                }
+            } else if point % 4 == 0 {
+                sync();
+                acked.clone_from(&others);
+            }
+            image(&acked, &others, point * 2 + 1);
+        })));
+        assert!(db.merge_memory_branches(&ids).iter().all(Result::is_ok));
+        CRASH_HOOK.set(None);
+        drop(db);
+        let disks = disks.take();
+        assert!(disks.len() > 60, "{}", disks.len());
+
+        for (i, (disk, acked, others)) in disks.into_iter().enumerate() {
+            // Recovery itself can be hit as well.
+            let again = if i % 3 == 0 {
+                let first = Arc::new(disk.crash_and_reboot(0));
+                disks_after_crashes(&first, || {
+                    KibanOmega::open_with_backend(Arc::clone(&first), opts.clone()).unwrap();
+                })
+            } else {
+                Vec::new()
+            };
+            for (j, disk) in [disk].into_iter().chain(again).enumerate() {
+                let what = format!("crash {i}, crash {j} of recovery");
+                let db = KibanOmega::open_with_backend(Arc::clone(&disk), opts.clone()).unwrap();
+                let new = check_after_crash(&db, agent, &states, &acked, &others, &what);
+                db.sync_all().unwrap();
+                let disk = Arc::new(disk.crash_and_reboot(4));
+                drop(db);
+                let db = KibanOmega::open_with_backend(disk, opts.clone()).unwrap();
+                let both = |ids: &[MemoryId]| [ids, &[new]].concat();
+                check_after_crash(&db, agent, &states, &both(&acked), &both(&others), &format!("{what}, reopened"));
+            }
+        }
+    }
+
+    /// The same with compactions, purges and checkpoints at every step they can come at, the one
+    /// between a marker and its record included.
+    #[test]
+    fn a_crash_in_a_merge_during_upkeep_keeps_what_others_wrote() {
+        let agent = 7;
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let root = std::env::temp_dir().join(format!("kiban_merge_upkeep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // On an empty store, a checkpoint can have a merge's marker and no search record at all.
+        for (run, empty) in [false, true, false, true].into_iter().enumerate() {
+            let dir = root.join(format!("run{run}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = Arc::new(KibanOmega::open(&dir, opts.clone()).unwrap());
+            let (ids, states) = if empty {
+                let id = db.fork_memory_branch(agent, "first");
+                put_on(&db, id, "a1", None);
+                (vec![id], vec![vec![], vec!["a1".to_owned()]])
+            } else {
+                batch_of_four(&db, agent)
+            };
+            let images = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (seen, writer, from, to) = (images.clone(), Arc::clone(&db), dir.clone(), root.clone());
+            let (mut others, mut point) = (Vec::new(), 0usize);
+            CRASH_HOOK.set(Some(Box::new(move |_| {
+                point += 1;
+                std::thread::scope(|s| {
+                    let upkeep = || {
+                        let can_write = writer.hot_shards[0].try_write().is_ok();
+                        let mut new = None;
+                        if can_write {
+                            new = Some(writer.put_new(agent, 1.0, 1.0, b"a1").unwrap().0);
+                        }
+                        // Part of the merge holds this one, which keeps all three out.
+                        if writer.aux.try_lock().is_ok() {
+                            if can_write {
+                                let trash = writer.put_new(agent + 1, 1.0, 1.0, b"trash").unwrap().0;
+                                assert!(writer.delete_memory(agent + 1, trash).unwrap().is_some());
+                            }
+                            match (point + run / 2) % 3 {
+                                0 if can_write || writer.wal.can_purge() => drop(writer.purge_deleted().unwrap()),
+                                2 if can_write => assert!(writer.flush_checkpoint().unwrap().is_some()),
+                                _ => drop(writer.try_compact().unwrap()),
+                            }
+                        }
+                        writer.wal.flush_lane_for_commit(0).unwrap();
+                        new
+                    };
+                    others.extend(s.spawn(upkeep).join().unwrap());
+                });
+                let image = to.join(format!("run{run}-{point}"));
+                std::fs::create_dir(&image).unwrap();
+                for file in std::fs::read_dir(&from).unwrap().map(Result::unwrap) {
+                    std::fs::copy(file.path(), image.join(file.file_name())).unwrap();
+                }
+                seen.borrow_mut().push((image, others.clone()));
+            })));
+            assert!(db.merge_memory_branches(&ids).iter().all(Result::is_ok));
+            CRASH_HOOK.set(None);
+            drop(db);
+            let images = images.take();
+            assert!(images.len() > if empty { 5 } else { 30 }, "{}", images.len());
+            for (image, mut others) in images {
+                for open in ["first", "second"] {
+                    let what = format!("{}, {open} open", image.display());
+                    let db = KibanOmega::open(&image, opts.clone()).unwrap();
+                    others.push(check_after_crash(&db, agent, &states, &others, &others, &what));
+                    db.sync_all().unwrap();
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// If `btx:ok` went first, the next open would take a finished merge for an unfinished one.
+    #[test]
+    fn a_crash_during_recovery_does_not_undo_a_merge() {
+        let agent = 7;
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let sim = Arc::new(SimBackend::new(1));
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let (ids, states) = batch_of_four(&db, agent);
+        for &id in &ids {
+            db.merge_memory_branch_async(id).unwrap();
+        }
+        db.sync_all().unwrap();
+        let markers = |db: &KibanOmega<SimBackend>| {
+            db.wal.with_shard(0, |st| {
+                st.live_keys.iter().filter(|(k, e)| k.starts_with(super::BTX_PREFIX) && !e.is_delete).count()
+            })
+        };
+        assert!(markers(&db) >= 12);
+        let sim = Arc::new(sim.crash_and_reboot(1));
+        let disks = disks_after_crashes(&sim, || {
+            let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+            assert_eq!(markers(&db), 0);
+        });
+        assert!(disks.len() > 20, "{}", disks.len());
+        for (i, disk) in disks.into_iter().enumerate() {
+            let db = KibanOmega::open_with_backend(disk, opts.clone()).unwrap();
+            assert_eq!(texts(&db, agent), states[4], "crash {i}");
+        }
+    }
+
+    #[test]
+    fn a_merge_that_fails_halfway_leaves_nothing_behind() {
+        let agent = 7;
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let sim = Arc::new(SimBackend::new(1));
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let (ids, states) = batch_of_four(&db, agent);
+        let diff = db.diff_memory_branch(ids[0]).unwrap();
+        for step in ["memory", "search record", "commit"] {
+            let disks = disks_after_crashes(&sim, || {
+                FAIL_AT.set(Some(step));
+                let results = db.merge_memory_branches(&ids[..1]);
+                let error = results[0].as_ref().unwrap_err().to_string();
+                assert_eq!(error, format!("{step} failed for a test"));
+            });
+            assert_eq!(texts(&db, agent), states[0], "{step}");
+            assert_eq!(db.diff_memory_branch(ids[0]).unwrap(), diff);
+            assert!(!disks.is_empty());
+            for disk in disks {
+                let db = KibanOmega::open_with_backend(disk, opts.clone()).unwrap();
+                assert_eq!(texts(&db, agent), states[0], "{step}");
+            }
+            // No marker is left.
+            db.sync_all().unwrap();
+            db.wal.with_shard(0, |st| {
+                assert!(st.live_keys.iter().all(|(k, e)| e.is_delete || !k.starts_with(super::BTX_PREFIX)));
+            });
+        }
+        // What others write now is not part of it.
+        db.put_new(agent, 1.0, 9.0, b"plain").unwrap();
+        db.sync_all().unwrap();
+        let reopened =
+            KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(5)), opts.clone()).unwrap();
+        assert_eq!(reopened.recent_for_agent(agent, 64).len(), 3);
+        assert_eq!(reopened.embedding_dims().len(), 2);
+
+        // The branch is still there, and merges as if nothing had happened. So do the others,
+        // while one in the middle of a batch fails.
+        assert!(db.merge_memory_branches(&ids).iter().all(Result::is_ok));
+        let reopened = KibanOmega::open_with_backend(Arc::new(sim.crash_and_reboot(6)), opts).unwrap();
+        assert_eq!(reopened.embedding_dims().len(), states[4].len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_and_drop_does_not_leak_threads_or_fds() {
+        let base = std::env::temp_dir().join(format!(
+            "kiban_fd_leak_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Only this test's own files: others open stores in the same process at the same time.
+        let open_here = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                .filter(|target| target.starts_with(&base))
+                .count()
+        };
+
+        for i in 0..24 {
+            let dir = base.join(format!("s{i}"));
+            let opts = KibanOmegaOptions {
+                num_lanes: 2,
+                ..Default::default()
+            };
+            let db = KibanOmega::open(&dir, opts).unwrap();
+            db.put_memory_cognitive(1, "hello", &[], &[], 0.0, 1.0, 1.0, None)
+                .unwrap();
+            assert_ne!(open_here(), 0, "the check does not see an open store");
+        }
+
+        let left = open_here();
+        let _ = std::fs::remove_dir_all(&base);
+        // A background thread that is not stopped keeps its store, and all 8 to 9 of its files.
+        assert_eq!(left, 0, "files still open after 24 stores were dropped");
+    }
+
+    #[test]
+    fn audit_round2_btx_key_reservation_ghost_put_new_and_metadata_guard() {
+        use super::{
+            Bitemporal, ProvenanceDraft, SecretGuardMode, TrustTier, btx_item_key,
+        };
+        use std::io;
+
+        let sim = Arc::new(SimBackend::new(1));
+        let mut opts = KibanOmegaOptions {
+            num_lanes: 1,
+            ..Default::default()
+        };
+        opts.secret_guard = SecretGuardMode::Reject;
+        let db = KibanOmega::open_with_backend(Arc::clone(&sim), opts.clone()).unwrap();
+        let agent = 9u32;
+
+        // 1. User-forged \x00btx: keys must be rejected by put_key and put.
+        let (victim_id, _) = db
+            .put_memory_cognitive(agent, "precious victim", &[], &[], 0.0, 1.0, 1.0, None)
+            .unwrap();
+        let forged = btx_item_key(0, agent, 1);
+        assert_eq!(
+            db.put_key(0, &forged, b"").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            db.put(&forged, b"").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 2. Metadata secret guard in Reject mode rejects secrets in scope, fact_key, entities,
+        //    and provenance.source BEFORE any WAL write.
+        let secret = concat!("sk_", "live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz");
+        assert_eq!(
+            db.put_memory_scoped(
+                agent,
+                secret,
+                "benign text",
+                &[],
+                &[],
+                0.0,
+                1.0,
+                2.0,
+                None,
+                Bitemporal::point(2.0),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            db.put_memory_scoped(
+                agent,
+                "ops",
+                "benign text",
+                &[],
+                &[secret],
+                0.0,
+                1.0,
+                2.0,
+                None,
+                Bitemporal::point(2.0),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            db.put_memory_with_provenance(
+                agent,
+                "ops",
+                "benign text",
+                &[],
+                &[],
+                0.0,
+                1.0,
+                2.0,
+                Some(secret),
+                Bitemporal::point(2.0),
+                ProvenanceDraft::new(TrustTier::VerifiedAgent, "ok"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            db.put_memory_with_provenance(
+                agent,
+                "ops",
+                "benign text",
+                &[],
+                &[],
+                0.0,
+                1.0,
+                2.0,
+                None,
+                Bitemporal::point(2.0),
+                ProvenanceDraft::new(TrustTier::VerifiedAgent, secret),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // 3. Crash between btx:m + put_new and the search record must roll back the ghost mem:
+        //    record, leave alone what somebody else wrote right after it, and NEVER expose \x00btx:* markers in the ordered KV map after reopen.
+        let tx_crash = 0x1122_3344u64;
+        let mark = |seq| db.put_sidecar(0, &btx_item_key(tx_crash, agent, seq), &[]).map(drop);
+        let (ghost_id, _) = db.put_new_after(agent, 1.0, 3.0, b"speculative ghost", mark).unwrap();
+        let (plain_id, tok) = db.put_new(agent, 1.0, 3.0, b"speculative ghost").unwrap();
+        db.wal.wait_durable(tok);
+
+        let sim2 = Arc::new(sim.crash_and_reboot(0xA0D1_0001));
+        let db2 = KibanOmega::open_with_backend(sim2, opts).unwrap();
+        assert_eq!(
+            db2.get_id(victim_id).unwrap().as_deref(),
+            Some(b"precious victim".as_slice())
+        );
+        assert_eq!(db2.get_id(ghost_id).unwrap(), None);
+        assert!(db2.get_id(plain_id).unwrap().is_some());
+        assert!(db2.scan(b"\x00btx:", None, 16).is_empty());
+    }
+
+    #[test]
+    fn reject_guard_checks_every_metadata_field_for_builtin_and_known_secrets() {
+        use super::{KnownSecret, SecretGuardMode};
+        use std::io;
+
+        let builtin = concat!("sk_", "live_", "51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz");
+        let raw_known = "internal:0123456789ab";
+        for count in [0usize, 83, 500] {
+            let known: Vec<KnownSecret> = (0..count)
+                .map(|i| {
+                    let raw = if i + 1 == count {
+                        raw_known.to_owned()
+                    } else {
+                        format!("internal:{i:012}")
+                    };
+                    KnownSecret::new(format!("known-{i}"), raw.into_bytes())
+                })
+                .collect();
+            let opts = KibanOmegaOptions {
+                num_lanes: 1,
+                secret_guard: SecretGuardMode::Reject,
+                known_secrets: known,
+                ..Default::default()
+            };
+            let db =
+                KibanOmega::open_with_backend(Arc::new(SimBackend::new(1)), opts).unwrap();
+            let agent = 11u32;
+            let bt = Bitemporal::point(2.0);
+            let mut rejected = 0usize;
+            for secret in std::iter::once(builtin).chain((count > 0).then_some(raw_known)) {
+                for field in ["scope", "fact_key", "entities", "source"] {
+                    let result: io::Result<()> = match field {
+                        "scope" => db
+                            .put_memory_scoped(
+                                agent, secret, "benign", &[], &[], 0., 1., 2., None, bt,
+                            )
+                            .map(|_| ()),
+                        "fact_key" => db
+                            .put_memory_scoped(
+                                agent, "ops", "benign", &[], &[], 0., 1., 2., Some(secret), bt,
+                            )
+                            .map(|_| ()),
+                        "entities" => db
+                            .put_memory_scoped(
+                                agent, "ops", "benign", &[], &[secret], 0., 1., 2., None, bt,
+                            )
+                            .map(|_| ()),
+                        "source" => db
+                            .put_memory_with_provenance(
+                                agent,
+                                "ops",
+                                "benign",
+                                &[],
+                                &[],
+                                0.,
+                                1.,
+                                2.,
+                                None,
+                                bt,
+                                ProvenanceDraft::new(TrustTier::VerifiedAgent, secret),
+                            )
+                            .map(|_| ()),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        result.unwrap_err().kind(),
+                        io::ErrorKind::PermissionDenied,
+                        "{count} known secrets, {field} with {secret:?}"
+                    );
+                    rejected += 1;
+                }
+            }
+            let expected = if count > 0 { 8 } else { 4 };
+            assert_eq!(rejected, expected);
+            db.put_memory_with_provenance(
+                agent,
+                "ops",
+                "benign",
+                &[],
+                &[],
+                0.,
+                1.,
+                2.,
+                None,
+                bt,
+                ProvenanceDraft::new(TrustTier::VerifiedAgent, "clean-source"),
+            )
+            .unwrap();
+        }
     }
 }

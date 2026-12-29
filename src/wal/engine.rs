@@ -29,6 +29,7 @@ use crate::wal::frame::{
 
 /// Wire magic matching `src/wal/frame.rs` (`"KWAL"`).
 mod segments;
+pub(crate) use segments::in_parallel;
 use segments::{SegmentAccounting, SupersededLog, replay_segment};
 
 const WAL_FRAME_MAGIC: u32 = 0x4B57_414C;
@@ -467,7 +468,7 @@ impl ColdExtentState {
 }
 
 #[inline]
-const fn initial_lane_hash(lane_id: u16) -> u64 {
+pub(crate) const fn initial_lane_hash(lane_id: u16) -> u64 {
     0x517C_C1B7_2722_0A95 ^ (lane_id as u64)
 }
 
@@ -592,6 +593,9 @@ pub struct RecoveredState {
     pub frames_replayed: usize,
     pub records_replayed: usize,
     pub tombstones: BTreeMap<Vec<u8>, WalRecord>,
+    /// Erasing deletes of keys that another lane has a newer delete of. Their own lane may still
+    /// hold the payload.
+    pub shadowed_erases: Vec<WalRecord>,
     pub frames_healed_by_parity: usize,
     /// Chain frames that exist only because parity rebuilt them: `(lane, position, frame)`.
     /// `from_recovered` writes them back durably before appending, so the recovered chain never
@@ -793,7 +797,8 @@ impl<B: StorageBackend> WalEngine<B> {
             .collect();
         let mut fronts: Vec<Mutex<LaneFront>> = fronts;
         let mut erased = Vec::new();
-        for (key, rec) in recovered.tombstones {
+        let shadowed = recovered.shadowed_erases.into_iter().map(|rec| (rec.key.clone(), rec));
+        for (key, rec) in recovered.tombstones.into_iter().chain(shadowed) {
             if rec.erases().is_some() {
                 erased.push(rec.memory_id);
             }
@@ -1169,7 +1174,10 @@ impl<B: StorageBackend> WalEngine<B> {
                 for lane_id in 0..engine.config.num_lanes {
                     let _ = engine.flush_and_sync_lane(lane_id as u16);
                 }
-                thread::sleep(interval);
+                if engine.stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::park_timeout(interval);
             }
         }));
     }
@@ -1177,7 +1185,10 @@ impl<B: StorageBackend> WalEngine<B> {
     pub fn stop_background_flusher(&self) {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.bg_thread.lock().unwrap().take() {
-            let _ = handle.join();
+            handle.thread().unpark();
+            if thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -1625,9 +1636,19 @@ impl<B: StorageBackend> WalEngine<B> {
             false,
         );
         // Retain deletes until a generation-wide cut can retire older lane copies.
+        // Never let a newer non-erasing delete discard an earlier erasing tombstone's mark.
+        let mut rec = rec;
+        if rec.erases().is_none()
+            && let Some(prev) = front.tombstones.get(&key_vec)
+            && prev.erases().is_some()
+        {
+            rec.decay_meta = prev.decay_meta;
+        }
         front.tombstones.insert(key_vec, rec);
         if erase {
             self.erase_pending[lane].store(true, Ordering::Release);
+            let mem_lane = (memory_id.arena_id() as usize) % self.config.num_lanes;
+            self.erase_pending[mem_lane].store(true, Ordering::Release);
         }
         drop(front);
         drop(st);
@@ -1807,9 +1828,28 @@ impl<B: StorageBackend> WalEngine<B> {
     /// a short front lock, then frames, writes and syncs them without blocking foreground `put()`,
     /// and without blocking [`Self::wait_written`] while it syncs.
     fn flush_lane(&self, lane_id: u16, sync_parity: bool) -> io::Result<u64> {
-        let lane = lane_id as usize;
         // One flush of a lane at a time. A waiter that blocks here joins the next group commit.
-        let _syncs = self.syncs[lane].lock().unwrap();
+        let syncs = self.syncs[lane_id as usize].lock().unwrap();
+        self.flush_lane_locked(lane_id, sync_parity, &syncs)
+    }
+
+    /// Flushes unless a flush that this one waited for has covered `token` already.
+    fn flush_lane_up_to(&self, token: DurabilityToken) -> io::Result<()> {
+        let lane = token.lane_id as usize;
+        let syncs = self.syncs[lane].lock().unwrap();
+        if self.durability[lane].durable_lsn.load(Ordering::Acquire) < token.lsn {
+            self.flush_lane_locked(token.lane_id, false, &syncs)?;
+        }
+        Ok(())
+    }
+
+    fn flush_lane_locked(
+        &self,
+        lane_id: u16,
+        sync_parity: bool,
+        _syncs: &std::sync::MutexGuard<'_, ()>,
+    ) -> io::Result<u64> {
+        let lane = lane_id as usize;
         let mut io_st = self.io_states[lane].lock().unwrap();
         let written = self.write_lane(lane_id, &mut io_st)?;
         if !io_st.unsynced.is_empty() {
@@ -1894,6 +1934,12 @@ impl<B: StorageBackend> WalEngine<B> {
     /// Hands everything buffered in `lane_id` to the backend, for the next `fdatasync`. Returns
     /// the position of the last record that is written now.
     fn write_lane(&self, lane_id: u16, io_st: &mut LaneIoState) -> io::Result<u64> {
+        self.write_lane_until(lane_id, io_st, false)
+    }
+
+    /// [`Self::write_lane`]. With `end_frame` nothing is added to the last frame any more: what is
+    /// logged from now on is in frames of its own.
+    fn write_lane_until(&self, lane_id: u16, io_st: &mut LaneIoState, end_frame: bool) -> io::Result<u64> {
         let dur = &self.durability[lane_id as usize];
         if io_st.rewrite {
             self.write_again(lane_id, io_st)?;
@@ -1901,6 +1947,9 @@ impl<B: StorageBackend> WalEngine<B> {
         let already_written = dur.written();
         let (batches, written_lsn) = {
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
+            if end_frame {
+                front.seal_pending();
+            }
             if front.buffered_lsn <= already_written && front.ready_batches.is_empty() {
                 return Ok(already_written);
             }
@@ -2116,7 +2165,7 @@ impl<B: StorageBackend> WalEngine<B> {
         // until the background flusher's next round. Waiters that arrive while a flush is in
         // flight queue on the lane's I/O lock and are covered by the next flush together.
         while dur.durable_lsn.load(Ordering::Acquire) < token.lsn {
-            if self.flush_lane_for_commit(token.lane_id).is_err() {
+            if self.flush_lane_up_to(token).is_err() {
                 // I/O error: fall back to the background flusher, which retries.
                 let mut guard = dur.wait_lock.lock().unwrap();
                 while dur.durable_lsn.load(Ordering::Acquire) < token.lsn {
@@ -2282,39 +2331,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 }
                 self.compact_single_lane_rotating(lane_idx, codec)
             };
-            // Leave at least half of the hardware threads to foreground work.
-            let workers = thread::available_parallelism()
-                .map_or(4, |n| n.get() / 2)
-                .clamp(1, num_lanes);
-            let next_lane = AtomicUsize::new(0);
-            let results: Vec<io::Result<(usize, LtHash, LtHash)>> = if workers > 1 {
-                thread::scope(|scope| {
-                    let handles: Vec<_> = (0..workers)
-                        .map(|_| {
-                            let (next_lane, compact_lane) = (&next_lane, &compact_lane);
-                            scope.spawn(move || {
-                                let mut local = Vec::new();
-                                loop {
-                                    let lane_idx = next_lane.fetch_add(1, Ordering::Relaxed);
-                                    if lane_idx >= num_lanes {
-                                        break;
-                                    }
-                                    local.push(compact_lane(lane_idx));
-                                }
-                                local
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().unwrap())
-                        .collect()
-                })
-            } else {
-                (0..num_lanes)
-                    .map(compact_lane)
-                    .collect()
-            };
+            let lanes: Vec<usize> = (0..num_lanes).collect();
+            let results: Vec<io::Result<(usize, LtHash, LtHash)>> = in_parallel(&lanes, |&lane| compact_lane(lane));
 
             drop(compactor_guard);
 
@@ -3276,25 +3294,34 @@ impl<B: StorageBackend> WalEngine<B> {
     ///
     /// Returns `Ok(false)` when there is nothing to rotate and no existing sealed
     /// segment is awaiting compaction.
-    fn rotate_lane_for_compaction(&self, lane_idx: usize) -> io::Result<bool> {
+    ///
+    /// With `sync_later` the new names are not durable yet, and neither is the parity: see
+    /// [`StorageBackend::rotate_hot_lane_sync_later`].
+    fn rotate_lane_for_compaction(&self, lane_idx: usize, sync_later: bool) -> io::Result<bool> {
         let lane_id = lane_idx as u16;
         if self.backend.has_sealed_hot_segment(lane_id)? {
             return Ok(true);
         }
 
         // Flush buffered records to the active hot segment outside any lock `put()` needs.
-        let _ = self.flush_and_sync_lane(lane_id)?;
+        // Parity only repairs damage, and every commit goes without syncing it. A segment that is
+        // about to be replaced is not worth a wait for it.
+        self.flush_lane(lane_id, !sync_later)?;
 
         let _syncs = self.syncs[lane_idx].lock().unwrap();
         let mut io_st = self.io_states[lane_idx].lock().unwrap();
-        self.sync_written(lane_id, &mut io_st)?;
         if self.backend.has_sealed_hot_segment(lane_id)? {
             return Ok(true);
         }
-        if io_st.next_frame_idx == 0 && io_st.open.is_none() {
+        // Records may have come since. If one is in the last frame, all of that would be written
+        // again, to the new segment. A record in it that was deleted would then outlive the purge
+        // that this is for.
+        self.write_lane_until(lane_id, &mut io_st, true)?;
+        self.sync_written(lane_id, &mut io_st)?;
+        if io_st.next_frame_idx == 0 {
             return Ok(false);
         }
-        if io_st.parity_dirty {
+        if io_st.parity_dirty && !sync_later {
             self.backend.fdatasync_parity(lane_id)?;
             io_st.parity_dirty = false;
         }
@@ -3302,38 +3329,20 @@ impl<B: StorageBackend> WalEngine<B> {
         // Change no engine state until the backend has swapped files: if it fails before
         // the swap, the lane keeps appending to the old segment exactly where it was. If it
         // fails after the swap, the state must still move to the new segment.
-        let rotated = self.backend.rotate_hot_lane(lane_id);
+        let rotated = if sync_later {
+            self.backend.rotate_hot_lane_sync_later(lane_id)
+        } else {
+            self.backend.rotate_hot_lane(lane_id)
+        };
         if rotated.is_err() && !self.backend.has_sealed_hot_segment(lane_id)? {
             return rotated.map(|()| false);
         }
+        // The new parity file is empty.
+        io_st.parity_dirty = false;
 
-        io_st.sealed_end = io_st
-            .open
-            .map_or(token_pos(io_st.anchor_lsn, 0), |o| token_pos(o.lsn, o.records));
-
-        // Hold `fronts[lane_idx]` only for pure-RAM open-frame finalization (<1 us).
-        // Flushers are excluded by `io_st`, so the open frame is still the one sealed above.
-        if let Some(o) = io_st.open.take() {
-            let mut front = self.fronts[lane_idx].lock().unwrap();
-            if front.next_lsn == o.lsn {
-                front.next_lsn = o.lsn + 1;
-                if front.pending_records == o.records {
-                    // Every record in the open frame is already durable in the sealed segment.
-                    front.pending_payload.clear();
-                    front.pending_records = 0;
-                    front.pending_max_stamp = HlcStamp::ZERO;
-                    front.buffered_lsn = front.buffered_lsn.max(token_pos(o.lsn, o.records));
-                } else {
-                    // Records arrived after our flush: seal the full frame under the next LSN
-                    // so it flushes cleanly into the new active segment.
-                    let end = token_pos(front.next_lsn, front.pending_records);
-                    front.seal_pending();
-                    front.buffered_lsn = front.buffered_lsn.max(end);
-                }
-            }
-            // If `front.next_lsn > o.lsn`, `o` was already sealed into
-            // `front.ready_batches` and will flush cleanly to the new segment.
-        }
+        // Its position is one in the old segment. Used in the new one it would leave a hole there.
+        debug_assert!(io_st.open.is_none(), "every frame was ended above");
+        io_st.sealed_end = token_pos(io_st.anchor_lsn, 0);
 
         // Reset active-segment I/O state for the fresh empty hot WAL.
         // `io_st.cold` stays untouched until the cold-extent commit succeeds.
@@ -3379,14 +3388,43 @@ impl<B: StorageBackend> WalEngine<B> {
         result
     }
 
+    /// A scan stops at the first frame it cannot read or repair. Retiring the segment after a
+    /// short scan would destroy acknowledged records nobody has copied.
+    fn check_sealed_scan(&self, lane_id: u16, scan: &HotSegmentScanOut, sealed_end: u64) -> io::Result<()> {
+        if scan.durable_lsn < sealed_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sealed hot segment on lane {lane_id} is readable only up to LSN {} of {}",
+                    scan.durable_lsn >> REC_SHIFT,
+                    sealed_end >> REC_SHIFT
+                ),
+            ));
+        }
+        if scan.records_replayed == 0
+            && scan.frames_replayed == 0
+            && self.backend.sealed_frame_count(lane_id)? > 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sealed hot segment on lane {lane_id} is non-empty but unreadable"),
+            ));
+        }
+        Ok(())
+    }
+
     fn fold_hot_lane(
         &self,
         lane_idx: usize,
         codec: Option<&LangCodec>,
     ) -> io::Result<(usize, LtHash, LtHash)> {
         let lane_id = lane_idx as u16;
-        if !self.rotate_lane_for_compaction(lane_idx)? {
+        if !self.rotate_lane_for_compaction(lane_idx, false)? {
             return Ok((0, LtHash::zero(), LtHash::zero()));
+        }
+
+        if self.backend.supports_cold_segments() {
+            return self.compact_into_segments(lane_idx, codec);
         }
 
         // Snapshot cold-extent metadata under a brief `io_states` lock (~100 ns).
@@ -3409,32 +3447,11 @@ impl<B: StorageBackend> WalEngine<B> {
             None,
             &mut delete_mem_ids,
         )?;
-        // A scan stops at the first frame it cannot read or repair. Retiring the segment
-        // after a short scan would destroy acknowledged records nobody has copied.
-        if seal_out.durable_lsn < sealed_end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "sealed hot segment on lane {lane_id} is readable only up to LSN {} of {}",
-                    seal_out.durable_lsn >> REC_SHIFT,
-                    sealed_end >> REC_SHIFT
-                ),
-            ));
-        }
+        self.check_sealed_scan(lane_id, &seal_out, sealed_end)?;
 
         if latest.is_empty() {
-            if seal_out.frames_replayed == 0 && self.backend.sealed_frame_count(lane_id)? > 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("sealed hot segment on lane {lane_id} is non-empty but unreadable"),
-                ));
-            }
             self.backend.retire_sealed_hot_segment(lane_id)?;
             return Ok((0, LtHash::zero(), LtHash::zero()));
-        }
-
-        if self.backend.supports_cold_segments() {
-            return self.compact_into_segments(lane_idx, codec, latest, &seal_out);
         }
 
         let sealed_max_stamp_ns = latest
@@ -3677,6 +3694,23 @@ impl<B: StorageBackend> WalEngine<B> {
         if data_frames == 0 {
             return Ok(());
         }
+        let mut sink = LatestRecords {
+            from_cold: true,
+            latest,
+            tombstones: &mut HashMap::new(),
+            hot_superseded_puts: None,
+            delete_mem_ids: &mut Vec::new(),
+        };
+        self.read_cold_extent(lane_id, data_frames, &mut sink).map(drop)
+    }
+
+    /// Hands every record of a lane's unsegmented cold extent to `sink`. Returns its frames.
+    fn read_cold_extent(
+        &self,
+        lane_id: u16,
+        data_frames: u64,
+        sink: &mut impl RecordSink,
+    ) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
         let mut raw_frames =
             self.backend
                 .read_cold_frames_batch(lane_id, 0, data_frames as usize)?;
@@ -3691,22 +3725,14 @@ impl<B: StorageBackend> WalEngine<B> {
             |stripe, out| self.backend.read_cold_parity_frame(lane_id, stripe, out),
         )?;
         let intact = raw_frames.len() as u64 == data_frames
-            && replay_cold_chain(
-                lane_id,
-                &raw_frames,
-                &headers,
-                latest,
-                &mut HashMap::new(),
-                &mut Vec::new(),
-            )
-            .is_some();
+            && replay_cold_chain(lane_id, &raw_frames, &headers, sink).is_some();
         if !intact {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("corrupt cold extent on lane {lane_id} during major GC"),
             ));
         }
-        Ok(())
+        Ok(raw_frames)
     }
 
     #[cfg(test)]
@@ -4256,9 +4282,23 @@ impl<B: StorageBackend> WalEngine<B> {
         enable_parity_healing: bool,
         latest: &mut HashMap<Vec<u8>, (WalRecord, bool)>,
         tombstones: &mut HashMap<Vec<u8>, WalRecord>,
-        mut hot_superseded_puts: Option<&mut Vec<(MemoryId, Vec<u8>, bool)>>,
+        hot_superseded_puts: Option<&mut Vec<(MemoryId, Vec<u8>, bool)>>,
         delete_mem_ids: &mut Vec<(HlcStamp, MemoryId)>,
     ) -> io::Result<HotSegmentScanOut> {
+        let mut sink =
+            LatestRecords { from_cold: false, latest, tombstones, hot_superseded_puts, delete_mem_ids };
+        Ok(Self::walk_hot_segment(backend, lane_id, is_sealed, enable_parity_healing, &mut sink)?.0)
+    }
+
+    /// Follows the chain of a hot segment and hands every record in it to `sink`. Also returns
+    /// the frames, repaired where parity could.
+    fn walk_hot_segment(
+        backend: &B,
+        lane_id: u16,
+        is_sealed: bool,
+        enable_parity_healing: bool,
+        sink: &mut impl RecordSink,
+    ) -> io::Result<(HotSegmentScanOut, Vec<[u8; FRAME_SIZE]>)> {
         let mut out = HotSegmentScanOut {
             durable_lsn: 0,
             chain_hash: initial_lane_hash(lane_id),
@@ -4276,17 +4316,14 @@ impl<B: StorageBackend> WalEngine<B> {
             backend.lane_frame_count(lane_id)?
         };
         if count == 0 {
-            return Ok(out);
+            return Ok((out, Vec::new()));
         }
         let mut raw_frames = if is_sealed {
             backend.read_sealed_frames_batch(lane_id, 0, count as usize)?
         } else {
             backend.read_frames_batch(lane_id, 0, count as usize)?
         };
-        let mut headers: Vec<Option<crate::wal::frame::FrameHeader>> = raw_frames
-            .iter()
-            .map(validate_frame_header_and_body)
-            .collect();
+        let mut headers = validate_frames(&raw_frames);
         let healed_pos = Self::heal_stripe_frames(
             &mut raw_frames,
             &mut headers,
@@ -4357,15 +4394,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         aborted_large = true;
                         break;
                     }
-                    out.records_replayed += apply_data_frame_dedup(
-                        payload,
-                        hdr.record_count,
-                        false,
-                        latest,
-                        tombstones,
-                        hot_superseded_puts.as_deref_mut(),
-                        delete_mem_ids,
-                    );
+                    out.records_replayed += sink.data_frame(sel, payload, hdr.record_count);
                     out.durable_lsn = token_pos(hdr.lsn, hdr.record_count);
                     committed_hash = expected_hash;
                     committed_next_pos = next_pos;
@@ -4389,14 +4418,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         let mut buf = Vec::with_capacity(total_len);
                         buf.extend_from_slice(data);
                         if buf.len() == total_len {
-                            if apply_single_record_dedup(
-                                &buf,
-                                false,
-                                latest,
-                                tombstones,
-                                hot_superseded_puts.as_deref_mut(),
-                                delete_mem_ids,
-                            ) {
+                            if sink.large_record(buf) {
                                 out.records_replayed += 1;
                                 out.durable_lsn = token_pos(hdr.lsn, hdr.record_count);
                                 committed_hash = expected_hash;
@@ -4427,14 +4449,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         buf.extend_from_slice(data);
                         if buf.len() == exp_total {
                             let (_, completed) = in_progress.take().unwrap();
-                            if apply_single_record_dedup(
-                                &completed,
-                                false,
-                                latest,
-                                tombstones,
-                                hot_superseded_puts.as_deref_mut(),
-                                delete_mem_ids,
-                            ) {
+                            if sink.large_record(completed) {
                                 out.records_replayed += 1;
                                 out.durable_lsn = token_pos(hdr.lsn, hdr.record_count);
                                 committed_hash = expected_hash;
@@ -4467,7 +4482,7 @@ impl<B: StorageBackend> WalEngine<B> {
         if partial_rem > 0 {
             out.partial_stripe = raw_frames[next_pos - partial_rem..next_pos].to_vec();
         }
-        Ok(out)
+        Ok((out, raw_frames))
     }
 
     pub fn recover(
@@ -4834,6 +4849,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut repaired_sealed_frames = Vec::new();
         let mut global_latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
         let mut tombstones = BTreeMap::new();
+        let mut shadowed_erases = Vec::new();
         let mut all_hot_superseded_puts: Vec<(MemoryId, Vec<u8>, bool)> = Vec::new();
         let mut all_delete_mem_ids: Vec<(HlcStamp, MemoryId)> = Vec::new();
 
@@ -4888,9 +4904,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 let replace = tombstones
                     .get(&k)
                     .is_none_or(|prev: &WalRecord| rec.stamp >= prev.stamp);
-                if replace {
-                    tombstones.insert(k, rec);
-                }
+                let shadowed = if replace { tombstones.insert(k, rec) } else { Some(rec) };
+                shadowed_erases.extend(shadowed.filter(|t| t.erases().is_some()));
             }
         }
 
@@ -4978,6 +4993,7 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_replayed,
             records_replayed,
             tombstones,
+            shadowed_erases,
             frames_healed_by_parity,
             repaired_frames,
             repaired_cold_frames,
@@ -6035,9 +6051,7 @@ fn replay_cold_chain(
     lane_id: u16,
     raw_frames: &[[u8; FRAME_SIZE]],
     headers: &[Option<crate::wal::frame::FrameHeader>],
-    latest: &mut HashMap<Vec<u8>, (WalRecord, bool)>,
-    tombstones: &mut HashMap<Vec<u8>, WalRecord>,
-    delete_mem_ids: &mut Vec<(HlcStamp, MemoryId)>,
+    sink: &mut impl RecordSink,
 ) -> Option<ColdChainEnd> {
     let mut end = ColdChainEnd {
         chain_hash: initial_lane_hash(lane_id),
@@ -6045,7 +6059,7 @@ fn replay_cold_chain(
     };
     let mut prev_lsn = 0u64;
     let mut in_progress: Option<(usize, Vec<u8>)> = None;
-    for (frame, hdr) in raw_frames.iter().zip(headers) {
+    for (at, (frame, hdr)) in raw_frames.iter().zip(headers).enumerate() {
         let hdr = (*hdr)?;
         if hdr.lane_id != lane_id || hdr.prev_chain_hash != end.chain_hash || hdr.lsn <= prev_lsn {
             return None;
@@ -6055,15 +6069,7 @@ fn replay_cold_chain(
         let payload = &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr.used_bytes as usize];
         match hdr.flags {
             FLAG_DATA if in_progress.is_none() => {
-                end.records += apply_data_frame_dedup(
-                    payload,
-                    hdr.record_count,
-                    true,
-                    latest,
-                    tombstones,
-                    None,
-                    delete_mem_ids,
-                );
+                end.records += sink.data_frame(at, payload, hdr.record_count);
             }
             FLAG_LARGE_START | FLAG_LARGE_CONT => {
                 let total = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
@@ -6080,14 +6086,7 @@ fn replay_cold_chain(
                 buf.extend_from_slice(data);
                 if buf.len() < total {
                     in_progress = Some((total, buf));
-                } else if apply_single_record_dedup(
-                    &buf,
-                    true,
-                    latest,
-                    tombstones,
-                    None,
-                    delete_mem_ids,
-                ) {
+                } else if sink.large_record(buf) {
                     end.records += 1;
                 } else {
                     return None;
@@ -6097,6 +6096,48 @@ fn replay_cold_chain(
         }
     }
     in_progress.is_none().then_some(end)
+}
+
+/// Takes the records of a frame chain, in order.
+trait RecordSink {
+    /// The records of the frame at position `at`. Returns how many there are.
+    fn data_frame(&mut self, at: usize, payload: &[u8], records: u32) -> usize;
+    /// One that was spread over several frames. Returns `false` if it makes no sense.
+    fn large_record(&mut self, record: Vec<u8>) -> bool;
+}
+
+/// Keeps the newest version of every key.
+struct LatestRecords<'a> {
+    from_cold: bool,
+    latest: &'a mut HashMap<Vec<u8>, (WalRecord, bool)>,
+    tombstones: &'a mut HashMap<Vec<u8>, WalRecord>,
+    hot_superseded_puts: Option<&'a mut Vec<(MemoryId, Vec<u8>, bool)>>,
+    delete_mem_ids: &'a mut Vec<(HlcStamp, MemoryId)>,
+}
+
+impl RecordSink for LatestRecords<'_> {
+    fn data_frame(&mut self, _at: usize, payload: &[u8], records: u32) -> usize {
+        apply_data_frame_dedup(
+            payload,
+            records,
+            self.from_cold,
+            self.latest,
+            self.tombstones,
+            self.hot_superseded_puts.as_deref_mut(),
+            self.delete_mem_ids,
+        )
+    }
+
+    fn large_record(&mut self, record: Vec<u8>) -> bool {
+        apply_single_record_dedup(
+            &record,
+            self.from_cold,
+            self.latest,
+            self.tombstones,
+            self.hot_superseded_puts.as_deref_mut(),
+            self.delete_mem_ids,
+        )
+    }
 }
 
 struct HotSegmentScanOut {
@@ -6290,18 +6331,26 @@ impl CompactedFrameBuilder {
             value,
             compressed,
         );
-        let total_len = self.large_scratch.len() as u32;
+        let scratch = std::mem::take(&mut self.large_scratch);
+        self.push_large(stamp, &scratch);
+        self.large_scratch = scratch;
+        self.total_records += 1;
+    }
+
+    /// Spreads a record that is too long for one frame over several.
+    fn push_large(&mut self, stamp: HlcStamp, record: &[u8]) {
+        let total_len = record.len() as u32;
         let mut offset = 0usize;
-        while offset < self.large_scratch.len() {
-            let chunk_end = (offset + LARGE_CHUNK_MAX_DATA).min(self.large_scratch.len());
+        while offset < record.len() {
+            let chunk_end = (offset + LARGE_CHUNK_MAX_DATA).min(record.len());
             let is_start = offset == 0;
-            let is_last = chunk_end == self.large_scratch.len();
+            let is_last = chunk_end == record.len();
             let used_bytes = LARGE_CHUNK_HEADER_LEN + (chunk_end - offset);
             let mut frame = [0u8; FRAME_SIZE];
             let p = FRAME_HEADER_LEN;
             frame[p..p + 4].copy_from_slice(&total_len.to_le_bytes());
             frame[p + 4..p + 8].copy_from_slice(&(offset as u32).to_le_bytes());
-            frame[p + 8..p + used_bytes].copy_from_slice(&self.large_scratch[offset..chunk_end]);
+            frame[p + 8..p + used_bytes].copy_from_slice(&record[offset..chunk_end]);
             self.frames.push(frame);
             self.metas.push(CompactedFrameMeta {
                 flags: if is_start {
@@ -6314,6 +6363,21 @@ impl CompactedFrameBuilder {
                 max_stamp: stamp,
             });
             offset = chunk_end;
+        }
+    }
+
+    /// Adds a record that is already encoded.
+    fn push_encoded(&mut self, stamp: HlcStamp, record: &[u8]) {
+        if record.len() > FRAME_MAX_PAYLOAD {
+            self.seal_open();
+            self.push_large(stamp, record);
+        } else {
+            if self.open_payload.len() + record.len() > FRAME_MAX_PAYLOAD {
+                self.seal_open();
+            }
+            self.open_payload.extend_from_slice(record);
+            self.open_records += 1;
+            self.open_max_stamp = self.open_max_stamp.max(stamp);
         }
         self.total_records += 1;
     }
@@ -6393,6 +6457,14 @@ fn verify_frame_in_place(
         return Err(invalid("compacted lane frame stripe_id mismatch"));
     }
     Ok((prev_chain_hash, flags, record_count, stored_crc))
+}
+
+/// [`validate_frame_header_and_body`] for each of `frames`.
+fn validate_frames(frames: &[[u8; FRAME_SIZE]]) -> Vec<Option<crate::wal::frame::FrameHeader>> {
+    // Below this a thread costs more than it saves.
+    let chunks: Vec<_> = frames.chunks(1024).collect();
+    in_parallel(&chunks, |chunk| chunk.iter().map(validate_frame_header_and_body).collect::<Vec<_>>())
+        .concat()
 }
 
 /// Validates a 4 KiB WAL frame header, CRC32C, bounds, and record framing without
@@ -6536,11 +6608,17 @@ fn apply_single_record_dedup(
     }
     if rec.op == WalOp::Delete {
         delete_mem_ids.push((rec.stamp, rec.memory_id));
-        let replace_tomb = tombstones
-            .get(&rec.key)
-            .is_none_or(|prev| rec.stamp >= prev.stamp);
+        let prev = tombstones.get(&rec.key);
+        let replace_tomb = prev.is_none_or(|p| rec.stamp >= p.stamp);
         if replace_tomb {
-            tombstones.insert(rec.key.clone(), rec.clone());
+            let mut tomb = rec.clone();
+            if tomb.erases().is_none()
+                && let Some(p) = prev
+                && p.erases().is_some()
+            {
+                tomb.decay_meta = p.decay_meta;
+            }
+            tombstones.insert(rec.key.clone(), tomb);
         }
     }
     match latest.get_mut(&rec.key) {

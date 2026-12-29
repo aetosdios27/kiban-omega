@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::manifold::fast_crc32;
+use crate::wal::checkpoint::CheckpointGate;
 use crate::wal::cold_segments::{ColdCommit, ColdManifest, ColdSegment};
+use crate::wal::engine::in_parallel;
 use crate::wal::frame::{FRAME_SIZE, PARITY_STRIPE_K};
 
 const META_MAGIC: &[u8; 8] = b"KOMEGA01";
@@ -408,6 +410,12 @@ pub trait StorageBackend: Send + Sync + 'static {
         ))
     }
 
+    /// [`Self::rotate_hot_lane`] without waiting for the new file names to be durable. They become
+    /// so with the next [`Self::fdatasync_lane`] or [`Self::commit_staged`], whichever is first.
+    fn rotate_hot_lane_sync_later(&self, lane_id: u16) -> io::Result<()> {
+        self.rotate_hot_lane(lane_id)
+    }
+
     /// Returns the number of 4 KiB frames in `lane_id`'s sealed hot segment (`0` if none).
     fn sealed_frame_count(&self, _lane_id: u16) -> io::Result<u64> {
         Ok(0)
@@ -546,6 +554,30 @@ pub trait StorageBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether the lanes of a purge can be committed together, in the steps below.
+    fn supports_staged_commits(&self) -> bool {
+        false
+    }
+
+    /// Writes out what [`Self::commit_cold_segments`] would commit, without waiting for the drive
+    /// or changing what is committed.
+    fn stage_cold_segments(&self, _lane_id: u16, _commit: &ColdCommit<'_>) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "staged commits not supported by backend"))
+    }
+
+    /// Durably commits what is staged for `lanes`. If this fails each may be committed after a
+    /// crash, or not.
+    fn commit_staged(&self, _lanes: &[u16]) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Durably removes everything that the committed segments of `lanes` replaced: their sealed
+    /// hot segments, the cold space that is free now, and any checkpoint older than them. All of
+    /// what is in the sealed segments must be committed.
+    fn drop_replaced(&self, _lanes: &[u16]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Identifies the committed cold data of `lane_id` as `(generation, data_frames)`.
     fn cold_version(&self, lane_id: u16) -> io::Result<Option<(u64, u64)>> {
         if let Some(m) = self.read_cold_manifest(lane_id)? {
@@ -588,6 +620,23 @@ pub(crate) fn clear_range(file: &File, start: u64, end: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// The size of the pieces that large reads are split into.
+const IO_PIECE_FRAMES: usize = 1024;
+
+/// Reads `count` frames that begin at frame `start`.
+fn read_frames_at(file: &File, start: u64, count: usize) -> io::Result<Vec<[u8; FRAME_SIZE]>> {
+    let mut frames = vec![[0u8; FRAME_SIZE]; count];
+    let pieces: Vec<_> = frames.chunks_mut(IO_PIECE_FRAMES).map(Mutex::new).zip(0u64..).collect();
+    in_parallel(&pieces, |(piece, at)| {
+        let at = start + at * IO_PIECE_FRAMES as u64;
+        file.read_exact_at(piece.lock().unwrap().as_flattened_mut(), at * FRAME_SIZE as u64)
+    })
+    .into_iter()
+    .collect::<io::Result<()>>()?;
+    drop(pieces);
+    Ok(frames)
+}
+
 /// Replaces `.ext` once a lane has moved to segments, so that a build that does not know
 /// about segments refuses to open the directory instead of missing the data in them.
 const EXT_MOVED_TO_SEGMENTS: &[u8] = b"KOMOVED1: cold data is in .cold; open with a newer version";
@@ -595,9 +644,61 @@ const EXT_MOVED_TO_SEGMENTS: &[u8] = b"KOMOVED1: cold data is in .cold; open wit
 #[derive(Default)]
 struct ColdSegmentSlot {
     manifest: Option<ColdManifest>,
-    file: Option<File>,
+    file: Option<Arc<File>>,
     /// Manifests whose commit failed in a way that may still have reached the disk.
     uncertain: Vec<ColdManifest>,
+    /// Written to the `.next` file but not committed yet. Also in `uncertain`.
+    staged: Option<(ColdManifest, Arc<File>)>,
+    /// The committed manifest is still only in the `.next` file, which must not be written to.
+    next_is_live: bool,
+    /// The free space of `file` may hold old records. Not known after opening.
+    free_dirty: bool,
+    /// The cold files from before there were segments are gone, and [`EXT_MOVED_TO_SEGMENTS`] is
+    /// in place.
+    migrated: bool,
+}
+
+impl ColdSegmentSlot {
+    /// The free ranges of `file`, in frames, and its length in bytes.
+    fn free_ranges(&self, file: &File) -> io::Result<(Vec<(u64, u64)>, u64)> {
+        let len = file.metadata()?.len();
+        let mut used: Vec<(u64, u64)> = self
+            .manifest
+            .iter()
+            .chain(&self.uncertain)
+            .flat_map(|m| m.segments.iter().map(|s| (s.offset, s.end())))
+            .collect();
+        used.push((len.div_ceil(FRAME_SIZE as u64), u64::MAX));
+        used.sort_unstable();
+        let mut at = 0;
+        let mut free = Vec::new();
+        for (start, end) in used {
+            if start > at {
+                free.push((at, start));
+            }
+            at = at.max(end);
+        }
+        Ok((free, len))
+    }
+
+    /// Clears what no segment uses. Returns the file if that has to be synced.
+    fn clear_free_space(&self) -> io::Result<Option<Arc<File>>> {
+        let Some(file) = self.file.as_ref().filter(|_| self.free_dirty) else {
+            return Ok(None);
+        };
+        let size = FRAME_SIZE as u64;
+        let (mut free, len) = self.free_ranges(file)?;
+        if let Some(&(start, end)) = free.last()
+            && end * size >= len
+        {
+            free.pop();
+            file.set_len(start * size)?;
+        }
+        for (start, end) in free {
+            clear_range(file, start * size, end * size)?;
+        }
+        Ok(Some(Arc::clone(file)))
+    }
 }
 
 struct ColdLaneSlot {
@@ -627,8 +728,35 @@ pub struct FileBackend {
     /// sync is pending or failed). `fdatasync_lane` syncs the directory before reporting
     /// success, so no write is acknowledged into a file a crash could unlink.
     dir_dirty: Vec<AtomicBool>,
+    /// Set while a lane's active file has writes that no `fdatasync` covered. Not known after
+    /// opening.
+    unsynced: Vec<AtomicBool>,
+    /// Set while files may have been removed or renamed that a crash could bring back.
+    names_unsynced: AtomicBool,
     /// Whether the superblock has [`META_MAGIC_2`].
     third_slot: Mutex<bool>,
+    checkpoints: Arc<CheckpointGate>,
+}
+
+/// Runs `syncs` at the same time. The drive takes about as long for all of them as for one.
+fn sync_together(syncs: Vec<Box<dyn FnOnce() -> io::Result<()> + Send + '_>>) -> io::Result<()> {
+    const MAX_THREADS: usize = 16;
+    let threads = syncs.len().min(MAX_THREADS);
+    let queue = Mutex::new(syncs.into_iter());
+    // All are tried even if one fails, so that none is left waiting for a sync nobody makes.
+    let work = || {
+        let mut result = Ok(());
+        loop {
+            let next = queue.lock().unwrap().next();
+            let Some(sync) = next else { return result };
+            result = result.and(sync());
+        }
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let own = work();
+        others.into_iter().map(|t| t.join().unwrap()).fold(own, io::Result::and)
+    })
 }
 
 impl FileBackend {
@@ -682,9 +810,13 @@ impl FileBackend {
             let tmp_wal_path = dir.join(format!("wal_lane_{id:02}.log.new"));
             let tmp_par_path = dir.join(format!("wal_lane_{id:02}.par.new"));
 
-            // Clean up any leftover staging files from a crash mid-rotate.
+            // Clean up any leftover staging files from a crash mid-rotate. Those of
+            // `replace_lane_atomic` hold records.
             let _ = std::fs::remove_file(&tmp_wal_path);
             let _ = std::fs::remove_file(&tmp_par_path);
+            for kind in ["log", "par"] {
+                let _ = std::fs::remove_file(dir.join(format!("wal_lane_{id:02}.{kind}.tmp")));
+            }
 
             // If a crash occurred between renaming `.par -> .seal.par` and
             // `.log -> .seal.log`, restore `.seal.par` back to `.par`.
@@ -737,22 +869,27 @@ impl FileBackend {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             };
+            let manifest = match Self::adopt_staged(dir, id as u16, manifest.as_ref())? {
+                Some(newer) => Some(newer),
+                None => manifest,
+            };
             let migrated = manifest.is_some();
-            let file = if migrated {
+            let cold_path = dir.join(format!("wal_lane_{id:02}.cold"));
+            if migrated {
                 Self::retire_legacy_cold_files(dir, id as u16)?;
-                Some(
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(dir.join(format!("wal_lane_{id:02}.cold")))?,
-                )
-            } else {
-                None
+            }
+            let file = match OpenOptions::new().read(true).write(true).open(cold_path) {
+                Ok(file) => Some(Arc::new(file)),
+                // Without a manifest it is what a commit that did not happen left behind, if that.
+                Err(e) if !migrated && e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
             };
             segments.push(Mutex::new(ColdSegmentSlot {
                 manifest,
+                free_dirty: file.is_some(),
+                migrated,
                 file,
-                uncertain: Vec::new(),
+                ..ColdSegmentSlot::default()
             }));
 
             let ext_path = dir.join(format!("wal_lane_{id:02}.ext"));
@@ -798,8 +935,161 @@ impl FileBackend {
             segments,
             sealed,
             dir_dirty: (0..num_lanes).map(|_| AtomicBool::new(false)).collect(),
+            unsynced: (0..num_lanes).map(|_| AtomicBool::new(true)).collect(),
+            names_unsynced: AtomicBool::new(false),
             third_slot: Mutex::new(third_slot),
+            checkpoints: CheckpointGate::of(dir, num_lanes),
         })
+    }
+
+    fn manifest_name(lane_id: u16) -> String {
+        format!("wal_lane_{lane_id:02}.cold.manifest")
+    }
+
+    /// Where a manifest is written before [`StorageBackend::commit_staged`]. Unlike `.tmp` files
+    /// this one counts, once it and the segments it adds are whole.
+    fn next_manifest_name(lane_id: u16) -> String {
+        format!("wal_lane_{lane_id:02}.cold.manifest.next")
+    }
+
+    /// Completes a staged commit that a crash interrupted, if all of it had reached the disk, and
+    /// removes it otherwise. Only complete ones can have been followed by the removal of what they
+    /// replace.
+    fn adopt_staged(
+        dir: &Path,
+        lane_id: u16,
+        committed: Option<&ColdManifest>,
+    ) -> io::Result<Option<ColdManifest>> {
+        let next_path = dir.join(Self::next_manifest_name(lane_id));
+        let raw = match std::fs::read(&next_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let next = ColdManifest::decode(&raw)
+            .ok()
+            .filter(|next| committed.is_none_or(|m| next.generation > m.generation));
+        if let Some(next) = next {
+            let cold = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(format!("wal_lane_{lane_id:02}.cold")));
+            let first_new = committed.map_or(0, |m| m.next_id);
+            let cold = match cold {
+                Ok(file) => Some(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let mut whole = cold.is_some();
+            for segment in next.segments.iter().filter(|s| s.id >= first_new) {
+                whole = whole && segment.is_whole(lane_id, cold.as_ref().expect("checked first"))?;
+            }
+            if let Some(cold) = cold.filter(|_| whole) {
+                // If only the process ended, what was just read may not be on the disk yet.
+                cold.sync_data()?;
+                File::open(&next_path)?.sync_data()?;
+                std::fs::rename(&next_path, dir.join(Self::manifest_name(lane_id)))?;
+                sync_dir(dir)?;
+                return Ok(Some(next));
+            }
+        }
+        std::fs::remove_file(&next_path)?;
+        Ok(None)
+    }
+
+    /// Writes the segments that `commit` adds to free space, and returns the manifest it leads to.
+    fn write_segments(
+        &self,
+        lane_id: u16,
+        slot: &mut ColdSegmentSlot,
+        commit: &ColdCommit<'_>,
+    ) -> io::Result<ColdManifest> {
+        let mut base = slot.manifest.clone().unwrap_or_default();
+        if slot.manifest.is_none() {
+            // Keep `cold_version` moving forward across the change of format.
+            let old = self.cold[lane_id as usize].lock().unwrap().meta;
+            base.generation = old.map_or(0, |m| m.generation);
+        }
+        let mut reserved = Vec::new();
+        for u in &slot.uncertain {
+            base.generation = base.generation.max(u.generation);
+            reserved.extend(u.segments.iter().map(|s| (s.offset, s.end())));
+        }
+        let new = commit.plan(&base, &reserved);
+
+        if slot.file.is_none() {
+            slot.file = Some(Arc::new(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(self.dir.join(format!("wal_lane_{lane_id:02}.cold")))?,
+            ));
+        }
+        let file = slot.file.as_ref().expect("opened above");
+        // If a write fails, what it left there belongs to nobody. If the commit fails, `uncertain`
+        // has it.
+        let dirty = slot.free_dirty | !commit.remove.is_empty();
+        slot.free_dirty = true;
+        for s in new.segments.iter().filter(|s| s.id >= base.next_id) {
+            let img = &commit.add[(s.id - base.next_id) as usize];
+            let offset = s.offset * FRAME_SIZE as u64;
+            file.write_all_at(img.data.as_flattened(), offset)?;
+            file.write_all_at(
+                img.parity.as_flattened(),
+                offset + s.data_frames * FRAME_SIZE as u64,
+            )?;
+        }
+        slot.free_dirty = dirty;
+        Ok(new)
+    }
+
+    /// Makes a manifest that is durable under its `.next` name the committed one. The new name is
+    /// durable once the directory is synced; until then a crash leaves one name or the other.
+    fn publish(&self, lane_id: u16, slot: &mut ColdSegmentSlot) -> io::Result<()> {
+        if slot.next_is_live {
+            std::fs::rename(
+                self.dir.join(Self::next_manifest_name(lane_id)),
+                self.dir.join(Self::manifest_name(lane_id)),
+            )?;
+            slot.next_is_live = false;
+            self.names_unsynced.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Finishes the last commit, if that is still to do: the `.next` file is about to be written
+    /// again, or about to become older than the manifest.
+    fn settle(&self, lane_id: u16, slot: &mut ColdSegmentSlot) -> io::Result<()> {
+        self.publish(lane_id, slot)?;
+        self.sync_names()
+    }
+
+    fn sync_names(&self) -> io::Result<()> {
+        // Cleared first: a change that comes later may miss this sync.
+        if self.names_unsynced.swap(false, Ordering::AcqRel) {
+            sync_dir(&self.dir).inspect_err(|_| self.names_unsynced.store(true, Ordering::Release))?;
+        }
+        Ok(())
+    }
+
+    /// Forgets a lane's cold data from before there were segments, which are committed now.
+    fn finish_migration(&self, lane_id: u16) -> io::Result<()> {
+        *self.cold[lane_id as usize].lock().unwrap() =
+            ColdLaneSlot { meta: None, data_file: None, parity_file: None };
+        Self::retire_legacy_cold_files(&self.dir, lane_id)
+    }
+
+    /// Closes a lane that never had such data to earlier versions. The directory is not synced yet.
+    ///
+    /// The content does not have to be: they refuse to open a store where it is damaged or missing
+    /// just as well, and this version writes it again.
+    fn mark_migrated(&self, lane_id: u16) -> io::Result<()> {
+        let ext = self.dir.join(format!("wal_lane_{lane_id:02}.ext"));
+        let tmp = self.dir.join(format!("wal_lane_{lane_id:02}.ext.tmp"));
+        std::fs::write(&tmp, EXT_MOVED_TO_SEGMENTS)?;
+        std::fs::rename(&tmp, ext)
     }
 
     pub fn dir(&self) -> &Path {
@@ -824,6 +1114,20 @@ impl FileBackend {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// [`Self::sync_names`] makes it durable.
+    fn remove_sealed_hot_segment(&self, lane_id: u16) -> io::Result<()> {
+        let mut seal_guard = self.sealed[lane_id as usize].lock().unwrap();
+        for kind in ["log", "par"] {
+            match std::fs::remove_file(self.dir.join(format!("wal_lane_{lane_id:02}.seal.{kind}"))) {
+                Ok(()) => self.names_unsynced.store(true, Ordering::Release),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        *seal_guard = None;
         Ok(())
     }
 
@@ -989,6 +1293,7 @@ impl StorageBackend for FileBackend {
         frame: &[u8; FRAME_SIZE],
     ) -> io::Result<()> {
         let f = self.lanes[lane_id as usize].lock().unwrap();
+        self.unsynced[lane_id as usize].store(true, Ordering::Release);
         f.write_all_at(frame, frame_idx * FRAME_SIZE as u64)
     }
 
@@ -1004,8 +1309,14 @@ impl StorageBackend for FileBackend {
 
     fn fdatasync_lane(&self, lane_id: u16) -> io::Result<()> {
         // Not under the lock: `write_frame` goes on meanwhile.
-        let f = self.lanes[lane_id as usize].lock().unwrap().clone();
-        f.sync_data()?;
+        let unsynced = &self.unsynced[lane_id as usize];
+        let f = {
+            let f = self.lanes[lane_id as usize].lock().unwrap();
+            // Cleared first: a write that comes during the sync may miss it.
+            unsynced.store(false, Ordering::Release);
+            f.clone()
+        };
+        f.sync_data().inspect_err(|_| unsynced.store(true, Ordering::Release))?;
         self.sync_dir_if_dirty(lane_id)
     }
 
@@ -1316,6 +1627,14 @@ impl StorageBackend for FileBackend {
     }
 
     fn rotate_hot_lane(&self, lane_id: u16) -> io::Result<()> {
+        // Ensure the parity of the segment being sealed is durable before renaming it out.
+        let parity = self.parities[lane_id as usize].lock().unwrap().clone();
+        parity.sync_data()?;
+        self.rotate_hot_lane_sync_later(lane_id)?;
+        self.sync_dir_if_dirty(lane_id)
+    }
+
+    fn rotate_hot_lane_sync_later(&self, lane_id: u16) -> io::Result<()> {
         let idx = lane_id as usize;
         let wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.log"));
         let par_path = self.dir.join(format!("wal_lane_{lane_id:02}.par"));
@@ -1334,9 +1653,12 @@ impl StorageBackend for FileBackend {
             ));
         }
 
-        // Ensure the segment being sealed is durable before renaming it out.
-        lane_guard.sync_data()?;
-        par_guard.sync_data()?;
+        // Ensure the segment being sealed is durable before renaming it out. It usually is: the
+        // engine has just flushed the lane.
+        if self.unsynced[idx].load(Ordering::Acquire) {
+            lane_guard.sync_data()?;
+            self.unsynced[idx].store(false, Ordering::Release);
+        }
 
         // Pre-create fresh empty active files before touching the live paths.
         let new_wal = OpenOptions::new()
@@ -1381,11 +1703,7 @@ impl StorageBackend for FileBackend {
             data_file: sealed_data,
             parity_file: Some(sealed_par),
         });
-        drop(seal_guard);
-        drop(par_guard);
-        drop(lane_guard);
-
-        self.sync_dir_if_dirty(lane_id)
+        Ok(())
     }
 
     fn sealed_frame_count(&self, lane_id: u16) -> io::Result<u64> {
@@ -1416,9 +1734,7 @@ impl StorageBackend for FileBackend {
         }
         let avail = ((len - off) / FRAME_SIZE as u64) as usize;
         let to_read = count.min(avail);
-        let mut frames = vec![[0u8; FRAME_SIZE]; to_read];
-        slot.data_file.read_exact_at(frames.as_flattened_mut(), off)?;
-        Ok(frames)
+        read_frames_at(&slot.data_file, start_idx, to_read)
     }
 
     fn read_sealed_parity_frame(
@@ -1463,27 +1779,8 @@ impl StorageBackend for FileBackend {
     }
 
     fn retire_sealed_hot_segment(&self, lane_id: u16) -> io::Result<()> {
-        let idx = lane_id as usize;
-        let mut seal_guard = self.sealed[idx].lock().unwrap();
-        let seal_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.log"));
-        let seal_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.par"));
-        let mut removed = false;
-        match std::fs::remove_file(&seal_wal_path) {
-            Ok(()) => removed = true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        match std::fs::remove_file(&seal_par_path) {
-            Ok(()) => removed = true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        *seal_guard = None;
-        drop(seal_guard);
-        if removed {
-            sync_dir(&self.dir)?;
-        }
-        Ok(())
+        self.remove_sealed_hot_segment(lane_id)?;
+        self.sync_names()
     }
 
     fn commit_cold_delta_no_truncate(
@@ -1529,11 +1826,10 @@ impl StorageBackend for FileBackend {
         lane_id: u16,
         segment: &ColdSegment,
     ) -> io::Result<(Vec<[u8; FRAME_SIZE]>, Vec<[u8; FRAME_SIZE]>)> {
-        let slot = self.segments[lane_id as usize].lock().unwrap();
-        let file = slot
-            .file
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cold file not open"))?;
+        // Not under the lock, so that several can be read at a time.
+        let file = self.segments[lane_id as usize].lock().unwrap().file.clone();
+        let file =
+            file.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cold file not open"))?;
         let mut data = vec![[0u8; FRAME_SIZE]; segment.data_frames as usize];
         let mut parity = vec![[0u8; FRAME_SIZE]; segment.parity_frames as usize];
         let offset = segment.offset * FRAME_SIZE as u64;
@@ -1566,55 +1862,21 @@ impl StorageBackend for FileBackend {
         lane_id: u16,
         commit: &ColdCommit<'_>,
     ) -> io::Result<ColdManifest> {
-        let idx = lane_id as usize;
-        let mut slot = self.segments[idx].lock().unwrap();
+        let mut slot = self.segments[lane_id as usize].lock().unwrap();
+        self.settle(lane_id, &mut slot)?;
         let first = slot.manifest.is_none();
-        let mut base = slot.manifest.clone().unwrap_or_default();
-        if first {
-            // Keep `cold_version` moving forward across the change of format.
-            base.generation = self.cold[idx].lock().unwrap().meta.map_or(0, |m| m.generation);
-        }
-        let mut reserved = Vec::new();
-        for u in &slot.uncertain {
-            base.generation = base.generation.max(u.generation);
-            reserved.extend(u.segments.iter().map(|s| (s.offset, s.end())));
-        }
-        let new = commit.plan(&base, &reserved);
-
-        if slot.file.is_none() {
-            slot.file = Some(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(self.dir.join(format!("wal_lane_{lane_id:02}.cold")))?,
-            );
-        }
-        let file = slot.file.as_ref().expect("opened above");
-        let first_new_id = base.next_id;
-        for s in new.segments.iter().filter(|s| s.id >= first_new_id) {
-            let img = &commit.add[(s.id - first_new_id) as usize];
-            let offset = s.offset * FRAME_SIZE as u64;
-            file.write_all_at(img.data.as_flattened(), offset)?;
-            file.write_all_at(
-                img.parity.as_flattened(),
-                offset + s.data_frames * FRAME_SIZE as u64,
-            )?;
-        }
+        let new = self.write_segments(lane_id, &mut slot, commit)?;
         if !commit.add.is_empty() {
-            file.sync_data()?;
+            slot.file.as_ref().expect("segments were written to it").sync_data()?;
         }
 
         // Commit point. If this fails we cannot tell which manifest a crash would leave, so
         // the space of all of them stays reserved until a later commit succeeds.
         slot.uncertain.push(new.clone());
-        write_file_atomic(
-            &self.dir,
-            &format!("wal_lane_{lane_id:02}.cold.manifest"),
-            &new.encode(),
-        )?;
+        write_file_atomic(&self.dir, &Self::manifest_name(lane_id), &new.encode())?;
+        slot.free_dirty |= slot.uncertain.len() > 1;
         slot.uncertain.clear();
+        slot.staged = None;
         slot.manifest = Some(new.clone());
 
         // The commit is durable: from here on, failures only delay reclaiming space.
@@ -1624,39 +1886,114 @@ impl StorageBackend for FileBackend {
         {
             let _ = file.set_len(end);
         }
-        drop(slot);
         if first {
-            *self.cold[idx].lock().unwrap() = ColdLaneSlot {
-                meta: None,
-                data_file: None,
-                parity_file: None,
-            };
-            let _ = Self::retire_legacy_cold_files(&self.dir, lane_id);
+            slot.migrated = self.finish_migration(lane_id).is_ok();
         }
         Ok(new)
     }
 
     fn wipe_free_cold_space(&self, lane_id: u16) -> io::Result<()> {
-        let slot = self.segments[lane_id as usize].lock().unwrap();
-        let (Some(file), Some(manifest)) = (&slot.file, &slot.manifest) else {
-            return Ok(());
-        };
-        let mut used: Vec<(u64, u64)> = std::iter::once(manifest)
-            .chain(&slot.uncertain)
-            .flat_map(|m| m.segments.iter().map(|s| (s.offset, s.end())))
-            .collect();
-        let size = FRAME_SIZE as u64;
-        let len = file.metadata()?.len();
-        used.push((len.div_ceil(size), u64::MAX));
-        used.sort_unstable();
-        let mut at = 0;
-        for (start, end) in used {
-            if start > at {
-                clear_range(file, at * size, len.min(start * size))?;
-            }
-            at = at.max(end);
+        let mut slot = self.segments[lane_id as usize].lock().unwrap();
+        if let Some(file) = slot.clear_free_space()? {
+            file.sync_data()?;
+            // What a failed commit left behind stays until the next one succeeds.
+            slot.free_dirty = !slot.uncertain.is_empty();
         }
-        file.sync_data()
+        Ok(())
+    }
+
+    fn supports_staged_commits(&self) -> bool {
+        true
+    }
+
+    fn stage_cold_segments(&self, lane_id: u16, commit: &ColdCommit<'_>) -> io::Result<()> {
+        let mut slot = self.segments[lane_id as usize].lock().unwrap();
+        self.settle(lane_id, &mut slot)?;
+        slot.staged = None;
+        let new = self.write_segments(lane_id, &mut slot, commit)?;
+        slot.uncertain.push(new.clone());
+        let mut next = File::create(self.dir.join(Self::next_manifest_name(lane_id)))?;
+        next.write_all(&new.encode())?;
+        slot.staged = Some((new, Arc::new(next)));
+        Ok(())
+    }
+
+    fn commit_staged(&self, lanes: &[u16]) -> io::Result<()> {
+        let mut slots: Vec<_> =
+            lanes.iter().map(|&lane| (lane, self.segments[lane as usize].lock().unwrap())).collect();
+        // These may reach the disk in any order. A `.next` file only counts if all of it and all of
+        // the segments it adds can be read back, and nothing that it replaces goes before all of
+        // these syncs are done. The one of the directory covers the names of the `.next` files and
+        // those of the lanes' log files too, which a rotation has just changed.
+        let mut syncs: Vec<Box<dyn FnOnce() -> io::Result<()> + Send>> = Vec::new();
+        for (_, slot) in &slots {
+            let (Some((_, next)), Some(cold)) = (&slot.staged, &slot.file) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "nothing is staged for the lane"));
+            };
+            for file in [next, cold].map(Arc::clone) {
+                syncs.push(Box::new(move || file.sync_data()));
+            }
+        }
+        syncs.push(Box::new(|| sync_dir(&self.dir)));
+        sync_together(syncs)?;
+
+        for (lane, slot) in &mut slots {
+            slot.free_dirty |= slot.uncertain.len() > 1;
+            slot.uncertain.clear();
+            slot.manifest = slot.staged.take().map(|(manifest, _)| manifest);
+            slot.next_is_live = true;
+            self.dir_dirty[*lane as usize].store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn drop_replaced(&self, lanes: &[u16]) -> io::Result<()> {
+        let mut wiped = Vec::new();
+        for (lane_id, slot) in (0..).zip(&self.segments) {
+            let mut slot = slot.lock().unwrap();
+            self.publish(lane_id, &mut slot)?;
+            // For other lanes too: an earlier process may have moved records without getting here.
+            if let Some(file) = slot.clear_free_space()? {
+                wiped.push((lane_id, file));
+            }
+            if slot.manifest.is_some() && !slot.migrated {
+                self.finish_migration(lane_id)?;
+                self.mark_migrated(lane_id)?;
+                slot.migrated = true;
+                self.names_unsynced.store(true, Ordering::Release);
+            }
+            drop(slot);
+            if lanes.contains(&lane_id) {
+                self.remove_sealed_hot_segment(lane_id)?;
+            }
+        }
+
+        // A checkpoint has copies of records. One that is older than any of the segments does not
+        // fit them anyway. It stays out until this is durable.
+        let generations: Vec<u64> = (0..self.segments.len())
+            .map(|lane| Ok(self.cold_version(lane as u16)?.map_or(0, |(generation, _)| generation)))
+            .collect::<io::Result<_>>()?;
+        let dropped = self.checkpoints.drop_older(generations);
+        if !matches!(dropped, Ok(false)) {
+            self.names_unsynced.store(true, Ordering::Release);
+        }
+        dropped?;
+
+        // Nothing depends on the order of these: each only removes something. With the old name of
+        // a manifest still there after a crash, opening the store changes it again.
+        let mut syncs: Vec<Box<dyn FnOnce() -> io::Result<()> + Send>> = Vec::new();
+        if self.names_unsynced.load(Ordering::Acquire) {
+            syncs.push(Box::new(|| self.sync_names()));
+        }
+        for (_, file) in &wiped {
+            syncs.push(Box::new(|| file.sync_data()));
+        }
+        sync_together(syncs)?;
+        for (lane_id, _) in wiped {
+            let mut slot = self.segments[lane_id as usize].lock().unwrap();
+            slot.free_dirty = !slot.uncertain.is_empty();
+        }
+        Ok(())
     }
 }
 

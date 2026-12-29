@@ -24,7 +24,7 @@
 
 <br>
 
-**As a key-value store**, it does 259 million operations a second on a laptop, and it saves to disk while doing it. Microsoft's FASTER does 75 million when it saves, and 128 million when it doesn't. Writes reach the disk every 5 ms, and a [durability token](#durability) tells you when yours is there.
+**As a key-value store**, it does 259 million operations a second on a laptop, and it saves to disk while doing it. That takes the hot tier, which needs Linux on x86-64 with AVX2. Microsoft's FASTER does 75 million when it saves, and 128 million when it doesn't. Writes reach the disk every 5 ms, and a [durability token](#durability) tells you when yours is there.
 
 **As a memory for AI agents**, it searches by meaning, words, connections and age at once, in 0.81 ms over 41,315 memories. It knows what is true now, what was true in March, and what changed in between. It all runs in your own process, with no server and no cloud.
 
@@ -111,6 +111,9 @@ The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 * **It can say it doesn't know.** Set a threshold, and a search with too little evidence returns nothing instead of the least bad guess.
 * **Replies wait for the disk, but you won't notice.** A write returns at once, and `output_gate` holds the reply until the memories behind it are durable. With a small local model, they already were in 20 of 20 turns: thinking takes longer than a sync.
 * **The 10 most recent and most important memories are always ready.** Listing them takes less than 0.1 µs.
+* **CoW memory branches & crash-atomic merges.** Fork an agent's memory in `O(1)` (`fork_memory_branch` / `fork_memory_branches`, 262,144 live forks in 2.0 ms / `7.6 ns` each, 14 MB RAM), isolate speculative subagent writes, discard losers in nanoseconds (`0.145 µs` p50), and merge winners durably to disk (`522 µs` p50, or `17.5–34 µs/branch` in a batch) with exact `btx:m`/`btx:d`/`btx:ok` crash recovery. Unmerged branches live in RAM and vanish on crash.
+* **Pre-WAL secret guard & taint quarantine.** A single-pass AVX2 scanner (`44 ps/byte` on 4 KB prose, `190–293 ps/byte` on `snake_case` code with up to 500 registered secrets; scalar fallback on ARM/macOS) screens cognitive text and metadata before WAL writes in `Redact` or fail-closed `Reject` mode. Untrusted inputs (`put_memory_quarantined`) land in a tainted branch that cannot merge into `main` without explicit promotion (`PromotionGate`). Note: this is a pre-write DLP scrubber, not encryption at rest, and `KPR1` provenance uses a symmetric keyed-BLAKE3 MAC rather than asymmetric signatures.
+* **Portable `.kbn` archives, `O(Δ)` IBLT sync & local UI.** Export/import keyed-BLAKE3 `KBN1` snapshots, reconcile peers via Rateless IBLT + incremental `LtHash` (`sync_agents_iblt`), and inspect a local store in the browser with `kiban-cli ui` (loopback-only, hash-CSP, CSRF token).
 * **It can run in little RAM.** With `low_memory: true` the texts and the exact embeddings stay in a file, and searches return the same results. 100,000 memories with 384-dimensional embeddings then take 88 MiB of RAM instead of 341. The store needs more than twice the disk while it is open.
 
 ### How it compares
@@ -134,7 +137,16 @@ How well does the combined search work on real questions? [HERB](https://arxiv.o
 
 All three got the same text and vectors. After an earlier run, the way the signals are combined was changed to a standard formula (reciprocal rank fusion), with nothing fitted to these questions. Later, words began to match in any form (`benchmarks` finds `benchmark`). That was done for short notes; here it found more in the top 10 (37.1% to 39.5%) and a little less in the top 50 (71.4% to 69.6%).
 
-On 60 questions from LongMemEval, a benchmark of long chats, kiban-omega had the right session in its top 5 for 95.0%, against 93.3% for vectors and 91.7% for vectors and BM25, but 60 questions are too few to call that a win. These numbers are about finding the right memories. How much better a model answers with them is not measured yet.
+[LongMemEval-S](https://arxiv.org/abs/2410.10813) asks 500 questions, each about its own history of some 48 long chats. How often a chat with the answer was among the results, by words alone:
+
+| 500 questions | first | in the top 5 | in the top 10 | search, p50 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| kiban-omega | 86.6% | **97.6%** | 99.0% | **0.20 ms** | **0.32 ms** |
+| SQLite FTS5 | **87.2%** | 97.2% | 99.0% | 0.43 ms | 1.34 ms |
+
+That is a tie at finding the chat, as 0.4 points are 2 questions, and a win on speed. SQLite takes in the chats about twice as fast. With vectors as well, on 120 of the questions, kiban-omega had the chat in its top 5 for 96.7% and SQLite with sqlite-vec for 95.0%, but SQLite had all of them in its top 10, against 97.5%. The [bench board](tools/bench_board/README.md) has every number and how to repeat them.
+
+These results are about finding the right memories. How much better a model answers with them is not measured yet.
 
 ### From Python, or any MCP client
 
@@ -319,6 +331,7 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 
 * **Earlier versions, 0.2.0 included, may refuse a store that this one has written.** This happens once a write arrives with `Durability::Normal` while an older one is being synced, as the log then has a layout they do not know. They also cannot read its checkpoints, and replay the log instead.
 * **`low_memory` relies on the page cache.** Searches read the exact embeddings from a file. They get much slower if the kernel has no RAM left to cache it. Opening a store replays the log every time. With 100,000 memories that takes 2.4 s instead of 1.3 s, and up to 490 MiB of RAM until it is done.
+* **No encryption at rest or multi-tenant auth yet.** Store files are plaintext on disk (the secret guard is a pre-WAL scrubber, not encryption), and `agent_id` in local MCP/Python usage is a caller-supplied namespace integer rather than an authenticated principal.
 * **It is young.** All results come from one laptop, and there are no known production users. If you run [`tools/hotrace`](tools/hotrace) or [`tools/diskrace`](tools/diskrace) on other hardware, please [open an issue](https://github.com/aetosdios27/kiban-omega/issues) with what you get, whoever wins.
 * **Data larger than RAM is opt-in.** By default the ordered tier keeps its keys and values in memory. `cold_on_disk: true` keeps them on disk instead, at about 2.4 bytes of memory per key. There is no way back, merging needs up to twice the space, and a read panics if the disk fails or a file is damaged.
 * **Nothing outruns the disk.** When data arrives faster than the disk takes it, writers are slowed down. Most waits are short, but while loading the 1 GB test above the longest was between 0.13 and 0.35 s, depending on the run.
@@ -327,12 +340,15 @@ Measured on a laptop: Intel Core Ultra 9 185H, WD SN740 NVMe, btrfs on dm-crypt.
 
 ## Repository
 
-* `crates/kiban-pocket/`: the hot tier, usable on its own.
-* `src/db/`: the store itself, and how the two tiers become one.
-* `src/wal/`: the write-ahead log.
-* `src/index/`, `src/transport/`, `src/compaction/`: the ordered tier.
-* `src/sim/`: the simulated disk that loses power on command.
-* `src/simd/`: vector kernels, each tested bit for bit against a scalar version.
+* `crates/kiban-pocket/`: the hot tier (x86-64 Linux + AVX2), usable on its own.
+* `crates/kiban-omega-ffi/` & `bindings/python/`: C ABI (`57 ko_*` exports), Python bindings, stdio MCP server, CLI, and local `kiban ui`.
+* `src/db.rs`, `src/db/`: the unified store, ordered tier, and `cold_on_disk` sorted runs.
+* `src/wal/`: multi-lane BLAKE3-chained WAL, GF(2⁸) parity, 2-round parallel `purge_deleted()`, and verified checkpoints.
+* `src/branch.rs`, `src/algebra/cow_branch.rs`, `src/sync.rs`: CoW memory branching, persistent 32-way B-tree, `KBN1` archives, and Rateless IBLT sync.
+* `src/cognitive.rs`, `src/retrieval/`, `src/vector/`, `src/crystal/`: hybrid bitemporal search, 2-bit `TurboQuantIndex`, exact BM25, HippoRAG-2 PPR, and decay crystals.
+* `src/security/`, `src/simd/`: pre-WAL AVX2 secret scanner, taint quarantine, keyed-BLAKE3 provenance, and bit-identical SIMD/scalar kernels.
+* `src/sim/`, `tools/powercut/`, `tools/kiban_chaos/`, `tools/bench_board/`: deterministic crash simulator, VM power-cut harness, torture suite, and 500q LongMemEval-S bench board.
+* Experimental research prototypes (`src/index/`, `src/compaction/`, `src/retrieval/{deflation,hopfield,muvera,sheaf}.rs`) are gated behind `--features experimental`.
 * `docs/`: design notes and test reports.
 
 Run the tests with `cargo test --workspace --release`.

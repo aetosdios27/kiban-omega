@@ -273,6 +273,78 @@ impl WalRecord {
     }
 }
 
+/// An encoded record inside a verified frame, read in place.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordView<'a>(&'a [u8]);
+
+impl<'a> RecordView<'a> {
+    /// The record at the start of `buf`, or `None` if it is not all there.
+    pub(crate) fn split_first(buf: &'a [u8]) -> Option<(Self, &'a [u8])> {
+        if buf.len() < 44 || !matches!(buf[0], 1 | 2) {
+            return None;
+        }
+        let view = Self(buf);
+        let total = view.value_at().checked_add(view.u32(40) as usize)?;
+        let (record, rest) = buf.split_at_checked(total)?;
+        Some((Self(record), rest))
+    }
+
+    fn u16(self, at: usize) -> usize {
+        u16::from_le_bytes([self.0[at], self.0[at + 1]]) as usize
+    }
+
+    fn u32(self, at: usize) -> u32 {
+        u32::from_le_bytes(self.0[at..at + 4].try_into().unwrap())
+    }
+
+    fn u64(self, at: usize) -> u64 {
+        u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
+    }
+
+    fn has_meta(self) -> bool {
+        self.0[1] & (1 << 3) != 0
+    }
+
+    fn key_at(self) -> usize {
+        44 + if self.has_meta() { 16 } else { 0 } + self.u16(34)
+    }
+
+    fn value_at(self) -> usize {
+        self.key_at() + self.u16(36) + self.u16(38)
+    }
+
+    /// As it is stored. Copying this gives the same record.
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    pub(crate) fn key(self) -> &'a [u8] {
+        let at = self.key_at();
+        &self.0[at..at + self.u16(36)]
+    }
+
+    pub(crate) fn stamp(self) -> HlcStamp {
+        HlcStamp::from_u64(self.u64(2))
+    }
+
+    pub(crate) fn is_put(self) -> bool {
+        self.0[0] == WalOp::Put as u8
+    }
+
+    pub(crate) fn is_compressed(self) -> bool {
+        self.0[1] & (1 << 2) != 0
+    }
+
+    /// See [`WalRecord::erases`].
+    pub(crate) fn erases(self) -> Option<u64> {
+        (!self.is_put() && self.has_meta()).then(|| self.u64(44))
+    }
+
+    pub(crate) fn decode(self) -> WalRecord {
+        WalRecord::decode_from(self.0).expect("a view is of a whole record").0
+    }
+}
+
 /// Decoded header of a verified 4 KiB WAL frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameHeader {

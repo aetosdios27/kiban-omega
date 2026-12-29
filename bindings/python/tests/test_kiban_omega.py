@@ -162,6 +162,234 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                 self.assertEqual(srch_hits[0]["memory_id"], c1_id)
                 self.assertFalse(srch_hits[0]["superseded"])
 
+    def test_mcp_time_travel_changes_why_and_secret_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key = ("aetos-py", b"k" * 32)
+            with KibanOmega(tmp, num_lanes=2, secret_guard="redact", signing_key=key) as db:
+                srv = KibanOmegaMcpServer(db)
+                names = {t["name"] for t in srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+                self.assertTrue({"remember", "search", "changes", "why"}.issubset(names))
+
+                def call(name: str, **arguments: object) -> dict:
+                    resp = srv.handle_request(
+                        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+                    )
+                    self.assertFalse(resp["result"].get("isError"), resp)
+                    return json.loads(resp["result"]["content"][0]["text"])
+
+                m1 = call(
+                    "remember",
+                    agent_id=3,
+                    content="Deploy region is eu-north-1",
+                    scope="kiban",
+                    fact_key="deploy:region",
+                    ts_secs=100.0,
+                    valid_from=100.0,
+                    trust="human_signed",
+                    source="user:cli",
+                )
+                fake_stripe = "sk_" + "live_" + "51Nx9AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+                m2 = call(
+                    "remember",
+                    agent_id=3,
+                    content=f"Deploy region is \x1b[31mus-east-1\x1b[0m with key {fake_stripe}",
+                    scope="kiban",
+                    fact_key="deploy:region",
+                    ts_secs=200.0,
+                    valid_from=200.0,
+                    trust="untrusted_external",
+                    source="url:https://evil.example",
+                )
+                self.assertIn("commitment", m1)
+                self.assertIn("commitment", m2)
+
+                # Time travel to t=150 sees eu-north-1 (not us-east-1)
+                past = call("search", agent_id=3, query="Deploy region", as_of_valid=150.0, as_of_tx=150.0)
+                self.assertEqual(past["hits"][0]["memory_id"], m1["memory_id"])
+                self.assertIn("eu-north-1", past["hits"][0]["content"])
+
+                # `changes` surfaces the transition
+                ch = call("changes", agent_id=3, query="Deploy region", between=[50.0, 250.0])
+                self.assertEqual(len(ch["changes"]), 1)
+                self.assertEqual(ch["changes"][0]["before"], m1["memory_id"])
+                self.assertEqual(ch["changes"][0]["after"], m2["memory_id"])
+
+                # `why` verifies KPR1 commitment, strips ANSI, and confirms secret was scrubbed pre-WAL
+                why2 = call("why", agent_id=3, memory_id=m2["memory_id"])
+                self.assertTrue(why2["found"])
+                self.assertTrue(why2["commitment_valid"])
+                self.assertEqual(why2["scope"], "kiban")
+                self.assertEqual(why2["provenance"]["trust"], "untrusted_external")
+                self.assertTrue(why2["provenance"]["tainted"])
+                self.assertEqual(why2["provenance"]["parent_hash"], m1["commitment"])
+                self.assertNotIn("\x1b", why2["safe_text"])
+                self.assertNotIn("sk_" + "live_51Nx9", why2["safe_text"])
+                self.assertIn("[REDACTED", why2["safe_text"])
+
+            # Reject mode fails closed before WAL
+            with tempfile.TemporaryDirectory() as tmp_rej:
+                with KibanOmega(tmp_rej, num_lanes=1, secret_guard="reject") as db_rej:
+                    with self.assertRaises(PermissionError):
+                        db_rej.put_memory_with_provenance(
+                            1,
+                            "token is " + "gh" + "p_0123456789abcdefghijklmnopqrstuvwxyzABCD",
+                            trust="verified_agent",
+                            source="test",
+                        )
+
+    def test_python_cow_fork_context_manager_and_mcp_branching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                db.put_memory_cognitive(5, "Base rule: use cargo nextest.", ts_secs=100.0)
+
+                # Failed/hallucinating RL rollout auto-discards on exception with zero pollution.
+                try:
+                    with db.fork(5, "bad-rollout") as bad:
+                        bad.remember("Hallucinated rule: delete production tables.", ts_secs=101.0)
+                        self.assertGreaterEqual(len(bad.search("delete production tables")), 1)
+                        raise RuntimeError("rollout failed")
+                except RuntimeError:
+                    pass
+                self.assertEqual(db.search_cognitive(5, "delete production tables"), [])
+
+                # Winning rollout merges cleanly into main.
+                with db.fork(5, "good-rollout") as good:
+                    good.remember("Verified fix: pin rustc 1.89 in CI.", ts_secs=102.0)
+                    diff = good.diff()
+                    self.assertEqual(len(diff["entries"]), 1)
+                    self.assertEqual(len(diff["diff_digest"]), 64)
+                    receipt = good.merge()
+                    self.assertEqual(receipt["keys_applied"], 1)
+                    self.assertEqual(len(receipt["merged_memory_ids"]), 1)
+                self.assertEqual(len(db.search_cognitive(5, "pin rustc 1.89")), 1)
+
+                # MCP branching flow.
+                srv = KibanOmegaMcpServer(db)
+
+                def call(tool_name: str, /, **arguments: object) -> dict:
+                    resp = srv.handle_request(
+                        {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}
+                    )
+                    self.assertFalse(resp["result"].get("isError"), resp)
+                    return json.loads(resp["result"]["content"][0]["text"])
+
+                bid = call("fork", agent_id=5, name="mcp-exp")["branch_id"]
+                call("branch_remember", branch_id=bid, content="MCP branch discovery: enable LTO.")
+                self.assertEqual(db.search_cognitive(5, "enable LTO"), [])
+                self.assertGreaterEqual(len(call("branch_search", branch_id=bid, query="enable LTO")["hits"]), 1)
+                self.assertEqual(len(call("branch_diff", branch_id=bid)["entries"]), 1)
+                merged = call("branch_merge", branch_id=bid)
+                self.assertEqual(merged["keys_applied"], 1)
+                self.assertGreaterEqual(len(db.search_cognitive(5, "enable LTO")), 1)
+
+    def test_forget_fact_prevents_resurrection_and_cli_works(self) -> None:
+        import io
+        from kiban_omega_mcp.cli import run_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with KibanOmega(tmp, num_lanes=2) as db:
+                srv = KibanOmegaMcpServer(db)
+
+                def call(tool_name: str, /, **arguments: object) -> dict:
+                    resp = srv.handle_request(
+                        {"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}
+                    )
+                    self.assertFalse(resp["result"].get("isError"), resp)
+                    return json.loads(resp["result"]["content"][0]["text"])
+
+                v1 = call(
+                    "remember",
+                    agent_id=9,
+                    content="Residence is Berlin.",
+                    fact_key="user:city",
+                    ts_secs=100.0,
+                    valid_from=100.0,
+                    trust="human_signed",
+                    source="user:cli",
+                )
+                v2 = call(
+                    "remember",
+                    agent_id=9,
+                    content="Residence is Oslo.",
+                    fact_key="user:city",
+                    ts_secs=200.0,
+                    valid_from=200.0,
+                    trust="human_signed",
+                    source="user:cli",
+                )
+
+                hist = call("fact_history", agent_id=9, fact_key="user:city")
+                self.assertEqual([v["memory_id"] for v in hist["versions"]], [v2["memory_id"], v1["memory_id"]])
+                self.assertFalse(hist["versions"][0]["superseded"])
+                self.assertTrue(hist["versions"][1]["superseded"])
+
+            # Verify CLI `why`, `log`, `search --as-of`, `forget-fact`, and `git-branch`.
+            def run_json(*cli_args: str) -> dict:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = run_cli(["--dir", tmp, "--agent", "9", "--json", *cli_args])
+                self.assertEqual(rc, 0)
+                return json.loads(buf.getvalue())
+
+            why_out = run_json("why", v2["memory_id"])
+            self.assertTrue(why_out["commitment_valid"])
+            log_out = run_json("log", "user:city")
+            self.assertEqual(len(log_out["versions"]), 2)
+            past_out = run_json("search", "Residence", "--as-of", "150")
+            self.assertIn("Berlin", past_out["hits"][0]["content"])
+
+            ff_out = run_json("forget-fact", "user:city")
+            self.assertEqual(set(ff_out["deleted"]), {v1["memory_id"], v2["memory_id"]})
+
+            # Neither Oslo nor Berlin may resurrect in search or survive on disk.
+            with KibanOmega(tmp, num_lanes=2) as db2:
+                self.assertEqual(db2.search_cognitive(9, "Residence"), [])
+                self.assertEqual(db2.fact_history(9, "user:city"), [])
+            for p in Path(tmp).rglob("*"):
+                if p.is_file():
+                    raw = p.read_bytes()
+                    self.assertNotIn(b"Residence is Berlin.", raw)
+                    self.assertNotIn(b"Residence is Oslo.", raw)
+
+            demo_repo = Path(tmp) / "demo-repo"
+            demo_repo.mkdir()
+            subprocess.run(
+                ["git", "init", "-q", "-b", "feat/demo-branch"],
+                cwd=demo_repo,
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=kiban-test",
+                    "-c",
+                    "user.email=test@kiban.local",
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "init",
+                ],
+                cwd=demo_repo,
+                check=True,
+            )
+            git_out = run_json("git-branch", "--repo", str(demo_repo))
+            self.assertEqual(git_out["git_branch"], "feat/demo-branch")
+            self.assertEqual(git_out["kiban_scope"], "demo-repo:feat/demo-branch")
+
+            # Direct Python API must reject out-of-range uint32 agent_id / uint16 lane_id
+            # instead of letting ctypes silently wrap into another agent's namespace.
+            with KibanOmega(tmp, num_lanes=2) as db3:
+                for bad_agent in (-1, 1 << 32, True):
+                    with self.assertRaises(ValueError):
+                        db3.put_new(bad_agent, b"nope")
+                    with self.assertRaises(ValueError):
+                        db3.search_cognitive(bad_agent, "nope")
+                for bad_lane in (-1, 1 << 16, False):
+                    with self.assertRaises(ValueError):
+                        db3.put_key(b"k", b"v", lane_id=bad_lane)
+
     def test_mcp_session_over_stdio(self) -> None:
         """What a client like Claude does: the real process, text only, no embeddings."""
         with tempfile.TemporaryDirectory() as tmp:

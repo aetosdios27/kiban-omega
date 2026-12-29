@@ -121,8 +121,8 @@ impl ValueBatch {
 }
 
 fn check_key(key: &[u8]) -> io::Result<()> {
-    if key.starts_with(COGNITIVE_WAL_PREFIX) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved cognitive key"));
+    if crate::db::is_reserved_internal_key(key) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "reserved internal key"));
     }
     Ok(())
 }
@@ -497,7 +497,9 @@ mod drain {
             for at in 0..self.ordered.len() {
                 let mut pairs = Vec::new();
                 self.ordered[at].state.read().unwrap().range(&[], None, usize::MAX, &mut pairs);
-                pairs.retain(|(k, _)| !k.starts_with(COGNITIVE_WAL_PREFIX));
+                pairs.retain(|(k, _)| {
+                    !k.starts_with(COGNITIVE_WAL_PREFIX) && !k.starts_with(crate::db::BTX_PREFIX)
+                });
                 if pairs.is_empty() {
                     continue;
                 }
@@ -801,7 +803,9 @@ impl<B: StorageBackend> KibanOmega<B> {
             let next = (!done).then(|| [keys.last().expect("else there is no end"), &[0][..]].concat());
             // Each hot entry can hide one cold one, so this is enough for `want` results.
             let cold = self.cold().range(&from, next.as_deref().or(end), want.saturating_add(keys.len()));
-            let cold = cold.into_iter().filter(|(k, _)| !k.starts_with(COGNITIVE_WAL_PREFIX));
+            let cold = cold.into_iter().filter(|(k, _)| {
+                !k.starts_with(COGNITIVE_WAL_PREFIX) && !k.starts_with(crate::db::BTX_PREFIX)
+            });
             let mut cold = cold.peekable();
             for (i, k) in keys.drain(..).enumerate() {
                 let found = values.found(i);

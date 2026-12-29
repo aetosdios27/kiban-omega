@@ -18,6 +18,7 @@ use kiban_omega::retrieval::anchor_verify::{
     AbstentionDecision, ConstraintSchema, PredicateRule, Reason,
 };
 use kiban_omega::retrieval::session_burst::TypedCoverageConfig;
+use kiban_omega::security::{ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier};
 use kiban_omega::wal::{CausalTokenVec, Durability, DurabilityToken, FileBackend, MAX_CAUSAL_LANES};
 
 /// Opaque database handle exposed over the C ABI.
@@ -33,6 +34,7 @@ pub enum KoStatus {
     ErrInvalidArg = -1,
     ErrIo = -2,
     ErrCorrupt = -3,
+    ErrDenied = -4,
     ErrPanic = -99,
 }
 
@@ -102,6 +104,73 @@ pub unsafe extern "C" fn ko_open(
 
 pub const KO_OPEN_PARITY: u32 = 1;
 pub const KO_OPEN_LOW_MEMORY: u32 = 2;
+
+pub const KO_SECRET_GUARD_OFF: u32 = 0;
+pub const KO_SECRET_GUARD_REDACT: u32 = 1;
+pub const KO_SECRET_GUARD_REJECT: u32 = 2;
+
+/// Like [`ko_open_flags`], with explicit pre-WAL secret-guard mode and optional 32-byte signing
+/// key for keyed BLAKE3 `KPR1` provenance commitments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_open_secure(
+    dir_utf8: *const c_char,
+    num_lanes: u32,
+    flags: u32,
+    secret_guard_mode: u32,
+    signer_id_utf8: *const c_char,
+    signing_key_32: *const u8,
+    out_db: *mut *mut KoDb,
+) -> KoStatus {
+    guard(|| {
+        if flags & !(KO_OPEN_PARITY | KO_OPEN_LOW_MEMORY) != 0 {
+            return KoStatus::ErrInvalidArg;
+        }
+        if dir_utf8.is_null() || out_db.is_null() || num_lanes == 0 {
+            return KoStatus::ErrInvalidArg;
+        }
+        let secret_guard = match secret_guard_mode {
+            KO_SECRET_GUARD_OFF => SecretGuardMode::Off,
+            KO_SECRET_GUARD_REDACT => SecretGuardMode::Redact,
+            KO_SECRET_GUARD_REJECT => SecretGuardMode::Reject,
+            _ => return KoStatus::ErrInvalidArg,
+        };
+        let signing_key = match (signer_id_utf8.is_null(), signing_key_32.is_null()) {
+            (true, true) => None,
+            (false, false) => {
+                let Ok(id) = unsafe { CStr::from_ptr(signer_id_utf8) }.to_str() else {
+                    return KoStatus::ErrInvalidArg;
+                };
+                if id.is_empty() {
+                    return KoStatus::ErrInvalidArg;
+                }
+                let raw = unsafe { slice::from_raw_parts(signing_key_32, 32) };
+                let mut key = [0u8; 32];
+                key.copy_from_slice(raw);
+                Some(SigningKey::new(id, key))
+            }
+            _ => return KoStatus::ErrInvalidArg,
+        };
+        let Ok(path_str) = unsafe { CStr::from_ptr(dir_utf8) }.to_str() else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let opts = KibanOmegaOptions {
+            num_lanes: (num_lanes as usize).min(MAX_CAUSAL_LANES),
+            enable_parity: flags & KO_OPEN_PARITY != 0,
+            low_memory: flags & KO_OPEN_LOW_MEMORY != 0,
+            secret_guard,
+            signing_key,
+            ..KibanOmegaOptions::default()
+        };
+        match KibanOmega::open(Path::new(path_str), opts) {
+            Ok(inner) => {
+                let boxed = Box::new(KoDb { inner });
+                unsafe { *out_db = Box::into_raw(boxed) };
+                KoStatus::Ok
+            }
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
 
 /// Like [`ko_open`], with any of the `KO_OPEN_*` flags. [`KO_OPEN_LOW_MEMORY`] is
 /// [`KibanOmegaOptions::low_memory`].
@@ -456,13 +525,13 @@ pub unsafe extern "C" fn ko_output_gate(
     out_was_already_durable: *mut c_int,
 ) -> KoStatus {
     guard(|| {
-        if db.is_null() || (num_lanes > 0 && lane_lsns.is_null()) {
+        if db.is_null() || (num_lanes > 0 && lane_lsns.is_null()) || num_lanes > MAX_CAUSAL_LANES {
             return KoStatus::ErrInvalidArg;
         }
         let db = unsafe { &*db };
         let mut causal = CausalTokenVec::empty();
         if num_lanes > 0 {
-            let slice = unsafe { slice::from_raw_parts(lane_lsns, num_lanes.min(MAX_CAUSAL_LANES)) };
+            let slice = unsafe { slice::from_raw_parts(lane_lsns, num_lanes) };
             for (i, &lsn) in slice.iter().enumerate() {
                 causal.lsns[i] = lsn;
             }
@@ -1314,8 +1383,703 @@ pub unsafe extern "C" fn ko_put_memory_scoped(
                 }
                 KoStatus::Ok
             }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => KoStatus::ErrDenied,
             Err(_) => KoStatus::ErrIo,
         }
+    })
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn trust_name(t: TrustTier) -> &'static str {
+    match t {
+        TrustTier::UntrustedExternal => "untrusted_external",
+        TrustTier::TaintedSession => "tainted_session",
+        TrustTier::VerifiedAgent => "verified_agent",
+        TrustTier::HumanSigned => "human_signed",
+    }
+}
+
+/// Stores a scoped, bitemporal cognitive memory with tamper-evident `KPR1` provenance.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_put_memory_with_provenance(
+    db: *mut KoDb,
+    agent_id: u32,
+    scope: *const c_char,
+    text_ptr: *const u8,
+    text_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    entities_csv: *const c_char,
+    lambda: f64,
+    s0: f64,
+    t0: f64,
+    fact_key: *const c_char,
+    valid_from: f64,
+    valid_to: f64,
+    tx_time: f64,
+    trust_tier: u8,
+    branch_id: u64,
+    source_utf8: *const c_char,
+    out_id: *mut KoMemoryId,
+    out_token: *mut KoDurabilityToken,
+    out_commitment_32: *mut u8,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (text_len > 0 && text_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_id.is_null()
+            || out_token.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let Some(trust) = TrustTier::from_u8(trust_tier) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let db = unsafe { &*db };
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(text_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let fk_opt = match unsafe { parse_cstr_opt(fact_key) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let scope = match unsafe { parse_cstr_opt(scope) } {
+            Ok(v) => v.unwrap_or(""),
+            Err(status) => return status,
+        };
+        let source = match unsafe { parse_cstr_opt(source_utf8) } {
+            Ok(v) => v.unwrap_or(""),
+            Err(status) => return status,
+        };
+        let bt = kiban_omega::cognitive::Bitemporal {
+            valid_from,
+            valid_to,
+            tx_time,
+        };
+        let draft = ProvenanceDraft::new(trust, source).with_branch(branch_id);
+        let res = match unsafe {
+            with_csv_cstr_refs(entities_csv, |ent_refs| {
+                db.inner.put_memory_with_provenance(
+                    agent_id, scope, text, emb, ent_refs, lambda, s0, t0, fk_opt, bt, draft,
+                )
+            })
+        } {
+            Ok(r) => r,
+            Err(status) => return status,
+        };
+        match res {
+            Ok((id, tok, prov)) => {
+                unsafe {
+                    *out_id = id.into();
+                    *out_token = KoDurabilityToken {
+                        lane_id: tok.lane_id,
+                        lsn: tok.lsn,
+                    };
+                    if !out_commitment_32.is_null() {
+                        std::ptr::copy_nonoverlapping(prov.commitment.as_ptr(), out_commitment_32, 32);
+                    }
+                }
+                KoStatus::Ok
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => KoStatus::ErrDenied,
+            Err(_) => KoStatus::ErrIo,
+        }
+    })
+}
+
+/// Returns `kiban why` (`blame_memory`) as a caller-freed UTF-8 JSON buffer (`ko_free_buf`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_blame_memory_json(
+    db: *mut KoDb,
+    agent_id: u32,
+    id: KoMemoryId,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let Some(report) = db.inner.blame_memory(agent_id, id.into()) else {
+            return KoStatus::NotFound;
+        };
+        use std::fmt::Write;
+        let mut json = String::with_capacity(256);
+        let _ = write!(
+            json,
+            "{{\"agent_id\":{},\"memory_id\":\"{:032x}\",\"safe_text\":",
+            report.agent_id, report.memory_id.0
+        );
+        push_json_str(&mut json, &report.safe_text);
+        json.push_str(",\"scope\":");
+        push_json_str(&mut json, &report.scope);
+        json.push_str(",\"fact_key\":");
+        match &report.fact_key {
+            Some(fk) => push_json_str(&mut json, fk),
+            None => json.push_str("null"),
+        }
+        let fmt_f64 = |v: f64| {
+            if v.is_finite() {
+                format!("{v}")
+            } else {
+                "null".to_string()
+            }
+        };
+        let _ = write!(
+            json,
+            ",\"valid_from\":{},\"valid_to\":{},\"tx_time\":{},\"superseded\":{},\"commitment_valid\":",
+            fmt_f64(report.bitemporal.valid_from),
+            fmt_f64(report.bitemporal.valid_to),
+            fmt_f64(report.bitemporal.tx_time),
+            report.superseded
+        );
+        match report.commitment_valid {
+            Some(v) => json.push_str(if v { "true" } else { "false" }),
+            None => json.push_str("null"),
+        }
+        json.push_str(",\"provenance\":");
+        match &report.provenance {
+            Some(p) => {
+                let _ = write!(
+                    json,
+                    "{{\"trust\":\"{}\",\"tainted\":{},\"branch_id\":{},\"source\":",
+                    trust_name(p.trust),
+                    p.trust.is_tainted(),
+                    p.branch_id
+                );
+                push_json_str(&mut json, &p.source);
+                let _ = write!(
+                    json,
+                    ",\"source_hash\":\"{}\",\"parent_hash\":\"{}\",\"signer_id\":",
+                    hex32(&p.source_hash),
+                    hex32(&p.parent_hash)
+                );
+                push_json_str(&mut json, &p.signer_id);
+                let _ = write!(json, ",\"commitment\":\"{}\"}}", hex32(&p.commitment));
+            }
+            None => json.push_str("null"),
+        }
+        json.push('}');
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
+    })
+}
+
+fn map_io_err(err: &std::io::Error) -> KoStatus {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => KoStatus::NotFound,
+        std::io::ErrorKind::PermissionDenied => KoStatus::ErrDenied,
+        std::io::ErrorKind::InvalidInput => KoStatus::ErrInvalidArg,
+        std::io::ErrorKind::InvalidData => KoStatus::ErrCorrupt,
+        _ => KoStatus::ErrIo,
+    }
+}
+
+/// Forks an `O(1)` copy-on-write speculative memory branch for `agent_id`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_fork_memory_branch(
+    db: *mut KoDb,
+    agent_id: u32,
+    name_utf8: *const c_char,
+    out_branch_id: *mut u64,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_branch_id.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let name = match unsafe { parse_cstr_opt(name_utf8) } {
+            Ok(v) => v.unwrap_or("fork"),
+            Err(status) => return status,
+        };
+        let db = unsafe { &*db };
+        let id = db.inner.fork_memory_branch(agent_id, name);
+        unsafe { *out_branch_id = id };
+        KoStatus::Ok
+    })
+}
+
+/// Writes a cognitive memory onto an isolated CoW branch (pre-WAL secret guard still enforced).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_put_memory_on_branch(
+    db: *mut KoDb,
+    branch_id: u64,
+    scope: *const c_char,
+    text_ptr: *const u8,
+    text_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    entities_csv: *const c_char,
+    lambda: f64,
+    s0: f64,
+    t0: f64,
+    fact_key: *const c_char,
+    valid_from: f64,
+    valid_to: f64,
+    tx_time: f64,
+    trust_tier: u8,
+    source_utf8: *const c_char,
+    out_id: *mut KoMemoryId,
+    out_commitment_32: *mut u8,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (text_len > 0 && text_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || out_id.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let Some(trust) = TrustTier::from_u8(trust_tier) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let db = unsafe { &*db };
+        let text_bytes = if text_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(text_ptr, text_len) }
+        };
+        let Ok(text) = std::str::from_utf8(text_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let fk_opt = match unsafe { parse_cstr_opt(fact_key) } {
+            Ok(v) => v,
+            Err(status) => return status,
+        };
+        let scope = match unsafe { parse_cstr_opt(scope) } {
+            Ok(v) => v.unwrap_or(""),
+            Err(status) => return status,
+        };
+        let source = match unsafe { parse_cstr_opt(source_utf8) } {
+            Ok(v) => v.unwrap_or("branch"),
+            Err(status) => return status,
+        };
+        let bt = kiban_omega::cognitive::Bitemporal {
+            valid_from,
+            valid_to,
+            tx_time,
+        };
+        let draft = ProvenanceDraft::new(trust, source).with_branch(branch_id);
+        let res = match unsafe {
+            with_csv_cstr_refs(entities_csv, |ent_refs| {
+                db.inner.put_memory_on_branch(
+                    branch_id, scope, text, emb, ent_refs, lambda, s0, t0, fk_opt, bt, draft,
+                )
+            })
+        } {
+            Ok(r) => r,
+            Err(status) => return status,
+        };
+        match res {
+            Ok((id, prov)) => {
+                unsafe {
+                    *out_id = id.into();
+                    if !out_commitment_32.is_null() {
+                        std::ptr::copy_nonoverlapping(prov.commitment.as_ptr(), out_commitment_32, 32);
+                    }
+                }
+                KoStatus::Ok
+            }
+            Err(e) => map_io_err(&e),
+        }
+    })
+}
+
+/// Branch-aware hybrid cognitive search (`main` minus branch tombstones UNION branch overlay).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_search_memory_branch_into(
+    db: *mut KoDb,
+    branch_id: u64,
+    query_ptr: *const u8,
+    query_len: usize,
+    emb_ptr: *const f32,
+    emb_len: usize,
+    now_t: f64,
+    k: usize,
+    out_buf: *mut KoCognitiveHit,
+    cap: usize,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null()
+            || (query_len > 0 && query_ptr.is_null())
+            || (emb_len > 0 && emb_ptr.is_null())
+            || (cap > 0 && out_buf.is_null())
+            || out_len.is_null()
+        {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let q_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(query_ptr, query_len) }
+        };
+        let Ok(query) = std::str::from_utf8(q_bytes) else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let emb = if emb_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(emb_ptr, emb_len) }
+        };
+        let weights = kiban_omega::cognitive::HybridWeights::default();
+        let hits = match db
+            .inner
+            .search_memory_branch(branch_id, query, emb, now_t, k, weights)
+        {
+            Ok(h) => h,
+            Err(e) => return map_io_err(&e),
+        };
+        let n = hits.len().min(cap);
+        for (i, h) in hits.into_iter().take(n).enumerate() {
+            unsafe {
+                *out_buf.add(i) = KoCognitiveHit {
+                    memory_id: h.memory_id.into(),
+                    score: h.score,
+                    semantic_score: h.semantic_score,
+                    lexical_score: h.lexical_score,
+                    graph_score: h.graph_score,
+                    temporal_score: h.temporal_score,
+                    superseded: i32::from(h.superseded),
+                };
+            }
+        }
+        unsafe { *out_len = n };
+        KoStatus::Ok
+    })
+}
+
+/// Returns algebraic branch diff against `main` as caller-freed UTF-8 JSON (`ko_free_buf`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_diff_memory_branch_json(
+    db: *mut KoDb,
+    branch_id: u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let diff = match db.inner.diff_memory_branch(branch_id) {
+            Ok(d) => d,
+            Err(e) => return map_io_err(&e),
+        };
+        use kiban_omega::branch::DiffKind;
+        use std::fmt::Write;
+        let mut json = String::with_capacity(256);
+        let _ = write!(
+            json,
+            "{{\"source_branch\":{},\"target_branch\":{},\"diff_digest\":\"{}\",\"iblt_symbols_used\":{},\"entries\":[",
+            diff.source_branch,
+            diff.target_branch,
+            hex32(&diff.diff_digest),
+            diff.iblt_symbols_used
+        );
+        for (i, e) in diff.entries.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let kind = match e.kind {
+                DiffKind::Added => "added",
+                DiffKind::Removed => "removed",
+                DiffKind::Modified => "modified",
+            };
+            let _ = write!(
+                json,
+                "{{\"memory_id\":\"{:032x}\",\"kind\":\"{}\",\"text_preview\":",
+                e.memory_id.0, kind
+            );
+            push_json_str(&mut json, &e.text_preview);
+            json.push_str(",\"fact_key\":");
+            match &e.fact_key {
+                Some(fk) => push_json_str(&mut json, fk),
+                None => json.push_str("null"),
+            }
+            json.push_str(",\"trust\":");
+            match e.trust {
+                Some(t) => push_json_str(&mut json, trust_name(t)),
+                None => json.push_str("null"),
+            }
+            json.push('}');
+        }
+        json.push_str("]}");
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
+    })
+}
+
+/// Merges a speculative branch into `main` via join-semilattice and returns outcome JSON.
+/// Fails closed (`KO_ERR_DENIED`) for tainted branches.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_merge_memory_branch_json(
+    db: *mut KoDb,
+    branch_id: u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let outcome = match db.inner.merge_memory_branch(branch_id) {
+            Ok(o) => o,
+            Err(e) => return map_io_err(&e),
+        };
+        use std::fmt::Write;
+        let mut json = String::with_capacity(256);
+        let _ = write!(
+            json,
+            "{{\"branch_id\":{},\"keys_applied\":{},\"keys_superseded\":{},\"tombstones_applied\":{},\"merged_memory_ids\":[",
+            outcome.branch_id,
+            outcome.keys_applied,
+            outcome.keys_superseded,
+            outcome.tombstones_applied
+        );
+        for (i, id) in outcome.merged_memory_ids.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let _ = write!(json, "\"{:032x}\"", id.0);
+        }
+        json.push_str("]}");
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
+    })
+}
+
+/// Discards an unmerged branch without touching `main` or its WAL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_discard_memory_branch(db: *mut KoDb, branch_id: u64) -> KoStatus {
+    guard(|| {
+        if db.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        match db.inner.discard_memory_branch(branch_id) {
+            Ok(()) => KoStatus::Ok,
+            Err(e) => map_io_err(&e),
+        }
+    })
+}
+
+/// Lists active unmerged branches for `agent_id` as caller-freed UTF-8 JSON (`ko_free_buf`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_list_memory_branches_json(
+    db: *mut KoDb,
+    agent_id: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let db = unsafe { &*db };
+        let branches = db.inner.list_memory_branches(agent_id);
+        use kiban_omega::branch::BranchKind;
+        use std::fmt::Write;
+        let mut json = String::from("[");
+        for (i, b) in branches.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let (kind, tainted) = match &b.kind {
+                BranchKind::Main => ("main", false),
+                BranchKind::Speculative => ("speculative", false),
+                BranchKind::Tainted { .. } => ("tainted", true),
+            };
+            let _ = write!(
+                json,
+                "{{\"branch_id\":{},\"agent_id\":{},\"name\":",
+                b.branch_id, b.agent_id
+            );
+            push_json_str(&mut json, &b.name);
+            let _ = write!(
+                json,
+                ",\"parent_branch_id\":{},\"kind\":\"{}\",\"tainted\":{},\"delta_count\":{},\"lthash\":\"{}\"}}",
+                b.parent_branch_id,
+                kind,
+                tainted,
+                b.delta_count,
+                hex32(&b.lthash_bytes)
+            );
+        }
+        json.push(']');
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
+    })
+}
+
+fn push_blame_report_json(json: &mut String, report: &kiban_omega::security::BlameReport) {
+    use std::fmt::Write;
+    let _ = write!(
+        json,
+        "{{\"agent_id\":{},\"memory_id\":\"{:032x}\",\"safe_text\":",
+        report.agent_id, report.memory_id.0
+    );
+    push_json_str(json, &report.safe_text);
+    json.push_str(",\"scope\":");
+    push_json_str(json, &report.scope);
+    json.push_str(",\"fact_key\":");
+    match &report.fact_key {
+        Some(fk) => push_json_str(json, fk),
+        None => json.push_str("null"),
+    }
+    let fmt_f64 = |v: f64| {
+        if v.is_finite() {
+            format!("{v}")
+        } else {
+            "null".to_string()
+        }
+    };
+    let _ = write!(
+        json,
+        ",\"valid_from\":{},\"valid_to\":{},\"tx_time\":{},\"superseded\":{},\"commitment_valid\":",
+        fmt_f64(report.bitemporal.valid_from),
+        fmt_f64(report.bitemporal.valid_to),
+        fmt_f64(report.bitemporal.tx_time),
+        report.superseded
+    );
+    match report.commitment_valid {
+        Some(v) => json.push_str(if v { "true" } else { "false" }),
+        None => json.push_str("null"),
+    }
+    json.push_str(",\"provenance\":");
+    match &report.provenance {
+        Some(p) => {
+            let _ = write!(
+                json,
+                "{{\"trust\":\"{}\",\"tainted\":{},\"branch_id\":{},\"source\":",
+                trust_name(p.trust),
+                p.trust.is_tainted(),
+                p.branch_id
+            );
+            push_json_str(json, &p.source);
+            let _ = write!(
+                json,
+                ",\"source_hash\":\"{}\",\"parent_hash\":\"{}\",\"signer_id\":",
+                hex32(&p.source_hash),
+                hex32(&p.parent_hash)
+            );
+            push_json_str(json, &p.signer_id);
+            let _ = write!(json, ",\"commitment\":\"{}\"}}", hex32(&p.commitment));
+        }
+        None => json.push_str("null"),
+    }
+    json.push('}');
+}
+
+/// Deletes EVERY version of `fact_key` for `agent_id` and purges disk bytes (no resurrection).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_forget_fact_json(
+    db: *mut KoDb,
+    agent_id: u32,
+    fact_key_utf8: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || fact_key_utf8.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let Ok(fk) = unsafe { CStr::from_ptr(fact_key_utf8) }.to_str() else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let db = unsafe { &*db };
+        let deleted = match db.inner.forget_fact(agent_id, fk) {
+            Ok(ids) => ids,
+            Err(e) => return map_io_err(&e),
+        };
+        use std::fmt::Write;
+        let mut json = String::from("{\"deleted\":[");
+        for (i, id) in deleted.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let _ = write!(json, "\"{:032x}\"", id.0);
+        }
+        json.push_str("]}");
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
+    })
+}
+
+/// Returns every version of `fact_key` (newest first) with verified `KPR1` provenance as JSON.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ko_fact_history_json(
+    db: *mut KoDb,
+    agent_id: u32,
+    fact_key_utf8: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> KoStatus {
+    guard(|| {
+        if db.is_null() || fact_key_utf8.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return KoStatus::ErrInvalidArg;
+        }
+        let Ok(fk) = unsafe { CStr::from_ptr(fact_key_utf8) }.to_str() else {
+            return KoStatus::ErrInvalidArg;
+        };
+        let db = unsafe { &*db };
+        let reports = db.inner.fact_history(agent_id, fk);
+        let mut json = String::from("[");
+        for (i, r) in reports.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            push_blame_report_json(&mut json, r);
+        }
+        json.push(']');
+        export_bytes(json.into_bytes(), out_ptr, out_len);
+        KoStatus::Ok
     })
 }
 

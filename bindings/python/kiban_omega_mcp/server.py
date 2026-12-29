@@ -25,7 +25,9 @@ INSTRUCTIONS = (
     "changes. It holds what the user told you in earlier sessions: preferences, rules, things "
     "not to touch, decisions. They expect you to know these and will not mention them, and "
     "without looking you cannot tell that you are missing one. When they tell you something "
-    "that will matter in later sessions, `remember` it. Memories can be out of date."
+    "that will matter in later sessions, `remember` it (with `scope` for project memories and "
+    "`fact_key` for mutable facts). Use `as_of_valid`/`as_of_tx` on `search` for time travel, "
+    "`changes` for what changed over time, and `why` to inspect cryptographic provenance."
 )
 
 # Importance and age decide between memories that match equally well. With the default weight,
@@ -55,7 +57,7 @@ def _count(default: int) -> Dict[str, Any]:
     return {"type": "integer", "default": default, "minimum": 1, "maximum": MAX_RESULTS}
 
 
-def _tool(name: str, description: str, required: List[str], **properties: Any) -> Dict[str, Any]:
+def _tool(name: str, description: str, required: List[str], /, **properties: Any) -> Dict[str, Any]:
     schema = {"type": "object", "properties": properties, "required": required}
     return {"name": name, "description": description, "inputSchema": schema}
 
@@ -79,6 +81,31 @@ TOOLS = [
             "description": "For a fact that can change, a fixed name such as 'user:city'. A newer "
             "memory with the same name replaces the older one in search.",
         },
+        scope={
+            "type": "string",
+            "description": "Optional project/workspace scope name (e.g. 'kiban').",
+        },
+        valid_from={
+            "type": "number",
+            "description": "Optional Unix timestamp when this fact started being true.",
+        },
+        valid_to={
+            "type": "number",
+            "description": "Optional Unix timestamp when this fact stopped being true.",
+        },
+        tx_time={
+            "type": "number",
+            "description": "Optional Unix timestamp when this fact was recorded.",
+        },
+        trust={
+            "type": "string",
+            "enum": ["untrusted_external", "tainted_session", "verified_agent", "human_signed"],
+            "description": "Optional trust tier for tamper-evident KPR1 provenance.",
+        },
+        source={
+            "type": "string",
+            "description": "Optional provenance origin descriptor (e.g. 'user:cli', 'url:...').",
+        },
         importance={"type": "number", "default": 1.0, "description": "Relative to the others."},
         embedding=_EMBEDDING,
     ),
@@ -86,12 +113,98 @@ TOOLS = [
         "search",
         "Look here before the first answer of a session. Finds what the user told you in earlier "
         "ones, by what it says. Best match first; the last ones may have little to do with the "
-        "query. `superseded` means a newer version of that fact exists.",
+        "query. `superseded` means a newer version of that fact exists. Pass `as_of_valid` or "
+        "`as_of_tx` to time-travel to what was true or known at an earlier timestamp.",
         ["query"],
         query={"type": "string"},
         agent_id=_AGENT,
         k=_count(10),
+        as_of_valid={
+            "type": "number",
+            "description": "Unix timestamp: return what was true in the world at this time.",
+        },
+        as_of_tx={
+            "type": "number",
+            "description": "Unix timestamp: return only what was known by this recording time.",
+        },
+        valid_between={
+            "type": "array",
+            "items": {"type": ["number", "null"]},
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Optional [start, end] Unix timestamp window for interval overlap.",
+        },
         embedding=_EMBEDDING,
+    ),
+    _tool(
+        "changes",
+        "Show how versioned facts (memories sharing a `fact_key`) changed over time.",
+        ["query"],
+        query={"type": "string"},
+        agent_id=_AGENT,
+        k=_count(10),
+        between={
+            "type": "array",
+            "items": {"type": ["number", "null"]},
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Optional [start, end] Unix timestamp bounds.",
+        },
+        embedding=_EMBEDDING,
+    ),
+    _tool(
+        "why",
+        "Inspect a memory's tamper-evident KPR1 provenance, trust tier, scope, bitemporal "
+        "coordinates, and cryptographic commitment verification.",
+        ["memory_id"],
+        memory_id={"type": "string", "description": "32 hex digits, as returned by other tools."},
+        agent_id=_AGENT,
+    ),
+    _tool(
+        "fork",
+        "Fork an O(1) copy-on-write speculative memory branch isolated from main.",
+        [],
+        agent_id=_AGENT,
+        name={"type": "string", "default": "fork", "description": "Short label for this branch."},
+    ),
+    _tool(
+        "branch_remember",
+        "Write a memory onto an isolated branch without touching main until merged.",
+        ["branch_id", "content"],
+        branch_id={"type": "integer"},
+        content={"type": "string"},
+        scope={"type": "string"},
+        fact_key={"type": "string"},
+        entities={"type": "array", "items": {"type": "string"}},
+        importance={"type": "number", "default": 1.0},
+        embedding=_EMBEDDING,
+    ),
+    _tool(
+        "branch_search",
+        "Search main + an unmerged branch's isolated overlay together.",
+        ["branch_id", "query"],
+        branch_id={"type": "integer"},
+        query={"type": "string"},
+        k=_count(10),
+        embedding=_EMBEDDING,
+    ),
+    _tool(
+        "branch_diff",
+        "Inspect the exact algebraic diff and diff_digest of an unmerged branch against main.",
+        ["branch_id"],
+        branch_id={"type": "integer"},
+    ),
+    _tool(
+        "branch_merge",
+        "Merge a speculative branch into durable main via join-semilattice.",
+        ["branch_id"],
+        branch_id={"type": "integer"},
+    ),
+    _tool(
+        "branch_discard",
+        "Discard an unmerged branch without polluting main.",
+        ["branch_id"],
+        branch_id={"type": "integer"},
     ),
     _tool(
         "recent",
@@ -117,10 +230,26 @@ TOOLS = [
     ),
     _tool(
         "forget",
-        "Delete memories for good, from search and from the disk. This cannot be undone. Pass "
-        "several ids at once rather than calling it repeatedly.",
+        "Delete specific memory ids from search and from disk. Note: deleting only the newest "
+        "version of a versioned `fact_key` reverts to its earlier version; use `forget_fact` to "
+        "erase every version of a fact permanently.",
         ["memory_ids"],
         memory_ids={"type": "array", "items": {"type": "string"}, "minItems": 1},
+        agent_id=_AGENT,
+    ),
+    _tool(
+        "forget_fact",
+        "Erase EVERY version of a `fact_key` from search and purge all bytes from disk so no "
+        "earlier superseded value can resurface.",
+        ["fact_key"],
+        fact_key={"type": "string"},
+        agent_id=_AGENT,
+    ),
+    _tool(
+        "fact_history",
+        "Return the complete bitemporal & KPR1 provenance timeline of a `fact_key`, newest first.",
+        ["fact_key"],
+        fact_key={"type": "string"},
         agent_id=_AGENT,
     ),
     _tool("sync", "Wait until everything written so far is on disk.", []),
@@ -196,10 +325,21 @@ class KibanOmegaMcpServer:
         self.tools: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "remember": self._remember,
             "search": self._search,
+            "changes": self._changes,
+            "why": self._why,
+            "blame": self._why,
+            "fork": self._fork,
+            "branch_remember": self._branch_remember,
+            "branch_search": self._branch_search,
+            "branch_diff": lambda args: self.db.diff_memory_branch(int(args["branch_id"])),
+            "branch_merge": lambda args: self.db.merge_memory_branch(int(args["branch_id"])),
+            "branch_discard": self._branch_discard,
             "recent": lambda args: self._listed(self.db.recent_for_agent, args),
             "top_important": lambda args: self._listed(self.db.top_important, args),
             "recall_by_id": self._recall,
             "forget": self._forget,
+            "forget_fact": self._forget_fact,
+            "fact_history": self._fact_history,
             "sync": self._sync,
             "stats": lambda args: self.db.stats(),
             # Earlier names.
@@ -259,7 +399,7 @@ class KibanOmegaMcpServer:
             text = str(e)
         except KeyError as e:
             text = f"missing argument: {e.args[0]}"
-        except (KibanOmegaError, TypeError, ValueError, OverflowError) as e:
+        except (KibanOmegaError, PermissionError, TypeError, ValueError, OverflowError) as e:
             text = f"{type(e).__name__}: {e}"
         result: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
         if failed:
@@ -329,6 +469,12 @@ class KibanOmegaMcpServer:
         if not content.strip():
             raise ToolError("content is empty")
         ts_secs, fact_key = args.get("ts_secs"), args.get("fact_key")
+        scope = args.get("scope")
+        valid_from = args.get("valid_from")
+        valid_to = args.get("valid_to")
+        tx_time = args.get("tx_time")
+        trust = args.get("trust")
+        source = args.get("source")
         agent_id, embedding = _agent_id(args), self._given_embedding(args)
         if self.embedder:
             with self.aside():
@@ -336,20 +482,46 @@ class KibanOmegaMcpServer:
             if made:
                 self._use_model()
                 embedding = made[0]
-        mem_id, tok = self.db.put_memory_cognitive(
-            agent_id,
-            content,
-            embedding=embedding,
-            entities=_strings(args, "entities"),
-            decay_lambda=float(args.get("lambda", 1e-5)),
-            importance=float(args.get("importance", 1.0)),
-            ts_secs=None if ts_secs is None else float(ts_secs),
-            fact_key=None if fact_key is None else str(fact_key),
-        )
+        commitment: Optional[str] = None
+        if trust is not None or source is not None:
+            mem_id, tok, commitment = self.db.put_memory_with_provenance(
+                agent_id,
+                content,
+                trust="verified_agent" if trust is None else str(trust),
+                source="mcp" if source is None else str(source),
+                scope=None if scope is None else str(scope),
+                embedding=embedding,
+                entities=_strings(args, "entities"),
+                decay_lambda=float(args.get("lambda", 1e-5)),
+                importance=float(args.get("importance", 1.0)),
+                ts_secs=None if ts_secs is None else float(ts_secs),
+                fact_key=None if fact_key is None else str(fact_key),
+                valid_from=None if valid_from is None else float(valid_from),
+                valid_to=None if valid_to is None else float(valid_to),
+                tx_time=None if tx_time is None else float(tx_time),
+            )
+        else:
+            mem_id, tok = self.db.put_memory_cognitive(
+                agent_id,
+                content,
+                embedding=embedding,
+                entities=_strings(args, "entities"),
+                decay_lambda=float(args.get("lambda", 1e-5)),
+                importance=float(args.get("importance", 1.0)),
+                ts_secs=None if ts_secs is None else float(ts_secs),
+                fact_key=None if fact_key is None else str(fact_key),
+                valid_from=None if valid_from is None else float(valid_from),
+                valid_to=None if valid_to is None else float(valid_to),
+                tx_time=None if tx_time is None else float(tx_time),
+                scope=None if scope is None else str(scope),
+            )
         self._record_causal(tok)
         if self.to_embed is not None and not embedding:
             self.to_embed.append((agent_id, mem_id))
-        return {"memory_id": mem_id.to_hex()}
+        out: Dict[str, Any] = {"memory_id": mem_id.to_hex()}
+        if commitment is not None:
+            out["commitment"] = commitment
+        return out
 
     def _search(self, args: Dict[str, Any]) -> Dict[str, Any]:
         agent_id, embedding = _agent_id(args), self._given_embedding(args)
@@ -366,12 +538,26 @@ class KibanOmegaMcpServer:
                     notes["note"] = f"{left} older memories could only be matched by their words yet"
             else:
                 notes["note"] = f"matched by words only, try other words too ({self.embedder.problem})"
+        as_of_valid = args.get("as_of_valid")
+        as_of_tx = args.get("as_of_tx")
+        vb_raw = args.get("valid_between")
+        valid_between: Optional[Tuple[Optional[float], Optional[float]]] = None
+        if vb_raw is not None:
+            if not isinstance(vb_raw, list) or len(vb_raw) != 2:
+                raise ToolError("valid_between must be a [start, end] pair")
+            valid_between = (
+                None if vb_raw[0] is None else float(vb_raw[0]),
+                None if vb_raw[1] is None else float(vb_raw[1]),
+            )
         hits = self.db.search_cognitive(
             agent_id,
             query,
             query_embedding=embedding,
             k=_k(args),
             abstention_threshold=float(args.get("abstention_threshold", 0.0)),
+            as_of_valid=None if as_of_valid is None else float(as_of_valid),
+            as_of_tx=None if as_of_tx is None else float(as_of_tx),
+            valid_between=valid_between,
             weights=WEIGHTS,
         )
         return {
@@ -384,8 +570,109 @@ class KibanOmegaMcpServer:
                     "superseded": h["superseded"],
                 }
                 for h in hits
+            ],
+        }
+
+    def _changes(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id, embedding = _agent_id(args), self._given_embedding(args)
+        query = str(args.get("query", ""))
+        if self.embedder and query.strip():
+            with self.aside():
+                made = self.embedder.query(query)
+            if made:
+                embedding = made
+                self._use_model()
+                self._catch_up()
+        bw_raw = args.get("between")
+        between: Optional[Tuple[Optional[float], Optional[float]]] = None
+        if bw_raw is not None:
+            if not isinstance(bw_raw, list) or len(bw_raw) != 2:
+                raise ToolError("between must be a [start, end] pair")
+            between = (
+                None if bw_raw[0] is None else float(bw_raw[0]),
+                None if bw_raw[1] is None else float(bw_raw[1]),
+            )
+        rows = self.db.search_cognitive_changes(
+            agent_id,
+            query,
+            query_embedding=embedding,
+            k=_k(args),
+            between=between,
+        )
+        return {
+            "changes": [
+                {
+                    "before": c["before"].to_hex(),
+                    "before_content": self._text(c["before"]),
+                    "after": c["after"].to_hex(),
+                    "after_content": self._text(c["after"]),
+                    "changed_at": c["changed_at"],
+                    "drift": None if c["drift"] is None else round(c["drift"], 4),
+                    "score": round(c["score"], 4),
+                }
+                for c in rows
             ]
         }
+
+    def _why(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _agent_id(args)
+        mem_id = _memory_id(args["memory_id"])
+        report = self.db.blame_memory(agent_id, mem_id)
+        if report is None:
+            return {"found": False, "memory_id": mem_id.to_hex()}
+        return {"found": True, **report}
+
+    def _fork(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _agent_id(args)
+        name = str(args.get("name") or "fork")
+        return {"branch_id": self.db.fork_memory_branch(agent_id, name)}
+
+    def _branch_remember(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        content = str(args["content"])
+        if not content.strip():
+            raise ToolError("content is empty")
+        embedding = self._given_embedding(args)
+        if self.embedder:
+            with self.aside():
+                made = self.embedder.texts([content])
+            if made:
+                embedding = made[0]
+        mem_id, commitment = self.db.put_memory_on_branch(
+            int(args["branch_id"]),
+            content,
+            scope=None if args.get("scope") is None else str(args["scope"]),
+            fact_key=None if args.get("fact_key") is None else str(args["fact_key"]),
+            entities=_strings(args, "entities"),
+            importance=float(args.get("importance", 1.0)),
+            embedding=embedding,
+        )
+        return {"memory_id": mem_id.to_hex(), "commitment": commitment}
+
+    def _branch_search(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        query = str(args.get("query", ""))
+        embedding = self._given_embedding(args)
+        if self.embedder and query.strip():
+            with self.aside():
+                made = self.embedder.query(query)
+            if made:
+                embedding = made
+        hits = self.db.search_memory_branch(
+            int(args["branch_id"]), query, query_embedding=embedding, k=_k(args)
+        )
+        return {
+            "hits": [
+                {
+                    "memory_id": h["memory_id"].to_hex(),
+                    "score": round(h["score"], 4),
+                    "superseded": h["superseded"],
+                }
+                for h in hits
+            ]
+        }
+
+    def _branch_discard(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        self.db.discard_memory_branch(int(args["branch_id"]))
+        return {"discarded": True}
 
     def _listed(self, read: Callable[..., list], args: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = _agent_id(args)
@@ -421,6 +708,21 @@ class KibanOmegaMcpServer:
         # Also if all were gone already: an earlier call may have failed at this point.
         self.db.purge_deleted()
         return {"forgotten": forgotten, "not_found": not_found}
+
+    def _forget_fact(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _agent_id(args)
+        fact_key = str(args["fact_key"]).strip()
+        if not fact_key:
+            raise ToolError("fact_key is empty")
+        deleted = self.db.forget_fact(agent_id, fact_key)
+        return {"fact_key": fact_key, "deleted": [m.to_hex() for m in deleted]}
+
+    def _fact_history(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = _agent_id(args)
+        fact_key = str(args["fact_key"]).strip()
+        if not fact_key:
+            raise ToolError("fact_key is empty")
+        return {"fact_key": fact_key, "versions": self.db.fact_history(agent_id, fact_key)}
 
     def _sync(self, args: Dict[str, Any]) -> Dict[str, Any]:
         self.db.sync_all()

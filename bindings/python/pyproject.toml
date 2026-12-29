@@ -28,6 +28,7 @@ Issues = "https://github.com/aetosdios27/kiban-omega/issues"
 # `uvx kiban-omega` starts the MCP server.
 kiban-omega = "kiban_omega_mcp.server:main"
 kiban-omega-mcp = "kiban_omega_mcp.server:main"
+kiban-cli = "kiban_omega_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["kiban_omega", "kiban_omega_mcp"]

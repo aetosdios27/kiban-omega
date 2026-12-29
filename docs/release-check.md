@@ -36,20 +36,20 @@ bash tools/release-check.sh --strict
 
 No job publishes artifacts or requires privileged access.
 
-## Local Validation Summary (2026-12-21, Linux x86-64)
+## Local Validation Summary (2026-12-29, Linux x86-64)
 
-Environment: `rustc 1.100.0`, `cargo 1.100.0`, `Python 3.14.10`, `uv`, `cc`/`c++`. Dirty worktree edits were preserved; no commits or publishing were performed.
+Environment: `rustc 1.100+`, `Python 3.14.10`, `cc`/`c++`.
 
 | Check | Result | Notes |
 | --- | --- | --- |
-| `cargo clippy --workspace --all-targets -- -D warnings` | Initial pass; later failed | Passed in 0.68s before a concurrent untracked file `examples/batch_strategy.rs` appeared in the shared worktree. Re-running via `tools/release-check.sh --clippy` failed on 7 clippy errors in `examples/batch_strategy.rs` (lines 232, 334, 353, 458, 690, 703, 944). |
-| `cargo clippy --manifest-path tools/longmemeval/Cargo.toml --all-targets -- -D warnings` | Pass | Finished cleanly in 1.28s. |
-| `cargo test --release --workspace` | Pass | `kiban-omega` lib: 177 passed (0.81s); `tests/bosses.rs`: 7 passed (1.21s); `kiban-omega-ffi`: 0 tests; doc-tests: 0 tests. Total wall time including release build: 41s. |
-| `tools/release-check.sh --bindings --packaging --allow-dirty --offline` | Pass (5 warnings) | Rebuilt `target/release/libkiban_omega_ffi.so` (1.7M). `lib.rs`, `.so`, and Python bindings all match on 29 `ko_*` symbols. Python tests: 6/6 passed (0.014s). Stdio MCP `initialize` + `tools/list` passed (6 listed tools). C11 & C++17 header checks passed; C ABI smoke binary passed. `kiban-omega` packaged and verified cleanly offline (167 entries, 1.8M compressed). Known blockers reported as warnings below. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Pass | 0 warnings across `kiban-omega`, `kiban-pocket`, `kiban-omega-ffi`, tests, examples, and default benches. |
+| `cargo test --profile ci-release --lib` | Pass | 372 lib tests passed (1 ignored manual latency check), plus integration suites including `purge`, `branch_batches`, `cognitive_branching`, `security_core`, `security_leases_and_promotion`, `sync_and_kbn`, `memory_delete`, `checkpoint`, and `crash_torture`. |
+| `bash tools/release-check.sh --bindings` | Pass | `lib.rs`, `libkiban_omega_ffi.so`, Python bindings, and `kiban_omega.h` match on all 57 `ko_*` symbols. Python unittest suite: 60 tests passed (1 skipped when NumPy is absent, including 23 `kiban ui` tests). Stdio MCP `initialize` + `tools/list` passed (18 listed tools). C11 & C++17 `-Wall -Wextra -Werror` header checks and C ABI link smoke binary passed. |
+| `tools/kiban_chaos` (`--base-memories 10000`) | Pass | 4/4 suites passed: 0/500 secret leaks, 0/100 taint contamination, 0.332 µs 64-way fork p50, 521.85 µs durable merge p50, 0/200 purged canaries recoverable on disk. |
 
 ## Follow-up validation
 
-The original five findings above were addressed locally. The header declares all 29 exports and KoHyperbolicHit, the MIT license is present, and the FFI dependency has an explicit version. Workspace packaging verifies both crates together before publication. Publish the core first if releasing to crates.io.
+The MIT license is present, `kiban_omega.h` declares all 57 exports, and workspace packaging verifies `kiban-pocket` and `kiban-omega` together before publication. Publish `kiban-pocket` first if releasing to crates.io.
 
 The wheels from `tools/build-wheel.sh` bring the native library. The Linux x86-64 wheel was installed in an empty `python:3.12-slim` container, with no Rust or C compiler, and `tools/check-wheel.py` passed: one session remembered something and the next one found it. The macOS and ARM wheels are only built here. The *Release* workflow runs them on their own platforms.
 
@@ -69,9 +69,8 @@ Nothing here publishes by itself. Versions on crates.io and PyPI can never be re
 ## Outstanding Release Requirements
 
 ### Code, Formatting, & Documentation Drift
-- Run `cargo fmt --all` (currently `cargo fmt --all -- --check` reports pre-existing formatting diffs) and add it as a CI gate once clean.
-- Reconcile `bindings/python/kiban_omega_mcp/server.py`: `_dispatch_tool` handles `remember_cognitive` and `search_cognitive` aliases, while `TOOLS` returned by `tools/list` exposes `remember` and `search`.
-- Review and resolve all dirty/untracked worktree changes before tagging a release so clean-checkout `cargo package` (without `--allow-dirty`) matches the intended commit.
+- Run `cargo fmt --all` and add `cargo fmt --all -- --check` as a CI gate once clean.
+- Review and resolve any dirty/untracked worktree changes before tagging a release so clean-checkout `cargo package` (without `--allow-dirty`) matches the intended commit.
 
 ### Testing, Platforms, & External Harnesses
 - **Scheduler timing note:** [`docs/crash-testing.md`](crash-testing.md) records one release run alongside debug tests missing the 6 ms scheduler limit at 18.54 ms (cause unresolved; passed on isolated reruns).

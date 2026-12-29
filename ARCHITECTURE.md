@@ -1,43 +1,41 @@
 # Kiban-Ω (`kiban-omega`) Architecture
 
-Kiban-Ω is a greenfield, embedded, ordered byte-key/byte-value storage engine in Rust (2024 edition, Linux-first) designed around algebraic structures co-designed with x86-64 SIMD silicon.
+Kiban-Ω is an embedded Rust (2024 edition, Unix-first) key-value storage engine and local long-term memory engine for AI agents, with zero external runtime dependencies beyond `blake3`, `libc`, and Linux `io-uring`.
 
-## Layered Mathematical Architecture
+## Wired Storage & Memory Architecture
 
-1. **Layer A — Algebraic Concurrency & State (`src/algebra/`)**
-   - `JoinSemilattice`: associative, commutative, idempotent merge `(S, ⊔, ⊥)`.
-   - `GaloisConnection<Concrete, Abstract>`: enforces `α(c1 ⊔ c2) == α(c1) ⊔ α(c2)` so abstract summaries (key intervals, prefix bitmasks, Bloom summaries) merge purely in the abstract lattice without touching concrete keys.
-   - **Exact Semantics:** Native lattice joins eliminate read-modify-write for algebraic value types (`TopKLattice<K>`, counters, sets). Arbitrary opaque byte values use **Last-Write-Wins (LWW)** ordered by lock-free `HlcStamp` (zero global writer gate).
-   - `TopKLattice<const K: usize>`: bounded join-semilattice retaining the `K` newest `(HlcStamp, ValueLocator)` entries per prefix in `O(K)` with zero allocation.
-   - `HlcStamp(u64)`: lock-free `(hlc_ns << 12) | (core_id & 0x3FF)` strict total order with zero shared atomic sequence counter.
-   - `SealedHorizon`: per-core cache-line-padded `AtomicU64` watermarks `W_c` with lock-free global horizon `H = min_c W_c` enabling linearizable snapshots at `t <= H` with zero locks and zero memtable copies.
+1. **Hot Key-Value Tier (`crates/kiban-pocket/`, `src/db/hot.rs`, `src/db/tiered.rs`)** *(x86-64 Linux + AVX2 + CMPXCHG16B, opt-in via `pocket_l0`)*
+   - Lock-free 64-byte cacheline pockets (4 × 16-byte slots), single 128-bit CAS writes, bijective 8-byte key hashing (`mix`/`unmix`), and per-thread epoch journals synced on a 5 ms target via `io_uring` (with `pwrite`/`fdatasync` fallback).
+   - Drains cold keys into the ordered tier or `cold_on_disk` sorted runs (`src/db/disk.rs`). See [docs/pocket-l0.md](docs/pocket-l0.md).
 
-2. **Layer B — 1D Optimal Transport Index + 64B Transport Pockets (`src/transport/`)** *(Phase 1)*
-   - Prefix-chopped 64-bit dyadic embedding `φ(k)` + monotone piecewise linear/spline transport map `F̂(φ(k))` with bounded residual.
-   - `#[repr(C, align(64))]` 8-slot Transport Pockets with SIMD fingerprint probe and branchless MVCC visibility.
+2. **Durable Multi-Lane WAL, Parity & Verified Checkpoints (`src/wal/`)**
+   - 4 KiB framed WAL lanes with BLAKE3 chaining, CRC32C, and `GF(2^8)` parity stripes for torn-sector self-healing during recovery (GFNI / AVX2 / scalar differential kernels in `src/simd/gf256.rs`).
+   - Leader-follower group commit (`wait_durable` / `output_gate` / `CausalTokenVec`) and `Durability::Normal` vs `Durability::Full`.
+   - Two-round parallel `purge_deleted()` rewriting dirty cold segments and wiping freed space so deleted plaintext is absent from store files.
+   - Atomic verified checkpoints (`src/wal/checkpoint.rs`) with BLAKE3 section digests and WAL lane anchor checks.
 
-3. **Layer C — Fast Ribbon Filter / Index Rebuild + Value Manifold (`src/ribbon/`, `src/manifold/`)** *(Phase 2)*
-   - Banded `F_2` Ribbon static function rebuilt in parallel (or merged directly into Transport Pockets) during compaction — **no invalid `VPXORD` merge over overlapping band spaces**.
-   - Append-only epoch-binned **Value Manifold** so values are written once and never move during index compaction; background live-set relocation uses atomic CAS on 64-bit locators.
+3. **CoW Cognitive Branching & Algebraic Sync (`src/branch.rs`, `src/algebra/cow_branch.rs`, `src/sync.rs`)**
+   - Persistent 32-way path-copying B-tree (`Arc::make_mut`), flat page-indexed branch slab with monotonic non-reusable `BranchId` sequences, and `O(1)` `fork_memory_branch` / `fork_memory_branches`.
+   - LWW `BranchEntry` join-semilattice, incremental homomorphic `LtHash` (`src/integrity/`), and Rateless IBLT exact symmetric-difference recovery for branch diffs and peer sync (`KBN1` archives).
+   - Crash-atomic merge markers (`btx:m`, `btx:d`, `btx:ok`) logged in the agent's WAL lane so crashes mid-merge or mid-recovery preserve unrelated confirmed writes and leave zero ghost records.
 
-4. **Layer D — Multi-Lane `io_uring` Causal-Cut WAL + `GF(2^8)` Torn-Sector Self-Healing (`src/wal/`)** *(Phase 3)*
-   - Per-core WAL lanes eliminate leader-handoff contention (durable `sync()` still pays parallel per-lane `fdatasync` latency).
-   - `O(lanes)` causal-cut crash recovery folding valid frames via `⊔`.
-   - `GF(2^8)` parity stripes scoped strictly to **torn-sector self-healing during crash recovery** (GFNI / AVX2 / scalar differential kernels). Multi-device tail-latency dodging is out of scope for single-NVMe FTL setups.
+4. **Hybrid Bitemporal Cognitive Index (`src/cognitive.rs`, `src/retrieval/`, `src/vector/`, `src/crystal/`)**
+   - Combines 2-bit block-splitting `TurboQuantIndex` vector search (`src/vector/`), exact BM25 (`src/retrieval/seismic.rs`), HippoRAG-2 entity-graph Personalized PageRank (`src/retrieval/hipporag_ppr.rs`), heterogeneous decay (`src/crystal/`), bitemporal `as_of_valid` / `as_of_tx` filtering, and calibrated abstention.
+   - Indexes live in RAM and are rebuilt on open (with `low_memory: true` spilling text and full embeddings to a scratch file).
 
-5. **Layer E — Algebraic Integrity, Diffing, Compression & Governor (`src/integrity/`, `src/bwt/`, `src/governor/`)**
-   - `LtHash` over `(Z / 2^16 Z)^1024` (2 KB 64-byte-aligned digest) computed and verified at **flush, compaction, and checkpoint boundaries** (`H(in_1) + H(in_2) - H(overwritten) == H(out)`), kept off the hot foreground `put()` path *(Phase 0 + Phase 2)*.
-   - `GF(2^64)` Berlekamp-Massey power-sum syndrome snapshot diffing, optional BWT + Wavelet Matrix cold tier, and Entropic Mirror Descent governor *(Phase 4)*.
+5. **Security Primitives (`src/security/`, `src/simd/secret_scan.rs`)**
+   - `#![forbid(unsafe_code)]` across `src/security/`; all AVX2 `unsafe` code is isolated in `src/simd/`.
+   - Single-pass AVX2 candidate prefilter (`src/simd/secret_scan.rs`) + exact multi-encoding secret scrubber (`src/security/secret_scrub.rs`) covering cognitive text and metadata (`scope`, `fact_key`, `entities`, `provenance.source`) before WAL writes. Not encryption at rest.
+   - Storage-enforced taint quarantine (`put_memory_quarantined`, `promote_tainted_branch_with_gate`), symmetric keyed-BLAKE3 `KPR1` provenance chains (`src/security/provenance.rs`), and terminal escape/bidi sanitization (`src/security/untrusted.rs`).
+   - Optional standalone building blocks (`LeaseStore`, `TrustedPolicies`) are exported in `src/security/` for callers and not enforced automatically by `KibanOmega`.
 
-6. **Layer F — Coroutine Prefetch Pipelining (`src/exec/`)** *(Phase 1)*
-   - 16-way zero-allocation stackless 3-stage prefetch state machine.
+6. **FFI, Python, MCP & Local UI (`crates/kiban-omega-ffi/`, `bindings/python/`)**
+   - C ABI (`57 ko_*` exports), Python `ctypes` bindings, shared-host stdio MCP server (`kiban-omega-mcp`), CLI (`kiban-cli`), and loopback-only local inspector (`kiban-cli ui`).
 
-7. **Pocket L0 Tier (`src/db/hot.rs`, `src/db/tiered.rs`, `crates/kiban-pocket/`)** *(optional)*
-   - A lock-free hash table with its own epoch journal takes byte-key writes and deletes, and drains into the ordered index and the WAL within a memory budget. See [docs/pocket-l0.md](docs/pocket-l0.md).
+## Experimental Research Modules (`--features experimental`)
+
+Unused research-paper prototypes (`src/index/`, `src/compaction/`, `src/retrieval/{deflation,hopfield,muvera,sheaf}.rs`) are gated behind the opt-in `experimental` Cargo feature so default builds compile only wired engine code.
 
 ## SIMD Differential Equivalence Policy
 
-Every SIMD kernel in `src/simd/` has:
-- A 100% bit-identical portable scalar reference implementation.
-- Runtime CPU feature dispatch (`is_x86_feature_detected!`) selecting the highest-tier kernel supported by the host (`AVX-512` → `AVX2+GFNI` → `AVX2` → `Scalar`).
-- Property tests verifying exact bit-for-bit equivalence across all compiled tiers on random, boundary, and adversarial inputs.
+Every SIMD kernel in `src/simd/` has a portable scalar reference, runtime CPU feature detection (`is_x86_feature_detected!` on x86-64, scalar fallback on ARM/macOS), and differential tests verifying exact equivalence across compiled tiers.

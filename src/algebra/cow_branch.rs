@@ -1,7 +1,7 @@
 //! O(1) Copy-on-Write Memory Branching + Algebraic Semilattice Delta Merge (`LtHash` + `Rateless IBLT`).
 //!
 //! Implements **Shadow Clones (`Kage Bunshin`)** for speculative agentic execution:
-//! - [`CowMemoryStore`] holds an immutable `Arc<BTreeMap<Vec<u8>, BranchEntry>>` paired with an
+//! - [`CowMemoryStore`] holds a persistent B-tree paired with an
 //!   incremental Abelian homomorphic [`LtHash`] digest over all live `(key, value)` pairs.
 //! - [`CowMemoryStore::fork`] creates a [`ShadowClone`] in `O(1)` time by cloning only the `Arc`
 //!   pointer alongside an empty private delta overlay and zero [`LtHash`] delta.
@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::algebra::lattice::JoinSemilattice;
 use crate::integrity::lthash::LtHash;
@@ -123,12 +123,128 @@ pub struct MergeReceipt {
     pub post_merge_lthash: LtHash,
 }
 
-/// Base copy-on-write memory store backed by an `Arc<BTreeMap<Vec<u8>, BranchEntry>>`
-/// and a running [`LtHash`] over all live `(key, value)` pairs.
-#[derive(Clone, Debug)]
+// Each node holds at most FANOUT - 1 sorted records. Children, when present,
+// straddle those records. Deletions are ordinary inserts of tombstones, so
+// the only structural change we need is splitting an overflowing node.
+const FANOUT: usize = 32;
+
+// A path copy shares the other records in each node, including large payloads.
+type Record = Arc<(Vec<u8>, BranchEntry)>;
+
+#[derive(Clone, Debug, Default)]
+struct Node {
+    records: Vec<Record>,
+    children: Vec<Arc<Node>>,
+}
+
+impl Node {
+    fn search(&self, key: &[u8]) -> Result<usize, usize> {
+        self.records.binary_search_by(|r| r.0.as_slice().cmp(key))
+    }
+
+    /// Insert into a unique node. A split promotes the median and its new right sibling.
+    fn insert(&mut self, record: Record, len: &mut usize) -> Option<(Record, Arc<Node>)> {
+        match self.search(&record.0) {
+            Ok(i) => {
+                self.records[i] = record;
+                return None;
+            }
+            Err(i) if self.children.is_empty() => {
+                self.records.insert(i, record);
+                *len += 1;
+            }
+            Err(i) => {
+                let (median, right) = Arc::make_mut(&mut self.children[i]).insert(record, len)?;
+                self.records.insert(i, median);
+                self.children.insert(i + 1, right);
+            }
+        }
+        if self.records.len() < FANOUT {
+            return None;
+        }
+
+        let mid = FANOUT / 2;
+        let right = Node {
+            records: self.records.split_off(mid + 1),
+            children: if self.children.is_empty() {
+                Vec::new()
+            } else {
+                self.children.split_off(mid + 1)
+            },
+        };
+        Some((self.records.pop().unwrap(), Arc::new(right)))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PersistentMap {
+    root: Arc<Node>,
+    len: usize,
+}
+
+impl PersistentMap {
+    fn get(&self, key: &[u8]) -> Option<&BranchEntry> {
+        let mut node = self.root.as_ref();
+        loop {
+            match node.search(key) {
+                Ok(i) => return Some(&node.records[i].1),
+                Err(i) => node = node.children.get(i)?,
+            }
+        }
+    }
+
+    fn insert(&mut self, key: Vec<u8>, entry: BranchEntry) {
+        let root = Arc::make_mut(&mut self.root);
+        if let Some((median, right)) = root.insert(Arc::new((key, entry)), &mut self.len) {
+            let left = Arc::new(std::mem::take(root));
+            root.records.push(median);
+            root.children.extend([left, right]);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Vec<u8>, &BranchEntry)> {
+        // Each frame points at the next record after its left subtree.
+        let mut stack = Vec::new();
+        let mut descend = Some(self.root.as_ref());
+        std::iter::from_fn(move || {
+            loop {
+                while let Some(node) = descend {
+                    stack.push((node, 0));
+                    descend = node.children.first().map(Arc::as_ref);
+                }
+                let (node, i) = stack.pop()?;
+                if let Some(record) = node.records.get(i) {
+                    stack.push((node, i + 1));
+                    descend = node.children.get(i + 1).map(Arc::as_ref);
+                    return Some((&record.0, &record.1));
+                }
+            }
+        })
+    }
+}
+
+/// Copy-on-write memory store backed by a persistent B-tree and a running
+/// [`LtHash`] over all live `(key, value)` pairs.
+#[derive(Debug)]
 pub struct CowMemoryStore {
-    base: Arc<BTreeMap<Vec<u8>, BranchEntry>>,
-    lthash: LtHash,
+    base: PersistentMap,
+    lthash: Arc<LtHash>,
+    // Only materialized for callers of the legacy borrowed BTreeMap API.
+    snapshot: OnceLock<BTreeMap<Vec<u8>, BranchEntry>>,
+}
+
+impl Clone for CowMemoryStore {
+    fn clone(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            lthash: Arc::clone(&self.lthash),
+            snapshot: OnceLock::new(),
+        }
+    }
 }
 
 impl Default for CowMemoryStore {
@@ -141,8 +257,9 @@ impl CowMemoryStore {
     /// Creates an empty [`CowMemoryStore`].
     pub fn new() -> Self {
         Self {
-            base: Arc::new(BTreeMap::new()),
-            lthash: LtHash::zero(),
+            base: PersistentMap::default(),
+            lthash: Arc::default(),
+            snapshot: OnceLock::new(),
         }
     }
 
@@ -160,7 +277,7 @@ impl CowMemoryStore {
 
     /// Number of live (non-tombstone) keys currently in the store.
     pub fn live_len(&self) -> usize {
-        self.base.values().filter(|e| e.value.is_some()).count()
+        self.base.iter().filter(|(_, e)| e.value.is_some()).count()
     }
 
     /// Total number of stored entries (live + tombstones).
@@ -184,13 +301,18 @@ impl CowMemoryStore {
     /// verifying `O(1)` zero-copy sharing across active shadow clones).
     #[inline]
     pub fn base_strong_count(&self) -> usize {
-        Arc::strong_count(&self.base)
+        Arc::strong_count(&self.base.root)
     }
 
-    /// Returns a read-only view of the underlying `BTreeMap`.
-    #[inline]
+    /// Materialize the ordered map on first use (O(N)). Subsequent writes
+    /// update this view incrementally, and forks never copy or retain it.
     pub fn snapshot_map(&self) -> &BTreeMap<Vec<u8>, BranchEntry> {
-        &self.base
+        self.snapshot.get_or_init(|| {
+            self.base
+                .iter()
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect()
+        })
     }
 
     /// Inserts or updates `(key, value)` at `stamp` on the base store (`branch_id = 0`)
@@ -208,31 +330,32 @@ impl CowMemoryStore {
     /// Applies a single [`BranchEntry`] to the base store via LWW semilattice join.
     /// Returns `true` if `incoming` strictly won over the existing entry.
     fn apply_entry(&mut self, key: Vec<u8>, incoming: BranchEntry) -> bool {
-        let should_apply = match self.base.get(&key) {
-            None => true,
-            Some(existing) => incoming > *existing,
-        };
-        if !should_apply {
+        let current = self.base.get(&key);
+        if current.is_some_and(|old| old >= &incoming) {
             return false;
         }
-
-        let map = Arc::make_mut(&mut self.base);
-        let prev = map.insert(key.clone(), incoming);
-        let new_val = map.get(&key).and_then(|e| e.value.as_deref());
-        let old_val = prev.as_ref().and_then(|e| e.value.as_deref());
-        update_lthash_transition(&mut self.lthash, &key, old_val, new_val);
+        update_lthash_transition(
+            Arc::make_mut(&mut self.lthash),
+            &key,
+            current.and_then(|e| e.value.as_deref()),
+            incoming.value.as_deref(),
+        );
+        if let Some(snapshot) = self.snapshot.get_mut() {
+            snapshot.insert(key.clone(), incoming.clone());
+        }
+        self.base.insert(key, incoming);
         true
     }
 
     /// Creates an `O(1)` zero-copy [`ShadowClone`] by cloning only the `Arc` pointer
-    /// and allocating an empty private delta overlay and zero delta [`LtHash`].
+    /// with an empty private overlay. The delta digest is lazy.
     #[inline]
     pub fn fork(&self, branch_id: u64) -> ShadowClone {
         ShadowClone {
             branch_id,
-            base: Arc::clone(&self.base),
+            base: self.base.clone(),
             delta: BTreeMap::new(),
-            delta_lthash: LtHash::zero(),
+            delta_lthash: OnceLock::new(),
         }
     }
 
@@ -240,9 +363,6 @@ impl CowMemoryStore {
     /// semilattice join, updates [`LtHash`] incrementally, and verifies bit-exact
     /// [`LtHash`] conservation against a full recompute in debug builds.
     pub fn merge_clone(&mut self, clone: ShadowClone) -> MergeReceipt {
-        // Explicitly move and drop `clone.base` BEFORE `Arc::make_mut` so the
-        // strong count drops to 1 whenever no other clones are alive, allowing
-        // true O(Δ) in-place mutation with zero BTreeMap deep-copy.
         let ShadowClone {
             branch_id,
             base,
@@ -250,47 +370,36 @@ impl CowMemoryStore {
             ..
         } = clone;
         drop(base);
-
-        let mut keys_applied = 0usize;
-        let mut keys_superseded = 0usize;
-        let mut tombstones_applied = 0usize;
-
-        if !delta.is_empty() {
-            let map = Arc::make_mut(&mut self.base);
-            for (key, incoming) in delta {
-                let wins = match map.get(&key) {
-                    None => true,
-                    Some(existing) => incoming > *existing,
-                };
-                if wins {
-                    let is_tombstone = incoming.is_tombstone();
-                    let prev = map.insert(key.clone(), incoming);
-                    let new_val = map.get(&key).and_then(|e| e.value.as_deref());
-                    let old_val = prev.as_ref().and_then(|e| e.value.as_deref());
-                    update_lthash_transition(&mut self.lthash, &key, old_val, new_val);
-
-                    keys_applied += 1;
-                    if is_tombstone {
-                        tombstones_applied += 1;
-                    }
-                } else {
-                    keys_superseded += 1;
-                }
-            }
-        }
-
+        let receipt = self.merge_delta(branch_id, delta);
         debug_assert_eq!(
-            self.lthash,
+            *self.lthash,
             self.recompute_lthash(),
             "LtHash conservation check failed after merge_clone(branch_id={branch_id})"
         );
+        receipt
+    }
 
+    fn merge_delta(
+        &mut self,
+        branch_id: u64,
+        delta: BTreeMap<Vec<u8>, BranchEntry>,
+    ) -> MergeReceipt {
+        let count = delta.len();
+        let mut keys_applied = 0;
+        let mut tombstones_applied = 0;
+        for (key, incoming) in delta {
+            let tombstone = incoming.is_tombstone();
+            if self.apply_entry(key, incoming) {
+                keys_applied += 1;
+                tombstones_applied += usize::from(tombstone);
+            }
+        }
         MergeReceipt {
             branch_id,
             keys_applied,
-            keys_superseded,
+            keys_superseded: count - keys_applied,
             tombstones_applied,
-            post_merge_lthash: self.lthash.clone(),
+            post_merge_lthash: self.lthash().clone(),
         }
     }
 
@@ -303,79 +412,21 @@ impl CowMemoryStore {
 
     /// Merges `N` parallel [`ShadowClone`]s in any order.
     ///
-    /// Drops all clones' `Arc` handles to `base` up front before mutating, so merging
-    /// `B` parallel branches into the base store performs **zero** `BTreeMap` deep copies
-    /// when no other live clones remain (instead of `O(N * B)`).
+    /// Releases all input roots before writing, so only paths shared with
+    /// other live snapshots need to be copied.
     ///
     /// Because [`BranchEntry`] join is commutative, associative, and idempotent and
     /// [`LtHash`] is an Abelian group, merging the same set of clones in any permutation
     /// yields the exact same final KV map and bit-identical [`LtHash`].
     pub fn merge_clones_commutative(&mut self, clones: Vec<ShadowClone>) -> Vec<MergeReceipt> {
-        // Release all clones' `Arc` base handles up front so `Arc::make_mut` mutates in place.
-        let extracted: Vec<(u64, BTreeMap<Vec<u8>, BranchEntry>)> = clones
+        let extracted: Vec<_> = clones.into_iter().map(|c| (c.branch_id, c.delta)).collect();
+        let receipts = extracted
             .into_iter()
-            .map(|c| {
-                let ShadowClone {
-                    branch_id,
-                    base,
-                    delta,
-                    ..
-                } = c;
-                drop(base);
-                (branch_id, delta)
-            })
+            .map(|(id, delta)| self.merge_delta(id, delta))
             .collect();
 
-        let mut receipts = Vec::with_capacity(extracted.len());
-        let has_any_delta = extracted.iter().any(|(_, d)| !d.is_empty());
-        if has_any_delta {
-            let map = Arc::make_mut(&mut self.base);
-            for (branch_id, delta) in extracted {
-                let mut keys_applied = 0usize;
-                let mut keys_superseded = 0usize;
-                let mut tombstones_applied = 0usize;
-                for (key, incoming) in delta {
-                    let wins = match map.get(&key) {
-                        None => true,
-                        Some(existing) => incoming > *existing,
-                    };
-                    if wins {
-                        let is_tombstone = incoming.is_tombstone();
-                        let prev = map.insert(key.clone(), incoming);
-                        let new_val = map.get(&key).and_then(|e| e.value.as_deref());
-                        let old_val = prev.as_ref().and_then(|e| e.value.as_deref());
-                        update_lthash_transition(&mut self.lthash, &key, old_val, new_val);
-
-                        keys_applied += 1;
-                        if is_tombstone {
-                            tombstones_applied += 1;
-                        }
-                    } else {
-                        keys_superseded += 1;
-                    }
-                }
-                receipts.push(MergeReceipt {
-                    branch_id,
-                    keys_applied,
-                    keys_superseded,
-                    tombstones_applied,
-                    post_merge_lthash: self.lthash.clone(),
-                });
-            }
-        } else {
-            for (branch_id, _) in extracted {
-                receipts.push(MergeReceipt {
-                    branch_id,
-                    keys_applied: 0,
-                    keys_superseded: 0,
-                    tombstones_applied: 0,
-                    post_merge_lthash: self.lthash.clone(),
-                });
-            }
-        }
-
         debug_assert_eq!(
-            self.lthash,
+            *self.lthash,
             self.recompute_lthash(),
             "LtHash conservation check failed after merge_clones_commutative"
         );
@@ -401,7 +452,7 @@ impl CowMemoryStore {
 
     /// Verifies that the incremental [`LtHash`] matches a fresh full recomputation.
     pub fn verify_lthash(&self) -> bool {
-        self.lthash == self.recompute_lthash()
+        *self.lthash == self.recompute_lthash()
     }
 }
 
@@ -412,9 +463,10 @@ impl CowMemoryStore {
 #[derive(Clone, Debug)]
 pub struct ShadowClone {
     branch_id: u64,
-    base: Arc<BTreeMap<Vec<u8>, BranchEntry>>,
+    base: PersistentMap,
     delta: BTreeMap<Vec<u8>, BranchEntry>,
-    delta_lthash: LtHash,
+    // Worked out from `delta` when somebody first asks, and kept up to date from then on.
+    delta_lthash: OnceLock<Box<LtHash>>,
 }
 
 impl ShadowClone {
@@ -448,7 +500,7 @@ impl ShadowClone {
     }
 
     /// Applies an entry into `self.delta` if it strictly wins the LWW semilattice join
-    /// against the clone's current effective entry, updating `delta_lthash` incrementally.
+    /// against the clone's current effective entry, updating `delta_lthash` if it is in use.
     fn apply_local(&mut self, key: Vec<u8>, incoming: BranchEntry) -> bool {
         let current = self.delta.get(&key).or_else(|| self.base.get(&key));
         let wins = match current {
@@ -459,14 +511,14 @@ impl ShadowClone {
             return false;
         }
 
-        let old_val = current.and_then(|e| e.value.as_deref()).map(Vec::from);
-        let new_val = incoming.value.clone();
-        update_lthash_transition(
-            &mut self.delta_lthash,
-            &key,
-            old_val.as_deref(),
-            new_val.as_deref(),
-        );
+        if let Some(digest) = self.delta_lthash.get_mut() {
+            update_lthash_transition(
+                digest,
+                &key,
+                current.and_then(|e| e.value.as_deref()),
+                incoming.value.as_deref(),
+            );
+        }
         self.delta.insert(key, incoming);
         true
     }
@@ -476,7 +528,7 @@ impl ShadowClone {
     pub fn fork_nested(&self, child_branch_id: u64) -> ShadowClone {
         ShadowClone {
             branch_id: child_branch_id,
-            base: Arc::clone(&self.base),
+            base: self.base.clone(),
             delta: self.delta.clone(),
             delta_lthash: self.delta_lthash.clone(),
         }
@@ -514,15 +566,31 @@ impl ShadowClone {
     }
 
     /// Homomorphic [`LtHash`] delta `ΔH` such that `H(base) + ΔH == H(clone)`.
-    #[inline]
+    ///
+    /// The first call hashes the whole overlay. Only what is written later adds to that.
     pub fn delta_lthash(&self) -> &LtHash {
-        &self.delta_lthash
+        static ZERO: LtHash = LtHash::zero();
+        if self.delta.is_empty() {
+            return &ZERO;
+        }
+        self.delta_lthash.get_or_init(|| {
+            let mut digest = Box::<LtHash>::default();
+            for (key, entry) in &self.delta {
+                update_lthash_transition(
+                    &mut digest,
+                    key,
+                    self.base.get(key).and_then(|e| e.value.as_deref()),
+                    entry.value.as_deref(),
+                );
+            }
+            digest
+        })
     }
 
     /// Returns `true` if `self` and `other` share the exact same underlying `Arc` base.
     #[inline]
     pub fn shares_base_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.base, &other.base)
+        Arc::ptr_eq(&self.base.root, &other.base.root)
     }
 }
 
@@ -891,6 +959,115 @@ mod tests {
         assert_eq!(receipt.post_merge_lthash, expected_post_lthash);
         assert!(store.verify_lthash());
         assert_eq!(store.base_strong_count(), 1);
+    }
+
+    #[test]
+    fn delta_lthash_is_the_same_whenever_it_is_first_asked_for() {
+        let mut store = CowMemoryStore::new();
+        for i in 0..8u8 {
+            store.put(vec![i], vec![i; 3], 1);
+        }
+        let (mut early, mut late) = (store.fork(1), store.fork(1));
+        let write = |clone: &mut ShadowClone, i: u8| match i % 3 {
+            0 => clone.put(vec![i % 11], vec![i; 5], u64::from(i) + 2),
+            1 => clone.put(vec![i % 5], vec![i], u64::from(i) + 2),
+            _ => clone.delete(vec![i % 7], u64::from(i) + 2),
+        };
+        write(&mut early, 0);
+        assert!(!early.delta_lthash().is_zero());
+        for i in 1..40 {
+            write(&mut early, i);
+        }
+        for i in 0..40 {
+            write(&mut late, i);
+        }
+        assert_eq!(early.delta_lthash(), late.delta_lthash());
+        let child = late.fork_nested(1);
+        assert_eq!(child.delta_lthash(), early.delta_lthash());
+        let expected = store.lthash().add(late.delta_lthash());
+        assert_eq!(store.merge_clone(late).post_merge_lthash, expected);
+        assert!(store.verify_lthash());
+    }
+
+    #[test]
+    fn single_key_merge_with_live_fork_copies_only_one_path() {
+        let mut store = CowMemoryStore::new();
+        for i in 0..10_000u32 {
+            store.put(i.to_be_bytes().to_vec(), i.to_le_bytes().to_vec(), 1);
+        }
+        let held = store.fork(1);
+        let mut writer = store.fork(2);
+        assert_eq!(store.base_strong_count(), 3);
+        let key = 0u32.to_be_bytes();
+        writer.put(key.to_vec(), b"changed".to_vec(), 2);
+
+        let start = std::time::Instant::now();
+        let receipt = store.merge_clone(writer);
+        let elapsed = start.elapsed();
+        assert_eq!(receipt.keys_applied, 1);
+        assert_eq!(store.base_strong_count(), 1);
+        assert_eq!(store.get(&key), Some(b"changed".as_slice()));
+        assert_eq!(store.entry_count(), 10_000);
+
+        // The minimum key lives in the leftmost leaf. Check actual sharing
+        // instead of imposing a wall-clock limit on a busy CI machine.
+        let (mut before, mut after) = (&held.base.root, &store.base.root);
+        let mut copied = 0;
+        loop {
+            assert!(!Arc::ptr_eq(before, after));
+            copied += 1;
+            assert_eq!(before.children.len(), after.children.len());
+            if before.children.is_empty() {
+                break;
+            }
+            for (a, b) in before.children.iter().zip(&after.children).skip(1) {
+                assert!(Arc::ptr_eq(a, b));
+            }
+            (before, after) = (&before.children[0], &after.children[0]);
+        }
+        eprintln!("one-key merge with a live 10,000-key fork: {elapsed:?}, {copied} nodes copied");
+        assert!((3..=4).contains(&copied));
+        assert_eq!(held.base.iter().count(), 10_000);
+        for i in 0..10_000u32 {
+            let entry = held.get_entry(&i.to_be_bytes()).unwrap();
+            assert_eq!((entry.stamp, entry.branch_id), (1, BASE_BRANCH_ID));
+            assert_eq!(entry.value.as_deref(), Some(i.to_le_bytes().as_slice()));
+        }
+        assert!(store.verify_lthash());
+    }
+
+    #[test]
+    fn split_and_overwrite_match_ordered_map_with_and_without_snapshots() {
+        let mut store = CowMemoryStore::new();
+        let mut expected = BTreeMap::new();
+        // A permutation of 0..2048 exercises splits away from the right edge.
+        for i in 0..2048u32 {
+            let key = ((i * 7919) % 2048).to_be_bytes().to_vec();
+            let value = i.to_le_bytes().to_vec();
+            store.put(key.clone(), value.clone(), 1);
+            expected.insert(key, BranchEntry::live(value, 1, BASE_BRANCH_ID));
+        }
+        assert!(store.base.iter().eq(expected.iter()));
+        assert_eq!(store.snapshot_map(), &expected);
+        let held = store.fork(1);
+        store.delete(0u32.to_be_bytes().to_vec(), 0);
+        assert_eq!(
+            store.base_strong_count(),
+            2,
+            "a stale write copied the root"
+        );
+        for i in (0..4096u32).step_by(2) {
+            let key = i.to_be_bytes().to_vec();
+            store.delete(key.clone(), 2);
+            expected.insert(key, BranchEntry::tombstone(2, BASE_BRANCH_ID));
+        }
+        assert!(store.base.iter().eq(expected.iter()));
+        assert_eq!(store.snapshot_map(), &expected);
+        assert_eq!(store.entry_count(), expected.len());
+        assert_eq!(store.live_len(), 1024);
+        assert_eq!(held.base.len(), 2048);
+        assert!(held.base.iter().all(|(_, entry)| !entry.is_tombstone()));
+        assert!(store.verify_lthash());
     }
 
     #[test]

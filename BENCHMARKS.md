@@ -1,5 +1,28 @@
 # Kiban-Ω (`kiban-omega`) Benchmarks & Hardware Log
 
+## Current Runnable Suites (`190facb`+)
+
+Every headline benchmark in the current tree can be reproduced directly on Linux:
+
+```sh
+# 1. Single-pass AVX2 secret scanner (prose, code, URLs, JSON, 0/83/500 known secrets)
+cargo run --release --example secret_scan_bench
+
+# 2. 262,144-branch CoW fork scaling & durable group-commit merges
+cargo run --release --example branch_scale -- /tmp/kiban-branch-scale
+
+# 3. Verified raw-disk purge_deleted() (2K and 100K stores)
+cargo run --release --example purge_bench -- /tmp/kiban-purge-bench
+
+# 4. Four-suite torture harness (secret-leak, taint-quarantine, cow-fork, purge-scan)
+(cd tools/kiban_chaos && cargo run --release -- --base-memories 10000)
+
+# 5. Unmodified 500-question LongMemEval-S + 120q dense /bench board
+#    See tools/bench_board/README.md for exact reproduction commands and recorded JSON.
+```
+
+All measurements below are from a single developer laptop unless noted otherwise; treat them as single-host evidence, not universal guarantees.
+
 ## Host Hardware & Toolchain Profile
 
 - **CPU:** Intel(R) Core(TM) Ultra 9 185H (Meteor Lake, 16 physical cores / 22 logical threads, 1 socket)
@@ -22,7 +45,7 @@
 
 ## Phase 0 — Algebraic Core & Differential SIMD Kernels
 
-**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench phase0_simd`
+**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench simd_kernels`
 
 | Kernel / Operation | Measured (Dispatched `avx2+gfni`) | Scalar Reference | Speedup | Target / Notes |
 | --- | ---: | ---: | ---: | --- |
@@ -47,7 +70,7 @@
 
 ## Part A — Item 1: A3 (Time-Invariant Decay Ranking) + A2 (Query Crystals)
 
-**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench a2_a3_crystals`
+**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench query_crystals`
 **Protocol:** Pre-generated interleaved op stream (10 reads : 1 write); batched timing (`batch = 64` ops, reported as per-op ns); every read copies ALL `K = 10` entries (all fields: `s0`, `t0`, `rank`, `stamp`, `locator` / `key`) into a caller buffer and folds every field into a checksum verified 100% identical between crystal and fair baseline.
 **Durability scope note:** Crystals are not yet wired to durable WAL writes; current tests verify **rebuild-from-base** and **snapshot-at-HLC** equivalence. True crash-recovery testing arrives with A1 + the crash simulator.
 
@@ -97,7 +120,7 @@
 
 ## Part A — Item 2: A4 (Self-Locating Minted IDs & Value Manifold)
 
-**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench a4_minted_ids`
+**Command:** `cargo test --release && cargo clippy --all-targets -- -D warnings && cargo bench --bench minted_ids`
 **Protocol:** 64-byte payloads, 64,000 random reads per regime, batched timing (`batch = 64`), 100% payload checksum + `stored_id` + hardware CRC32C verification on every read.
 
 ### A4 Warm (`N = 10,000`, 64 B payloads, `batch = 64`)
