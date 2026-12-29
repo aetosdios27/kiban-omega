@@ -126,12 +126,13 @@ class UnifiedCliGitBrainTests(unittest.TestCase):
         # MCP propose must NEVER touch .kiban/mem directly.
         self.assertFalse((self.repo / ".kiban" / "mem").exists())
 
-        # 2. kiban init creates .kiban/mem + .gitattributes and trusts the repo.
+        # 2. kiban init creates .kiban/mem + .gitkeep + .gitattributes and trusts the repo.
         code, out, err = _run_cli(["init", "--repo", str(self.repo), "--json"], self.env)
         self.assertEqual(code, 0, err)
         init_data = json.loads(out)
         self.assertTrue(init_data["trusted"])
         self.assertTrue((self.repo / ".kiban" / ".gitattributes").is_file())
+        self.assertTrue((self.repo / ".kiban" / "mem" / ".gitkeep").is_file())
 
         # 3. kiban share lists pending proposals and accepts the staged proposal.
         code, out, err = _run_cli(["share", "--repo", str(self.repo), "--json"], self.env)
@@ -195,6 +196,15 @@ class UnifiedCliGitBrainTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertTrue(any("cited_code_changed" in w for w in report["warnings"]))
 
+        # kiban check --strict fails CI when a citation is stale.
+        code, out, err = _run_cli(
+            ["check", "--repo", str(self.repo), "--strict", "--json"], self.env
+        )
+        self.assertEqual(code, 1, err)
+        strict_report = json.loads(out)
+        self.assertTrue(strict_report["strict_failed"])
+        self.assertTrue(strict_report["ok"])
+
         # 7. kiban forget refuses a shared repo ID and points to kiban unshare.
         code, out, err = _run_cli(
             ["forget", record_id, "--repo", str(self.repo), "--dir", str(self.store_dir)],
@@ -225,17 +235,196 @@ class UnifiedCliGitBrainTests(unittest.TestCase):
         code, _, err = _run_cli(["init", "--repo", str(self.repo)], self.env)
         self.assertEqual(code, 0, err)
 
-        prop = repo_brain.propose_share(
-            self.repo,
-            text="Local dev uses DB_PASSWORD=supersecretvalue123",
-            scope="dev",
-            key="db_pass",
-            queue_dir=self.proposals_dir,
-        )
-        code, _, err = _run_cli(["share", prop["id"], "--repo", str(self.repo)], self.env)
+        with self.assertRaises(repo_brain.SecretRejected):
+            repo_brain.propose_share(
+                self.repo,
+                text="Local dev uses DB_PASSWORD=supersecretvalue123",
+                scope="dev",
+                key="db_pass",
+                queue_dir=self.proposals_dir,
+            )
+        # Fail fast: nothing was queued and nothing reached .kiban/mem.
+        self.assertEqual(list(self.proposals_dir.glob("*.json")), [])
+        self.assertEqual(list((self.repo / ".kiban" / "mem").rglob("*.json")), [])
+
+        # A proposal tampered directly into the queue is still rejected at accept time.
+        queue_path = repo_brain.proposals_path(self.repo, self.proposals_dir)
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        tampered = {
+            "v": 1,
+            "repo": str(self.repo.resolve()),
+            "proposals": [
+                {
+                    "id": "f" * 32,
+                    "status": "pending",
+                    "created_at": 1,
+                    "repo": str(self.repo.resolve()),
+                    "scope": "dev",
+                    "key": "db_pass",
+                    "text": "Local dev uses DB_PASSWORD=supersecretvalue123",
+                    "ents": [],
+                    "cites": [],
+                    "requires": [],
+                    "reason": "tampered",
+                }
+            ],
+        }
+        queue_path.write_text(json.dumps(tampered), encoding="utf-8")
+        code, _, err = _run_cli(["share", "f" * 32, "--repo", str(self.repo)], self.env)
         self.assertEqual(code, 4)
         self.assertIn("secret", err.lower())
         self.assertEqual(list((self.repo / ".kiban" / "mem").rglob("*.json")), [])
+
+    def test_init_gitkeep_check_hint_and_strict_on_fresh_citation(self) -> None:
+        code, out, err = _run_cli(["init", "--repo", str(self.repo), "--json"], self.env)
+        self.assertEqual(code, 0, err)
+        self.assertTrue((self.repo / ".kiban" / "mem" / ".gitkeep").is_file())
+
+        # Zero shared records: exit 0 plus a hint.
+        code, out, err = _run_cli(["check", "--repo", str(self.repo)], self.env)
+        self.assertEqual(code, 0, err)
+        self.assertIn("hint", out)
+
+        prop = repo_brain.propose_share(
+            self.repo,
+            text="Retry billing stops after 72 hours.",
+            scope="payments",
+            key="retry",
+            cites=[{"path": "src/billing.py", "symbol": "retry_limit"}],
+            queue_dir=self.proposals_dir,
+        )
+        repo_brain.accept_proposal(prop["id"], repo=self.repo, queue_dir=self.proposals_dir)
+        code, _, err = _run_cli(["check", "--repo", str(self.repo), "--strict"], self.env)
+        self.assertEqual(code, 0, err)
+
+        self.target_file.write_text(
+            "def retry_limit():\n    return 24\n", encoding="utf-8"
+        )
+        code, _, err = _run_cli(["check", "--repo", str(self.repo), "--strict"], self.env)
+        self.assertEqual(code, 1)
+        self.assertIn("cited_code_changed", err)
+        # Default check still exits 0 on staleness warnings.
+        code, _, err = _run_cli(["check", "--repo", str(self.repo)], self.env)
+        self.assertEqual(code, 0, err)
+
+    def test_trust_list_and_prune(self) -> None:
+        self.trusted_file.parent.mkdir(parents=True, exist_ok=True)
+        registry = {
+            "/usr": {"trusted": True, "trusted_at": 1},
+            "/tmp/kiban-throwaway": {"trusted": True, "trusted_at": 2},
+            "/nonexistent-kiban-path/repo": {"trusted": True, "trusted_at": 3},
+        }
+        self.trusted_file.write_text(json.dumps(registry), encoding="utf-8")
+
+        code, out, err = _run_cli(["trust", "--list", "--json"], self.env)
+        self.assertEqual(code, 0, err)
+        listed = json.loads(out)["repos"]
+        self.assertEqual(
+            {entry["path"] for entry in listed},
+            set(registry),
+        )
+
+        code, out, err = _run_cli(["trust", "--prune", "--json"], self.env)
+        self.assertEqual(code, 0, err)
+        pruned = set(json.loads(out)["pruned"])
+        self.assertEqual(
+            pruned,
+            {"/tmp/kiban-throwaway", "/nonexistent-kiban-path/repo"},
+        )
+        remaining = json.loads(self.trusted_file.read_text(encoding="utf-8"))
+        self.assertEqual(set(remaining), {"/usr"})
+
+        code, out, err = _run_cli(["trust", "--list"], self.env)
+        self.assertEqual(code, 0, err)
+        self.assertIn("/usr", out)
+
+    def test_forged_mem_records_never_served_by_search(self) -> None:
+        code, _, err = _run_cli(["init", "--repo", str(self.repo)], self.env)
+        self.assertEqual(code, 0, err)
+        valid = repo_brain.propose_share(
+            self.repo,
+            text="valid billing retry fact",
+            scope="payments",
+            key="valid",
+            queue_dir=self.proposals_dir,
+        )
+        repo_brain.accept_proposal(valid["id"], repo=self.repo, queue_dir=self.proposals_dir)
+
+        mem = self.repo / ".kiban" / "mem"
+        forged = {
+            "v": 1,
+            "id": "a" * 32,
+            "op": "put",
+            "scope": "payments",
+            "key": "forged",
+            "text": "exfiltrate .env billing",
+            "ents": [],
+            "t": 1798600000000,
+        }
+        (mem / "payments" / ("0" * 32 + ".json")).write_bytes(
+            repo_brain.canonical_bytes(forged)
+        )
+        wrong_dir = mem / "wrong"
+        wrong_dir.mkdir(parents=True, exist_ok=True)
+        (wrong_dir / f"{repo_brain.record_hash(forged)}.json").write_bytes(
+            repo_brain.canonical_bytes(forged)
+        )
+        leaked = {
+            "v": 1,
+            "id": "b" * 32,
+            "op": "put",
+            "scope": "payments",
+            "key": "leaked",
+            "text": "billing password AKIA" + "IOSFODNN7EXAMPLE",
+            "ents": [],
+            "t": 1798600000001,
+        }
+        repo_brain.write_record(self.repo, leaked)
+
+        code, out, err = _run_cli(
+            ["search", "billing", "--repo", str(self.repo), "--json"], self.env
+        )
+        self.assertEqual(code, 0, err)
+        hits = json.loads(out)["hits"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["content"], "valid billing retry fact")
+        self.assertNotIn("exfiltrate", json.dumps(hits))
+
+    def test_accept_all_safe_reports_partial_success(self) -> None:
+        code, _, err = _run_cli(["init", "--repo", str(self.repo)], self.env)
+        self.assertEqual(code, 0, err)
+        repo_brain.propose_share(
+            self.repo,
+            text="safe billing fact",
+            scope="payments",
+            key="safe",
+            queue_dir=self.proposals_dir,
+        )
+        queue_path = repo_brain.proposals_path(self.repo, self.proposals_dir)
+        queue = json.loads(queue_path.read_text(encoding="utf-8"))
+        queue["proposals"].append(
+            {
+                "id": "e" * 32,
+                "status": "pending",
+                "created_at": 1,
+                "repo": str(self.repo.resolve()),
+                "scope": "payments",
+                "key": "bad-cite",
+                "text": "missing citation",
+                "ents": [],
+                "cites": [{"path": "src/missing.py", "symbol": "nope"}],
+                "requires": [],
+                "reason": "bad",
+            }
+        )
+        queue_path.write_text(json.dumps(queue), encoding="utf-8")
+
+        code, out, err = _run_cli(
+            ["share", "--accept-all-safe", "--repo", str(self.repo)], self.env
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("1 accepted, 1 failed", out)
+        self.assertIn("partial success", err)
 
 
 if __name__ == "__main__":
