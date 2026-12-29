@@ -16,7 +16,10 @@ use crate::hash::unmix;
 use crate::pocket::{BURIED, K_LONG, K_WORD, V_LOC, V_NONE, V_SHORT};
 use crate::region::Big;
 
+/// 4096 bytes is part of the on-disk format and must never change, whatever the page
+/// or sector size of the machine.
 pub const BLOCK: usize = 4096;
+const _: () = assert!(BLOCK == 4096);
 pub const HEADER: usize = 128;
 pub const PART: usize = 48;
 /// Entries per run.

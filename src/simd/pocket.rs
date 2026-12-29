@@ -44,15 +44,39 @@ pub fn probe_fp8(fps: &[u8; 8], target: u8) -> u8 {
     probe_fp8_scalar(fps, target)
 }
 
-/// Software prefetch hint into L1 cache (`_mm_prefetch(_MM_HINT_T0)` on x86-64).
+/// Software prefetch hint into L1 cache (`_mm_prefetch(_MM_HINT_T0)` on x86-64,
+/// `prfm pldl1keep` on aarch64). A no-op on other architectures.
 #[inline(always)]
 pub fn prefetch_read<T>(ptr: *const T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
+        // SAFETY: `_MM_HINT_T0` is a valid prefetch hint on x86-64.
         std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr as *const i8);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // SAFETY: a prefetch hint never faults, even for null or dangling pointers.
+        core::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = ptr;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefetch_read;
+
+    #[test]
+    fn prefetch_read_accepts_valid_null_and_dangling_pointers() {
+        let value = 42u64;
+        prefetch_read(&value as *const u64);
+        prefetch_read(std::ptr::null::<u64>());
+        prefetch_read(std::ptr::NonNull::<u64>::dangling().as_ptr());
     }
 }

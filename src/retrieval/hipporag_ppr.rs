@@ -350,6 +350,11 @@ const SLACK: f32 = 1.05;
 const HUB: u32 = if cfg!(test) { 4 } else { 256 };
 /// Takes more off a bound than rounding can have.
 const ROUNDING: f32 = 0.999;
+/// The masses of at least this many memories or shared entities do not fit well in the L2 cache.
+/// Fewer gain nothing from [`spread_large`].
+const LARGE: usize = if cfg!(test) { 64 } else { 200_000 };
+/// How many links ahead a node is prefetched.
+const AHEAD: usize = 16;
 
 /// Adds `share` to every node in `links`.
 ///
@@ -396,6 +401,36 @@ unsafe fn pull(links: &[u32], at: &[f32]) -> f32 {
     a + b
 }
 
+/// Adds `share` to every node in `links`, noting in `touched` each node that had no mass before.
+/// This is for large arrays: the loop has no branch, and it prefetches `AHEAD` links ahead.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+unsafe fn spread_large(at: &mut [f32], touched: &mut Vec<u32>, links: &[u32], share: f32) {
+    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+    touched.reserve(links.len());
+    let mut end = touched.len();
+    let at_base = at.as_mut_ptr();
+    let touched_base = touched.as_mut_ptr();
+    // SAFETY: `reserve(links.len())` left room for `links.len()` elements beyond the old length
+    // of `touched`. Each link writes one slot before `end` rises, and `end` rises by at most one
+    // per link, so the write of every link, including the slot just past the kept elements that
+    // the next link may overwrite, is below that room. Every link is a node by the caller's
+    // promise, so its offset into `at` is in bounds.
+    unsafe {
+        for (i, &l) in links.iter().enumerate() {
+            if i + AHEAD < links.len() {
+                prefetch_read(at_base.add(links[i + AHEAD] as usize));
+            }
+            let slot = at_base.add(l as usize);
+            touched_base.add(end).write(l);
+            end += usize::from(*slot == 0.0);
+            *slot += share;
+        }
+        touched.set_len(end);
+    }
+}
+
 /// The mass on one side of the graph. All zero between walks, and as long as the largest graph
 /// this thread has seen needs it.
 #[derive(Default)]
@@ -440,15 +475,18 @@ impl Mass {
         *at += mass;
     }
 
-    /// Adds `share` to every node in `links`.
+    /// Adds `share` to every node in `links`. `FAR` is for [`LARGE`] graphs, and gives the same.
     ///
     /// # Safety
     /// Every link is a node.
     #[inline(always)]
-    unsafe fn spread(&mut self, links: &[u32], share: f32) {
+    unsafe fn spread<const FAR: bool>(&mut self, links: &[u32], share: f32) {
         if self.everywhere {
             // SAFETY: the caller's promise.
             unsafe { push(links, share, &mut self.at) }
+        } else if FAR {
+            // SAFETY: the caller's promise.
+            unsafe { spread_large(&mut self.at, &mut self.touched, links, share) }
         } else {
             for &l in links {
                 self.add(l, share);
@@ -1015,7 +1053,14 @@ impl HippoRagGraph {
             })
             .collect();
 
-        self.walk_from(view, seeds, &lone, &shared, k, iterations, alpha, w)
+        // Decided here and not at every memory, so that small graphs do no more work for it.
+        let walk = match (self.mem_ext_ids.len() >= LARGE, self.entity_links.len() >= LARGE) {
+            (false, false) => Self::walk_from::<false, false>,
+            (false, true) => Self::walk_from::<false, true>,
+            (true, false) => Self::walk_from::<true, false>,
+            (true, true) => Self::walk_from::<true, true>,
+        };
+        walk(self, view, seeds, &lone, &shared, k, iterations, alpha, w)
             .into_iter()
             .map(|(m, score)| PprHit { memory_id: self.mem_ext_ids.at(m as usize), score })
             .collect()
@@ -1031,7 +1076,7 @@ impl HippoRagGraph {
     /// rest. The memories whose bound reaches `EPS` then ask all their entities what they really
     /// get. Seeds do that in every round, and count as nothing in `memories`.
     #[allow(clippy::too_many_arguments)]
-    fn walk_from(
+    fn walk_from<const FAR_MEMORIES: bool, const FAR_ENTITIES: bool>(
         &self,
         mut view: View,
         mut seeds: Vec<Seed>,
@@ -1079,7 +1124,7 @@ impl HippoRagGraph {
             for s in &mut seeds {
                 s.gives = gives(s.memory, s.weight);
                 if s.gives > 0.0 {
-                    unsafe { entities.spread(self.links_of(s.memory), s.gives) };
+                    unsafe { entities.spread::<FAR_ENTITIES>(self.links_of(s.memory), s.gives) };
                 }
             }
             held = hold(held);
@@ -1145,7 +1190,7 @@ impl HippoRagGraph {
                     if let Some(&(next, _)) = risen.get(i + 4) {
                         prefetch_read(self.entity_links[next as usize].as_ptr());
                     }
-                    unsafe { memories.spread(&self.entity_links[e as usize], more) };
+                    unsafe { memories.spread::<FAR_MEMORIES>(&self.entity_links[e as usize], more) };
                 }
             } else {
                 let links = if hubs.is_empty() { links } else { links - left_out };
@@ -1163,7 +1208,7 @@ impl HippoRagGraph {
                         prefetch_read(self.entity_links[next as usize].as_ptr());
                     }
                     if !hubs.contains(&e) {
-                        unsafe { memories.spread(&self.entity_links[e as usize], share[e as usize]) };
+                        unsafe { memories.spread::<FAR_MEMORIES>(&self.entity_links[e as usize], share[e as usize]) };
                     }
                 }
             }
@@ -1194,7 +1239,7 @@ impl HippoRagGraph {
                 memories.at[m as usize] = x;
                 if gives > 0.0 {
                     let links = self.links_of(m);
-                    unsafe { entities.spread(links, gives) };
+                    unsafe { entities.spread::<FAR_ENTITIES>(links, gives) };
                     last_links += links.len();
                     let returns = returns(self.mem_span[m as usize].lone as f32, gives);
                     if returns > 0.0 {
@@ -1207,7 +1252,7 @@ impl HippoRagGraph {
             for s in &mut seeds {
                 s.gives = gives(s.memory, held * s.weight + s.back + asked(s.memory, share));
                 if s.gives > 0.0 {
-                    unsafe { entities.spread(self.links_of(s.memory), s.gives) };
+                    unsafe { entities.spread::<FAR_ENTITIES>(self.links_of(s.memory), s.gives) };
                 }
             }
             held = hold(held);
@@ -1488,6 +1533,46 @@ mod tests {
         assert!((hits[0].score - 4.0 / 7.0).abs() < 1e-6);
     }
 
+    /// The old loop, kept as a reference the fast one has to match bit for bit.
+    ///
+    /// # Safety
+    /// Every link is below `at.len()`.
+    unsafe fn plain_push(links: &[u32], share: f32, at: &mut [f32]) {
+        debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+        let (fours, rest) = links.as_chunks::<4>();
+        // SAFETY: the caller's promise.
+        unsafe {
+            for l in fours {
+                *at.get_unchecked_mut(l[0] as usize) += share;
+                *at.get_unchecked_mut(l[1] as usize) += share;
+                *at.get_unchecked_mut(l[2] as usize) += share;
+                *at.get_unchecked_mut(l[3] as usize) += share;
+            }
+            for &l in rest {
+                *at.get_unchecked_mut(l as usize) += share;
+            }
+        }
+    }
+
+    /// The old spread, kept as a reference the fast one has to match bit for bit.
+    ///
+    /// # Safety
+    /// Every link is a node in `mass`.
+    unsafe fn plain_spread(mass: &mut Mass, links: &[u32], share: f32) {
+        if mass.everywhere {
+            // SAFETY: the caller's promise.
+            unsafe { plain_push(links, share, &mut mass.at) }
+        } else {
+            for &l in links {
+                let at = &mut mass.at[l as usize];
+                if !mass.everywhere && *at == 0.0 {
+                    mass.touched.push(l);
+                }
+                *at += share;
+            }
+        }
+    }
+
     /// The walk spelled out: both sides at every step, nothing left out.
     fn plain_walk(
         links: &[Vec<usize>],
@@ -1733,5 +1818,130 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0, 0.5), (2, 0.5)]
         );
+    }
+
+    #[test]
+    fn spread_matches_plain_below_and_above_large() {
+        let mut x = 0x243F_6A88_85A3_08D3u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for nodes in [LARGE - 16, LARGE, LARGE + 50] {
+            for everywhere in [false, true] {
+                let additions = if everywhere { nodes } else { 0 };
+                let mut fast = Mass::default();
+                let mut plain = Mass::default();
+                fast.start(nodes, additions);
+                plain.start(nodes, additions);
+                assert_eq!(fast.everywhere, everywhere);
+                for call in 0..300 {
+                    let len = if call % 53 == 7 {
+                        2_000 + below(3_000)
+                    } else if call % 11 == 0 {
+                        0
+                    } else {
+                        below(101)
+                    };
+                    let links: Vec<u32> = (0..len).map(|_| below(nodes) as u32).collect();
+                    let share = match below(10) {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => f32::from_bits(1),
+                        3 => f32::from_bits(0x007F_FFFF),
+                        4 => f32::MIN_POSITIVE,
+                        _ => {
+                            let mag = (1 + below(1000)) as f32 / 1000.0;
+                            if below(2) == 0 { mag } else { -mag }
+                        }
+                    };
+                    // SAFETY: every link is below `nodes`, which is at most `at.len()`.
+                    unsafe {
+                        if nodes >= LARGE {
+                            fast.spread::<true>(&links, share);
+                        } else {
+                            fast.spread::<false>(&links, share);
+                        }
+                        plain_spread(&mut plain, &links, share);
+                    }
+                    assert_eq!(fast.at.len(), plain.at.len());
+                    for (i, (a, b)) in fast.at.iter().zip(&plain.at).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "nodes = {nodes}, everywhere = {everywhere}, call = {call}, node = {i}"
+                        );
+                    }
+                    assert_eq!(
+                        fast.touched, plain.touched,
+                        "nodes = {nodes}, everywhere = {everywhere}, call = {call}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walk_matches_plain_walk_below_and_above_large() {
+        let mut x = 0xA5A5_5A5A_1234_5678u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for (memories, entities) in [(20usize, 12usize), (LARGE + 24, LARGE + 16)] {
+            let mut graph = HippoRagGraph::new();
+            let mut links = Vec::with_capacity(memories);
+            for m in 0..memories {
+                let mut l = vec![m % entities, (m + 5) % entities];
+                let more = below(4);
+                l.extend((0..more).map(|_| below(entities)));
+                l.sort_unstable();
+                l.dedup();
+                let names: Vec<String> = l.iter().map(|e| format!("e_{e}")).collect();
+                graph.upsert_memory(m as u64, "", &names.iter().map(String::as_str).collect::<Vec<_>>());
+                links.push(l);
+            }
+            if memories >= LARGE {
+                assert!(graph.entity_links.len() >= LARGE);
+            }
+            let seed_e = [0usize, 3];
+            let seed_m = vec![(memories / 2, 0.7f32), (memories - 1, 0.3)];
+            let names: Vec<String> = seed_e.iter().map(|e| format!("e_{e}")).collect();
+            let seeds: Vec<(u64, f32)> = seed_m.iter().map(|&(m, w)| (m as u64, w)).collect();
+            let known: Vec<usize> =
+                seed_e.iter().copied().filter(|&e| links.iter().any(|l| l.contains(&e))).collect();
+            let iterations = 8;
+            let alpha = 0.2;
+            let want = plain_walk(
+                &links,
+                entities,
+                &vec![true; memories],
+                &known,
+                &seed_m,
+                iterations,
+                alpha,
+            );
+            let hits = graph.personalized_pagerank(&names, &seeds, memories, iterations, alpha);
+            let mut want_ids: Vec<u64> =
+                (0..memories).filter(|&m| want[m] > 0.0).map(|m| m as u64).collect();
+            let mut got_ids: Vec<u64> = hits.iter().map(|h| h.memory_id).collect();
+            want_ids.sort_unstable();
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, want_ids, "memories = {memories}, entities = {entities}");
+            assert!(hits.is_sorted_by(|a, b| a.score >= b.score));
+            for h in &hits {
+                let m = h.memory_id as usize;
+                assert!(
+                    (h.score - want[m]).abs() <= 1e-6 + want[m] * 1e-5,
+                    "memories = {memories}, entities = {entities}, memory {m}: {} instead of {}",
+                    h.score,
+                    want[m],
+                );
+            }
+        }
     }
 }

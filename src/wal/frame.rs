@@ -5,8 +5,10 @@ use crate::algebra::HlcStamp;
 use crate::hardware::FormatBlock;
 use crate::manifold::{MemoryId, fast_crc32};
 
-/// Size of a WAL frame. It is part of the file format, whatever the page size of the machine is.
+/// Size of a WAL frame. It is part of the file format, whatever the page size of the machine is,
+/// and must never change.
 pub const FRAME_SIZE: usize = FormatBlock::WAL_FRAME.bytes();
+const _: () = assert!(FRAME_SIZE == 4096);
 /// Fixed 48-byte frame header.
 pub const FRAME_HEADER_LEN: usize = 48;
 /// Maximum payload bytes inside a single 4 KiB frame.
@@ -368,18 +370,18 @@ pub fn compute_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
         // SAFETY: runtime feature detection guards every CRC instruction.
         return unsafe { parallel_frame_crc(frame) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        // SAFETY: runtime feature detection guards every CRC instruction.
+        return unsafe { parallel_frame_crc(frame) };
+    }
     let mut tmp = *frame;
     tmp[44..48].fill(0);
     fast_crc32(&tmp)
 }
 
-// A register-dependent CRC chain stalls on instruction latency. Interleave
-// four independent 1 KiB streams, then shift each partial remainder by its
-// remaining suffix length. Only the first stream carries the initial !0.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2")]
-unsafe fn parallel_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
-    use std::arch::x86_64::_mm_crc32_u64;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn frame_crc_shift_tables() -> &'static [[[u32; 256]; 4]; 3] {
     use std::sync::LazyLock;
     static SHIFT: LazyLock<[[[u32; 256]; 4]; 3]> = LazyLock::new(|| {
         std::array::from_fn(|stream| {
@@ -399,6 +401,28 @@ unsafe fn parallel_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
             })
         })
     });
+    &SHIFT
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn frame_crc_fold(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let mut result = d;
+    for (tables, rem) in frame_crc_shift_tables().iter().zip([a, b, c]) {
+        for (table, byte) in tables.iter().zip(rem.to_le_bytes()) {
+            result ^= table[byte as usize];
+        }
+    }
+    !result
+}
+
+// A register-dependent CRC chain stalls on instruction latency. Interleave
+// four independent 1 KiB streams, then shift each partial remainder by its
+// remaining suffix length. Only the first stream carries the initial !0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn parallel_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
+    use std::arch::x86_64::_mm_crc32_u64;
     let words = frame.as_chunks::<8>().0;
     let mut a = u32::MAX as u64;
     let (mut b, mut c, mut d) = (0, 0, 0);
@@ -409,13 +433,24 @@ unsafe fn parallel_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
         c = _mm_crc32_u64(c, u64::from_le_bytes(words[i + 256]));
         d = _mm_crc32_u64(d, u64::from_le_bytes(words[i + 384]));
     }
-    let mut result = d as u32;
-    for (tables, rem) in SHIFT.iter().zip([a, b, c]) {
-        for (table, byte) in tables.iter().zip((rem as u32).to_le_bytes()) {
-            result ^= table[byte as usize];
-        }
+    frame_crc_fold(a as u32, b as u32, c as u32, d as u32)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn parallel_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {
+    use std::arch::aarch64::__crc32cd;
+    let words = frame.as_chunks::<8>().0;
+    let mut a = u32::MAX;
+    let (mut b, mut c, mut d) = (0u32, 0u32, 0u32);
+    for i in 0..128 {
+        let word = u64::from_le_bytes(words[i]);
+        a = __crc32cd(a, if i == 5 { word & 0xffff_ffff } else { word });
+        b = __crc32cd(b, u64::from_le_bytes(words[i + 128]));
+        c = __crc32cd(c, u64::from_le_bytes(words[i + 256]));
+        d = __crc32cd(d, u64::from_le_bytes(words[i + 384]));
     }
-    !result
+    frame_crc_fold(a, b, c, d)
 }
 
 /// Computes a 64-bit running chain hash linking frame `lsn` to `prev_chain_hash`.
@@ -598,5 +633,32 @@ fn frame_crc_matches_reference_across_all_byte_positions() {
         let mut expected = frame;
         expected[44..48].fill(0);
         assert_eq!(compute_frame_crc(&frame), fast_crc32(&expected), "byte {i}");
+    }
+}
+
+#[test]
+fn compute_frame_crc_matches_scalar_and_ignores_stored_crc_bytes() {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for case in 0..8 {
+        let mut frame = [0u8; FRAME_SIZE];
+        for chunk in frame.chunks_mut(8) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let bytes = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        let mut zeroed = frame;
+        zeroed[44..48].fill(0);
+        let expected = crate::manifold::memory_id::crc32c_scalar(&zeroed);
+        assert_eq!(compute_frame_crc(&frame), expected, "frame {case}");
+        for b in &mut frame[44..48] {
+            *b ^= 0xA5;
+        }
+        assert_eq!(
+            compute_frame_crc(&frame),
+            expected,
+            "frame {case} stored crc bytes changed"
+        );
     }
 }

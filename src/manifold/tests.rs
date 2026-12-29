@@ -38,6 +38,54 @@ fn differential_crc32c_sse42_vs_scalar() {
 }
 
 #[test]
+fn fast_crc32_matches_scalar_for_all_lengths_and_offsets() {
+    let mut rng = Rng::new(0xA11C_E5EED);
+    let mut buf = vec![0u8; 4096 + 8];
+    rng.fill_bytes(&mut buf);
+    for len in 0..=4096 {
+        assert_eq!(
+            fast_crc32(&buf[..len]),
+            crc32c_scalar(&buf[..len]),
+            "crc32c mismatch for len={len} offset=0"
+        );
+    }
+    let lengths = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 255, 511, 1023,
+        2047, 4095, 4096,
+    ];
+    for offset in 1..8usize {
+        for &len in &lengths {
+            let slice = &buf[offset..offset + len];
+            assert_eq!(
+                fast_crc32(slice),
+                crc32c_scalar(slice),
+                "crc32c mismatch for len={len} offset={offset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn crc32c_golden_vectors() {
+    let zeros = [0u8; 32];
+    let ones = [0xFFu8; 32];
+    let ascending: Vec<u8> = (0u8..32).collect();
+    let descending: Vec<u8> = (0u8..32).rev().collect();
+    let cases: [(&str, &[u8], u32); 6] = [
+        ("123456789", b"123456789", 0xE306_9283),
+        ("32 zeros", &zeros, 0x8A91_36AA),
+        ("32 0xFF", &ones, 0x62A8_AB43),
+        ("ascending 0..32", &ascending, 0x46DD_794E),
+        ("descending 31..=0", &descending, 0x113F_DB5C),
+        ("empty", &[], 0),
+    ];
+    for (name, data, expected) in cases {
+        assert_eq!(crc32c_scalar(data), expected, "crc32c_scalar {name}");
+        assert_eq!(fast_crc32(data), expected, "fast_crc32 {name}");
+    }
+}
+
+#[test]
 fn property_memory_id_packing_and_bitflip_detection() {
     let id = MemoryId::pack(
         MemoryId::MAX_EPOCH,
