@@ -516,7 +516,7 @@ def _cmd_search(
                     if row.get("scope") and row.get("key"):
                         scope_key = f" {_fg(_MUTED)}{sanitize_terminal(row['scope'])}/{sanitize_terminal(row['key'])}\x1b[0m"
                     sys.stdout.write(
-                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid[:12]}\x1b[0m {' '.join(badges)}{scope_key}\n"
+                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid}\x1b[0m {' '.join(badges)}{scope_key}\n"
                         f"  {content_text}\n"
                     )
                 else:
@@ -532,7 +532,7 @@ def _cmd_search(
             else:
                 if pretty:
                     sys.stdout.write(
-                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid[:12]}\x1b[0m {_fg(_DIM)}[private]\x1b[0m\n"
+                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid}\x1b[0m {_fg(_DIM)}[private]\x1b[0m\n"
                         f"  {content_text}\n"
                     )
                 else:
@@ -1007,7 +1007,10 @@ def _cmd_share(args: argparse.Namespace) -> int:
             )
         return 0
 
-    pending = repo_brain.list_proposals(repo_root, status="pending")
+    try:
+        pending = repo_brain.list_proposals(repo_root, status="pending")
+    except repo_brain.RepoBrainError as e:
+        return _fail(str(e), 4)
     if args.accept_all_safe:
         accepted_list: List[dict[str, Any]] = []
         failed_list: List[dict[str, Any]] = []
@@ -1106,14 +1109,16 @@ def _cmd_check(args: argparse.Namespace) -> int:
     repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
     if repo_root is None:
         repo_root = Path(repo_brain.canonical_repo_path(args.repo or "."))
+    if args.repo is not None and not repo_root.is_dir():
+        return _fail(f"repository directory does not exist: {repo_root}", 2)
     report = repo_brain.check_repo(repo_root)
     stale_warning = _has_staleness_warning(report["warnings"])
     strict_failed = bool(args.strict and stale_warning)
     hint: Optional[str] = None
     if report["files"] == 0:
         hint = (
-            "no shared records found in .kiban/mem/; run 'kiban init' and "
-            "propose a fact with 'kiban share'"
+            "no shared records found in .kiban/mem/; run 'kiban init', "
+            "stage a fact via MCP 'propose', then run 'kiban share'"
         )
     if args.as_json:
         payload = dict(report)

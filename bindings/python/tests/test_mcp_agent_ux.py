@@ -156,8 +156,8 @@ class TestInlineSearchMetadata(AgentUxCase):
         ids = {h["memory_id"] for h in hits}
         self.assertNotIn(old["memory_id"], ids)
         self.assertNotIn(ext["memory_id"], ids)
+        self.assertNotIn(tainted["memory_id"], ids)
         self.assertIn(new["memory_id"], ids)
-        self.assertIn(tainted["memory_id"], ids)
         for hit in hits:
             self.assertEqual(
                 set(hit),
@@ -182,8 +182,6 @@ class TestInlineSearchMetadata(AgentUxCase):
         self.assertFalse(by_id[new["memory_id"]]["superseded"])
         self.assertEqual(by_id[new["memory_id"]]["fact_key"], "deploy:region")
         self.assertTrue(by_id[new["memory_id"]]["trusted"])
-        self.assertFalse(by_id[tainted["memory_id"]]["trusted"])
-        self.assertEqual(by_id[tainted["memory_id"]]["trust"], "tainted_session")
 
         # An untrusted-only match abstains by default instead of surfacing external text.
         ext_only = call_tool(self.srv, "search", query="Mars-1 website")
@@ -201,6 +199,9 @@ class TestInlineSearchMetadata(AgentUxCase):
         self.assertIn(old["memory_id"], by_id)
         self.assertTrue(by_id[old["memory_id"]]["superseded"])
         self.assertIn(ext["memory_id"], by_id)
+        self.assertIn(tainted["memory_id"], by_id)
+        self.assertFalse(by_id[tainted["memory_id"]]["trusted"])
+        self.assertEqual(by_id[tainted["memory_id"]]["trust"], "tainted_session")
         ext_hit = by_id[ext["memory_id"]]
         self.assertTrue(ext_hit["content"].startswith("[UNTRUSTED_EXTERNAL] "))
         self.assertFalse(ext_hit["trusted"])

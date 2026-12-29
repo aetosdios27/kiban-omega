@@ -355,7 +355,7 @@ def prune_trusted_repos(registry_path: Any = None) -> List[str]:
         canonical = canonical_repo_path(key)
         if not _trusted_repo_is_live(canonical):
             del data[key]
-            removed.append(canonical if canonical != key else key)
+            removed.append(key)
     if removed:
         path = trusted_repos_path(registry_path)
         _atomic_write(
@@ -384,25 +384,36 @@ def validate_repo_root(repo: Any) -> Path:
 def resolve_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
     """Resolve live puts, retractions and competing heads without last-writer-wins."""
     all_records = [dict(r) for r in records]
-    retracted = set()
+    retracted_scoped: set[Tuple[str, str]] = set()
     for rec in all_records:
         if rec.get("op") == "del":
+            del_scope = str(rec.get("scope", ""))
             for target in rec.get("of", []):
-                retracted.add(target)
+                retracted_scoped.add((del_scope, str(target)))
     live_puts = [
-        r for r in all_records if r.get("op") == "put" and r.get("id") not in retracted
+        r
+        for r in all_records
+        if r.get("op") == "put"
+        and (str(r.get("scope", "")), str(r.get("id", ""))) not in retracted_scoped
     ]
-    superseded = set()
+    superseded_scoped: set[Tuple[str, str, str]] = set()
     for rec in live_puts:
+        rec_scope = str(rec.get("scope", ""))
+        rec_key = str(rec.get("key", ""))
         for older in rec.get("sup", []):
-            superseded.add(older)
-    current = [r for r in live_puts if r.get("id") not in superseded]
+            superseded_scoped.add((rec_scope, rec_key, str(older)))
+    current = [
+        r
+        for r in live_puts
+        if (str(r.get("scope", "")), str(r.get("key", "")), str(r.get("id", "")))
+        not in superseded_scoped
+    ]
     groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for rec in current:
         groups.setdefault((rec["scope"], rec["key"]), []).append(rec)
     return {
         "puts": live_puts,
-        "retracted": sorted(retracted),
+        "retracted": sorted({target for _, target in retracted_scoped}),
         "current": current,
         "groups": groups,
         "disagreements": {
@@ -811,6 +822,10 @@ def propose_share(
         raise ValidationError("sup must contain 32-hex record ids")
 
     scan_parts = [text, scope, key, reason, *ent_list]
+    for cite in cite_list:
+        scan_parts.extend([cite.get("path", ""), cite.get("symbol", "")])
+    for req in req_list:
+        scan_parts.extend([req.get("provider", ""), req.get("credential", "")])
     findings = scan_secret_findings("\n".join(scan_parts), secret_scanner)
     if findings:
         raise SecretRejected(findings)
@@ -931,6 +946,12 @@ def accept_proposal(
             str(prop.get("reason", "")),
         ]
         scan_parts.extend(str(e) for e in prop.get("ents", []))
+        for cite in prop.get("cites", []):
+            if isinstance(cite, Mapping):
+                scan_parts.extend([str(cite.get("path", "")), str(cite.get("symbol", ""))])
+        for req in prop.get("requires", []):
+            if isinstance(req, Mapping):
+                scan_parts.extend([str(req.get("provider", "")), str(req.get("credential", ""))])
         findings = scan_secret_findings("\n".join(scan_parts), secret_scanner)
         if findings:
             # Drop every user-supplied field so the rejected secret is not kept in the queue.
@@ -1151,7 +1172,7 @@ def check_repo(repo: Any, secret_scanner: Any = None) -> Dict[str, Any]:
             ids = ", ".join(sorted(h["id"] for h in heads))
             warnings.append(f"competing heads for ({scope}, {key}): {ids}")
 
-    for record in records:
+    for record in resolved["current"]:
         if record.get("op") != "put":
             continue
         for cite in record.get("cites", []):

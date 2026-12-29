@@ -1286,10 +1286,14 @@ impl AgentCognitiveIndex {
         if newer != NONE {
             self.versions[newer as usize].older = older;
         } else if older == NONE {
-            self.facts.remove(key);
+            if self.facts.get(key).copied() == Some(slot) {
+                self.facts.remove(key);
+            }
         } else {
             self.graph.set_hidden(older.into(), false);
-            if let Some(newest) = self.facts.get_mut(key) {
+            if let Some(newest) = self.facts.get_mut(key)
+                && *newest == slot
+            {
                 *newest = older;
             }
         }

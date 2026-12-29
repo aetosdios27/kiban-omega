@@ -1030,7 +1030,7 @@ class KibanOmegaMcpServer:
         def passes(hit: Dict[str, Any]) -> bool:
             if not include_superseded and hit["superseded"]:
                 return False
-            if not include_untrusted and hit["trust"] == "untrusted_external":
+            if not include_untrusted and hit["trust"] in ("untrusted_external", "tainted_session"):
                 return False
             return self._scope_matches(hit, scope, include_global)
 
@@ -1057,11 +1057,16 @@ class KibanOmegaMcpServer:
                 break
             cand_k = min(MAX_CANDIDATES, cand_k * 2)
 
-        repo_hits = [
-            h
-            for h in self._resolve_repo_facts(args, CURRENT.get(), query)
-            if self._scope_matches(h, scope, include_global)
-        ]
+        is_historical = as_of_valid is not None or as_of_tx is not None or valid_between is not None
+        repo_hits = (
+            []
+            if is_historical
+            else [
+                h
+                for h in self._resolve_repo_facts(args, CURRENT.get(), query)
+                if self._scope_matches(h, scope, include_global)
+            ]
+        )
         merged = sorted(
             filtered + repo_hits,
             key=lambda hit: (-float(hit.get("score") or 0.0), str(hit.get("memory_id"))),
@@ -1504,6 +1509,7 @@ class KibanOmegaMcpServer:
                 requires=args.get("requires"),
                 sup=sup,
                 reason=str(args.get("reason") or ""),
+                secret_scanner=self.db.scrub_text,
             )
         except repo_brain.RepoBrainError as e:
             raise ToolError(str(e)) from None
@@ -1529,15 +1535,19 @@ def _error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
 
 def answer(srv: KibanOmegaMcpServer, line: bytes, session: Optional[Session] = None) -> bytes:
     """The reply to one line of input, empty if there is none."""
+    req_id: Any = None
     try:
-        resp = srv.handle_request(json.loads(line), session)
+        parsed = json.loads(line)
+        if isinstance(parsed, dict):
+            req_id = parsed.get("id")
+        resp = srv.handle_request(parsed, session)
     except (ValueError, RecursionError) as e:
         resp = _error(None, -32700, f"Parse error: {e}")
     except Stopped:
         raise
     except Exception as e:  # A bug here must not take the other sessions down.
         traceback.print_exc()
-        resp = _error(None, -32603, f"Internal error: {type(e).__name__}")
+        resp = _error(req_id, -32603, f"Internal error: {type(e).__name__}")
     return b"" if resp is None else json.dumps(resp, separators=(",", ":")).encode()
 
 

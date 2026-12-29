@@ -567,6 +567,13 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
         conn.close()
 
 
+def _safe_getcwd() -> Optional[str]:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
 def _client_notice(line: bytes) -> bytes:
     """What to tell a new host about the client that sent this `initialize`. A host that is older
     than this ignores it, like any notification it does not know."""
@@ -584,7 +591,7 @@ def _client_notice(line: bytes) -> bytes:
     notice = {
         "jsonrpc": "2.0",
         "method": CLIENT_NOTICE,
-        "params": {"clientInfo": info, "kiban_cwd": os.getcwd()},
+        "params": {"clientInfo": info, "kiban_cwd": _safe_getcwd()},
     }
     return json.dumps(notice, separators=(",", ":")).encode() + b"\n"
 
@@ -600,7 +607,9 @@ def _tag_client_cwd(line: bytes) -> bytes:
         return line
     if not isinstance(req, dict):
         return line
-    req["_kiban_cwd"] = os.getcwd()
+    cwd = _safe_getcwd()
+    if cwd is not None:
+        req["_kiban_cwd"] = cwd
     return json.dumps(req, separators=(",", ":")).encode() + b"\n"
 
 
