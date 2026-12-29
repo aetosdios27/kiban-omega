@@ -26,7 +26,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 use crate::manifold::fast_crc32;
@@ -389,15 +390,110 @@ fn hash_sections_parallel(sections: &[SectionBlob]) -> Vec<[u8; 32]> {
     })
 }
 
+/// Keeps checkpoints with records that a purge removed out of a store's directory. The one that is
+/// there may have been taken before that, and so may one that is about to be written.
+///
+/// Shared by all that write checkpoints into the same directory. Lives as long as the store is open.
+pub(crate) struct CheckpointGate {
+    dir: PathBuf,
+    /// By lane, the generation of its cold data at the last purge. Locked while a checkpoint is
+    /// written.
+    oldest: Mutex<Vec<u64>>,
+}
+
+static GATES: Mutex<Vec<Weak<CheckpointGate>>> = Mutex::new(Vec::new());
+
+impl CheckpointGate {
+    pub(crate) fn of(dir: &Path, num_lanes: usize) -> Arc<Self> {
+        Self::find(dir).unwrap_or_else(|| {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            let gate = Arc::new(Self { dir, oldest: Mutex::new(vec![0; num_lanes]) });
+            GATES.lock().unwrap().push(Arc::downgrade(&gate));
+            gate
+        })
+    }
+
+    fn find(dir: &Path) -> Option<Arc<Self>> {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut gates = GATES.lock().unwrap();
+        gates.retain(|gate| gate.strong_count() > 0);
+        gates.iter().filter_map(Weak::upgrade).find(|gate| gate.dir == dir)
+    }
+
+    /// Removes the checkpoint if it is older than the cold data of a lane, and what is left of one
+    /// that was never finished. From now on none that is older can get there. `generations` are
+    /// those of all lanes. Returns whether the directory has to be synced.
+    ///
+    /// A lane without a delete that is still to be erased has not had one since its cold data last
+    /// changed. So a checkpoint as new as that has nothing of what was deleted.
+    pub(crate) fn drop_older(&self, generations: Vec<u64>) -> io::Result<bool> {
+        let mut oldest = self.oldest.lock().unwrap();
+        let path = self.dir.join(CHECKPOINT_FILENAME);
+        let old = !is_as_new_as(&path, &generations);
+        *oldest = generations;
+        let mut removed = false;
+        for path in [Some(self.dir.join(CHECKPOINT_TMP_FILENAME)), old.then_some(path)] {
+            let Some(path) = path else { continue };
+            match std::fs::remove_file(path) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// Whether none of the lanes in the checkpoint at `path` has older cold data than `generations`.
+fn is_as_new_as(path: &Path, generations: &[u64]) -> bool {
+    let lanes = || -> Option<Vec<LaneCheckpointMeta>> {
+        let file = File::open(path).ok()?;
+        let mut hdr = [0u8; HEADER_SIZE];
+        file.read_exact_at(&mut hdr, 0).ok()?;
+        let count = decode_header(&hdr)?.section_count as usize;
+        let mut table = vec![0u8; count.checked_mul(SECTION_DESC_SIZE)?];
+        file.read_exact_at(&mut table, HEADER_SIZE as u64).ok()?;
+        let table = decode_section_table(&table, count)?;
+        table
+            .iter()
+            .filter(|desc| desc.kind == SectionKind::LaneMeta)
+            .map(|desc| LaneCheckpointMeta::decode_exact(&read_and_verify_section(&file, desc)?.data))
+            .collect()
+    };
+    lanes().is_some_and(|lanes| {
+        (0..).zip(generations).all(|(id, &oldest)| {
+            let lane = lanes.iter().find(|lane| lane.lane_id == id);
+            lane.and_then(|lane| lane.cold_meta).is_some_and(|(generation, _)| generation >= oldest)
+        })
+    })
+}
+
 /// Atomically writes a versioned, BLAKE3 + CRC32C-verified checkpoint to `dir/kiban_omega.ckpt`:
 /// `write temp -> fsync -> atomic rename -> fsync dir`.
 ///
-/// Returns the exact total checkpoint file size in bytes.
+/// Returns the exact total checkpoint file size in bytes, or 0 if a lane was purged since the
+/// checkpoint was taken: it has records then that must not come back, and would not fit anyway.
 pub fn save_checkpoint_atomic(
     dir: &Path,
     meta: CheckpointMeta,
     sections: &[SectionBlob],
 ) -> io::Result<u64> {
+    let gate = CheckpointGate::find(dir);
+    // Until the file is in place, or no purge would find it.
+    let oldest = gate.as_ref().map(|gate| gate.oldest.lock().unwrap());
+    if let Some(oldest) = oldest.as_ref() {
+        let purged_since = |sec: &SectionBlob| {
+            sec.kind == SectionKind::LaneMeta
+                && LaneCheckpointMeta::decode_exact(&sec.data).is_some_and(|lane| {
+                    let generation = lane.cold_meta.map_or(0, |(generation, _)| generation);
+                    oldest.get(lane.lane_id as usize).is_some_and(|&oldest| generation < oldest)
+                })
+        };
+        if sections.iter().any(purged_since) {
+            return Ok(0);
+        }
+    }
+
     let hashes = hash_sections_parallel(sections);
     let table_len = (sections.len() as u64)
         .checked_mul(SECTION_DESC_SIZE as u64)
@@ -710,5 +806,67 @@ pub fn remove_checkpoint(dir: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One that was taken before a purge of any lane must not get into the directory after it.
+    #[test]
+    fn checkpoints_older_than_a_purge_are_dropped_and_never_written() {
+        let dir = std::env::temp_dir().join(format!("kiban_gate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, tmp) = (dir.join(CHECKPOINT_FILENAME), dir.join(CHECKPOINT_TMP_FILENAME));
+        let save = |generations: [u64; 2]| {
+            let sections: Vec<_> = (0..)
+                .zip(generations)
+                .map(|(lane_id, generation)| {
+                    let lane = LaneCheckpointMeta {
+                        lane_id,
+                        durable_lsn: 0,
+                        chain_hash: 0,
+                        frame_count: 0,
+                        anchor_pos: 0,
+                        anchor_lsn: 0,
+                        anchor_crc: 0,
+                        partial_stripe: Vec::new(),
+                        tombstones: Vec::new(),
+                        cold_meta: Some((generation, 0)),
+                    };
+                    let mut data = Vec::new();
+                    lane.encode_into(&mut data);
+                    SectionBlob { kind: SectionKind::LaneMeta, id: lane_id.into(), data }
+                })
+                .collect();
+            let meta = CheckpointMeta {
+                num_lanes: 2,
+                shard_count: 1,
+                decay_half_life_bits: 0,
+                last_tick_ns: 0,
+                total_live_keys: 0,
+            };
+            save_checkpoint_atomic(&dir, meta, &sections).unwrap() > 0
+        };
+
+        let gate = CheckpointGate::of(&dir, 2);
+        assert!(save([1, 1]) && path.exists());
+        std::fs::write(&tmp, "unfinished").unwrap();
+        assert!(gate.drop_older(vec![1, 1]).unwrap());
+        assert!(path.exists() && !tmp.exists(), "only the unfinished one goes");
+        assert!(!gate.drop_older(vec![1, 1]).unwrap());
+        assert!(gate.drop_older(vec![1, 2]).unwrap());
+        assert!(!path.exists());
+        assert!(!save([1, 1]) && !save([2, 1]) && !path.exists(), "taken before the purge");
+        assert!(save([1, 2]) && path.exists());
+        std::fs::write(&path, "not a checkpoint").unwrap();
+        assert!(gate.drop_older(vec![1, 2]).unwrap() && !path.exists());
+
+        // Another store may be in the directory by the time that this one is closed.
+        drop(gate);
+        assert!(save([0, 0]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

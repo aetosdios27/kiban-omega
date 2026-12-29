@@ -5,10 +5,14 @@
 //! point. Space belonging to a segment in the committed manifest is never written, so a
 //! crash at any moment leaves either the old or the new set of segments intact.
 
+use std::fs::File;
 use std::io;
+use std::os::unix::fs::FileExt;
 
 use crate::manifold::fast_crc32;
-use crate::wal::frame::FRAME_SIZE;
+use crate::simd::gf256::ldc_encode_parity;
+use crate::wal::engine::initial_lane_hash;
+use crate::wal::frame::{FRAME_SIZE, PARITY_STRIPE_K, chain_hash, compute_frame_crc};
 
 const MANIFEST_MAGIC: &[u8; 8] = b"KOCSEG01";
 const HEADER_LEN: usize = 8 + 8 * 5;
@@ -43,6 +47,35 @@ impl ColdSegment {
     #[inline]
     pub fn end(&self) -> u64 {
         self.offset + self.frames()
+    }
+
+    /// Whether `file` has every data and parity frame of this segment of `lane_id`.
+    pub(crate) fn is_whole(&self, lane_id: u16, file: &File) -> io::Result<bool> {
+        if self.end() * FRAME_SIZE as u64 > file.metadata()?.len() {
+            return Ok(false);
+        }
+        let mut frames = vec![[0u8; FRAME_SIZE]; self.frames() as usize];
+        file.read_exact_at(frames.as_flattened_mut(), self.offset * FRAME_SIZE as u64)?;
+        let (data, parity) = frames.split_at(self.data_frames as usize);
+        let mut chain = initial_lane_hash(lane_id);
+        for frame in data {
+            let lsn = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+            let crc = compute_frame_crc(frame);
+            if frame[44..48] != crc.to_le_bytes() {
+                return Ok(false);
+            }
+            chain = chain_hash(chain, lane_id, lsn, crc);
+        }
+        let empty = [0u8; FRAME_SIZE];
+        let parity_fits = parity.iter().enumerate().all(|(stripe, stored)| {
+            let refs: [&[u8]; PARITY_STRIPE_K] = std::array::from_fn(|i| {
+                data.get(stripe * PARITY_STRIPE_K + i).unwrap_or(&empty).as_slice()
+            });
+            let mut expected = [0u8; FRAME_SIZE];
+            ldc_encode_parity(&refs, &mut expected);
+            expected == *stored
+        });
+        Ok(chain == self.chain_hash && parity_fits)
     }
 }
 
