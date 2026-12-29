@@ -3,8 +3,9 @@
 //! Writers serialize via an internal lightweight `AtomicBool` spinlock and bracket
 //! `[AtomicU64; WORDS]` `Relaxed` stores with odd/even sequence transitions (`Release`).
 //! Readers perform **zero atomic writes** (zero cache-line bouncing across cores):
-//! load `s1 = seq.load(Acquire)`, spin if odd, load all `[AtomicU64; WORDS]` via
+//! load `s1 = seq.load(Acquire)`, wait while odd, load all `[AtomicU64; WORDS]` via
 //! `Relaxed`, fence `Acquire`, load `s2 = seq.load(Acquire)`, and retry iff `s1 != s2`.
+//! Waiting spins first and then yields to other threads, so a preempted writer can run.
 //!
 //! Because every payload byte is accessed exclusively through `AtomicU64` loads/stores,
 //! concurrent reads and writes are 100% data-race-free (zero UB) under Rust's memory
@@ -23,6 +24,34 @@ use std::mem::{MaybeUninit, size_of};
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+
+/// Number of spins before a waiter starts yielding.
+const SPINS: u32 = 64;
+
+/// Waits a little: first by spinning, and after `SPINS` rounds by letting other threads run.
+struct Backoff(u32);
+
+impl Backoff {
+    #[inline]
+    fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    fn wait(&mut self) {
+        if self.0 < SPINS {
+            self.0 += 1;
+            std::hint::spin_loop();
+        } else {
+            Self::yield_now();
+        }
+    }
+
+    #[cold]
+    fn yield_now() {
+        std::thread::yield_now();
+    }
+}
 
 /// RAII guard that releases `AtomicSeqlock::write_lock` with `Release` ordering on drop.
 struct WriterGuard<'a>(&'a AtomicBool);
@@ -134,14 +163,16 @@ impl<T: Copy + Send + Sync + 'static, const WORDS: usize> AtomicSeqlock<T, WORDS
     #[inline]
     pub fn store(&self, val: T) {
         let packed = Self::pack(val);
+        let mut backoff = Backoff::new();
         while self
             .write_lock
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             while self.write_lock.load(Ordering::Relaxed) {
-                std::hint::spin_loop();
+                backoff.wait();
             }
+            backoff.wait();
         }
         let _guard = WriterGuard(&self.write_lock);
 
@@ -163,10 +194,11 @@ impl<T: Copy + Send + Sync + 'static, const WORDS: usize> AtomicSeqlock<T, WORDS
     #[inline]
     pub fn load(&self) -> T {
         let mut buf = [0u64; WORDS];
+        let mut backoff = Backoff::new();
         loop {
             let s1 = self.seq.load(Ordering::Acquire);
             if (s1 & 1) != 0 {
-                std::hint::spin_loop();
+                backoff.wait();
                 continue;
             }
             for (dst, slot) in buf.iter_mut().zip(self.words.iter()) {
@@ -177,7 +209,7 @@ impl<T: Copy + Send + Sync + 'static, const WORDS: usize> AtomicSeqlock<T, WORDS
             if s1 == s2 {
                 return Self::unpack(&buf);
             }
-            std::hint::spin_loop();
+            backoff.wait();
         }
     }
 }
@@ -234,7 +266,9 @@ impl<T: Copy + Send + Sync + 'static, const WORDS: usize> Drop for SeqlockTable<
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::thread;
 
     use super::{AtomicSeqlock, SeqlockTable};
@@ -373,5 +407,155 @@ mod tests {
         assert_eq!(final_s.b, final_s.a.wrapping_mul(3));
         assert_eq!(final_s.c, final_s.a.wrapping_mul(7));
         assert_eq!(final_s.checksum, final_s.a ^ final_s.b ^ final_s.c);
+    }
+
+    fn snapshot(a: u64) -> Snapshot {
+        let b = a.wrapping_mul(3);
+        let c = a.wrapping_mul(7);
+        Snapshot {
+            a,
+            b,
+            c,
+            checksum: a ^ b ^ c,
+        }
+    }
+
+    fn check_snapshot(s: &Snapshot) {
+        assert_eq!(s.b, s.a.wrapping_mul(3), "torn read: b mismatch in {s:?}");
+        assert_eq!(s.c, s.a.wrapping_mul(7), "torn read: c mismatch in {s:?}");
+        assert_eq!(
+            s.checksum,
+            s.a ^ s.b ^ s.c,
+            "torn read: checksum mismatch in {s:?}"
+        );
+    }
+
+    #[test]
+    fn load_waits_for_a_held_writer_then_returns_finished_value() {
+        let lock = Arc::new(AtomicSeqlock::<Snapshot, 4>::new(snapshot(0)));
+        let finished = snapshot(41);
+        lock.seq.store(1, Ordering::Release);
+
+        let (tx, rx) = mpsc::channel();
+        let l = Arc::clone(&lock);
+        let reader = thread::spawn(move || {
+            tx.send(()).unwrap();
+            l.load()
+        });
+
+        rx.recv().unwrap();
+        let raw = AtomicSeqlock::<Snapshot, 4>::pack(finished);
+        for (slot, w) in lock.words.iter().zip(raw.iter()) {
+            slot.store(*w, Ordering::Relaxed);
+        }
+        lock.seq.store(2, Ordering::Release);
+
+        assert_eq!(reader.join().unwrap(), finished);
+    }
+
+    #[test]
+    fn store_waits_for_a_held_lock_and_bumps_seq_by_two() {
+        let lock = Arc::new(AtomicSeqlock::<Snapshot, 4>::new(snapshot(0)));
+        let value = snapshot(73);
+        lock.write_lock.store(true, Ordering::Release);
+
+        let (tx, rx) = mpsc::channel();
+        let l = Arc::clone(&lock);
+        let writer = thread::spawn(move || {
+            tx.send(()).unwrap();
+            l.store(value);
+        });
+
+        rx.recv().unwrap();
+        lock.write_lock.store(false, Ordering::Release);
+        writer.join().unwrap();
+
+        assert_eq!(lock.load(), value);
+        assert_eq!(lock.seq.load(Ordering::Acquire), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn allowed_cpu() -> usize {
+        let mut set = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
+        // SAFETY: `set` is a valid writable `cpu_set_t` of the given size.
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set.as_mut_ptr())
+        };
+        assert_eq!(rc, 0, "sched_getaffinity failed");
+        // SAFETY: The kernel initialized `set` because the call succeeded.
+        let set = unsafe { set.assume_init() };
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: `set` was initialized by the kernel and `cpu` is in range.
+            if unsafe { libc::CPU_ISSET(cpu, &set) } {
+                return cpu;
+            }
+        }
+        panic!("no allowed CPU");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pin_current_thread(cpu: usize) {
+        let mut set = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
+        // SAFETY: `set` is a valid `cpu_set_t` initialized and passed to the kernel.
+        let rc = unsafe {
+            let ptr = set.as_mut_ptr();
+            libc::CPU_ZERO(&mut *ptr);
+            libc::CPU_SET(cpu, &mut *ptr);
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), ptr)
+        };
+        assert_eq!(rc, 0, "sched_setaffinity failed");
+    }
+
+    fn mixed_stress(pin_cpu: Option<usize>) {
+        const OPS: u64 = 128;
+        let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let threads = (4 * cpus).min(64);
+        let writers = threads / 2;
+        let lock = Arc::new(AtomicSeqlock::<Snapshot, 4>::new(snapshot(0)));
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let l = Arc::clone(&lock);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(cpu) = pin_cpu {
+                    pin_current_thread(cpu);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = pin_cpu;
+                b.wait();
+                if tid % 2 == 0 {
+                    let base = ((tid as u64 / 2) + 1) << 32;
+                    for i in 1..=OPS {
+                        l.store(snapshot(base | i));
+                    }
+                } else {
+                    for _ in 0..OPS {
+                        let s = l.load();
+                        check_snapshot(&s);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_seq = lock.seq.load(Ordering::Acquire);
+        assert_eq!(final_seq & 1, 0, "sequence must be even after all writers exit");
+        assert_eq!(final_seq, 2 * (writers as u64) * OPS);
+        let final_s = lock.load();
+        check_snapshot(&final_s);
+    }
+
+    #[test]
+    fn many_threads_more_than_cpus_stay_consistent() {
+        mixed_stress(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn many_threads_pinned_to_one_cpu_stay_consistent() {
+        mixed_stress(Some(allowed_cpu()));
     }
 }
