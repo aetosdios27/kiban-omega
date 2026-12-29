@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -10,6 +11,9 @@ from typing import Any, Dict, List, Optional
 TIMEOUT_SECS = 20.0  # The first request loads the model.
 RETRY_SECS = 30.0
 KEEP_ALIVE = "1h"  # Ollama itself unloads a model after 5 minutes, and then has to load it again.
+AUTO_MODEL = "nomic-embed-text"
+AUTO_URL = "http://127.0.0.1:11434"
+PROBE_TIMEOUT_SECS = 0.2  # Never hold up startup when Ollama is absent or slow.
 
 # What models want in front of a (stored text, query) to tell them apart.
 PREFIXES = {
@@ -18,6 +22,53 @@ PREFIXES = {
 }
 
 _HEADERS = {"Content-Type": "application/json", "Connection": "keep-alive"}
+
+
+def _has_local_nomic(timeout: float = PROBE_TIMEOUT_SECS) -> bool:
+    """Whether local Ollama answers quickly and has nomic-embed-text. Never raises."""
+    import http.client
+
+    deadline = time.monotonic() + timeout
+    conn: Any = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
+
+        def arm() -> None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("probe deadline")
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+
+        conn.connect()
+        arm()
+        conn.request("GET", "/api/tags", headers={"Connection": "close"})
+        arm()
+        resp = conn.getresponse()
+        arm()
+        raw = resp.read()
+        if resp.status != 200:
+            return False
+    except (OSError, TimeoutError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+    try:
+        data: Any = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return False
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name") or item.get("model") or ""
+        if isinstance(name, str) and name.split(":", 1)[0] == AUTO_MODEL:
+            return True
+    return False
 
 
 class Embedder:
@@ -61,12 +112,21 @@ class Embedder:
 
     @classmethod
     def from_env(cls) -> Optional["Embedder"]:
-        model = os.environ.get("KIBAN_OMEGA_EMBED_MODEL", "")
-        url = os.environ.get("KIBAN_OMEGA_EMBED_URL", "")
-        if not model:
+        model = os.environ.get("KIBAN_OMEGA_EMBED_MODEL") or os.environ.get("KIBAN_EMBED_MODEL") or ""
+        url = os.environ.get("KIBAN_OMEGA_EMBED_URL") or os.environ.get("KIBAN_EMBED_URL") or ""
+        keep_alive = os.environ.get("KIBAN_OMEGA_OLLAMA_KEEP_ALIVE", KEEP_ALIVE)
+        if model:
+            embedder = {"keep_alive": keep_alive}
+            return cls(model, url, **embedder) if url else cls(model, **embedder)
+        disable = os.environ.get("KIBAN_EMBED_DISABLE", "").strip().lower()
+        if disable in ("1", "true", "yes", "on"):
             return None
-        embedder = {"keep_alive": os.environ.get("KIBAN_OMEGA_OLLAMA_KEEP_ALIVE", KEEP_ALIVE)}
-        return cls(model, url, **embedder) if url else cls(model, **embedder)
+        if url:
+            # Explicitly configured endpoint: leave model choice to the caller.
+            return None
+        if _has_local_nomic():
+            return cls(AUTO_MODEL, keep_alive=keep_alive)
+        return None
 
     def close(self) -> None:
         """Closes the connections that are not in use."""

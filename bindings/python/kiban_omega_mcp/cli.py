@@ -46,7 +46,8 @@ usage:
   kiban init [--repo PATH]
   kiban share [PROPOSAL_ID] [--repo PATH] [--accept-all-safe] [--reject ID]
   kiban unshare <RECORD_ID> --scope SCOPE [--repo PATH]
-  kiban check [--repo PATH]
+  kiban check [--strict] [--repo PATH]
+  kiban trust [--list] [--prune]
   kiban doctor
   kiban draft
   kiban ui [--port N] [--no-open]
@@ -515,7 +516,7 @@ def _cmd_search(
                     if row.get("scope") and row.get("key"):
                         scope_key = f" {_fg(_MUTED)}{sanitize_terminal(row['scope'])}/{sanitize_terminal(row['key'])}\x1b[0m"
                     sys.stdout.write(
-                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid[:12]}\x1b[0m {' '.join(badges)}{scope_key}\n"
+                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid}\x1b[0m {' '.join(badges)}{scope_key}\n"
                         f"  {content_text}\n"
                     )
                 else:
@@ -531,7 +532,7 @@ def _cmd_search(
             else:
                 if pretty:
                     sys.stdout.write(
-                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid[:12]}\x1b[0m {_fg(_DIM)}[private]\x1b[0m\n"
+                        f"{_fg(_DIM)}{score_text}\x1b[0m {_fg(_MUTED)}{mid}\x1b[0m {_fg(_DIM)}[private]\x1b[0m\n"
                         f"  {content_text}\n"
                     )
                 else:
@@ -943,11 +944,15 @@ def _cmd_init(args: argparse.Namespace) -> int:
         return _fail(f"repository directory does not exist: {repo_root}", 2)
     mem_dir = repo_root / repo_brain.MEM_RELATIVE
     mem_dir.mkdir(parents=True, exist_ok=True)
+    gitkeep = mem_dir / ".gitkeep"
+    if not gitkeep.exists():
+        gitkeep.write_text("", encoding="utf-8")
     gitattrs = repo_brain.ensure_gitattributes(repo_root)
     trusted_path = repo_brain.trust_repo(repo_root)
     payload = {
         "repo": trusted_path,
         "mem_dir": str(mem_dir),
+        "gitkeep": str(gitkeep),
         "gitattributes": str(gitattrs),
         "trusted": True,
     }
@@ -1002,7 +1007,10 @@ def _cmd_share(args: argparse.Namespace) -> int:
             )
         return 0
 
-    pending = repo_brain.list_proposals(repo_root, status="pending")
+    try:
+        pending = repo_brain.list_proposals(repo_root, status="pending")
+    except repo_brain.RepoBrainError as e:
+        return _fail(str(e), 4)
     if args.accept_all_safe:
         accepted_list: List[dict[str, Any]] = []
         failed_list: List[dict[str, Any]] = []
@@ -1013,7 +1021,17 @@ def _cmd_share(args: argparse.Namespace) -> int:
             except repo_brain.RepoBrainError as e:
                 failed_list.append({"proposal_id": pid, "error": str(e)})
         if args.as_json:
-            _emit_json({"accepted": accepted_list, "failed": failed_list})
+            _emit_json(
+                {
+                    "accepted": accepted_list,
+                    "failed": failed_list,
+                    "summary": {
+                        "accepted": len(accepted_list),
+                        "failed": len(failed_list),
+                    },
+                    "partial_success": bool(accepted_list and failed_list),
+                }
+            )
         else:
             for item in accepted_list:
                 sys.stdout.write(
@@ -1022,6 +1040,15 @@ def _cmd_share(args: argparse.Namespace) -> int:
             for err in failed_list:
                 print(
                     f"rejected {sanitize_terminal(err['proposal_id'])}: {sanitize_terminal(err['error'])}",
+                    file=sys.stderr,
+                )
+            if accepted_list or failed_list:
+                sys.stdout.write(
+                    f"summary: {len(accepted_list)} accepted, {len(failed_list)} failed\n"
+                )
+            if accepted_list and failed_list:
+                print(
+                    f"partial success: accepted {len(accepted_list)}, failed {len(failed_list)}",
                     file=sys.stderr,
                 )
         return 4 if failed_list else 0
@@ -1061,25 +1088,127 @@ def _cmd_unshare(args: argparse.Namespace) -> int:
     return 0
 
 
+_STALENESS_WARNING_STATUSES = (
+    staleness.CITED_CODE_CHANGED,
+    staleness.SYMBOL_MISSING,
+    staleness.FILE_MISSING,
+)
+
+
+def _has_staleness_warning(warnings: List[str]) -> bool:
+    return any(
+        warning.rstrip().endswith(f": {status}")
+        for warning in warnings
+        for status in _STALENESS_WARNING_STATUSES
+    )
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     if _has_nul(args.repo):
         return _fail("--repo must not contain NUL bytes")
     repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
     if repo_root is None:
         repo_root = Path(repo_brain.canonical_repo_path(args.repo or "."))
+    if args.repo is not None and not repo_root.is_dir():
+        return _fail(f"repository directory does not exist: {repo_root}", 2)
     report = repo_brain.check_repo(repo_root)
+    stale_warning = _has_staleness_warning(report["warnings"])
+    strict_failed = bool(args.strict and stale_warning)
+    hint: Optional[str] = None
+    if report["files"] == 0:
+        hint = (
+            "no shared records found in .kiban/mem/; run 'kiban init', "
+            "stage a fact via MCP 'propose', then run 'kiban share'"
+        )
     if args.as_json:
-        _emit_json(report)
+        payload = dict(report)
+        if hint is not None:
+            payload["hint"] = hint
+        if args.strict:
+            payload["strict_failed"] = strict_failed
+        _emit_json(payload)
     else:
         for warning in report["warnings"]:
             print(f"warning: {sanitize_terminal(warning)}", file=sys.stderr)
         for error in report["errors"]:
             print(f"error: {sanitize_terminal(error)}", file=sys.stderr)
-        if report["ok"]:
+        if report["ok"] and not strict_failed:
             sys.stdout.write(
                 f"ok: {report['files']} shared record(s) checked, {len(report['warnings'])} warning(s)\n"
             )
-    return 0 if report["ok"] else 1
+        elif strict_failed and not report["errors"]:
+            print(
+                "error: strict check failed: staleness warnings must be resolved before merging",
+                file=sys.stderr,
+            )
+        if hint is not None:
+            sys.stdout.write(f"hint: {sanitize_terminal(hint)}\n")
+    if report["errors"] or strict_failed:
+        return 1
+    return 0
+
+
+def _trusted_entries() -> List[dict[str, Any]]:
+    data = repo_brain.list_trusted_repos()
+    entries: List[dict[str, Any]] = []
+    for path in sorted(data):
+        value = data[path]
+        entry: dict[str, Any] = {"path": path}
+        if isinstance(value, dict):
+            entry.update(value)
+        else:
+            entry["trusted"] = bool(value)
+        entries.append(entry)
+    return entries
+
+
+def _cmd_trust(args: argparse.Namespace) -> int:
+    if _has_nul(getattr(args, "repo", None)):
+        return _fail("--repo must not contain NUL bytes")
+    if args.prune:
+        removed = repo_brain.prune_trusted_repos()
+        if not args.list:
+            if args.as_json:
+                _emit_json(
+                    {
+                        "pruned": removed,
+                        "registry": str(repo_brain.trusted_repos_path()),
+                    }
+                )
+            elif removed:
+                for path in removed:
+                    sys.stdout.write(f"pruned {sanitize_terminal(path)}\n")
+                sys.stdout.write(f"pruned {len(removed)} trusted repo(s)\n")
+            else:
+                sys.stdout.write("no stale trusted repositories to prune\n")
+            return 0
+    if args.list:
+        entries = _trusted_entries()
+        if args.as_json:
+            _emit_json(
+                {
+                    "registry": str(repo_brain.trusted_repos_path()),
+                    "repos": entries,
+                }
+            )
+        elif not entries:
+            sys.stdout.write("no trusted repositories\n")
+        else:
+            for entry in entries:
+                trusted = "trusted" if entry.get("trusted", True) else "untrusted"
+                sys.stdout.write(f"{sanitize_terminal(entry['path'])} ({trusted})\n")
+        return 0
+    repo_root = _resolve_repo_root(args.repo, allow_cwd_git=True)
+    if repo_root is None:
+        repo_root = Path(repo_brain.canonical_repo_path(args.repo or "."))
+    if not repo_root.is_dir():
+        return _fail(f"repository directory does not exist: {repo_root}", 2)
+    trusted_path = repo_brain.trust_repo(repo_root)
+    if args.as_json:
+        _emit_json({"repo": trusted_path, "trusted": True})
+    else:
+        sys.stdout.write(f"trusted {sanitize_terminal(trusted_path)}\n")
+    return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1087,7 +1216,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_global_options(p, suppress=False)
     sub = p.add_subparsers(
         dest="cmd",
-        metavar="{search,show,forget,init,share,unshare,check,doctor,draft,ui,git-branch}",
+        metavar="{search,show,forget,init,share,unshare,check,trust,doctor,draft,ui,git-branch}",
     )
 
     p_search = sub.add_parser("search", help="Hybrid or bitemporal time-travel search")
@@ -1143,6 +1272,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check = sub.add_parser("check", help="Validate .kiban/mem records, secrets, hashes and citations")
     _add_global_options(p_check, suppress=True)
     p_check.add_argument("--repo", default=None, help="Repository root path")
+    p_check.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 when any citation is stale (cited_code_changed, symbol_missing, file_missing)",
+    )
+
+    p_trust = sub.add_parser("trust", help="Trust, list, or prune repositories for shared memory")
+    _add_global_options(p_trust, suppress=True)
+    p_trust.add_argument("--list", action="store_true", help="List trusted repositories")
+    p_trust.add_argument(
+        "--prune",
+        action="store_true",
+        help="Remove nonexistent and /tmp throwaway paths from the trusted registry",
+    )
+    p_trust.add_argument(
+        "--repo", default=None, help="Repository root to trust (default: current git repo)"
+    )
 
     p_doctor = sub.add_parser("doctor", help="Check store, host, lock, disk and embedder")
     _add_global_options(p_doctor, suppress=True)
@@ -1246,6 +1392,9 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "check":
         return _cmd_check(args)
+
+    if args.cmd == "trust":
+        return _cmd_trust(args)
 
     # All arguments are validated before touching the store, so usage errors are always 2.
     if args.cmd == "search":

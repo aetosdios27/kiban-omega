@@ -337,7 +337,8 @@ fn signed_kpr1_provenance_chain_survives_reopen_rewrite_and_detects_tamper() {
 
     let r1 = db.blame_memory(1, id1).unwrap();
     assert_eq!(r1.commitment_valid, Some(true));
-    assert!(r1.superseded);
+    assert!(!r1.superseded, "untrusted external must not supersede human-signed memory");
+    assert!(r1.trusted);
     assert_eq!(r1.scope, "kiban");
     assert_eq!(r1.fact_key.as_deref(), Some("deploy:region"));
     assert_eq!(r1.provenance.as_ref(), Some(&prov1));
@@ -345,6 +346,8 @@ fn signed_kpr1_provenance_chain_survives_reopen_rewrite_and_detects_tamper() {
     let r2 = db.blame_memory(1, id2).unwrap();
     assert_eq!(r2.commitment_valid, Some(true));
     assert!(!r2.superseded);
+    assert!(r2.signature_valid);
+    assert!(!r2.trusted);
     assert_eq!(r2.provenance.as_ref(), Some(&prov2));
     assert!(
         !r2.safe_text.contains('\x1b'),

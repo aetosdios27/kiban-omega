@@ -1526,7 +1526,11 @@ class KibanOmega:
         self._lib.ko_on_llm_wait_hint(self._ptr, agent_id)
 
     def stats(self) -> dict:
-        """All but `frames_healed_on_open` describe the deduplication cache. It is off, so they are 0."""
+        """Write counters and deduplication cache statistics.
+
+        ``logical_writes`` and ``logical_bytes`` count cognitive memory writes and, when
+        the deduplication cache is fed, its writes. The cache is off by default, so device
+        bytes and dedup hit counters remain 0."""
         st = _KoStats()
         rc = self._lib.ko_stats(self._ptr, _BYREF(st))
         if rc != 0:

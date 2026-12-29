@@ -2030,9 +2030,11 @@ fn push_blame_report_json(json: &mut String, report: &kiban_omega::security::Bla
     }
     let _ = write!(
         json,
-        ",\"verification\":\"{}\",\"verified\":{}",
+        ",\"verification\":\"{}\",\"verified\":{},\"signature_valid\":{},\"trusted\":{}",
         report.verification.tag(),
-        report.verification.is_verified()
+        report.verification.is_verified(),
+        report.signature_valid,
+        report.trusted
     );
     json.push_str(",\"entities\":");
     push_json_strs(json, report.entities.iter().map(String::as_str));
@@ -3287,7 +3289,7 @@ mod tests {
             )
         };
         assert_eq!(st, KoStatus::Ok);
-        assert_eq!(out_len, 2);
+        assert_eq!(out_len, 1);
         assert_eq!(hits[0].memory_id.lo, out_ids[1].lo);
 
         // Crystal _into paths

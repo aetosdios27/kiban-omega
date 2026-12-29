@@ -328,31 +328,92 @@ def untrust_repo(repo: Any, registry_path: Any = None) -> None:
         )
 
 
+def _is_throwaway_path(canonical: str) -> bool:
+    for prefix in ("/tmp", "/private/tmp"):
+        if canonical == prefix or canonical.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _trusted_repo_is_live(canonical: str) -> bool:
+    if _is_throwaway_path(canonical):
+        return False
+    return os.path.isdir(canonical)
+
+
+def list_trusted_repos(registry_path: Any = None) -> Dict[str, Any]:
+    """Return the trusted-repo registry mapping, sorted by canonical path."""
+    data = load_trusted_repos(registry_path)
+    return {key: data[key] for key in sorted(data)}
+
+
+def prune_trusted_repos(registry_path: Any = None) -> List[str]:
+    """Remove nonexistent and /tmp throwaway paths from the trusted-repo registry."""
+    data = load_trusted_repos(registry_path)
+    removed: List[str] = []
+    for key in list(data):
+        canonical = canonical_repo_path(key)
+        if not _trusted_repo_is_live(canonical):
+            del data[key]
+            removed.append(key)
+    if removed:
+        path = trusted_repos_path(registry_path)
+        _atomic_write(
+            path,
+            (json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            0o600,
+        )
+    return sorted(removed)
+
+
+def validate_repo_root(repo: Any) -> Path:
+    """Raise ValidationError unless repo is a directory with .git or .kiban."""
+    root = Path(canonical_repo_path(repo))
+    if not root.is_dir():
+        raise ValidationError(f"repository directory does not exist: {root}")
+    if not ((root / ".git").exists() or (root / ".kiban").exists()):
+        raise ValidationError(
+            f"not a git repository (no .git or .kiban found): {root}"
+        )
+    return root
+
+
 # Resolution
 
 
 def resolve_records(records: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
     """Resolve live puts, retractions and competing heads without last-writer-wins."""
     all_records = [dict(r) for r in records]
-    retracted = set()
+    retracted_scoped: set[Tuple[str, str]] = set()
     for rec in all_records:
         if rec.get("op") == "del":
+            del_scope = str(rec.get("scope", ""))
             for target in rec.get("of", []):
-                retracted.add(target)
+                retracted_scoped.add((del_scope, str(target)))
     live_puts = [
-        r for r in all_records if r.get("op") == "put" and r.get("id") not in retracted
+        r
+        for r in all_records
+        if r.get("op") == "put"
+        and (str(r.get("scope", "")), str(r.get("id", ""))) not in retracted_scoped
     ]
-    superseded = set()
+    superseded_scoped: set[Tuple[str, str, str]] = set()
     for rec in live_puts:
+        rec_scope = str(rec.get("scope", ""))
+        rec_key = str(rec.get("key", ""))
         for older in rec.get("sup", []):
-            superseded.add(older)
-    current = [r for r in live_puts if r.get("id") not in superseded]
+            superseded_scoped.add((rec_scope, rec_key, str(older)))
+    current = [
+        r
+        for r in live_puts
+        if (str(r.get("scope", "")), str(r.get("key", "")), str(r.get("id", "")))
+        not in superseded_scoped
+    ]
     groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for rec in current:
         groups.setdefault((rec["scope"], rec["key"]), []).append(rec)
     return {
         "puts": live_puts,
-        "retracted": sorted(retracted),
+        "retracted": sorted({target for _, target in retracted_scoped}),
         "current": current,
         "groups": groups,
         "disagreements": {
@@ -438,11 +499,33 @@ class RepoBrain:
                 continue
             try:
                 raw = path.read_bytes()
-                record = json.loads(raw.decode("utf-8"))
+                raw_text = raw.decode("utf-8")
+                record = json.loads(raw_text)
                 validate_record(record)
             except (OSError, UnicodeDecodeError, ValueError, ValidationError) as exc:
                 self._cache.pop(rel, None)
                 self._load_errors[rel] = str(exc)
+                continue
+            findings = scan_secret_findings(raw_text)
+            if findings:
+                self._cache.pop(rel, None)
+                self._load_errors[rel] = f"detected secret ({', '.join(findings)})"
+                continue
+            expected_hash = record_hash(record)
+            if not _HASH_RE.match(path.stem) or path.stem != expected_hash:
+                self._cache.pop(rel, None)
+                self._load_errors[rel] = (
+                    f"filename hash mismatch: expected {expected_hash}.json"
+                )
+                continue
+            parts = Path(rel).parts
+            expected_dir = sanitize_scope(record["scope"])
+            if len(parts) != 2 or parts[0] != expected_dir:
+                self._cache.pop(rel, None)
+                self._load_errors[rel] = (
+                    f"scope/directory mismatch: scope {record['scope']!r} expects "
+                    f"{expected_dir}/, found {'/'.join(parts[:-1]) or '.'}"
+                )
                 continue
             self._cache[rel] = (signature, record)
             self._load_errors.pop(rel, None)
@@ -717,6 +800,7 @@ def propose_share(
     *,
     sup: Optional[Iterable[str]] = None,
     queue_dir: Any = None,
+    secret_scanner: Any = None,
 ) -> Dict[str, Any]:
     """Queue a pending shared-fact proposal outside the repository."""
     if not isinstance(text, str):
@@ -736,6 +820,27 @@ def propose_share(
     sup_list = list(sup or [])
     if not all(isinstance(s, str) and _ID_RE.match(s) for s in sup_list):
         raise ValidationError("sup must contain 32-hex record ids")
+
+    scan_parts = [text, scope, key, reason, *ent_list]
+    for cite in cite_list:
+        scan_parts.extend([cite.get("path", ""), cite.get("symbol", "")])
+    for req in req_list:
+        scan_parts.extend([req.get("provider", ""), req.get("credential", "")])
+    findings = scan_secret_findings("\n".join(scan_parts), secret_scanner)
+    if findings:
+        raise SecretRejected(findings)
+
+    repo_root = validate_repo_root(repo)
+
+    for cite in cite_list:
+        rel = cite["path"]
+        pure = Path(rel)
+        if not rel or pure.is_absolute() or ".." in pure.parts:
+            raise CitationError("file_missing", cite)
+        check = check_citation(cite, repo_root)
+        if check["status"] != "fresh":
+            raise CitationError(check["status"], cite)
+        cite["digest"] = str(check["actual"])
 
     path = proposals_path(repo, queue_dir)
     with _queue_lock(path):
@@ -841,6 +946,12 @@ def accept_proposal(
             str(prop.get("reason", "")),
         ]
         scan_parts.extend(str(e) for e in prop.get("ents", []))
+        for cite in prop.get("cites", []):
+            if isinstance(cite, Mapping):
+                scan_parts.extend([str(cite.get("path", "")), str(cite.get("symbol", ""))])
+        for req in prop.get("requires", []):
+            if isinstance(req, Mapping):
+                scan_parts.extend([str(req.get("provider", "")), str(req.get("credential", ""))])
         findings = scan_secret_findings("\n".join(scan_parts), secret_scanner)
         if findings:
             # Drop every user-supplied field so the rejected secret is not kept in the queue.
@@ -1061,7 +1172,7 @@ def check_repo(repo: Any, secret_scanner: Any = None) -> Dict[str, Any]:
             ids = ", ".join(sorted(h["id"] for h in heads))
             warnings.append(f"competing heads for ({scope}, {key}): {ids}")
 
-    for record in records:
+    for record in resolved["current"]:
         if record.get("op") != "put":
             continue
         for cite in record.get("cites", []):

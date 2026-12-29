@@ -527,12 +527,13 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
         line = line.rstrip(b"\r\n") + b"\n"
         if b'"initialize"' in line:
             notice = _client_notice(line) or notice
+        tagged = _tag_client_cwd(line)
         reply = b""
         give_up = math.inf  # The model may take its time before a host stops.
         while time.monotonic() < give_up:
             try:
                 conn = conn or reconnect()
-                conn.sock.sendall(line)
+                conn.sock.sendall(tagged)
             except OSError:
                 # The host was gone, and has not acted on this. Another one can.
                 if conn:
@@ -566,6 +567,13 @@ def relay(directory: str, requests: BinaryIO, replies: BinaryIO) -> None:
         conn.close()
 
 
+def _safe_getcwd() -> Optional[str]:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
 def _client_notice(line: bytes) -> bytes:
     """What to tell a new host about the client that sent this `initialize`. A host that is older
     than this ignores it, like any notification it does not know."""
@@ -575,12 +583,34 @@ def _client_notice(line: bytes) -> bytes:
         req: Any = json.loads(line)
         if req["method"] != "initialize":
             return b""
-        given = req["params"]["clientInfo"]
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        given = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
         info = {k: given[k][:MAX_LOOK] for k in ("name", "version") if isinstance(given.get(k), str)}
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return b""
-    notice = {"jsonrpc": "2.0", "method": CLIENT_NOTICE, "params": {"clientInfo": info}}
+    notice = {
+        "jsonrpc": "2.0",
+        "method": CLIENT_NOTICE,
+        "params": {"clientInfo": info, "kiban_cwd": _safe_getcwd()},
+    }
     return json.dumps(notice, separators=(",", ":")).encode() + b"\n"
+
+
+def _tag_client_cwd(line: bytes) -> bytes:
+    """Attach the local client's working directory for the shared host, which may have been
+    started from another directory. Requests from clients are otherwise unchanged."""
+    import json
+
+    try:
+        req: Any = json.loads(line)
+    except (ValueError, RecursionError):
+        return line
+    if not isinstance(req, dict):
+        return line
+    cwd = _safe_getcwd()
+    if cwd is not None:
+        req["_kiban_cwd"] = cwd
+    return json.dumps(req, separators=(",", ":")).encode() + b"\n"
 
 
 def _failure(line: bytes, message: str) -> bytes:

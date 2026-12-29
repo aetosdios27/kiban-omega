@@ -417,6 +417,13 @@ pub struct BlameReport {
     /// Not enough to call a memory verified, see [`Self::verification`].
     pub commitment_valid: Option<bool>,
     pub verification: Verification,
+    /// True when the commitment is a valid signature made with this store's key.
+    pub signature_valid: bool,
+    /// True when the instruction itself is trusted: untagged memories and verified or human
+    /// signed provenance are trusted; untrusted external and tainted sessions are not.
+    pub trusted: bool,
+    /// Alias of [`Self::signature_valid`] for callers of the earlier blame JSON field.
+    pub verified: bool,
 }
 
 #[cfg(test)]

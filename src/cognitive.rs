@@ -10,7 +10,7 @@
 //! - **Bitemporal Memory** (valid time × transaction time; time-travel queries on both axes)
 //! - **Exact Rerank** (f16 full-precision rescoring of quantized semantic candidates)
 
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::manifold::MemoryId;
@@ -32,7 +32,7 @@ use crate::retrieval::{
         compose_hybrid_result_cached,
     },
 };
-use crate::security::provenance::{PROVENANCE_TAG, Provenance};
+use crate::security::provenance::{PROVENANCE_TAG, Provenance, TrustTier};
 use crate::vector::live_cones::{LiveCones, Regroup};
 use crate::vector::{TurboQuantConfig, TurboQuantIndex};
 
@@ -495,6 +495,8 @@ struct Context {
     speakers: Vec<String>,
     /// Optional `KPR1` cryptographic provenance record for `kiban why` / `blame_memory`.
     provenance: Option<Provenance>,
+    /// Trust tier of this memory. Untagged memories default to trusted.
+    trust: TrustTier,
 }
 
 impl Context {
@@ -540,6 +542,18 @@ struct Version {
 
 const NONE: u32 = u32::MAX;
 
+/// Normalizes a fact key the same way on insert, lookup, and supersession.
+fn normalize_fact_key(fact_key: Option<&str>) -> Option<String> {
+    fact_key
+        .map(|fk| fk.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
+}
+
+/// Normalizes a scope the same way [`Scopes::set`] does.
+fn normalize_scope(scope: &str) -> String {
+    scope.trim().to_lowercase()
+}
+
 /// How much the distance between two versions of a fact counts among its changes, as a power. A
 /// fact in other words moves its embedding about half as far as a new fact does. This only lowers
 /// the score of small moves: a fixed limit would depend on the embedding model.
@@ -574,8 +588,8 @@ pub struct AgentCognitiveIndex {
     by_id: Numbers,
     /// Memories that are not deleted.
     live: usize,
-    /// The slot of the newest version of every `fact_key`.
-    facts: HashMap<String, u32>,
+    /// The slot of the newest version of every `(scope, fact_key)` pair.
+    facts: HashMap<(String, String), u32>,
     /// f16 copies of the embeddings for exact rescoring of quantized candidates.
     exact: Rows,
     exact_dim: usize,
@@ -921,6 +935,9 @@ impl Default for AgentCognitiveIndex {
 /// Those of different texts are hardly ever so close.
 const SAME_EMBEDDING: f32 = 0.999;
 
+/// Minimum exact semantic cosine similarity that counts as real evidence for a text query.
+const SEMANTIC_FLOOR: f32 = 0.25;
+
 /// Puts `slot`, which has the lexical score `score`, before all others in `ranked` with that
 /// score. It may be missing there: of those tied for the last places, the oldest got them.
 fn first_among_equals(ranked: &mut Vec<(usize, f32)>, slot: usize, score: f32) {
@@ -1092,6 +1109,44 @@ impl AgentCognitiveIndex {
             t0,
             fact_key,
             bt,
+            "",
+            TrustTier::VerifiedAgent,
+            String::new(),
+            String::new(),
+            false,
+            HashMap::new(),
+            Vec::new(),
+        );
+    }
+
+    /// Inserts a scoped memory whose storing record has a known trust tier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_bitemporal_scoped(
+        &mut self,
+        memory_id: MemoryId,
+        scope: &str,
+        text: &str,
+        embedding: &[f32],
+        entities: &[&str],
+        lambda: f64,
+        s0: f64,
+        t0: f64,
+        fact_key: Option<&str>,
+        bt: Bitemporal,
+        trust: TrustTier,
+    ) {
+        self.insert_inner(
+            memory_id,
+            text,
+            embedding,
+            entities,
+            lambda,
+            s0,
+            t0,
+            fact_key,
+            bt,
+            scope,
+            trust,
             String::new(),
             String::new(),
             false,
@@ -1112,6 +1167,8 @@ impl AgentCognitiveIndex {
         t0: f64,
         fact_key: Option<&str>,
         bt: Bitemporal,
+        scope: &str,
+        trust: TrustTier,
         channel: String,
         kind: String,
         is_external: bool,
@@ -1119,9 +1176,7 @@ impl AgentCognitiveIndex {
         speakers: Vec<String>,
     ) {
         let slot = self.slots.len();
-        let key = fact_key
-            .map(|fk| fk.trim().to_lowercase())
-            .filter(|k| !k.is_empty());
+        let key = normalize_fact_key(fact_key);
         self.live += usize::from(self.slot_of(memory_id).is_none());
         self.slots.push(MemMeta {
             memory_id,
@@ -1137,6 +1192,7 @@ impl AgentCognitiveIndex {
                 typed_entities,
                 speakers,
                 provenance: None,
+                trust,
             }
             .boxed(),
             revision: 0,
@@ -1161,30 +1217,52 @@ impl AgentCognitiveIndex {
             self.seismic.insert(slot as u64, text);
         }
         self.graph.upsert_memory(slot as u64, text, entities);
+        self.assign_scope(slot, scope);
         if let Some(key) = key {
-            self.link_version(key, slot as u32);
+            let scope_key = normalize_scope(scope);
+            self.link_version((scope_key, key), slot as u32);
         }
         self.update_caches_on_insert(slot);
     }
 
-    /// Puts a new memory where it belongs among the versions of its fact.
-    fn link_version(&mut self, key: String, slot: u32) {
-        let mut newest = match self.facts.entry(key) {
-            Entry::Vacant(first) => {
-                first.insert(slot);
-                return;
+    /// Sets the scope of a slot and starts the scope crowd index if this is the first scope.
+    fn assign_scope(&mut self, slot: usize, scope: &str) {
+        self.scopes.set(slot, scope);
+        if self.crowd.is_none() && self.scopes.in_use() {
+            self.crowd = Some(Crowd::default());
+            for slot in 0..self.slots.len() {
+                self.meet_neighbours(slot);
             }
-            Entry::Occupied(newest) => newest,
+        }
+    }
+
+    /// Puts a new memory where it belongs among the versions of its scoped fact. A lower-trust
+    /// write never joins a chain that already holds a higher-trust version.
+    fn link_version(&mut self, key: (String, String), slot: u32) {
+        let Some(&current) = self.facts.get(&key) else {
+            self.facts.insert(key, slot);
+            return;
         };
+        let new_trust = self.slots[slot as usize].trust;
+        let mut max_trust = self.slots[current as usize].trust;
+        let mut cur = self.versions[current as usize].older;
+        while cur != NONE {
+            max_trust = max_trust.max(self.slots[cur as usize].trust);
+            cur = self.versions[cur as usize].older;
+        }
+        if new_trust < max_trust {
+            return;
+        }
+        let newest = self.facts.get_mut(&key).expect("fact chain exists");
         // A new version is nearly always the newest one.
-        let (mut newer, mut older) = (NONE, *newest.get());
+        let (mut newer, mut older) = (NONE, *newest);
         while older != NONE && is_newer(&self.versions, older, slot) {
             (newer, older) = (older, self.versions[older as usize].older);
         }
         let me = &mut self.versions[slot as usize];
         (me.newer, me.older) = (newer, older);
         if newer == NONE {
-            newest.insert(slot);
+            *newest = slot;
         } else {
             self.versions[newer as usize].older = slot;
             self.graph.set_hidden(slot.into(), true);
@@ -1197,20 +1275,25 @@ impl AgentCognitiveIndex {
 
     /// Takes a memory out from among the versions of its fact. If it was the current one, the next
     /// older one is again.
-    fn unlink_version(&mut self, key: &str, slot: u32) {
+    fn unlink_version(&mut self, key: &(String, String), slot: u32) {
         let me = &mut self.versions[slot as usize];
         let (newer, older) =
             (std::mem::replace(&mut me.newer, NONE), std::mem::replace(&mut me.older, NONE));
+        self.graph.set_hidden(slot.into(), false);
         if older != NONE {
             self.versions[older as usize].newer = newer;
         }
         if newer != NONE {
             self.versions[newer as usize].older = older;
         } else if older == NONE {
-            self.facts.remove(key);
+            if self.facts.get(key).copied() == Some(slot) {
+                self.facts.remove(key);
+            }
         } else {
             self.graph.set_hidden(older.into(), false);
-            if let Some(newest) = self.facts.get_mut(key) {
+            if let Some(newest) = self.facts.get_mut(key)
+                && *newest == slot
+            {
                 *newest = older;
             }
         }
@@ -1357,6 +1440,8 @@ impl AgentCognitiveIndex {
             t0,
             fact_key,
             Bitemporal::point(t0),
+            "",
+            TrustTier::VerifiedAgent,
             channel.to_string(),
             kind.to_string(),
             is_external,
@@ -1386,6 +1471,7 @@ impl AgentCognitiveIndex {
                 typed_entities,
                 speakers,
                 provenance: meta.provenance.clone(),
+                trust: meta.trust,
             };
             meta.context = context.boxed();
             self.mark_caches_dirty();
@@ -1405,6 +1491,7 @@ impl AgentCognitiveIndex {
             && let Some(meta) = self.slots.get_mut(slot)
         {
             let ctx = meta.context.get_or_insert_with(|| Box::new(Context::default()));
+            ctx.trust = prov.trust;
             ctx.provenance = Some(prov);
         }
     }
@@ -1449,22 +1536,43 @@ impl AgentCognitiveIndex {
             .collect()
     }
 
-    /// Walks the version chain of `fact_key` (normalized) from newest to oldest.
+    /// Walks the version chain of `fact_key` (normalized) from newest to oldest across all scopes.
     pub(crate) fn fact_chain_ids(&self, fact_key: &str) -> Vec<MemoryId> {
-        let key = fact_key.trim().to_lowercase();
-        if key.is_empty() {
+        self.fact_chain_ids_for(fact_key, None)
+    }
+
+    /// Walks the version chain of `fact_key` within one scope from newest to oldest.
+    pub(crate) fn fact_chain_ids_in_scope(&self, fact_key: &str, scope: &str) -> Vec<MemoryId> {
+        let scope = normalize_scope(scope);
+        self.fact_chain_ids_for(fact_key, Some(&scope))
+    }
+
+    fn fact_chain_ids_for(&self, fact_key: &str, scope: Option<&str>) -> Vec<MemoryId> {
+        let Some(key) = normalize_fact_key(Some(fact_key)) else {
             return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut cur = self.facts.get(&key).copied().unwrap_or(NONE);
-        while cur != NONE {
-            let meta = &self.slots[cur as usize];
-            if !meta.deleted {
-                out.push(meta.memory_id);
+        };
+        let mut slots: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(slot, meta)| {
+                !meta.deleted
+                    && meta.fact_key.as_deref() == Some(key.as_str())
+                    && scope.is_none_or(|want| normalize_scope(self.scopes.name_of(*slot)) == want)
+            })
+            .map(|(slot, _)| slot)
+            .collect();
+        slots.sort_by(|&a, &b| {
+            let (a, b) = (a as u32, b as u32);
+            if is_newer(&self.versions, a, b) {
+                std::cmp::Ordering::Less
+            } else if is_newer(&self.versions, b, a) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
             }
-            cur = self.versions[cur as usize].older;
-        }
-        out
+        });
+        slots.into_iter().map(|slot| self.slots[slot].memory_id).collect()
     }
 
     /// Puts a memory in a scope, usually a project, or takes it out if `scope` is empty. Once an
@@ -1473,12 +1581,18 @@ impl AgentCognitiveIndex {
     /// searches with an embedding.
     pub fn set_scope(&mut self, memory_id: MemoryId, scope: &str) {
         let Some(slot) = self.slot_of(memory_id) else { return };
-        self.scopes.set(slot, scope);
-        if self.crowd.is_none() && self.scopes.in_use() {
-            self.crowd = Some(Crowd::default());
-            for slot in 0..self.slots.len() {
-                self.meet_neighbours(slot);
-            }
+        let old_scope = normalize_scope(self.scopes.name_of(slot));
+        let new_scope = normalize_scope(scope);
+        if old_scope == new_scope {
+            return;
+        }
+        let fact_key = self.slots[slot].fact_key.clone();
+        if let Some(fact_key) = fact_key {
+            self.unlink_version(&(old_scope, fact_key.clone()), slot as u32);
+            self.assign_scope(slot, scope);
+            self.link_version((new_scope, fact_key), slot as u32);
+        } else {
+            self.assign_scope(slot, scope);
         }
     }
 
@@ -1489,6 +1603,7 @@ impl AgentCognitiveIndex {
             return false;
         };
         let id = slot as u64;
+        let old_scope = normalize_scope(self.scopes.name_of(slot));
         self.drop_embedding(slot);
         if let Some(h) = &mut self.hyperbolic {
             h.delete(slot);
@@ -1506,7 +1621,7 @@ impl AgentCognitiveIndex {
         let context = m.context.take().map(|c| *c).unwrap_or_default();
         m.context = Context { kind: context.kind, is_external: context.is_external, ..Context::default() }.boxed();
         if let Some(key) = context.fact_key {
-            self.unlink_version(&key, slot as u32);
+            self.unlink_version(&(old_scope, key), slot as u32);
         }
         self.mark_caches_dirty();
         true
@@ -2013,7 +2128,6 @@ impl AgentCognitiveIndex {
         // 1. Semantic: adaptive exact AVX2+F16C scan on small/medium corpora, or
         //    2-bit centered TurboQuant candidate generation + batched AVX2+F16C exact rerank on large corpora.
         let mut sem_ranked: Vec<(usize, f32)> = Vec::new();
-        let mut max_sem = 0.0f32;
         let mut max_cosine = 0.0f32;
         if !effective_query.is_empty()
             && self.exact_live_count > 0
@@ -2059,15 +2173,6 @@ impl AgentCognitiveIndex {
             };
 
             let q_norm = dot_f32(effective_query, effective_query).sqrt();
-            for &(slot, _) in scored.iter().take(4) {
-                if let Some(cos) = self.exact_cosine(slot, effective_query, q_norm)
-                    && cos > max_cosine
-                {
-                    max_cosine = cos;
-                }
-            }
-
-            max_sem = scored.first().map_or(0.0, |best| best.1.max(0.0));
             if let Some(crowd) = crowd {
                 crowd.thin_out(&mut scored, q_norm, |slot| self.exact_off[slot]);
                 scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2077,16 +2182,25 @@ impl AgentCognitiveIndex {
             for (_, sc) in &mut sem_ranked {
                 *sc = sc.max(0.0);
             }
+            let filter_floor = !query_text.is_empty();
+            let mut kept = Vec::with_capacity(sem_ranked.len());
+            for (slot, sc) in sem_ranked.drain(..) {
+                let cos = self.exact_cosine(slot, effective_query, q_norm).unwrap_or(0.0);
+                if cos > max_cosine {
+                    max_cosine = cos;
+                }
+                if !filter_floor || (sc > 0.0 && cos >= SEMANTIC_FLOOR) {
+                    kept.push((slot, sc));
+                }
+            }
+            sem_ranked = kept;
         }
+        let max_sem = sem_ranked.first().map_or(0.0, |best| best.1.max(0.0));
 
         // 2. Lexical (BM25)
         let mut lex_ranked: Vec<(usize, f32)> = Vec::new();
         let mut max_lex = 0.0f32;
-        if !query_text.is_empty()
-            && (weights.lexical != 0.0
-                || weights.graph != 0.0
-                || weights.abstention_threshold > 0.0)
-        {
+        if !query_text.is_empty() {
             // Memories with the same words have the same score, and the oldest comes first. So one
             // searched for by its own embedding could come last of them and lose to an older one.
             let q_norm = dot_f32(effective_query, effective_query).sqrt();
@@ -2098,6 +2212,7 @@ impl AgentCognitiveIndex {
             lex_ranked = hits.into_iter().map(|h| (h.id as usize, h.score)).collect();
             let [(slot, score)] = nearest;
             first_among_equals(&mut lex_ranked, slot as usize, score);
+            lex_ranked.retain(|&(_, sc)| sc > 0.0);
         }
 
         // Which projects this is about. By words alone, questions that compare a project with the
@@ -2116,7 +2231,7 @@ impl AgentCognitiveIndex {
         let mut graph_ranked: Vec<(usize, f32)> = Vec::new();
         let mut max_graph = 0.0f32;
         let mut any_ent_matched = false;
-        if weights.graph != 0.0 || (weights.abstention_threshold > 0.0 && !query_text.is_empty()) {
+        if weights.graph != 0.0 || !query_text.is_empty() {
             // Enforce bitemporal visibility and historical fact_key supersession *inside* the
             // random walk so invisible/future/expired/superseded passages cannot bridge mass.
             // The graph itself knows which memories are deleted, and which ones are superseded
@@ -2138,7 +2253,7 @@ impl AgentCognitiveIndex {
             // and keep their weight modest when explicit query entities matched the graph
             // so 2-hop/3-hop entity paths aren't drowned out by generic lexical matches.
             let mem_seed_weight = if any_ent_matched { 0.15 } else { 0.5 };
-            if max_sem >= 0.30 {
+            if max_sem > 0.0 && max_cosine >= SEMANTIC_FLOOR {
                 for &(slot, s) in sem_ranked.iter().take(3) {
                     seed_mems.push((slot as u64, mem_seed_weight * (s / max_sem)));
                 }
@@ -2158,6 +2273,9 @@ impl AgentCognitiveIndex {
             };
             graph_ranked.reserve(ppr_hits.len());
             for h in ppr_hits {
+                if h.score <= 0.0 {
+                    continue;
+                }
                 if h.score > max_graph {
                     max_graph = h.score;
                 }
@@ -2166,11 +2284,15 @@ impl AgentCognitiveIndex {
             graph_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
 
-        // Calibrated abstention check: if raw evidence across all modalities is below floor, abstain!
+        // Calibrated abstention check against raw relevance evidence, not rank-position RRF.
         if weights.abstention_threshold > 0.0 {
-            let raw_evidence = max_sem
-                .max((max_lex / 8.0).min(1.0))
-                .max(if any_ent_matched { max_graph } else { 0.0 });
+            let lex_evidence = if max_lex > 0.0 {
+                (max_lex / (max_lex + 0.5)).min(1.0)
+            } else {
+                0.0
+            };
+            let graph_evidence = if any_ent_matched { max_graph.clamp(0.0, 1.0) } else { 0.0 };
+            let raw_evidence = max_cosine.max(lex_evidence).max(graph_evidence);
             if raw_evidence < weights.abstention_threshold {
                 return (Vec::new(), max_cosine);
             }

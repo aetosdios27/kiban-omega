@@ -85,7 +85,7 @@ class UiTestCase(unittest.TestCase):
             fact_key=KEY,
             scope="home",
             source="url:https://a.example",
-            trust="untrusted_external",
+            trust="verified_agent",
         )
         return old, new
 
@@ -212,8 +212,8 @@ class TestUiReads(UiTestCase):
         self.assertEqual(
             provenance,
             {
-                "trust": "untrusted_external",
-                "tainted": True,
+                "trust": "verified_agent",
+                "tainted": False,
                 "branch_id": 0,
                 "source": "url:https://a.example",
                 "signer_id": "ui-test",
