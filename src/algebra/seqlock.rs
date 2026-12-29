@@ -169,10 +169,13 @@ impl<T: Copy + Send + Sync + 'static, const WORDS: usize> AtomicSeqlock<T, WORDS
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            while self.write_lock.load(Ordering::Relaxed) {
+            // Waits before it looks, and takes a lock that looks free at once.
+            loop {
                 backoff.wait();
+                if !self.write_lock.load(Ordering::Relaxed) {
+                    break;
+                }
             }
-            backoff.wait();
         }
         let _guard = WriterGuard(&self.write_lock);
 
