@@ -185,7 +185,7 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                     fact_key="deploy:region",
                     ts_secs=100.0,
                     valid_from=100.0,
-                    trust="human_signed",
+                    trust="verified_agent",
                     source="user:cli",
                 )
                 fake_stripe = "sk_" + "live_" + "51Nx9AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
@@ -304,7 +304,7 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                     fact_key="user:city",
                     ts_secs=100.0,
                     valid_from=100.0,
-                    trust="human_signed",
+                    trust="verified_agent",
                     source="user:cli",
                 )
                 v2 = call(
@@ -314,7 +314,7 @@ class TestKibanOmegaPythonAndMcp(unittest.TestCase):
                     fact_key="user:city",
                     ts_secs=200.0,
                     valid_from=200.0,
-                    trust="human_signed",
+                    trust="verified_agent",
                     source="user:cli",
                 )
 
@@ -981,10 +981,10 @@ class McpClient:
         self.start(method, **params)
         return self.finish()
 
-    def start_tool(self, name: str, **arguments: object) -> None:
+    def start_tool(self, name: str, /, **arguments: object) -> None:
         self.start("tools/call", name=name, arguments=arguments)
 
-    def tool(self, name: str, **arguments: object) -> dict:
+    def tool(self, name: str, /, **arguments: object) -> dict:
         self.start_tool(name, **arguments)
         return self.finish_tool()
 

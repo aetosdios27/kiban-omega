@@ -1061,6 +1061,23 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.ko_blame_memory_json.restype = ctypes.c_int
 
+    lib.ko_scrub_text_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_scrub_text_json.restype = ctypes.c_int
+
+    lib.ko_diff_memory_branch_detailed_json.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ko_diff_memory_branch_detailed_json.restype = ctypes.c_int
+
     lib.ko_fork_memory_branch.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint32,
@@ -1683,7 +1700,12 @@ class KibanOmega:
         )
 
     def blame_memory(self, agent_id: int, mem_id: MemoryId) -> Optional[dict]:
-        """Verify ``KPR1`` cryptographic provenance for ``mem_id`` (`kiban why`)."""
+        """Inspect ``mem_id`` and check its ``KPR1`` commitment (`kiban why`).
+
+        ``verified`` is only true if ``verification`` is ``"signed"``: made with this store's
+        signing key for exactly this text. The other values are ``"unsigned"`` (the hash matches,
+        but anybody can make one), ``"key_unavailable"``, ``"mismatch"`` and ``"none"``. Even then
+        the commitment says nothing about the ``unverified_fields``."""
         _check_u32(agent_id, 'agent_id')
         out_ptr = ctypes.POINTER(ctypes.c_uint8)()
         out_len = ctypes.c_size_t()
@@ -1703,6 +1725,25 @@ class KibanOmega:
         finally:
             self._fn_free_buf(out_ptr, out_len.value)
         return json.loads(raw.decode("utf-8"))
+
+    def scrub_text(self, text: str) -> dict:
+        """What the secret guard makes of ``text``, without storing it: ``action`` (``"pass"``,
+        ``"redact"`` or ``"reject"``), ``text`` as a write would store it (``None`` if rejected)
+        and the ``rules`` that found something. Ask this before a text goes anywhere else, such as
+        to an embedding model. Writes go through the guard anyway."""
+        raw = text.encode("utf-8")
+        out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        out_len = ctypes.c_size_t()
+        rc = self._lib.ko_scrub_text_json(
+            self._ptr, raw, len(raw), _BYREF(out_ptr), _BYREF(out_len)
+        )
+        if rc != 0:
+            raise KibanOmegaError(f"ko_scrub_text_json failed: {rc}")
+        try:
+            out = ctypes.string_at(out_ptr, out_len.value)
+        finally:
+            self._fn_free_buf(out_ptr, out_len.value)
+        return json.loads(out.decode("utf-8"))
 
     def fork_memory_branch(self, agent_id: int, name: str = "fork") -> int:
         """Fork an O(1) copy-on-write speculative memory branch for ``agent_id``."""
@@ -1830,6 +1871,11 @@ class KibanOmega:
 
     def diff_memory_branch(self, branch_id: int) -> dict:
         return self._read_json_call(self._lib.ko_diff_memory_branch_json, branch_id)
+
+    def diff_memory_branch_detailed(self, branch_id: int) -> dict:
+        """``diff_memory_branch`` with ``before`` (on main now) and ``after`` (on the branch) in
+        every entry. ``None`` where a side does not have the memory. The digest is the same."""
+        return self._read_json_call(self._lib.ko_diff_memory_branch_detailed_json, branch_id)
 
     def merge_memory_branch(self, branch_id: int) -> dict:
         return self._read_json_call(self._lib.ko_merge_memory_branch_json, branch_id)

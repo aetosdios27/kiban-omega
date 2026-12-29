@@ -246,7 +246,7 @@ pub(crate) fn guard_record<B: StorageBackend>(
         return Ok(());
     }
     let scrub = |s: &mut String| -> io::Result<bool> {
-        let result = db.secrets().scrub_text(s);
+        let result = db.redact(s);
         if !result.had_secrets() {
             return Ok(false);
         }

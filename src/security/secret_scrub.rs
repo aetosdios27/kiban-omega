@@ -7,19 +7,28 @@
 //! - PEM private-key blocks (`-----BEGIN ... PRIVATE KEY----- ... -----END ...-----`)
 //! - URLs carrying embedded credentials (`postgres://user:pass@host/db`)
 //! - `.env`-style `KEY=VALUE` assignments matching credential key names (`_KEY`, `_SECRET`,
-//!   `_TOKEN`, `PASSWORD`, `_DSN`, …) with `_CLIENT_ID` exemption
+//!   `_TOKEN`, `PASSWORD`, `_DSN`, …) with `_CLIENT_ID` exemption, on a line of their own or inside
+//!   a sentence. The second kind has stricter rules, see `inline_assignment`.
 //! - High-entropy random tokens (UUID- and version-exempt Shannon entropy `>= 4.0` + class switches)
 //! - Optional known-secret multi-encoding scrubbing (raw, URL-encoded, JSON-escaped, Base64,
 //!   and masked fingerprints like `sk-...1234`)
+//!
+//! A marker holds a short hash of what it replaced, so that the same secret gets the same marker
+//! within a store. The hash has a random key that belongs to that store, see [`MarkerKey`].
 
+use super::lease::random_bytes;
 use crate::{
     group_cache::{Cache, HasMember, Member, with_value},
     simd::secret_scan::{self, Form, KnownFilter, Visitor},
-    wipe::{wipe_string, wipe_vec},
+    wipe::{wipe_array, wipe_string, wipe_vec},
 };
 use std::{
     borrow::Cow,
+    fs,
+    io::{self, Write},
     ops::Range,
+    path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// How Kiban reacts when a secret or credential is detected on a cognitive write.
@@ -27,8 +36,8 @@ use std::{
 pub enum SecretGuardMode {
     /// Disable secret scanning (explicit opt-out for synthetic/legacy callers).
     Off,
-    /// Replace detected secrets with deterministic `[REDACTED:kbn:<rule>:<hash8>]` markers
-    /// before writing to the WAL or indices.
+    /// Replace detected secrets with `[REDACTED:kbn:<rule>:<hash8>]` markers before writing to the
+    /// WAL or indices. The hash is keyed per store, see [`MarkerKey`].
     #[default]
     Redact,
     /// Fail closed with `PermissionDenied` if any secret is detected.
@@ -64,8 +73,135 @@ impl SecretSignal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScrubFinding {
     pub signal: SecretSignal,
+    /// The hash in the marker. It means nothing outside the store whose [`MarkerKey`] made it.
     pub fingerprint: String,
 }
+
+/// What a store's secret guard did to a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardAction {
+    /// There was nothing to do, or the guard is off.
+    Pass,
+    Redact,
+    Reject,
+}
+
+impl GuardAction {
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Redact => "redact",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+/// The answer of [`crate::KibanOmega::scrub_text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardedText {
+    pub action: GuardAction,
+    /// What a write would store. Empty if the guard rejects it.
+    pub text: String,
+    /// The rules that found something, each of them once.
+    pub rules: Vec<SecretSignal>,
+}
+
+/// The key of the hashes in redaction markers.
+///
+/// Without a key, whoever gets hold of a marker can hash a list of likely passwords and see which
+/// one it stands for, and a weak password has the same marker in every store. So every store has
+/// 32 random bytes of its own. They are made when the first secret is redacted and kept in the
+/// file `marker.key` (mode 0600) in the store's directory, not in the WAL and not in `.kbn`
+/// archives. Somebody who can read that file can still test guesses against the markers of this
+/// store. Markers written before there were keys stay as they are.
+pub struct MarkerKey {
+    key: OnceLock<[u8; 32]>,
+    dir: Option<PathBuf>,
+}
+
+impl MarkerKey {
+    pub const FILE: &str = "marker.key";
+
+    /// The key of the store in `dir`. Without a directory it lasts as long as this value.
+    pub(crate) const fn new(dir: Option<PathBuf>) -> Self {
+        Self {
+            key: OnceLock::new(),
+            dir,
+        }
+    }
+
+    fn get(&self) -> &[u8; 32] {
+        self.key.get_or_init(|| {
+            // Without the file the markers still have a key, only not the same after a restart.
+            let kept = self.dir.as_deref().map(Self::load_or_create);
+            kept.and_then(Result::ok).unwrap_or_else(random_key)
+        })
+    }
+
+    fn load_or_create(dir: &Path) -> io::Result<[u8; 32]> {
+        let path = dir.join(Self::FILE);
+        match fs::read(&path) {
+            Ok(mut bytes) => {
+                let key = <[u8; 32]>::try_from(bytes.as_slice());
+                wipe_vec(&mut bytes);
+                if let Ok(key) = key {
+                    return Ok(key);
+                }
+                // Cut short by a crash. The markers it was for keep their text.
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let key = random_key();
+        let new = dir.join("marker.key.new");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&new)?;
+        file.write_all(&key)?;
+        file.sync_all()?;
+        fs::rename(&new, &path)?;
+        Ok(key)
+    }
+
+    fn fingerprint(&self, raw: &[u8]) -> String {
+        let h = blake3::keyed_hash(self.get(), raw);
+        let b = h.as_bytes();
+        format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
+    }
+}
+
+impl Drop for MarkerKey {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.get_mut() {
+            wipe_array(key);
+        }
+    }
+}
+
+impl std::fmt::Debug for MarkerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MarkerKey([REDACTED])")
+    }
+}
+
+/// Never falls back to a fixed key.
+fn random_key() -> [u8; 32] {
+    use std::hash::{BuildHasher, RandomState};
+    random_bytes().unwrap_or_else(|_| {
+        // The standard library seeds this from the operating system in its own way.
+        let mut key = [0; 32];
+        for (i, part) in key.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *part = RandomState::new().hash_one(i).to_le_bytes();
+        }
+        key
+    })
+}
+
+/// For the functions that belong to no store.
+static PROCESS_KEY: MarkerKey = MarkerKey::new(None);
 
 /// Result of scrubbing one text payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,18 +421,18 @@ impl<'a> Known<'a> {
     /// Replaces known secrets one needle after the other. Later needles see earlier replacements.
     /// `None` if there are none.
     #[inline]
-    fn scrub(self, input: &str) -> Option<Box<ScrubOutcome>> {
-        self.first_in(input, (0, 0)).map(|first| self.scrub_from(input, first))
+    fn scrub(self, input: &str, key: &MarkerKey) -> Option<Box<ScrubOutcome>> {
+        self.first_in(input, (0, 0)).map(|first| self.scrub_from(input, first, key))
     }
 
     #[inline(never)]
-    fn scrub_from(self, input: &str, first: Place) -> Box<ScrubOutcome> {
+    fn scrub_from(self, input: &str, first: Place, key: &MarkerKey) -> Box<ScrubOutcome> {
         let mut text = Cow::Borrowed(input);
         let mut findings = Vec::new();
         let mut found = Some(first);
         while let Some((i, j)) = found {
             let raw = self.needle((i, 0)).as_bytes();
-            let marker = redact(SecretSignal::KnownSecret, raw, &mut findings);
+            let marker = redact(SecretSignal::KnownSecret, raw, key, &mut findings);
             let edits: Vec<_> = text
                 .match_indices(self.needle((i, j)))
                 .map(|(at, needle)| Edit { range: at..at + needle.len(), marker: &marker })
@@ -359,20 +495,30 @@ impl SecretRegistry {
     /// Like [`scrub_text_with_known`].
     #[must_use]
     pub fn scrub_text(&self, input: &str) -> ScrubOutcome {
-        scrub_builtin(input, self.scrub_known(input)).map_or_else(|| unchanged(input), |new| *new)
+        self.scrub_text_with_key(input, &PROCESS_KEY)
+    }
+
+    /// [`Self::scrub_text`] with the markers of the store that `key` belongs to.
+    pub(crate) fn scrub_text_with_key(&self, input: &str, key: &MarkerKey) -> ScrubOutcome {
+        let new = scrub_builtin(input, self.scrub_known(input, key), key);
+        new.map_or_else(|| unchanged(input), |new| *new)
     }
 
     /// The text is `Cow::Borrowed(input)`, without any allocation, if it has no secret.
-    pub(crate) fn scrub<'a>(&self, input: &'a str) -> (Cow<'a, str>, Vec<ScrubFinding>) {
-        match scrub_builtin(input, self.scrub_known(input)) {
+    pub(crate) fn scrub<'a>(
+        &self,
+        input: &'a str,
+        key: &MarkerKey,
+    ) -> (Cow<'a, str>, Vec<ScrubFinding>) {
+        match scrub_builtin(input, self.scrub_known(input, key), key) {
             None => (Cow::Borrowed(input), Vec::new()),
             Some(new) => (Cow::Owned(new.text), new.findings),
         }
     }
 
     #[inline]
-    fn scrub_known(&self, input: &str) -> Option<Box<ScrubOutcome>> {
-        self.known()?.scrub(input)
+    fn scrub_known(&self, input: &str, key: &MarkerKey) -> Option<Box<ScrubOutcome>> {
+        self.known()?.scrub(input, key)
     }
 }
 
@@ -419,15 +565,14 @@ const RANDOM_MIN_BITS_PER_CHAR: f64 = 4.0;
 const RANDOM_MIN_DISTINCT: u32 = 16;
 const RANDOM_CHARS_PER_SWITCH: usize = 5;
 
-fn short_fp(raw: &[u8]) -> String {
-    let h = blake3::hash(raw);
-    let [a, b, c, d, ..] = *h.as_bytes();
-    format!("{:08x}", u32::from_be_bytes([a, b, c, d]))
-}
-
 /// Adds what was found at `raw` to `findings` and returns what to put in its place.
-fn redact(signal: SecretSignal, raw: &[u8], findings: &mut Vec<ScrubFinding>) -> String {
-    let fingerprint = short_fp(raw);
+fn redact(
+    signal: SecretSignal,
+    raw: &[u8],
+    key: &MarkerKey,
+    findings: &mut Vec<ScrubFinding>,
+) -> String {
+    let fingerprint = key.fingerprint(raw);
     let marker = format!("[REDACTED:kbn:{}:{fingerprint}]", signal.tag());
     findings.push(ScrubFinding { signal, fingerprint });
     marker
@@ -469,27 +614,33 @@ fn rewrite_each(input: &str, mut next: impl FnMut() -> Option<Edit<String>>) -> 
     Some(rewrite(input, &edits))
 }
 
-/// Scrubs free text using all heuristic & format detectors.
+/// Scrubs free text using all heuristic & format detectors. The hashes in the markers have a key
+/// that this process made up, so they differ from those of any store and of the next process.
 #[must_use]
 pub fn scrub_text(input: &str) -> ScrubOutcome {
     scrub_text_with_known(input, &[])
 }
 
 /// Scrubs free text against both caller-supplied [`KnownSecret`] values (including URL, JSON,
-/// Base64, and masked forms) and all built-in secret detectors.
+/// Base64, and masked forms) and all built-in secret detectors. For the markers see [`scrub_text`].
 #[must_use]
 pub fn scrub_text_with_known(input: &str, known: &[KnownSecret]) -> ScrubOutcome {
-    let new = if known.is_empty() { None } else { scrub_known(input, known) };
-    scrub_builtin(input, new).map_or_else(|| unchanged(input), |new| *new)
+    scrub_text_with_key(input, known, &PROCESS_KEY)
+}
+
+/// [`scrub_text_with_known`] with the markers of the store that `key` belongs to.
+fn scrub_text_with_key(input: &str, known: &[KnownSecret], key: &MarkerKey) -> ScrubOutcome {
+    let new = if known.is_empty() { None } else { scrub_known(input, known, key) };
+    scrub_builtin(input, new, key).map_or_else(|| unchanged(input), |new| *new)
 }
 
 /// Not inlined, to keep [`scrub_text`] short.
 #[inline(never)]
-fn scrub_known(input: &str, known: &[KnownSecret]) -> Option<Box<ScrubOutcome>> {
+fn scrub_known(input: &str, known: &[KnownSecret], key: &MarkerKey) -> Option<Box<ScrubOutcome>> {
     if input.len() < MIN_NEEDLE {
         return None;
     }
-    with_list(known, |known| known.scrub(input)).flatten()
+    with_list(known, |known| known.scrub(input, key)).flatten()
 }
 
 #[inline]
@@ -509,7 +660,11 @@ fn replace_cow_owned<'a>(slot: &mut Cow<'a, str>, next: String) {
 ///
 /// Most texts have none. So nothing is made for them, and what a scrub returns is behind a pointer.
 #[inline]
-fn scrub_builtin(input: &str, new: Option<Box<ScrubOutcome>>) -> Option<Box<ScrubOutcome>> {
+fn scrub_builtin(
+    input: &str,
+    new: Option<Box<ScrubOutcome>>,
+    key: &MarkerKey,
+) -> Option<Box<ScrubOutcome>> {
     let text = new.as_ref().map_or(input, |new| &new.text);
     let mut found = Finder::new(text, Want::All);
     secret_scan::scan(text.as_bytes(), &mut found);
@@ -518,7 +673,7 @@ fn scrub_builtin(input: &str, new: Option<Box<ScrubOutcome>>) -> Option<Box<Scru
         return new;
     }
     let token = found.token;
-    rewrite_found(input, new, pem, assignment, token)
+    rewrite_found(input, new, pem, assignment, token, key)
 }
 
 /// The order is known secrets, PEM blocks, assignments and then tokens. Every rewrite can move
@@ -530,18 +685,19 @@ fn rewrite_found(
     pem: bool,
     assignment: bool,
     mut token: Option<(Range<usize>, SecretSignal)>,
+    key: &MarkerKey,
 ) -> Option<Box<ScrubOutcome>> {
     let (mut text, mut findings) = match new {
         None => (Cow::Borrowed(input), Vec::new()),
         Some(new) => (Cow::Owned(new.text), new.findings),
     };
     let mut rewritten = false;
-    if pem && let Some(out) = scrub_pem_blocks(&text, &mut findings) {
+    if pem && let Some(out) = scrub_pem_blocks(&text, key, &mut findings) {
         replace_cow_owned(&mut text, out);
         rewritten = true;
     }
     if (assignment || rewritten)
-        && let Some(out) = scrub_env_assignments(&text, &mut findings)
+        && let Some(out) = scrub_env_assignments(&text, key, &mut findings)
     {
         replace_cow_owned(&mut text, out);
         rewritten = true;
@@ -555,7 +711,7 @@ fn rewrite_found(
         let range = from + range.start..from + range.end;
         from = range.end;
         token = first_token(&text[from..]);
-        let marker = redact(signal, text[range.clone()].as_bytes(), &mut findings);
+        let marker = redact(signal, text[range.clone()].as_bytes(), key, &mut findings);
         Some(Edit { range, marker })
     });
     if let Some(out) = out {
@@ -719,7 +875,21 @@ impl<'a> Finder<'a> {
     }
 
     /// Whether the `=` at `at` is the one of an assignment to a credential.
+    #[inline]
     fn assignment_at(&self, at: usize) -> bool {
+        // Both rules want a name in uppercase in front. In code, most have one in lowercase.
+        let before = self.text.as_bytes()[..at].iter().rfind(|b| **b != b' ');
+        let ends_name = |b: &u8| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_';
+        before.is_some_and(|b| ends_name(b) || !b.is_ascii_graphic()) && self.names_secret_at(at)
+    }
+
+    #[inline(never)]
+    fn names_secret_at(&self, at: usize) -> bool {
+        self.line_assignment_at(at) || inline_assignment(self.text, at).is_some()
+    }
+
+    /// The same for an assignment that has the line to itself.
+    fn line_assignment_at(&self, at: usize) -> bool {
         let bytes = self.text.as_bytes();
         // Any other byte that `str::trim` might remove is part of a longer code point.
         let space = |b: &u8| *b != b'\n' && (b.is_ascii_whitespace() || *b == 0x0B || *b >= 0x80);
@@ -887,31 +1057,59 @@ fn next_pem_block(input: &str) -> Option<Range<usize>> {
     Some(header.start..end)
 }
 
-fn scrub_pem_blocks(input: &str, findings: &mut Vec<ScrubFinding>) -> Option<String> {
+fn scrub_pem_blocks(
+    input: &str,
+    key: &MarkerKey,
+    findings: &mut Vec<ScrubFinding>,
+) -> Option<String> {
     let mut from = 0;
     rewrite_each(input, || {
         let range = next_pem_block(&input[from..])?;
         let range = from + range.start..from + range.end;
         from = range.end;
-        let marker =
-            redact(SecretSignal::PemPrivateKey, input[range.clone()].as_bytes(), findings);
+        let raw = input[range.clone()].as_bytes();
+        let marker = redact(SecretSignal::PemPrivateKey, raw, key, findings);
         Some(Edit { range, marker })
     })
 }
 
-fn scrub_env_assignments(input: &str, findings: &mut Vec<ScrubFinding>) -> Option<String> {
+fn scrub_env_assignments(
+    input: &str,
+    key: &MarkerKey,
+    findings: &mut Vec<ScrubFinding>,
+) -> Option<String> {
     let mut start = 0;
     let mut lines = input.split('\n');
+    // A line that is no assignment as a whole, where it starts, and how far it was looked through
+    // for assignments in the middle of it.
+    let mut inline = ("", 0, 0);
     rewrite_each(input, || {
-        lines.by_ref().find_map(|line| {
+        loop {
+            let (line, line_start, from) = &mut inline;
+            while let Some(at) = line[*from..].find('=').map(|i| *from + i) {
+                let Some(value) = inline_assignment(line, at) else {
+                    *from = at + 1;
+                    continue;
+                };
+                *from = value.end;
+                let raw = line[value.clone()].as_bytes();
+                let marker = redact(SecretSignal::EnvKeyName, raw, key, findings);
+                let range = *line_start + value.start..*line_start + value.end;
+                return Some(Edit { range, marker });
+            }
+            let line = lines.next()?;
             let line_start = start;
             start += line.len() + 1;
-            let (lead, raw_key, value) = env_assignment(line)?;
+            let Some((lead, raw_key, value)) = env_assignment(line) else {
+                inline = (line, line_start, 0);
+                continue;
+            };
+            inline = ("", 0, 0);
             // All after the `=`, also the quotes and spaces around the value.
             let range = line_start + lead.len() + raw_key.len() + 1..line_start + line.len();
-            let marker = redact(SecretSignal::EnvKeyName, value.as_bytes(), findings);
-            Some(Edit { range, marker })
-        })
+            let marker = redact(SecretSignal::EnvKeyName, value.as_bytes(), key, findings);
+            return Some(Edit { range, marker });
+        }
     })
 }
 
@@ -945,23 +1143,249 @@ fn env_assignment(line: &str) -> Option<(&str, &str, &str)> {
                 .and_then(|s| s.strip_suffix('\''))
         })
         .unwrap_or(val_trimmed);
-    if unquoted.is_empty()
-        || unquoted.starts_with("[REDACTED:kbn:")
-        || unquoted.starts_with("HYP_GHOST_")
-        || unquoted.starts_with('$')
-        || is_placeholder_value(unquoted)
-    {
-        return None;
-    }
-    if key.ends_with("_CLIENT_ID") && !matches_provider_prefix(unquoted.as_bytes()) {
-        return None;
-    }
-    let is_secret_key =
-        ENV_KEY_EXACT.contains(&key) || ENV_KEY_CONTAINS.iter().any(|needle| key.contains(needle));
-    if !is_secret_key {
+    if !names_a_credential(key) || is_exempt_value(key, unquoted) {
         return None;
     }
     Some((&line[..lead_len + export_len], raw_key, unquoted))
+}
+
+fn names_a_credential(key: &str) -> bool {
+    ENV_KEY_EXACT.contains(&key) || ENV_KEY_CONTAINS.iter().any(|needle| key.contains(needle))
+}
+
+fn is_exempt_value(key: &str, value: &str) -> bool {
+    value.is_empty()
+        || value.starts_with("[REDACTED:kbn:")
+        || value.starts_with("HYP_GHOST_")
+        || value.starts_with('$')
+        || is_placeholder_value(value)
+        || (key.ends_with("_CLIENT_ID") && !matches_provider_prefix(value.as_bytes()))
+}
+
+/// How much of a value is looked at to decide what it is. Anything longer is not a placeholder.
+/// This keeps a text full of `=` from taking quadratic time.
+const INLINE_WINDOW: usize = 512;
+
+/// The value that the `=` at `at` gives to a credential in the middle of a line, as in `the local
+/// setup uses DB_PASSWORD=hunter22`.
+///
+/// Most of what has this shape in prose and code is not a secret: `MAX_TOKENS=4096`,
+/// `SORT_KEY=created_at`, `connect(API_KEY=api_key)`. So the name, the value or both have to say
+/// more than [`env_assignment`] asks for, which has only `.env` lines to deal with.
+fn inline_assignment(text: &str, at: usize) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    // `==`, `=>` and `=~` assign nothing.
+    if matches!(bytes.get(at + 1)?, b'=' | b'>' | b'~') {
+        return None;
+    }
+    let is_blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let key_end = bytes[..at].iter().rposition(|b| !is_blank(b))? + 1;
+    let in_key = |b: &u8| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_';
+    let key_start = bytes[..key_end].iter().rposition(|b| !in_key(b)).map_or(0, |i| i + 1);
+    let before = key_start.checked_sub(1).map(|i| bytes[i]);
+    let key = &text[key_start..key_end];
+    if before.is_some_and(|b| b.is_ascii_lowercase()) || !names_a_credential(key) {
+        return None;
+    }
+
+    let start = at + 1 + bytes[at + 1..].iter().position(|b| !is_blank(b))?;
+    let spaced = key_end != at || start != at + 1;
+    let quote = bytes[start];
+    if matches!(quote, b'"' | b'\'' | b'`') {
+        // `"DB_PASSWORD="` is a string that ends here.
+        if before == Some(quote) {
+            return None;
+        }
+        let start = start + 1;
+        let end = start + end_of_quoted(&bytes[start..], quote);
+        let value = &text[start..end];
+        // The same for `"export TOKEN=", token, "\n"`.
+        if value.starts_with([' ', '\t', ',', ')', ';', '+']) {
+            return None;
+        }
+        return is_inline_credential(key, clip(value), false, false).then_some(start..end);
+    }
+
+    if spaced && is_declared(&text[..key_start]) {
+        return None;
+    }
+    let window = &bytes[start..bytes.len().min(start + INLINE_WINDOW)];
+    match end_of_plain(window) {
+        Some(len) => {
+            let end = start + without_punctuation(&window[..len]);
+            is_inline_credential(key, &text[start..end], true, spaced).then_some(start..end)
+        }
+        None if start + window.len() == bytes.len() => {
+            let end = start + without_punctuation(window);
+            is_inline_credential(key, &text[start..end], true, spaced).then_some(start..end)
+        }
+        None => is_inline_credential(key, clip(&text[start..]), true, spaced).then(|| {
+            let len = end_of_plain(&bytes[start..]).unwrap_or(bytes.len() - start);
+            start..start + without_punctuation(&bytes[start..start + len])
+        }),
+    }
+}
+
+/// Whether the line that ends with `before` declares something, like `pub const VK_A: VIRTUAL_KEY`
+/// in front of ` = 65;`. No language takes a string without quotes there, so it is not a secret.
+fn is_declared(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    let from = bytes.len().saturating_sub(INLINE_WINDOW);
+    let Some(start) = bytes[from..].iter().rposition(|&b| b == b'\n').map(|i| from + i + 1).or((from == 0).then_some(0))
+    else {
+        return false;
+    };
+    before[start..]
+        .split_ascii_whitespace()
+        .find(|word| !(word.starts_with("pub") || matches!(*word, "export" | "declare")))
+        .is_some_and(|word| matches!(word, "const" | "static" | "type" | "let" | "var"))
+}
+
+fn clip(value: &str) -> &str {
+    let mut end = value.len().min(INLINE_WINDOW);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Up to the closing quote, or to the end of the line if there is none.
+fn end_of_quoted(bytes: &[u8], quote: u8) -> usize {
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\n' => return i,
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            _ if b == quote => return i,
+            _ => {}
+        }
+    }
+    bytes.len()
+}
+
+/// Up to the next space, or to a quote that closes something around the assignment. Other quotes
+/// may be part of a password.
+fn end_of_plain(bytes: &[u8]) -> Option<usize> {
+    bytes.iter().enumerate().position(|(i, b)| {
+        b.is_ascii_whitespace()
+            || (matches!(b, b'"' | b'\'' | b'`')
+                && bytes.get(i + 1).is_none_or(|next| {
+                    next.is_ascii_whitespace() || b",:;.!?)]}>\\".contains(next)
+                }))
+    })
+}
+
+/// The length of `value` without what belongs to the sentence or brackets around it. `!` and `?`
+/// stay, as passwords end in those too.
+fn without_punctuation(value: &[u8]) -> usize {
+    let mut len = value.len();
+    for _ in 0..8 {
+        let opens = match value[..len].last() {
+            Some(b'.' | b',' | b';' | b':' | b'\\' | b'"' | b'\'' | b'`') => None,
+            Some(b')') => Some(b'('),
+            Some(b']') => Some(b'['),
+            Some(b'}') => Some(b'{'),
+            Some(b'>') => Some(b'<'),
+            _ => break,
+        };
+        if opens.is_some_and(|open| value[..len].contains(&open)) {
+            break;
+        }
+        len -= 1;
+    }
+    len
+}
+
+/// What `SOMETHING_KEY` is when it names no credential.
+const PLAIN_KEYS: &[&str] = &[
+    "ANON", "CACHE", "COMPOSITE", "FACT", "FOREIGN", "GROUP", "HASH", "HOT", "IDEMPOTENCY", "INDEX",
+    "LOOKUP", "MODEL", "OBJECT", "PARTITION", "PRIMARY", "PUBLIC", "PUBLISHABLE", "RANGE", "REGISTRY",
+    "ROUTING", "ROW", "SHARD", "SORT", "STORAGE", "UNIQUE",
+];
+
+/// What people write where a credential would be.
+const NOT_VALUES: &[&str] = &[
+    "apikey", "disabled", "dummy", "empty", "enabled", "foobar", "hidden", "here", "insert",
+    "invalid", "missing", "optional", "password", "required", "secret", "something", "string",
+    "token", "undefined", "unset", "value", "whatever",
+];
+
+/// `plain` is a value without quotes, and `spaced` one with a space on either side of the `=`.
+fn is_inline_credential(key: &str, value: &str, plain: bool, spaced: bool) -> bool {
+    if value.len() < 4 || is_exempt_value(key, value) || is_stand_in(key, value) {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let last = key.rsplit('_').find(|word| !word.is_empty()).unwrap_or(key);
+    let is_word = bytes.iter().all(|b| b.is_ascii_alphabetic() || *b == b'_');
+    let password = ["PASSWORD", "PASSWD", "PASSPHRASE", "PGPASS", "PWD"].iter().any(|end| last.ends_with(end))
+        // `FIRST_PASS=done` is about something else.
+        || (last == "PASS" && (!is_word || bytes.len() >= 8));
+    if plain {
+        if is_expression(key, value) {
+            return false;
+        }
+        // `const TOKEN = token_from(x)`, `SECRET = 5` and `the TOKEN = whatever you like`.
+        let is_number = bytes.iter().all(u8::is_ascii_digit);
+        if spaced && (is_word || (is_number && !password)) {
+            return false;
+        }
+    }
+    let named = password
+        || matches!(last, "SECRET" | "TOKEN" | "CREDENTIAL" | "CREDENTIALS")
+        || last.ends_with("APIKEY")
+        || (last == "KEY" && bytes.len() >= 8 && {
+            let kind = key.trim_end_matches('_').trim_end_matches("_KEY").rsplit('_').next();
+            !kind.is_some_and(|kind| PLAIN_KEYS.contains(&kind))
+        });
+    let is_url = (key.contains("_WEBHOOK") || last == "DSN") && value.contains("://") && bytes.len() >= 20;
+    // Any other name, such as `API_TOKENS`, `SECRET_KEY_BASE` or `CACHE_KEY`: only what looks made up.
+    let random = || {
+        let token = bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"_-+/=.".contains(b));
+        token && bytes.len() >= 12 && class_switches(bytes).0 >= 3 && !is_canonical_uuid(bytes)
+    };
+    named || is_url || random()
+}
+
+/// Whether `value` only shows where the credential goes: `<token>`, `{{ token }}`, `****`,
+/// `xxxxxxxx`, `your-token`, or the name once more as in `API_KEY=api_key`.
+fn is_stand_in(key: &str, value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if matches!((bytes[0], bytes[bytes.len() - 1]), (b'<', b'>') | (b'{', b'}') | (b'[', b']') | (b'%', b'%')) {
+        return true;
+    }
+    let letters = |s: &str| -> String {
+        s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+    };
+    let word = letters(value);
+    value.chars().all(|c| matches!(c, '*' | '.' | '…' | '•' | '-' | '_' | '#' | 'x' | 'X'))
+        || value.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("your-"))
+        || NOT_VALUES.contains(&word.as_str())
+        || (word.len() >= 4 && letters(key).ends_with(&word))
+}
+
+/// Whether `value` is code that gets the credential from somewhere: `os.environ["TOKEN"]`,
+/// `load_key(path)`, `self.config.api_key`.
+fn is_expression(key: &str, value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let in_path = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':');
+    if bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let Some(end) = bytes.iter().position(|b| !in_path(b)) else {
+        // Only a path. It counts if it starts or ends in a way that no password does.
+        let roots = ["process.env.", "os.environ", "import.meta.env.", "std::env::", "self.", "this."];
+        let name = value.rsplit(['.', ':']).next().unwrap_or(value);
+        return roots.iter().any(|root| value.starts_with(root))
+            || (name.len() < value.len() && name.len() >= 3 && is_stand_in(key, name));
+    };
+    match (bytes[end], bytes.get(end + 1)) {
+        _ if end == 0 => false,
+        (b'(' | b'[', None | Some(b'"' | b'\'')) => true,
+        (b'(', Some(_)) => bytes.ends_with(b")") || bytes.ends_with(b"?"),
+        _ => false,
+    }
 }
 
 fn is_placeholder_value(val: &str) -> bool {
@@ -1343,6 +1767,10 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// The key of the markers in the tests that compare with the reference.
+#[cfg(test)]
+const TEST_KEY: [u8; 32] = [0x5A; 32];
+
 #[cfg(test)]
 #[path = "../../tests/secret_reference/mod.rs"]
 mod reference;
@@ -1362,6 +1790,13 @@ mod tests {
         }
         fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
             from[self.below(from.len())]
+        }
+    }
+
+    fn test_key() -> MarkerKey {
+        MarkerKey {
+            key: OnceLock::from(TEST_KEY),
+            dir: None,
         }
     }
 
@@ -1413,8 +1848,9 @@ mod tests {
                 expected,
                 "detection with a registry differs on {text:?}"
             );
-            let new = scrub_text_with_known(text, &self.new);
-            assert_eq!(self.registry.scrub_text(text), new, "scrubbing differs on {text:?}");
+            let new = scrub_text_with_key(text, &self.new, &test_key());
+            let same = self.registry.scrub_text_with_key(text, &test_key());
+            assert_eq!(same, new, "scrubbing differs on {text:?}");
             assert_eq!(new.text, old.text, "scrubbed text differs on {text:?}");
             let old: Vec<_> = old
                 .findings
@@ -1701,6 +2137,10 @@ mod tests {
         "***",
         "••••",
         "•",
+        "DB_PASSWORD=",
+        "hunter22",
+        "\"",
+        "'",
     ];
 
     fn random_text(rng: &mut Rng, known: &[String]) -> String {
@@ -1898,7 +2338,7 @@ mod tests {
         ] {
             assert!(registry.list.is_none());
             assert!(!registry.contains_secret("short") && registry.refuses("ghp_12345678"));
-            assert!(matches!(registry.scrub("short").0, Cow::Borrowed("short")));
+            assert!(matches!(registry.scrub("short", &PROCESS_KEY).0, Cow::Borrowed("short")));
         }
         let registry = SecretRegistry::new(vec![KnownSecret::new("name", "registered-1")]);
         assert_eq!(registry.secrets()[0].name(), "name");
@@ -1992,7 +2432,7 @@ mod tests {
     fn every_known_form_uses_the_raw_fingerprint() {
         let raw = "(abc/x=\"a b\"\nxyz)";
         let known = [KnownSecret::new("demo", raw.as_bytes())];
-        let fp = short_fp(raw.as_bytes());
+        let fp = PROCESS_KEY.fingerprint(raw.as_bytes());
         for form in [
             raw.to_owned(),
             percent_encode(raw.as_bytes()),
@@ -2385,6 +2825,154 @@ mod tests {
                     ));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn finds_credentials_in_the_middle_of_a_line() {
+        for (text, left) in [
+            ("Local setup uses DB_PASSWORD=supersecretvalue", "Local setup uses DB_PASSWORD="),
+            ("Log in with DB_PASSWORD=Summer2026! please", "Log in with DB_PASSWORD= please"),
+            ("(DB_PASSWORD=hunter22).", "(DB_PASSWORD=)."),
+            ("set `API_KEY=abcdefgh`, then run", "set `API_KEY=`, then run"),
+            ("docker run -e PGPASSWORD=swordfish db", "docker run -e PGPASSWORD= db"),
+            ("- NPM_TOKEN=plainwords", "- NPM_TOKEN="),
+            ("the DB_PASSWORD = hunter22 one", "the DB_PASSWORD =  one"),
+            ("const A = 1;\nthe DB_PASSWORD = hunter22 one", "const A = 1;\nthe DB_PASSWORD =  one"),
+            ("  const DB_PASSWORD = 'hunter22';", "  const DB_PASSWORD = '';"),
+            ("use DB_PASSWORD='two words' here", "use DB_PASSWORD='' here"),
+            ("use DB_PASSWORD=\"not closed", "use DB_PASSWORD=\""),
+            (r#"{"cmd":"DB_PASSWORD=ab'cd12","port":1}"#, r#"{"cmd":"DB_PASSWORD=","port":1}"#),
+            ("cmake -DDB_PASSWORD=hunter22", "cmake -DDB_PASSWORD="),
+            ("FOO=bar DB_PASSWORD=one12345 AUTH_TOKEN=two12345", "FOO=bar DB_PASSWORD= AUTH_TOKEN="),
+            ("API_KEY=$HOME DB_PASSWORD=hunter22", "API_KEY=$HOME DB_PASSWORD="),
+            ("rails has SECRET_KEY_BASE=a1b2c3d4e5f6 in it", "rails has SECRET_KEY_BASE= in it"),
+            ("post to SLACK_WEBHOOK=https://hooks.example.com/services/T0/B1", "post to SLACK_WEBHOOK="),
+            ("東京DB_PASSWORD=秘密の言葉 end", "東京DB_PASSWORD= end"),
+        ] {
+            assert!(contains_secret_with_known(text, &[]), "{text}");
+            assert!(SecretRegistry::default().refuses(text), "{text}");
+            let out = scrub_text(text);
+            let mut rest = out.text.clone();
+            for finding in &out.findings {
+                assert_eq!(finding.signal, SecretSignal::EnvKeyName, "{text}");
+                rest = rest.replacen(&format!("[REDACTED:kbn:env:{}]", finding.fingerprint), "", 1);
+            }
+            assert_eq!(rest, left);
+            assert!(!scrub_text(&out.text).had_secrets(), "{text} is not done after one pass");
+        }
+        // Longer than what is looked at to classify it, and still replaced as a whole.
+        let long = format!("uses DB_PASSWORD={} here", "ä1".repeat(INLINE_WINDOW));
+        let out = scrub_text(&long);
+        assert!(out.text.ends_with("] here") && !out.text.contains('ä'));
+    }
+
+    #[test]
+    fn leaves_prose_and_code_with_equals_signs_alone() {
+        for text in [
+            // Names that only sound like credentials.
+            "Run it with MAX_TOKENS=4096 and N_TOKENS=128k.",
+            "the table has SORT_KEY=created_at and PARTITION_KEY=tenant_id",
+            "with CACHE_KEY=user:1234:profile it hits",
+            "env TOKEN_TTL=3600 PASSWORD_MIN_LENGTH=12 SECRET_ROTATION_DAYS=30 ./run",
+            "see PASSWORD_RESET_URL=https://example.com/reset",
+            "call it with REQUIRE_AUTH=disabled or HTTP_AUTH=basic",
+            "the first run sets FIRST_PASS=done",
+            "the site has PUBLIC_KEY=pk-of-the-site",
+            // Placeholders.
+            "Export API_KEY=<your key> first, or API_KEY=your-key-here.",
+            "set DB_PASSWORD=**** and API_TOKEN=xxxxxxxx, then DB_PASSWORD=...",
+            "write PASSWORD=changeme, SECRET=value or TOKEN=token",
+            "helm template with API_KEY={{ .Values.key }} or API_KEY=%API_KEY%",
+            "it reads AUTH_TOKEN=$TOKEN and AUTH_TOKEN=\"$(pass show x)\"",
+            "the GOOGLE_CLIENT_ID=1234567890-abc one is public",
+            "keep [note: DB_PASSWORD=[REDACTED:kbn:env:01234567]]",
+            // Code.
+            "if TOKEN == expected { return SECRET => 1 }",
+            "    let API_KEY = load_key();",
+            "  const API_KEY = process.env.API_KEY;",
+            "  const TOKEN = tokenFromHeader;",
+            "connect(API_KEY=api_key, DB_PASSWORD=self.db_password, TOKEN=request.token)",
+            "client = Client(API_KEY=os.environ[\"API_KEY\"], TOKEN=os.getenv('TOKEN'))",
+            "enum Kind { WORD = 1, TOKEN = 1024, SECRET = 2048 }",
+            "env.push(\"DB_PASSWORD=\" + password + \"\\n\")",
+            "print(\"export TOKEN=\", token, \"done\")",
+            "    pub const VK_PAD_A: XINPUT_VIRTUAL_KEY = 22528u16;",
+            "const SSH_KEY = raw::GIT_CREDTYPE_SSH_KEY as u32;",
+            "pub(crate) type LOG_TOKEN = *mut DWORDLONG;\nexport const API_KEY = config[0].key;",
+            "in prose a PASSWORD = required field",
+            "fooTOKEN=abcdefgh123",
+            "x = y, a == b, KEY=value and FOO=bar12345",
+            "TOKEN=\nabcdefgh",
+            "ends in TOKEN=",
+        ] {
+            assert!(!contains_secret_with_known(text, &[]), "{text}");
+            assert!(!SecretRegistry::default().refuses(text), "{text}");
+            assert_eq!(scrub_text(text).text, text);
+        }
+    }
+
+    /// Nothing but assignments in the middle of a line may have come under the rules.
+    #[test]
+    fn other_texts_are_treated_as_before_inline_assignments() {
+        let mut rng = Rng(0x0123_4567_89AB_CDEF);
+        let mut same = 0;
+        for _ in 0..if cfg!(debug_assertions) { 20_000 } else { 200_000 } {
+            let text = random_text(&mut rng, &[]);
+            if text.match_indices('=').any(|(at, _)| inline_assignment(&text, at).is_some()) {
+                continue;
+            }
+            same += 1;
+            let mut any = Finder::new(&text, Want::Any);
+            let found = secret_scan::scan(text.as_bytes(), &mut any);
+            let lines = text.split('\n').any(|line| env_assignment(line).is_some());
+            assert_eq!(found, lines || first_token(&text).is_some() || next_pem_block(&text).is_some(), "{text:?}");
+        }
+        assert!(same > 10_000);
+    }
+
+    #[test]
+    fn many_equals_signs_take_linear_time() {
+        // Quadratic time would be hours. This is about finishing at all.
+        for piece in ["TOKEN=<", "TOKEN='", "TOKEN=\"\\\"", "TOKEN = ", "A_KEY=$", "TOKEN=x(", "const TOKEN = ", "="] {
+            let text = piece.repeat(4_000_000 / piece.len());
+            let found = contains_secret_with_known(&text, &[]);
+            assert_eq!(scrub_text(&text).had_secrets(), found, "{piece}");
+        }
+    }
+
+    #[test]
+    fn marker_keys_differ_and_a_directory_keeps_its_own() {
+        let dir = |name: &str| {
+            let dir = std::env::temp_dir().join(format!("kiban-marker-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (a, b) = (dir("a"), dir("b"));
+        let weak = "DB_PASSWORD=Summer2026!";
+        let scrub = |dir: &Path| scrub_text_with_key(weak, &[], &MarkerKey::new(Some(dir.into()))).text;
+        assert!(!a.join(MarkerKey::FILE).exists());
+        let first = scrub(&a);
+        assert_ne!(first, scrub(&b));
+        assert_eq!(first, scrub(&a), "the key is read back");
+        assert!(!first.contains(&blake3::hash(b"Summer2026!").to_hex()[..8]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(a.join(MarkerKey::FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A file that is no key gets replaced, and one that cannot be written does without.
+        fs::write(a.join(MarkerKey::FILE), b"short").unwrap();
+        assert_ne!(scrub(&a), first);
+        assert_eq!(scrub(&a), scrub(&a));
+        let gone = MarkerKey::new(Some(a.join("missing")));
+        let one = scrub_text_with_key(weak, &[], &gone).text;
+        assert_eq!(one, scrub_text_with_key(weak, &[], &gone).text);
+        assert_ne!(one, scrub_text_with_key(weak, &[], &MarkerKey::new(None)).text);
+        for dir in [a, b] {
+            fs::remove_dir_all(dir).unwrap();
         }
     }
 }
