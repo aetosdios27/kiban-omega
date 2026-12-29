@@ -350,6 +350,23 @@ const SLACK: f32 = 1.05;
 const HUB: u32 = if cfg!(test) { 4 } else { 256 };
 /// Takes more off a bound than rounding can have.
 const ROUNDING: f32 = 0.999;
+/// Graphs with at least this many nodes on a side do not fit in the L2 cache. Smaller ones gain
+/// nothing from the code for large ones.
+const LARGE: usize = if cfg!(test) { 64 } else { 200_000 };
+/// How many links ahead a node is prefetched.
+const AHEAD: usize = 16;
+
+/// Prefetches the node `AHEAD` links after `i`, if there is one.
+///
+/// # Safety
+/// Every link is below the length `base` points into.
+#[inline(always)]
+unsafe fn prefetch_ahead(base: *const f32, links: &[u32], i: usize) {
+    if i + AHEAD < links.len() {
+        // SAFETY: the caller's promise, and a prefetch does not fault.
+        unsafe { prefetch_read(base.add(links[i + AHEAD] as usize)) };
+    }
+}
 
 /// Adds `share` to every node in `links`.
 ///
@@ -357,6 +374,21 @@ const ROUNDING: f32 = 0.999;
 /// Every link is below `at.len()`.
 #[inline(always)]
 unsafe fn push(links: &[u32], share: f32, at: &mut [f32]) {
+    if at.len() >= LARGE {
+        // SAFETY: the caller's promise.
+        unsafe { push_large(links, share, at) }
+    } else {
+        // SAFETY: the caller's promise.
+        unsafe { push_small(links, share, at) }
+    }
+}
+
+/// Adds `share` to every node in `links`, for a small `at`.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+#[inline(always)]
+unsafe fn push_small(links: &[u32], share: f32, at: &mut [f32]) {
     debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
     let (fours, rest) = links.as_chunks::<4>();
     // SAFETY: the caller's promise.
@@ -373,12 +405,56 @@ unsafe fn push(links: &[u32], share: f32, at: &mut [f32]) {
     }
 }
 
+/// Adds `share` to every node in `links`, for a large `at`, prefetching `AHEAD` links ahead.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+unsafe fn push_large(links: &[u32], share: f32, at: &mut [f32]) {
+    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+    let base = at.as_mut_ptr();
+    let (fours, rest) = links.as_chunks::<4>();
+    let mut i = 0;
+    // SAFETY: the caller's promise.
+    unsafe {
+        for l in fours {
+            prefetch_ahead(base.cast_const(), links, i);
+            prefetch_ahead(base.cast_const(), links, i + 1);
+            prefetch_ahead(base.cast_const(), links, i + 2);
+            prefetch_ahead(base.cast_const(), links, i + 3);
+            *base.add(l[0] as usize) += share;
+            *base.add(l[1] as usize) += share;
+            *base.add(l[2] as usize) += share;
+            *base.add(l[3] as usize) += share;
+            i += 4;
+        }
+        for (k, &l) in rest.iter().enumerate() {
+            prefetch_ahead(base.cast_const(), links, i + k);
+            *base.add(l as usize) += share;
+        }
+    }
+}
+
 /// The sum over all nodes in `links`.
 ///
 /// # Safety
 /// Every link is below `at.len()`.
 #[inline(always)]
 unsafe fn pull(links: &[u32], at: &[f32]) -> f32 {
+    if at.len() >= LARGE {
+        // SAFETY: the caller's promise.
+        unsafe { pull_large(links, at) }
+    } else {
+        // SAFETY: the caller's promise.
+        unsafe { pull_small(links, at) }
+    }
+}
+
+/// The sum over all nodes in `links`, for a small `at`.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+#[inline(always)]
+unsafe fn pull_small(links: &[u32], at: &[f32]) -> f32 {
     debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
     let (fours, rest) = links.as_chunks::<4>();
     // Two sums, so that an addition need not wait for the one before.
@@ -394,6 +470,66 @@ unsafe fn pull(links: &[u32], at: &[f32]) -> f32 {
         }
     }
     a + b
+}
+
+/// The sum over all nodes in `links`, for a large `at`, prefetching `AHEAD` links ahead.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+unsafe fn pull_large(links: &[u32], at: &[f32]) -> f32 {
+    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+    let base = at.as_ptr();
+    let (fours, rest) = links.as_chunks::<4>();
+    // Two sums, so that an addition need not wait for the one before.
+    let (mut a, mut b) = (0.0, 0.0);
+    let mut i = 0;
+    // SAFETY: the caller's promise.
+    unsafe {
+        for l in fours {
+            prefetch_ahead(base, links, i);
+            prefetch_ahead(base, links, i + 1);
+            prefetch_ahead(base, links, i + 2);
+            prefetch_ahead(base, links, i + 3);
+            a += *base.add(l[0] as usize) + *base.add(l[1] as usize);
+            b += *base.add(l[2] as usize) + *base.add(l[3] as usize);
+            i += 4;
+        }
+        for (k, &l) in rest.iter().enumerate() {
+            prefetch_ahead(base, links, i + k);
+            a += *base.add(l as usize);
+        }
+    }
+    a + b
+}
+
+/// Adds `share` to every node in `links`, noting in `touched` each node that had no mass before.
+/// This is for large arrays: the loop has no branch, and it prefetches `AHEAD` links ahead.
+///
+/// # Safety
+/// Every link is below `at.len()`.
+unsafe fn spread_large(at: &mut [f32], touched: &mut Vec<u32>, links: &[u32], share: f32) {
+    debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+    touched.reserve(links.len());
+    let mut end = touched.len();
+    let at_base = at.as_mut_ptr();
+    let touched_base = touched.as_mut_ptr();
+    // SAFETY: `reserve(links.len())` left room for `links.len()` elements beyond the old length
+    // of `touched`. Each link writes one slot before `end` rises, and `end` rises by at most one
+    // per link, so the write of every link, including the slot just past the kept elements that
+    // the next link may overwrite, is below that room. Every link is a node by the caller's
+    // promise, so its offset into `at` is in bounds.
+    unsafe {
+        for (i, &l) in links.iter().enumerate() {
+            if i + AHEAD < links.len() {
+                prefetch_read(at_base.add(links[i + AHEAD] as usize));
+            }
+            let slot = at_base.add(l as usize);
+            touched_base.add(end).write(l);
+            end += usize::from(*slot == 0.0);
+            *slot += share;
+        }
+        touched.set_len(end);
+    }
 }
 
 /// The mass on one side of the graph. All zero between walks, and as long as the largest graph
@@ -449,6 +585,9 @@ impl Mass {
         if self.everywhere {
             // SAFETY: the caller's promise.
             unsafe { push(links, share, &mut self.at) }
+        } else if self.nodes >= LARGE {
+            // SAFETY: the caller's promise.
+            unsafe { spread_large(&mut self.at, &mut self.touched, links, share) }
         } else {
             for &l in links {
                 self.add(l, share);
@@ -1488,6 +1627,67 @@ mod tests {
         assert!((hits[0].score - 4.0 / 7.0).abs() < 1e-6);
     }
 
+    /// The old loops, kept as a reference the fast ones have to match bit for bit.
+    ///
+    /// # Safety
+    /// Every link is below `at.len()`.
+    unsafe fn plain_push(links: &[u32], share: f32, at: &mut [f32]) {
+        debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+        let (fours, rest) = links.as_chunks::<4>();
+        // SAFETY: the caller's promise.
+        unsafe {
+            for l in fours {
+                *at.get_unchecked_mut(l[0] as usize) += share;
+                *at.get_unchecked_mut(l[1] as usize) += share;
+                *at.get_unchecked_mut(l[2] as usize) += share;
+                *at.get_unchecked_mut(l[3] as usize) += share;
+            }
+            for &l in rest {
+                *at.get_unchecked_mut(l as usize) += share;
+            }
+        }
+    }
+
+    /// The old sum, kept as a reference the fast one has to match bit for bit.
+    ///
+    /// # Safety
+    /// Every link is below `at.len()`.
+    unsafe fn plain_pull(links: &[u32], at: &[f32]) -> f32 {
+        debug_assert!(links.iter().all(|&l| (l as usize) < at.len()));
+        let (fours, rest) = links.as_chunks::<4>();
+        let (mut a, mut b) = (0.0, 0.0);
+        // SAFETY: the caller's promise.
+        unsafe {
+            for l in fours {
+                a += *at.get_unchecked(l[0] as usize) + *at.get_unchecked(l[1] as usize);
+                b += *at.get_unchecked(l[2] as usize) + *at.get_unchecked(l[3] as usize);
+            }
+            for &l in rest {
+                a += *at.get_unchecked(l as usize);
+            }
+        }
+        a + b
+    }
+
+    /// The old spread, kept as a reference the fast one has to match bit for bit.
+    ///
+    /// # Safety
+    /// Every link is a node in `mass`.
+    unsafe fn plain_spread(mass: &mut Mass, links: &[u32], share: f32) {
+        if mass.everywhere {
+            // SAFETY: the caller's promise.
+            unsafe { plain_push(links, share, &mut mass.at) }
+        } else {
+            for &l in links {
+                let at = &mut mass.at[l as usize];
+                if !mass.everywhere && *at == 0.0 {
+                    mass.touched.push(l);
+                }
+                *at += share;
+            }
+        }
+    }
+
     /// The walk spelled out: both sides at every step, nothing left out.
     fn plain_walk(
         links: &[Vec<usize>],
@@ -1733,5 +1933,167 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0, 0.5), (2, 0.5)]
         );
+    }
+
+    #[test]
+    fn spread_matches_plain_below_and_above_large() {
+        let mut x = 0x243F_6A88_85A3_08D3u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for nodes in [LARGE - 16, LARGE, LARGE + 50] {
+            for everywhere in [false, true] {
+                let additions = if everywhere { nodes } else { 0 };
+                let mut fast = Mass::default();
+                let mut plain = Mass::default();
+                fast.start(nodes, additions);
+                plain.start(nodes, additions);
+                assert_eq!(fast.everywhere, everywhere);
+                for call in 0..300 {
+                    let len = if call % 53 == 7 {
+                        2_000 + below(3_000)
+                    } else if call % 11 == 0 {
+                        0
+                    } else {
+                        below(101)
+                    };
+                    let links: Vec<u32> = (0..len).map(|_| below(nodes) as u32).collect();
+                    let share = match below(10) {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => f32::from_bits(1),
+                        3 => f32::from_bits(0x007F_FFFF),
+                        4 => f32::MIN_POSITIVE,
+                        _ => {
+                            let mag = (1 + below(1000)) as f32 / 1000.0;
+                            if below(2) == 0 { mag } else { -mag }
+                        }
+                    };
+                    // SAFETY: every link is below `nodes`, which is at most `at.len()`.
+                    unsafe {
+                        fast.spread(&links, share);
+                        plain_spread(&mut plain, &links, share);
+                    }
+                    assert_eq!(fast.at.len(), plain.at.len());
+                    for (i, (a, b)) in fast.at.iter().zip(&plain.at).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "nodes = {nodes}, everywhere = {everywhere}, call = {call}, node = {i}"
+                        );
+                    }
+                    assert_eq!(
+                        fast.touched, plain.touched,
+                        "nodes = {nodes}, everywhere = {everywhere}, call = {call}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pull_matches_plain_below_and_above_large() {
+        let mut x = 0x1319_8A2E_0370_7344u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for nodes in [LARGE - 16, LARGE, LARGE + 50] {
+            let at: Vec<f32> = (0..nodes)
+                .map(|i| match i % 13 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f32::from_bits(1),
+                    3 => f32::from_bits(0x007F_FFFF),
+                    4 => f32::MIN_POSITIVE,
+                    5 => -1234.5,
+                    _ => (below(2_000_000) as f32 - 1_000_000.0) / 7.0,
+                })
+                .collect();
+            for call in 0..250 {
+                let len = if call % 53 == 7 {
+                    2_000 + below(3_000)
+                } else if call % 11 == 0 {
+                    0
+                } else {
+                    below(101)
+                };
+                let links: Vec<u32> = (0..len).map(|_| below(nodes) as u32).collect();
+                // SAFETY: every link is below `nodes`, which is `at.len()`.
+                let (fast, plain) = unsafe { (pull(&links, &at), plain_pull(&links, &at)) };
+                assert_eq!(
+                    fast.to_bits(),
+                    plain.to_bits(),
+                    "nodes = {nodes}, call = {call}, len = {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn walk_matches_plain_walk_below_and_above_large() {
+        let mut x = 0xA5A5_5A5A_1234_5678u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for (memories, entities) in [(20usize, 12usize), (LARGE + 24, LARGE + 16)] {
+            let mut graph = HippoRagGraph::new();
+            let mut links = Vec::with_capacity(memories);
+            for m in 0..memories {
+                let mut l = vec![m % entities, (m + 5) % entities];
+                let more = below(4);
+                l.extend((0..more).map(|_| below(entities)));
+                l.sort_unstable();
+                l.dedup();
+                let names: Vec<String> = l.iter().map(|e| format!("e_{e}")).collect();
+                graph.upsert_memory(m as u64, "", &names.iter().map(String::as_str).collect::<Vec<_>>());
+                links.push(l);
+            }
+            if memories >= LARGE {
+                assert!(graph.entity_links.len() >= LARGE);
+            }
+            let seed_e = [0usize, 3];
+            let seed_m = vec![(memories / 2, 0.7f32), (memories - 1, 0.3)];
+            let names: Vec<String> = seed_e.iter().map(|e| format!("e_{e}")).collect();
+            let seeds: Vec<(u64, f32)> = seed_m.iter().map(|&(m, w)| (m as u64, w)).collect();
+            let known: Vec<usize> =
+                seed_e.iter().copied().filter(|&e| links.iter().any(|l| l.contains(&e))).collect();
+            let iterations = 8;
+            let alpha = 0.2;
+            let want = plain_walk(
+                &links,
+                entities,
+                &vec![true; memories],
+                &known,
+                &seed_m,
+                iterations,
+                alpha,
+            );
+            let hits = graph.personalized_pagerank(&names, &seeds, memories, iterations, alpha);
+            let mut want_ids: Vec<u64> =
+                (0..memories).filter(|&m| want[m] > 0.0).map(|m| m as u64).collect();
+            let mut got_ids: Vec<u64> = hits.iter().map(|h| h.memory_id).collect();
+            want_ids.sort_unstable();
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, want_ids, "memories = {memories}, entities = {entities}");
+            assert!(hits.is_sorted_by(|a, b| a.score >= b.score));
+            for h in &hits {
+                let m = h.memory_id as usize;
+                assert!(
+                    (h.score - want[m]).abs() <= 1e-6 + want[m] * 1e-5,
+                    "memories = {memories}, entities = {entities}, memory {m}: {} instead of {}",
+                    h.score,
+                    want[m],
+                );
+            }
+        }
     }
 }
