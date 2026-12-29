@@ -12,6 +12,7 @@ use std::io::{self, ErrorKind};
 use crate::branch::{BranchId, BranchRecord};
 use crate::db::KibanOmega;
 use crate::integrity::{LtHash, RatelessIbltDecoder, RatelessIbltEncoder};
+use crate::manifold::MemoryId;
 use crate::security::{
     Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier, scrub_text_with_known,
 };
@@ -112,6 +113,86 @@ fn canonical_payload(rec: &BranchRecord) -> Vec<u8> {
     field(&mut out, &draft.source);
     out.extend_from_slice(&draft.source_hash);
     out
+}
+
+/// Incremental per-agent canonical sync state maintained in RAM (`O(1)` per write/delete)
+/// so `sync_agents_iblt` checks `already_in_sync` in ~50 ns with zero disk reads and fetches
+/// ONLY the `Δ` missing sidecars on divergence.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AgentSyncIndex {
+    lthash: LtHash,
+    by_key: HashMap<[u8; 32], (LtHash, Vec<MemoryId>)>,
+    by_short: HashMap<u64, [u8; 32]>,
+    by_id: HashMap<MemoryId, [u8; 32]>,
+    has_short_collision: bool,
+}
+
+impl AgentSyncIndex {
+    pub(crate) fn from_records(records: &[BranchRecord]) -> Self {
+        let mut idx = Self::default();
+        for rec in records {
+            idx.record_insert(rec);
+        }
+        idx
+    }
+
+    pub(crate) fn record_insert(&mut self, rec: &BranchRecord) {
+        if self.by_id.contains_key(&rec.memory_id) {
+            self.record_delete(rec.memory_id);
+        }
+        let payload = canonical_payload(rec);
+        let key = *blake3::hash(&payload).as_bytes();
+        let short = u64::from_le_bytes(*key.first_chunk().unwrap());
+        self.by_id.insert(rec.memory_id, key);
+        match self.by_key.get_mut(&key) {
+            Some((_, ids)) => ids.push(rec.memory_id),
+            None => {
+                let mut delta = LtHash::zero();
+                delta.insert_kv(&key, &payload);
+                self.lthash.add_assign(&delta);
+                self.by_key.insert(key, (delta, vec![rec.memory_id]));
+                if let Some(prev) = self.by_short.insert(short, key)
+                    && prev != key
+                {
+                    self.has_short_collision = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_delete(&mut self, id: MemoryId) {
+        let Some(key) = self.by_id.remove(&id) else {
+            return;
+        };
+        let remove_entry = if let Some((_, ids)) = self.by_key.get_mut(&key) {
+            if let Some(pos) = ids.iter().position(|&x| x == id) {
+                ids.swap_remove(pos);
+            }
+            ids.is_empty()
+        } else {
+            false
+        };
+        if remove_entry && let Some((delta, _)) = self.by_key.remove(&key) {
+            self.lthash.sub_assign(&delta);
+            let short = u64::from_le_bytes(*key.first_chunk().unwrap());
+            if self.by_short.get(&short) == Some(&key) {
+                self.by_short.remove(&short);
+            }
+        }
+    }
+
+    pub(crate) fn lthash(&self) -> &LtHash {
+        &self.lthash
+    }
+
+    pub(crate) fn representative_id_for_short(&self, short: u64) -> Option<MemoryId> {
+        let full = self.by_short.get(&short)?;
+        self.by_key.get(full)?.1.first().copied()
+    }
+
+    pub(crate) fn contains_sync_key(&self, key: &[u8; 32]) -> bool {
+        self.by_key.contains_key(key)
+    }
 }
 
 /// Stable content identity independent of allocation, signing key and chain order.
@@ -364,15 +445,16 @@ pub fn import_kbn<B: StorageBackend>(
     mode: ImportMode,
 ) -> io::Result<ImportReport> {
     let mut archive = verify_kbn(bytes, expected_signer)?;
-    let mut seen: HashSet<_> = exported(db, target_agent_id)?
-        .iter()
-        .map(sync_key_of)
-        .collect();
+    let existing = db.sync_index_snapshot(target_agent_id, || exported(db, target_agent_id))?;
+    let mut batch_seen: HashSet<[u8; 32]> = HashSet::with_capacity(archive.records.len());
     for rec in &mut archive.records {
         rec.agent_id = target_agent_id;
         guard_record(db, rec)?;
     }
-    archive.records.retain(|rec| seen.insert(sync_key_of(rec)));
+    archive.records.retain(|rec| {
+        let key = sync_key_of(rec);
+        !existing.contains_sync_key(&key) && batch_seen.insert(key)
+    });
     let branch = match mode {
         ImportMode::MergeTrusted => None,
         ImportMode::QuarantineAsTainted {
@@ -472,8 +554,9 @@ fn transfer<B: StorageBackend>(
     Ok((report.records_imported, bytes.len()))
 }
 
-/// Reconcile the union of two agents. Local snapshot work is linear in the
-/// corpus. Only difference symbols and missing records cross the peer boundary.
+/// Reconcile the union of two agents using incremental `O(1)` canonical `LtHash` equality
+/// and `O(Δ)` `Rateless IBLT` peeling — fetching ONLY the missing `Δ` sidecars from disk
+/// instead of scanning the full corpus.
 /// Deletes are not propagated. Callers should quiesce writes during sync.
 pub fn sync_agents_iblt<B1: StorageBackend, B2: StorageBackend>(
     local: &KibanOmega<B1>,
@@ -481,10 +564,9 @@ pub fn sync_agents_iblt<B1: StorageBackend, B2: StorageBackend>(
     agent_id: u32,
     signer: Option<&SigningKey>,
 ) -> io::Result<SyncReport> {
-    let a = exported(local, agent_id)?;
-    let b = exported(remote, agent_id)?;
-    let local_lt = agent_lthash(&a);
-    let remote_lt = agent_lthash(&b);
+    // Fast O(1) LtHash check with zero map cloning and zero disk reads once primed.
+    let local_lt = local.sync_lthash_fast(agent_id, || exported(local, agent_id))?;
+    let remote_lt = remote.sync_lthash_fast(agent_id, || exported(remote, agent_id))?;
     if local_lt == remote_lt {
         return Ok(SyncReport {
             already_in_sync: true,
@@ -493,10 +575,84 @@ pub fn sync_agents_iblt<B1: StorageBackend, B2: StorageBackend>(
         });
     }
 
+    let local_snap = local.sync_index_snapshot(agent_id, || exported(local, agent_id))?;
+    let remote_snap = remote.sync_index_snapshot(agent_id, || exported(remote, agent_id))?;
+
     if let Some(key) = signer {
         guard_signer_id(local, key.id())?;
         guard_signer_id(remote, key.id())?;
     }
+
+    // Fast O(Δ)-disk path when no 64-bit short-key prefix collision exists in either peer.
+    if !local_snap.has_short_collision && !remote_snap.has_short_collision {
+        let mut left = RatelessIbltEncoder::new(local_snap.by_short.keys().copied().collect::<Vec<_>>());
+        let mut right = RatelessIbltEncoder::new(remote_snap.by_short.keys().copied().collect::<Vec<_>>());
+        let mut decoder = RatelessIbltDecoder::new();
+        let limit = local_snap
+            .by_short
+            .len()
+            .saturating_add(remote_snap.by_short.len())
+            .saturating_mul(8)
+            .saturating_add(128);
+        while !decoder.is_decoded() {
+            if decoder.symbols_received() >= limit {
+                return Err(invalid("IBLT symbol limit exceeded"));
+            }
+            for _ in 0..8 {
+                let mut symbol = left.next_symbol();
+                symbol.sub_assign(&right.next_symbol());
+                decoder.add_diff_symbol(decoder.symbols_received() as u64, symbol);
+            }
+        }
+        let iblt_symbols_exchanged = decoder.symbols_received();
+        let (left_keys, right_keys) = decoder.into_results();
+
+        fn fetch_delta<B: StorageBackend>(
+            db: &KibanOmega<B>,
+            agent_id: u32,
+            snap: &AgentSyncIndex,
+            keys: Vec<u64>,
+        ) -> io::Result<Vec<BranchRecord>> {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                let id = snap
+                    .representative_id_for_short(k)
+                    .ok_or_else(|| invalid("unknown IBLT key"))?;
+                let mut rec = db
+                    .export_agent_record(agent_id, id)?
+                    .ok_or_else(|| invalid("missing cognitive record for IBLT delta"))?;
+                guard_record(db, &mut rec)?;
+                out.push(rec);
+            }
+            Ok(out)
+        }
+
+        let to_remote = fetch_delta(local, agent_id, &local_snap, left_keys)?;
+        let to_local = fetch_delta(remote, agent_id, &remote_snap, right_keys)?;
+        let union = local_lt.add(&agent_lthash(&to_local));
+        if union != remote_lt.add(&agent_lthash(&to_remote)) {
+            return Err(invalid("IBLT difference failed full LtHash verification"));
+        }
+
+        let (sent_to_remote, sent_bytes) = transfer(remote, agent_id, to_remote, signer)?;
+        let (received_from_remote, received_bytes) = transfer(local, agent_id, to_local, signer)?;
+        let post_local = local.sync_index_snapshot(agent_id, || exported(local, agent_id))?;
+        let post_remote = remote.sync_index_snapshot(agent_id, || exported(remote, agent_id))?;
+        let post_sync_lthash_match =
+            *post_local.lthash() == union && *post_remote.lthash() == union;
+        return Ok(SyncReport {
+            already_in_sync: false,
+            iblt_symbols_exchanged,
+            delta_bytes_transferred: sent_bytes + received_bytes,
+            sent_to_remote,
+            received_from_remote,
+            post_sync_lthash_match,
+        });
+    }
+
+    // Fallback path if a 64-bit short-key prefix collision was detected.
+    let a = exported(local, agent_id)?;
+    let b = exported(remote, agent_id)?;
     let mut a = index(a)?;
     let mut b = index(b)?;
     let mut left = RatelessIbltEncoder::new(a.keys().copied().collect::<Vec<_>>());

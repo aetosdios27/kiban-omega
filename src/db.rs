@@ -44,9 +44,46 @@ use crate::retrieval::{AbstentionDecision, ConstraintSchema, Reason, TypedCovera
 use crate::sched::PkIoScheduler;
 use crate::security::{
     BlameReport, KnownSecret, Provenance, ProvenanceDraft, SecretGuardMode, SigningKey, TrustTier,
-    scrub_text_with_known, strip_terminal_escapes,
+    contains_secret_with_known, scrub_text_with_known, strip_terminal_escapes,
 };
+use crate::sync::AgentSyncIndex;
 use crate::transport::TransportIndex;
+
+const BTX_ITEM_PREFIX: &[u8] = b"\x00btx:m:";
+const BTX_OK_PREFIX: &[u8] = b"\x00btx:ok:";
+
+fn btx_item_key(tx_id: u64, id: MemoryId) -> [u8; 31] {
+    let mut k = [0u8; 31];
+    k[0..7].copy_from_slice(BTX_ITEM_PREFIX);
+    k[7..15].copy_from_slice(&tx_id.to_be_bytes());
+    k[15..31].copy_from_slice(&id.0.to_be_bytes());
+    k
+}
+
+fn btx_ok_key(tx_id: u64) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k[0..8].copy_from_slice(BTX_OK_PREFIX);
+    k[8..16].copy_from_slice(&tx_id.to_be_bytes());
+    k
+}
+
+fn parse_btx_item_key(key: &[u8]) -> Option<(u64, u128)> {
+    let rest = key.strip_prefix(BTX_ITEM_PREFIX)?;
+    if rest.len() != 24 {
+        return None;
+    }
+    let tx_id = u64::from_be_bytes(rest[0..8].try_into().ok()?);
+    let mem_id = u128::from_be_bytes(rest[8..24].try_into().ok()?);
+    Some((tx_id, mem_id))
+}
+
+fn parse_btx_ok_key(key: &[u8]) -> Option<u64> {
+    let rest = key.strip_prefix(BTX_OK_PREFIX)?;
+    if rest.len() != 8 {
+        return None;
+    }
+    Some(u64::from_be_bytes(rest.try_into().ok()?))
+}
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod disk;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2181,6 +2218,9 @@ pub struct KibanOmega<B: StorageBackend> {
     /// Phase V3 per-agent cognitive retrieval indexes (lazily populated on `put_memory_cognitive`).
     cognitive: AgentIndexes,
     branches: BranchManager,
+    /// Incremental per-agent canonical sync state (`O(1)` `LtHash` equality + `O(Δ)` disk fetch).
+    sync_indexes: RwLock<HashMap<u32, AgentSyncIndex>>,
+    next_btx_id: std::sync::atomic::AtomicU64,
     ordered: Arc<[OrderedShardSlot]>,
     ordered_mask: usize,
     aux: Arc<Mutex<ColdAuxiliaryState>>,
@@ -2382,6 +2422,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
             branches: BranchManager::default(),
+            sync_indexes: RwLock::new(HashMap::new()),
+            next_btx_id: std::sync::atomic::AtomicU64::new(1),
             cognitive: AgentIndexes { scratch, ..Default::default() },
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
@@ -2418,10 +2460,25 @@ impl<B: StorageBackend> KibanOmega<B> {
         // Only the places of the records, as all embeddings at once would take a lot of RAM.
         let mut latest: HashMap<u128, SidecarPlace> = HashMap::new();
         let mut orphans: Vec<Vec<u8>> = Vec::new();
+        let mut committed_btx: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut btx_items: Vec<(u64, u128)> = Vec::new();
         let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
         for lane in 0..db.wal.num_lanes() {
             db.wal.with_shard(lane, |st| {
-                for (k, entry) in st.live_keys.iter().filter(|(k, e)| !e.is_delete && k.starts_with(COGNITIVE_WAL_PREFIX)) {
+                for (k, entry) in st.live_keys.iter().filter(|(_, e)| !e.is_delete) {
+                    if let Some(tx_id) = parse_btx_ok_key(k) {
+                        committed_btx.insert(tx_id);
+                        orphans.push(k.to_vec());
+                        continue;
+                    }
+                    if let Some((tx_id, mem_id)) = parse_btx_item_key(k) {
+                        btx_items.push((tx_id, mem_id));
+                        orphans.push(k.to_vec());
+                        continue;
+                    }
+                    if !k.starts_with(COGNITIVE_WAL_PREFIX) {
+                        continue;
+                    }
                     let place = SidecarPlace {
                         lane,
                         locator: entry.locator,
@@ -2451,6 +2508,19 @@ impl<B: StorageBackend> KibanOmega<B> {
                 }
                 io::Result::Ok(())
             })?;
+        }
+        // Roll back any partial multi-record branch merge whose commit marker never hit disk.
+        for (tx_id, mem_id) in btx_items {
+            if !committed_btx.contains(&tx_id)
+                && let Some(place) = latest.remove(&mem_id)
+                && let Some(Some(agent_id)) = owners.get(&mem_id)
+            {
+                orphans.push(CognitiveRecord::wal_key_of(
+                    *agent_id,
+                    MemoryId(mem_id),
+                    place.revision,
+                ));
+            }
         }
         {
             let aux = db.aux.lock().unwrap();
@@ -2864,6 +2934,8 @@ impl<B: StorageBackend> KibanOmega<B> {
             decay_fast_slots,
             cold_sieve_cache: RwLock::new(SieveCache::new(opts.sieve_cache_bytes)),
             branches: BranchManager::default(),
+            sync_indexes: RwLock::new(HashMap::new()),
+            next_btx_id: std::sync::atomic::AtomicU64::new(1),
             cognitive: AgentIndexes::default(),
             ordered: ordered.into_iter().map(OrderedShardSlot::new).collect(),
             ordered_mask,
@@ -3216,6 +3288,9 @@ impl<B: StorageBackend> KibanOmega<B> {
         if let Some(idx) = self.cognitive.write().get_mut(&agent_id) {
             idx.delete(id);
         }
+        if let Some(sync_idx) = self.sync_indexes.write().unwrap().get_mut(&agent_id) {
+            sync_idx.record_delete(id);
+        }
         Ok(Some(tok))
     }
 
@@ -3263,6 +3338,25 @@ impl<B: StorageBackend> KibanOmega<B> {
                 self.sort_in_hyperbolic(agent_id);
             }
             branches.set_embedding(id, embedding)?;
+            if let Some(sync_idx) = self.sync_indexes.write().unwrap().get_mut(&agent_id)
+                && let Ok(Some(raw_text)) = self.get_id(id)
+                && let Ok(text) = String::from_utf8(raw_text)
+            {
+                sync_idx.record_insert(&BranchRecord {
+                    agent_id,
+                    memory_id: id,
+                    text,
+                    scope: extras.scope.clone(),
+                    fact_key: rec.fact_key.clone(),
+                    embedding: rec.embedding.clone(),
+                    entities: rec.entities.clone(),
+                    lambda: rec.lambda,
+                    s0: rec.s0,
+                    t0: rec.t0,
+                    bitemporal: rec.bitemporal,
+                    provenance: extras.provenance.clone(),
+                });
+            }
             changed.push(old_key);
         }
         // Deletes may reach the disk sooner than writes to another lane.
@@ -4343,14 +4437,10 @@ impl<B: StorageBackend> KibanOmega<B> {
                 }
             }
             SecretGuardMode::Reject => {
-                let out = scrub_text_with_known(text, &self.opts.known_secrets);
-                if out.had_secrets() {
+                if contains_secret_with_known(text, &self.opts.known_secrets) {
                     Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!(
-                            "secret guard rejected memory write ({} secret(s) detected before WAL)",
-                            out.findings.len()
-                        ),
+                        "secret guard rejected memory write (secret detected before WAL)",
                     ))
                 } else {
                     Ok(std::borrow::Cow::Borrowed(text))
@@ -4489,7 +4579,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         });
 
         self.persist_indexed(
-            Some(&mut branches), agent_id, text, embedding, entities, lambda, s0, t0, fact_key,
+            Some(&mut branches), None, agent_id, text, embedding, entities, lambda, s0, t0, fact_key,
             bt, extras, provenance_draft, index, later,
         )
     }
@@ -4499,6 +4589,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     fn persist_indexed(
         &self,
         mirror: Option<&mut AgentBranches>,
+        btx_id: Option<u64>,
         agent_id: u32,
         text: &str,
         embedding: &[f32],
@@ -4528,6 +4619,10 @@ impl<B: StorageBackend> KibanOmega<B> {
         }
 
         let lane = (agent_id as usize) % self.opts.num_lanes;
+        if let Some(tx_id) = btx_id {
+            let item_key = btx_item_key(tx_id, mem_id);
+            let _ = self.put_sidecar(lane as u16, &item_key, &[])?;
+        }
         let rec = CognitiveRecord {
             agent_id,
             memory_id: mem_id,
@@ -4561,8 +4656,26 @@ impl<B: StorageBackend> KibanOmega<B> {
         );
         if !indexed {
             self.erase_sidecar(&self.aux.lock().unwrap(), &wal_key)?;
-        } else if let Some(branches) = mirror {
-            branches.mirror(&rec, text, &payload);
+        } else {
+            if let Some(branches) = mirror {
+                branches.mirror(&rec, text, &payload);
+            }
+            if let Some(sync_idx) = self.sync_indexes.write().unwrap().get_mut(&agent_id) {
+                sync_idx.record_insert(&BranchRecord {
+                    agent_id,
+                    memory_id: mem_id,
+                    text: text.to_owned(),
+                    scope: extras.scope.clone(),
+                    fact_key: rec.fact_key.clone(),
+                    embedding: rec.embedding.clone(),
+                    entities: rec.entities.clone(),
+                    lambda,
+                    s0,
+                    t0,
+                    bitemporal: bt,
+                    provenance: sealed_prov.clone(),
+                });
+            }
         }
         Ok((mem_id, tok2, sealed_prov))
     }
@@ -5165,6 +5278,17 @@ impl<B: StorageBackend> KibanOmega<B> {
         let state = self.branches.locate(branch_id)?;
         let mut branches = state.write().unwrap();
         let agent = agent_of(branch_id);
+        let lane = (agent as usize) % self.opts.num_lanes;
+        let now_salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        let seq = self
+            .next_btx_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tx_id = ((now_salt & 0xFFFF_FFFF) << 32) | (seq & 0xFFFF_FFFF);
+        let mut btx_keys: Vec<Vec<u8>> = Vec::new();
+        let mut last_tok: Option<DurabilityToken> = None;
+
         let outcome = branches.merge(
             branch_id,
             approval,
@@ -5196,8 +5320,9 @@ impl<B: StorageBackend> KibanOmega<B> {
                         scope: rec.scope.clone(),
                         ..Default::default()
                     };
-                    let (id, _, _) = self.persist_indexed(
+                    let (id, tok, _) = self.persist_indexed(
                         None,
+                        Some(tx_id),
                         agent,
                         &rec.text,
                         &rec.embedding,
@@ -5212,16 +5337,30 @@ impl<B: StorageBackend> KibanOmega<B> {
                         |idx, id, _, p| rec.index(idx, id, p),
                         None,
                     )?;
+                    btx_keys.push(btx_item_key(tx_id, id).to_vec());
+                    last_tok = Some(tok);
                     new = Some(id);
                 }
-                if let Some(old) = previous {
-                    self.delete_memory_inner(agent, old)?;
+                if let Some(old) = previous
+                    && let Some(tok) = self.delete_memory_inner(agent, old)?
+                {
+                    last_tok = Some(tok);
                 }
                 Ok(new)
             },
         )?;
-        if outcome.keys_applied > 0 {
-            self.sync_all()?;
+        if !btx_keys.is_empty() {
+            let ok_key = btx_ok_key(tx_id);
+            let ok_tok = self.put_sidecar(lane as u16, &ok_key, &[])?;
+            // Single-lane group commit: atomically seals the entire multi-record batch.
+            self.wal.wait_durable(ok_tok);
+            let aux = self.aux.lock().unwrap();
+            for key in &btx_keys {
+                let _ = self.erase_sidecar(&aux, key);
+            }
+            let _ = self.erase_sidecar(&aux, &ok_key);
+        } else if let Some(tok) = last_tok {
+            self.wal.wait_durable(tok);
         }
         Ok(outcome)
     }
@@ -5324,6 +5463,89 @@ impl<B: StorageBackend> KibanOmega<B> {
             });
         }
         Ok(out)
+    }
+
+    /// Exports a single live cognitive record by `MemoryId` (for `O(Δ)` IBLT sync delta fetch).
+    pub(crate) fn export_agent_record(
+        &self,
+        agent_id: u32,
+        id: MemoryId,
+    ) -> io::Result<Option<BranchRecord>> {
+        let lane = agent_id as usize % self.opts.num_lanes;
+        let revision = {
+            let cog = self.cognitive.read();
+            cog.get(&agent_id).and_then(|idx| idx.revision(id))
+        };
+        let Some(revision) = revision else {
+            return Ok(None);
+        };
+        let key = CognitiveRecord::wal_key_of(agent_id, id, revision);
+        let Some(raw_sidecar) = self.sidecar(lane, &key)? else {
+            return Ok(None);
+        };
+        let Some((rec, extras)) = CognitiveRecord::decode_with(&raw_sidecar) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt cognitive sidecar during export",
+            ));
+        };
+        let Some(raw_text) = self
+            .get_id(id)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?
+        else {
+            return Ok(None);
+        };
+        let text = String::from_utf8(raw_text).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-utf8 cognitive text during export",
+            )
+        })?;
+        Ok(Some(BranchRecord {
+            agent_id,
+            memory_id: id,
+            text,
+            scope: extras.scope,
+            fact_key: rec.fact_key,
+            embedding: rec.embedding,
+            entities: rec.entities,
+            lambda: rec.lambda,
+            s0: rec.s0,
+            t0: rec.t0,
+            bitemporal: rec.bitemporal,
+            provenance: extras.provenance,
+        }))
+    }
+
+    /// Returns `agent_id`'s incremental canonical `LtHash` in `O(1)` without cloning maps.
+    pub(crate) fn sync_lthash_fast(
+        &self,
+        agent_id: u32,
+        prime: impl FnOnce() -> io::Result<Vec<BranchRecord>>,
+    ) -> io::Result<LtHash> {
+        if let Some(existing) = self.sync_indexes.read().unwrap().get(&agent_id) {
+            return Ok(existing.lthash().clone());
+        }
+        let records = prime()?;
+        let built = AgentSyncIndex::from_records(&records);
+        let lt = built.lthash().clone();
+        self.sync_indexes.write().unwrap().entry(agent_id).or_insert(built);
+        Ok(lt)
+    }
+
+    /// Returns a cloned snapshot of `agent_id`'s incremental sync index, priming it lazily once.
+    pub(crate) fn sync_index_snapshot(
+        &self,
+        agent_id: u32,
+        prime: impl FnOnce() -> io::Result<Vec<BranchRecord>>,
+    ) -> io::Result<AgentSyncIndex> {
+        if let Some(existing) = self.sync_indexes.read().unwrap().get(&agent_id) {
+            return Ok(existing.clone());
+        }
+        let records = prime()?;
+        let built = AgentSyncIndex::from_records(&records);
+        let mut map = self.sync_indexes.write().unwrap();
+        Ok(map.entry(agent_id).or_insert(built).clone())
     }
 
     pub(crate) fn signing_key(&self) -> Option<&SigningKey> {
