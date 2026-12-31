@@ -200,7 +200,10 @@ fn overlay_masks_facts_and_tombstones_on_a_recovered_base() {
     let result = db.merge_memory_branch(b).unwrap();
     assert_eq!(result.tombstones_applied, 1);
     assert_eq!(main_hits(&db, "capital")[0], result.merged_memory_ids[0]);
-    assert!(db.is_superseded(AGENT, old));
+    let hits = db.search_cognitive(AGENT, "capital", &[], 5., 32, HybridWeights::default());
+    assert!(hits.iter().any(|h| h.memory_id == old && h.superseded));
+    // By now both have ended.
+    assert!(!db.is_superseded(AGENT, old));
     assert!(db.get_id(gone).unwrap().is_none());
     drop(db);
     let db = dir.open();

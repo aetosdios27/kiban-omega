@@ -90,9 +90,21 @@ impl Bitemporal {
     pub fn point(t: f64) -> Self {
         Self { valid_from: t, valid_to: f64::INFINITY, tx_time: t }
     }
+
+    /// Whether this was recorded before it is true: "from Monday on, ...".
+    fn is_ahead(&self) -> bool {
+        self.valid_from > self.tx_time
+    }
+
+    /// Whether this version of a fact has replaced the older ones at `now`. One that has ended
+    /// gives way to them again, and one recorded ahead of time waits for its start.
+    fn stands(&self, now: f64) -> bool {
+        now < self.valid_to && !(self.is_ahead() && now < self.valid_from)
+    }
 }
 
-/// Time-travel filter for cognitive search. All `None` = current knowledge, current validity.
+/// Time-travel filter for cognitive search. All `None` = current knowledge, current validity:
+/// a memory whose `valid_to` has passed is not found. One that is yet to become true is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TimeTravel {
     /// "What was true at valid time V?"
@@ -602,6 +614,12 @@ pub struct AgentCognitiveIndex {
     /// `true` iff every slot `0..slots.len()` is non-deleted and stored contiguously at
     /// `exact_off[slot] == slot as u32` (enables zero-gather contiguous SIMD exact scan).
     exact_contiguous: bool,
+    /// When the first of the memories with an end stops being true.
+    first_end: f64,
+    /// The memories with an end, and those recorded ahead of time.
+    dated: Vec<u32>,
+    /// When the last of the memories recorded ahead of time starts to be true.
+    last_start: f64,
     /// Commutative set-union online query-warp feedback memory (zero-rebuild adaptation).
     feedback_memory: KernelFeedbackMemory,
     /// Monotonic logical sequence number for recorded feedback receipts.
@@ -976,6 +994,9 @@ impl AgentCognitiveIndex {
             exact_sum: Vec::new(),
             exact_squares: 0.0,
             exact_contiguous: true,
+            first_end: f64::INFINITY,
+            dated: Vec::new(),
+            last_start: f64::NEG_INFINITY,
             feedback_memory: KernelFeedbackMemory::default(),
             feedback_lsn: 0,
             constraint_schema: None,
@@ -1199,6 +1220,13 @@ impl AgentCognitiveIndex {
             deleted: false,
         });
         self.versions.push(Version { bt, newer: NONE, older: NONE });
+        self.first_end = self.first_end.min(bt.valid_to);
+        if bt.is_ahead() {
+            self.last_start = self.last_start.max(bt.valid_from);
+        }
+        if bt.is_ahead() || bt.valid_to < f64::INFINITY {
+            self.dated.push(slot as u32);
+        }
         // The latest counts, should one id come twice.
         let (hash, slots) = (id_hash(memory_id), &self.slots);
         let same = |s: u32| slots[s as usize].memory_id == memory_id;
@@ -1398,9 +1426,9 @@ impl AgentCognitiveIndex {
         }
     }
 
-    /// Whether a newer version of the same fact has replaced this memory.
-    pub fn is_superseded(&self, memory_id: MemoryId) -> bool {
-        self.slot_of(memory_id).is_some_and(|slot| self.versions[slot].newer != NONE)
+    /// Whether a newer version of the same fact has replaced this memory at `now`.
+    pub fn is_superseded(&self, memory_id: MemoryId, now: f64) -> bool {
+        self.slot_of(memory_id).is_some_and(|slot| self.superseded_under(slot, &TimeTravel::default(), now))
     }
 
     /// Every memory, oldest first, with the length of the embedding it is searched by (0 if
@@ -1513,6 +1541,7 @@ impl AgentCognitiveIndex {
     pub(crate) fn inspect_for_blame(
         &self,
         memory_id: MemoryId,
+        now: f64,
     ) -> Option<(String, String, Option<String>, Bitemporal, bool, Option<Provenance>)> {
         let slot = self.slot_of(memory_id)?;
         let meta = &self.slots[slot];
@@ -1522,7 +1551,7 @@ impl AgentCognitiveIndex {
             self.scopes.name_of(slot).to_string(),
             meta.fact_key.clone(),
             version.bt,
-            version.newer != NONE,
+            self.superseded_under(slot, &TimeTravel::default(), now),
             meta.provenance.clone(),
         ))
     }
@@ -1828,13 +1857,37 @@ impl AgentCognitiveIndex {
             .collect()
     }
 
+    /// Whether some memory is not true any more at `now`, or not yet. Few stores have one, and
+    /// the others need no check of each memory.
+    fn is_dated(&self, now: f64) -> bool {
+        self.first_end <= now || now < self.last_start
+    }
+
+    /// The memories that a search sees otherwise at `now` than if none had an end or were recorded
+    /// ahead of time, and whether it sees them.
+    fn seen_otherwise(&self, now: f64) -> Vec<(u64, bool)> {
+        let mut out = Vec::new();
+        for &slot in &self.dated {
+            // From the newest version of a fact down to the one that stands. The others are
+            // replaced, as always.
+            let mut next = slot;
+            while next != NONE && (next != slot || self.versions[slot as usize].newer == NONE) {
+                let version = &self.versions[next as usize];
+                out.push((next.into(), now < version.bt.valid_to));
+                next = if version.bt.stands(now) { NONE } else { version.older };
+            }
+        }
+        out
+    }
+
     /// Is this memory replaced by a newer version of the same fact, as seen through `tt`?
     #[inline]
-    fn superseded_under(&self, slot: usize, tt: &TimeTravel) -> bool {
+    fn superseded_under(&self, slot: usize, tt: &TimeTravel, now: f64) -> bool {
         let newer = |slot: u32| Some(self.versions[slot as usize].newer).filter(|&v| v != NONE);
         let mut newer_ones = std::iter::successors(newer(slot as u32), |&v| newer(v));
         if !tt.is_active() {
-            return newer_ones.next().is_some();
+            let mut newer_ones = newer_ones.map(|v| self.versions[v as usize].bt);
+            return if self.is_dated(now) { newer_ones.any(|bt| bt.stands(now)) } else { newer_ones.next().is_some() };
         }
         // In an interval query every version that overlaps the interval was true at some point.
         if tt.valid_between.is_some() && tt.as_of_valid.is_none() {
@@ -2110,10 +2163,11 @@ impl AgentCognitiveIndex {
         let cand_k = (k * 6).max(32);
         // Nothing outside the world as seen through `tt` may take the place of what is in it.
         let sees = |slot: u64| {
-            tt.sees(&self.versions[slot as usize].bt) && only.is_none_or(|only| only(slot))
+            let bt = &self.versions[slot as usize].bt;
+            tt.sees(bt) && (tt.is_active() || now_t < bt.valid_to) && only.is_none_or(|only| only(slot))
         };
         let among: Option<&dyn Fn(u64) -> bool> =
-            if tt.is_active() || only.is_some() { Some(&sees) } else { None };
+            if tt.is_active() || self.is_dated(now_t) || only.is_some() { Some(&sees) } else { None };
 
         // Apply gated kernel online feedback query warp only when feedback or static offset exists.
         let warped_buf: Option<Vec<f32>> = if !query_embedding.is_empty()
@@ -2238,7 +2292,7 @@ impl AgentCognitiveIndex {
             // when nobody asks about the past.
             let past = among
                 .is_some()
-                .then_some(|slot: u64| sees(slot) && !self.superseded_under(slot as usize, &tt));
+                .then_some(|slot: u64| sees(slot) && !self.superseded_under(slot as usize, &tt, now_t));
             let seed_ents = if query_text.is_empty() {
                 Vec::new()
             } else {
@@ -2264,6 +2318,9 @@ impl AgentCognitiveIndex {
                 }
             }
             let ppr_hits = match past {
+                Some(_) if !tt.is_active() && only.is_none() => self.graph.personalized_pagerank_except(
+                    &seed_ents, &seed_mems, cand_k, 10, 0.20, &self.seen_otherwise(now_t),
+                ),
                 Some(sees) => self.graph.personalized_pagerank_with_visibility(
                     &seed_ents, &seed_mems, cand_k, 10, 0.20, sees,
                 ),
@@ -2338,7 +2395,7 @@ impl AgentCognitiveIndex {
                     0.0
                 };
                 let mut total = weights.semantic * s_sem + weights.temporal * s_temp;
-                let superseded = self.superseded_under(slot, &tt);
+                let superseded = self.superseded_under(slot, &tt, now_t);
                 if superseded {
                     total *= weights.supersede_penalty;
                 }
@@ -2436,7 +2493,7 @@ impl AgentCognitiveIndex {
                 + weights.graph * s_graph
                 + weights.temporal * s_temp;
 
-            let superseded = self.superseded_under(slot, &tt);
+            let superseded = self.superseded_under(slot, &tt, now_t);
             if superseded {
                 total *= weights.supersede_penalty;
             }
@@ -2589,7 +2646,7 @@ impl AgentCognitiveIndex {
             let slot = slot_u64 as usize;
             if let Some(hit) = hit_by_slot.get(&slot) {
                 out.push(hit.clone());
-            } else if let Some(meta) = self.slots.get(slot) {
+            } else if let Some(meta) = self.slots.get(slot).filter(|_| now_t < self.versions[slot].bt.valid_to) {
                 let sess_score = cache
                     .art_to_unit
                     .get(&slot_u64)
@@ -2603,7 +2660,7 @@ impl AgentCognitiveIndex {
                     lexical_score: 0.0,
                     graph_score: 0.0,
                     temporal_score: 0.0,
-                    superseded: self.versions[slot].newer != NONE,
+                    superseded: self.superseded_under(slot, &TimeTravel::default(), now_t),
                 });
             }
         }
@@ -2847,6 +2904,36 @@ mod bitemporal_tests {
     }
 
     #[test]
+    fn a_plain_search_leaves_out_what_has_ended() {
+        let bt = |from, to, tx| Bitemporal { valid_from: from, valid_to: to, tx_time: tx };
+        let forever = f64::INFINITY;
+        let found = |idx: &AgentCognitiveIndex, now: f64, embedding: &[f32]| {
+            let hits = idx.search("deploy window", embedding, now, 10, HybridWeights::default());
+            let mut found: Vec<_> = hits.iter().map(|h| (h.memory_id.0, h.superseded)).collect();
+            found.sort_unstable();
+            found
+        };
+        // By words alone, by meaning alone and by both.
+        for (text, embedding) in [("deploy window", vec![]), ("", vec![1.0, 0.0]), ("deploy window", vec![1.0, 0.0])] {
+            let mut idx = AgentCognitiveIndex::new();
+            let mut add = |id: u128, key: Option<&str>, bt: Bitemporal| {
+                idx.insert_bitemporal(MemoryId(id), text, &embedding, &[], 0.0, 1.0, bt.tx_time, key, bt);
+            };
+            add(1, Some("window"), bt(10.0, forever, 10.0));
+            // Replaces the first for a while.
+            add(2, Some("window"), bt(20.0, 50.0, 20.0));
+            // Known from 30 on, true from 100 on.
+            add(3, Some("window"), bt(100.0, forever, 30.0));
+            add(4, None, bt(20.0, 60.0, 20.0));
+            assert_eq!(found(&idx, 40.0, &embedding), [(1, true), (2, false), (3, false), (4, false)]);
+            assert_eq!(found(&idx, 50.0, &embedding), [(1, false), (3, false), (4, false)]);
+            assert_eq!(found(&idx, 99.0, &embedding), [(1, false), (3, false)]);
+            assert_eq!(found(&idx, 100.0, &embedding), [(1, true), (3, false)]);
+            assert!(idx.is_superseded(MemoryId(1), 40.0) && !idx.is_superseded(MemoryId(1), 50.0));
+        }
+    }
+
+    #[test]
     fn explicit_valid_to_expires_a_fact() {
         let mut idx = AgentCognitiveIndex::new();
         let bt = Bitemporal { valid_from: 10.0, valid_to: 50.0, tx_time: 10.0 };
@@ -3030,6 +3117,7 @@ mod bitemporal_tests {
                 let (as_of_valid, as_of_tx, start) = (some(10), some(10), some(10));
                 let valid_between = start.map(|a| (a, a + below(4) as f64));
                 let tt = TimeTravel { as_of_valid, as_of_tx, valid_between };
+                let (now, present) = (below(12) as f64, !tt.is_active());
                 let known = |bt: &Bitemporal| {
                     as_of_tx.is_none_or(|t| bt.tx_time <= t)
                         && as_of_valid.is_none_or(|v| bt.valid_from <= v && v < bt.valid_to)
@@ -3040,7 +3128,7 @@ mod bitemporal_tests {
                 let mut want = Vec::new();
                 for (slot, memory) in model.iter().enumerate() {
                     let Some((fact, bt)) = memory else { continue };
-                    if !known(bt) || valid_between.is_some_and(|(a, b)| !overlaps(bt, a, b)) {
+                    if !known(bt) || (present && bt.valid_to <= now) || valid_between.is_some_and(|(a, b)| !overlaps(bt, a, b)) {
                         continue;
                     }
                     let rank = |slot: usize, bt: &Bitemporal| {
@@ -3050,18 +3138,19 @@ mod bitemporal_tests {
                         m.as_ref().is_some_and(|(f, o)| {
                             f == fact && known(o) && rank(other, o) > rank(slot, bt)
                                 && valid_between.is_none_or(|(_, b)| o.valid_from <= b)
+                                && (!present || now < o.valid_to && (o.valid_from <= now || o.valid_from <= o.tx_time))
                         })
                     });
                     let all_count = valid_between.is_some() && as_of_valid.is_none();
                     want.push((slot as u128, *fact != 0 && newer && !all_count));
                 }
                 let everything = HybridWeights { graph: 1.0, ..Default::default() };
-                let hits = idx.search_time_travel("note", &one_hot(0), 9.0, 100, everything, tt);
+                let hits = idx.search_time_travel("note", &one_hot(0), now, 100, everything, tt);
                 let mut got: Vec<_> = hits.iter().map(|h| (h.memory_id.0, h.superseded)).collect();
                 got.sort_unstable();
-                assert_eq!(got, want, "{tt:?} in {model:?}");
+                assert_eq!(got, want, "{tt:?} at {now} in {model:?}");
                 // Walks go through what is not superseded, and all of it shares one entity.
-                for hit in idx.search_time_travel("Hub", &[], 9.0, 100, everything, tt) {
+                for hit in idx.search_time_travel("Hub", &[], now, 100, everything, tt) {
                     assert_eq!(hit.graph_score > 0.0, !hit.superseded, "{tt:?} in {model:?}");
                 }
             }

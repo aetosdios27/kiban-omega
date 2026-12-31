@@ -13,6 +13,7 @@ import re
 import subprocess
 import time
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
 
@@ -90,7 +91,7 @@ TOOLS = [
         fact_key={"type": "string", "description": "Mutable fact key; newer replaces older."},
         scope={"type": "string", "description": "Workspace scope."},
         valid_from={"type": "number", "description": "Unix time true from."},
-        valid_to={"type": "number", "description": "Unix time true to."},
+        valid_to={"type": "number", "description": "Unix time it ends; search hides it then."},
         tx_time={"type": "number", "description": "Unix recorded time."},
         trust={
             "type": "string",
@@ -112,8 +113,8 @@ TOOLS = [
     ),
     _tool(
         "search",
-        "Search long-term memory and trusted `.kiban/mem`; hides superseded and untrusted hits "
-        "by default. Check `signals`, `trusted`, `staleness`, `abstained`.",
+        "Search long-term memory and trusted `.kiban/mem`; hides ended, superseded and "
+        "untrusted hits by default. Check `signals`, `trusted`, `staleness`, `abstained`.",
         ["query"],
         query={"type": "string"},
         agent_id=_AGENT,
@@ -367,6 +368,27 @@ def _estimate_tokens(items: List[Dict[str, Any]], key: str = "content") -> int:
         if isinstance(value, str):
             total += len(value) // 4
     return total
+
+
+def _date(at: float) -> Any:
+    """`at` as a date a model can read, or the number itself if no calendar has it."""
+    try:
+        return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    except (OverflowError, OSError, ValueError):
+        return at
+
+
+def _times(report: Optional[Dict[str, Any]], now: float) -> Dict[str, Any]:
+    """Since when a memory is true, until when if it ends, and whether that is over or yet to come."""
+    start, end = (report or {}).get("valid_from"), (report or {}).get("valid_to")
+    out: Dict[str, Any] = {} if start is None else {"valid_from": _date(start)}
+    if end is not None:
+        out["valid_to"] = _date(end)
+        if end <= now:
+            out["ended"] = True
+    if start is not None and start > now and "ended" not in out:
+        out["not_yet"] = True
+    return out
 
 
 def _budget_items(
@@ -949,13 +971,16 @@ class KibanOmegaMcpServer:
             out["commitment"] = commitment
         return out
 
+    def _blame(self, agent_id: int, mem_id: MemoryId) -> Optional[Dict[str, Any]]:
+        try:
+            return self.db.blame_memory(agent_id, mem_id)
+        except KibanOmegaError:
+            return None
+
     def _private_hit(self, agent_id: int, h: Dict[str, Any]) -> Dict[str, Any]:
         mem_id = h["memory_id"]
         content = self._text(mem_id)
-        try:
-            report = self.db.blame_memory(agent_id, mem_id)
-        except KibanOmegaError:
-            report = None
+        report = self._blame(agent_id, mem_id)
         prov = (report or {}).get("provenance") or {}
         trust = prov.get("trust") or "verified_agent"
         scope = (report or {}).get("scope") or None
@@ -967,6 +992,7 @@ class KibanOmegaMcpServer:
             "content": content,
             "score": round(h["score"], 4),
             "superseded": bool(h["superseded"]),
+            **_times(report, time.time()),
             "scope": scope,
             "fact_key": fact_key,
             "trust": trust,
@@ -1075,6 +1101,7 @@ class KibanOmegaMcpServer:
         hits, budget_truncated = _budget_items(selected, max_tokens)
         return {
             **notes,
+            "now": _date(time.time()),
             "hits": hits,
             "estimated_tokens": _estimate_tokens(hits),
             "truncated": bool(budget_truncated or len(selected) < len(merged)),
@@ -1235,11 +1262,13 @@ class KibanOmegaMcpServer:
             scope = side.get("scope") if side.get("scope") is not None else None
             fact_key = entry.get("fact_key")
             trust = entry.get("trust") or side.get("trust")
+            times = side
             if content is None or scope is None or fact_key is None or trust is None:
                 try:
                     report = self.db.blame_memory(branch_agent, mem_id)
                 except KibanOmegaError:
                     report = None
+                times = side or report
                 prov = (report or {}).get("provenance") or {}
                 if content is None:
                     content = (report or {}).get("safe_text")
@@ -1255,6 +1284,7 @@ class KibanOmegaMcpServer:
                     "content": content,
                     "score": round(h["score"], 4),
                     "superseded": h["superseded"],
+                    **_times(times, time.time()),
                     "scope": scope,
                     "fact_key": fact_key,
                     "trust": trust or "verified_agent",
@@ -1282,11 +1312,13 @@ class KibanOmegaMcpServer:
         agent_id = _agent_id(args)
         max_tokens = _max_tokens(args, DEFAULT_SEARCH_TOKENS)
         ids = [self.db.memory_id_at(e.locator) for e in read(agent_id, _k(args))]
+        now = time.time()
         entries = [
             {
                 "memory_id": i.to_hex(),
                 "content": self._text(i),
                 "superseded": self.db.is_superseded(agent_id, i),
+                **_times(self._blame(agent_id, i), now),
             }
             for i in ids
             if i is not None
@@ -1375,6 +1407,7 @@ class KibanOmegaMcpServer:
                     {
                         "memory_id": mid_hex,
                         "content": hit.get("content"),
+                        **{name: hit[name] for name in ("valid_from", "valid_to", "not_yet") if name in hit},
                         "scope": hit.get("scope"),
                         "fact_key": hit.get("fact_key"),
                         "trust": hit.get("trust"),
@@ -1382,6 +1415,7 @@ class KibanOmegaMcpServer:
                     }
                 )
                 seen.add(mid_hex)
+        now = time.time()
         for entry in self.db.recent_for_agent(agent_id, BRIEF_RECENT_K):
             mid = self.db.memory_id_at(entry.locator)
             if mid is None:
@@ -1392,11 +1426,9 @@ class KibanOmegaMcpServer:
             content = self._text(mid)
             if content is None:
                 continue
-            try:
-                report = self.db.blame_memory(agent_id, mid)
-            except KibanOmegaError:
-                report = None
-            if report is None or report.get("superseded"):
+            report = self._blame(agent_id, mid)
+            times = _times(report, now)
+            if report is None or report.get("superseded") or "ended" in times:
                 continue
             prov = report.get("provenance") or {}
             trust = prov.get("trust") or "verified_agent"
@@ -1409,6 +1441,7 @@ class KibanOmegaMcpServer:
                 {
                     "memory_id": mid_hex,
                     "content": content,
+                    **times,
                     "scope": scope,
                     "fact_key": report.get("fact_key") or None,
                     "trust": trust,
@@ -1438,6 +1471,7 @@ class KibanOmegaMcpServer:
             or len(recent_out) < len(recent_rows)
         )
         return {
+            "now": _date(now),
             "repo_invariants": inv_out,
             "recent_memories": recent_out,
             "pending_proposals": pending,

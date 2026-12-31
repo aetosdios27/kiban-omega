@@ -3589,9 +3589,10 @@ impl<B: StorageBackend> KibanOmega<B> {
         agents.iter().flat_map(|(a, i)| i.embedding_dims().map(|(id, dim)| (**a, id, dim))).collect()
     }
 
-    /// Whether a newer memory with the same `fact_key` has replaced this one.
+    /// Whether a newer memory with the same `fact_key` has replaced this one, by the clock of
+    /// this machine: one that has ended, or is yet to start, replaces nothing.
     pub fn is_superseded(&self, agent_id: u32, id: MemoryId) -> bool {
-        self.cognitive.read().get(&agent_id).is_some_and(|i| i.is_superseded(id))
+        self.cognitive.read().get(&agent_id).is_some_and(|i| i.is_superseded(id, unix_now()))
     }
 
     fn rebuild_top(wal: &WalEngine<B>, agent_id: u32) -> TopMemories {
@@ -4689,7 +4690,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     ) -> Option<BlameReport> {
         let (indexed_text, scope, fact_key, bitemporal, superseded, provenance) = {
             let cog = self.cognitive.read();
-            cog.get(&agent_id)?.inspect_for_blame(id)?
+            cog.get(&agent_id)?.inspect_for_blame(id, unix_now())?
         };
         let persisted_bytes = self
             .get_id(id)
@@ -6550,6 +6551,11 @@ fn decode_hot_shard_snapshot(buf: &[u8]) -> Option<HotAgentShard> {
         hlc: CoreHlc::from_parts(core_id, last_ns),
         seq,
     })
+}
+
+/// Seconds since 1970.
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 #[cfg(test)]

@@ -166,6 +166,7 @@ class TestInlineSearchMetadata(AgentUxCase):
                     "content",
                     "score",
                     "superseded",
+                    "valid_from",
                     "scope",
                     "fact_key",
                     "trust",
@@ -867,6 +868,37 @@ class TestEmbedAutoDetect(unittest.TestCase):
             return_value=FakeConnection({"models": [{"name": "qwen2.5:3b"}]}),
         ):
             self.assertFalse(embed._has_local_nomic())
+
+
+class TimesTest(AgentUxCase):
+    def contents(self, **result) -> list:
+        return [hit["content"] for hit in result.get("hits", result.get("recent_memories"))]
+
+    def test_what_has_ended_is_not_shown_as_current(self) -> None:
+        now, day = time.time(), 86400
+        call_tool(self.srv, "remember", content="Deploys go out on any day", fact_key="deploys", ts_secs=now - 9 * day)
+        call_tool(self.srv, "remember", content="Deploys are frozen for the audit", fact_key="deploys",
+                  ts_secs=now - 5 * day, valid_from=now - 5 * day, valid_to=now - day)
+        call_tool(self.srv, "remember", content="Deploys need two reviews", valid_from=now + 2 * day)
+
+        found = call_tool(self.srv, "search", query="deploys")
+        self.assertCountEqual(self.contents(**found), ["Deploys go out on any day", "Deploys need two reviews"])
+        self.assertCountEqual(self.contents(**call_tool(self.srv, "brief")), self.contents(**found))
+        hits = {hit["content"]: hit for hit in found["hits"]}
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+        self.assertTrue(found["now"].startswith(today), found["now"])
+        old = hits["Deploys go out on any day"]
+        self.assertEqual(old["valid_from"][:10], time.strftime("%Y-%m-%d", time.gmtime(now - 9 * day)))
+        self.assertFalse(old["superseded"])
+        self.assertNotIn("not_yet", old)
+        self.assertTrue(hits["Deploys need two reviews"]["not_yet"])
+
+        # It is still there for who asks about the past, and the list of recent ones says what it is.
+        then = call_tool(self.srv, "search", query="deploys", as_of_valid=now - 3 * day)
+        self.assertEqual(self.contents(**then), ["Deploys are frozen for the audit"])
+        recent = {e["content"]: e for e in call_tool(self.srv, "recent")["entries"]}
+        self.assertTrue(recent["Deploys are frozen for the audit"]["ended"])
+        self.assertFalse(recent["Deploys go out on any day"]["superseded"])
 
 
 if __name__ == "__main__":

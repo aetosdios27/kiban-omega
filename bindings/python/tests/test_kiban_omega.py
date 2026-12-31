@@ -709,7 +709,7 @@ class TestMcpSearchByMeaning(unittest.TestCase):
             srv = KibanOmegaMcpServer(db, Embedder("some-model", ollama.url))
             # Every request takes this long, so there is time for two batches.
             secs = server.CATCH_UP_SECS * 0.75
-            clock = mock.Mock(monotonic=lambda: secs * len(ollama.requests))
+            clock = mock.Mock(monotonic=lambda: secs * len(ollama.requests), time=time.time)
             with mock.patch.object(server, "time", clock):
                 left = 71 - 2 * server.CATCH_UP_BATCH
                 found = self.call(srv, "search", query="automobile")

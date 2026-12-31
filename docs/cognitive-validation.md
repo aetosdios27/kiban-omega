@@ -19,7 +19,7 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 
 | Area | Passed invariants | Documented gaps (`gap_` tests) |
 | --- | --- | --- |
-| Supersession & bitemporal | `fact_key` case/whitespace normalization; blank key -> `None`; distinct punctuation stays separate; out-of-order & retroactive chains across default, `as_of_valid`, `as_of_tx`, and `valid_between` (with exclusive `valid_to`) survive reopen; `NaN` and `valid_from > valid_to` rejected; lexical and vector time-travel filter before `cand_k`; PPR blocks future and superseded bridges before and after reopen; tied `(valid_from, tx_time)` versions preserve insert order across reopen. | Empty/expired intervals supersede open-ended facts in default view; supersession flood evicts active version from lexical `cand_k`. |
+| Supersession & bitemporal | `fact_key` case/whitespace normalization; blank key -> `None`; distinct punctuation stays separate; out-of-order & retroactive chains across default, `as_of_valid`, `as_of_tx`, and `valid_between` (with exclusive `valid_to`) survive reopen; `NaN` and `valid_from > valid_to` rejected; lexical and vector time-travel filter before `cand_k`; PPR blocks future and superseded bridges before and after reopen; tied `(valid_from, tx_time)` versions preserve insert order across reopen. | Supersession flood evicts active version from lexical `cand_k`. |
 | Namespace isolation | Distinct `agent_id`s stay isolated across `search_cognitive` (semantic, lexical, PPR), `fact_key` supersession, feedback receipts, static offsets, constraint schemas, hyperbolic search, and unknown-agent abstention; full `u32` agent IDs isolate on reopen; `put_key` rejects reserved `\x00cog:` prefix and recovery verifies sidecar ownership. | Legacy pre-migration high-ID writes truncated to six decimal digits cannot be reliably distinguished from low-ID writes without a sidecar. |
 | Persistence after reopen | Core cognitive records (1,536-dim embeddings, zero-dim embeddings, empty text, entities, decay params, `fact_key`, bitemporal coordinates) survive `compact()` (`LtHash` + CRC32C-combine verified), crash/reboot, and reopen; malformed or orphan `\x00cog:` sidecars fail recovery with `InvalidData`. | Four in-memory-only APIs are lost on reopen: feedback receipts, static query offset, session/context metadata (`is_external`, `channel`, `kind`, `typed_entities`, `speakers`), and `ConstraintSchema`. |
 | Near duplicates | Exact duplicates without `fact_key` are preserved and tie-broken by ascending `MemoryId`; `RECENTER_FIRST = 64` boundary preserves `Rec@5 >= 0.90` before and after reopen; identical cited/ignored feedback stays finite. | `f16` exact rerank collapses sub-ULP `f32` near-duplicate ordering; no diversity/MMR deduplication allows near-duplicate spam to crowd out distinct relevant hits. |
@@ -29,10 +29,9 @@ No source files outside `tests/cognitive_adversarial.rs` and `docs/cognitive-val
 
 ### 1. Supersession & Bitemporal
 
-1. **Empty and already-expired intervals supersede open-ended facts in default view** (`gap_empty_and_expired_interval_supersedes_open_ended_in_default_view`)
-   - `src/db.rs:975` rejects only `bt.valid_from > bt.valid_to`, accepting empty half-open intervals `[t, t)`.
-   - `src/cognitive.rs:399` (`version_key`) compares `(valid_from, tx_time, slot)` and ignores `valid_to`, and `TimeTravel::default()` does not filter expired entries.
-   - Impact: an interval that is never valid (`[500, 500)`) or already expired (`[600, 601)` at `now_t = 1000.0`) supersedes a live `[100, ∞)` fact and reports `superseded: false`.
+1. **Fixed: a plain search leaves out what has ended** (`empty_and_expired_intervals_are_out_of_the_default_view`)
+   - A memory whose `valid_to` has passed is not found, and it no longer replaces the version of the fact before it. A version recorded ahead of time replaces the current one from its `valid_from` on.
+   - `as_of_valid` and `valid_between` still find what has ended.
 
 2. Range search now respects exclusive validity end times and excludes empty intervals.
 
