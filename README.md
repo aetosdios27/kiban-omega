@@ -5,9 +5,9 @@
 <h1 align="center">kiban-omega</h1>
 
 <p align="center">
-  <b>259 million operations a second, synced to disk every 5 ms.</b>
+  <b>Long-term memory for AI agents, built as a database.</b>
   <br>
-  An embedded database in Rust: a key-value store, and a long-term memory for AI agents.
+  It runs inside your own process, with no server and no cloud. Written in Rust.
   <br><br>
   <a href="#getting-started">Getting started</a>
   ·
@@ -24,9 +24,9 @@
 
 <br>
 
-**As a key-value store**, it does 259 million operations a second on a laptop, and it saves to disk while doing it. That takes the hot tier, which needs Linux on x86-64 with AVX2. Microsoft's FASTER does 75 million when it saves, and 128 million when it doesn't. Writes reach the disk every 5 ms, and a [durability token](#durability) tells you when yours is there.
+**As a memory for AI agents**, it searches by meaning, words, connections and age at once, in 0.81 ms over 41,315 memories. Give a fact a key, and a new version replaces the old one in search. The old one is kept, so you can still ask what was true in March and what changed since.
 
-**As a memory for AI agents**, it searches by meaning, words, connections and age at once, in 0.81 ms over 41,315 memories. It knows what is true now, what was true in March, and what changed in between. It all runs in your own process, with no server and no cloud.
+**As a key-value store**, the same library does 259 million operations a second on a laptop, and it saves to disk while doing it. That takes the hot tier, which needs Linux on x86-64 with AVX2. Microsoft's FASTER does 75 million when it saves, and 128 million when it doesn't. Writes reach the disk every 5 ms, and a [durability token](#durability) tells you when yours is there. Memories do not go through the hot tier, so these speeds are not theirs.
 
 <p align="center">
   <picture>
@@ -79,7 +79,7 @@ Without the hot tier, leave out `pocket_l0`: everything else stays the same, but
 
 ## Agent memory
 
-An agent that runs for months has to find the right memory among thousands, notice when a fact has changed, and not lose what it was just told. That usually takes a vector database, a search index, a graph and some glue. Here it is one library in the agent's own process, with no server and no network.
+An agent that runs for months has to find the right memory among thousands, keep up when a fact changes, and not lose what it was just told. That usually takes a vector database, a search index, a graph and some glue. Here it is one library in the agent's own process, with no server and no network.
 
 ```rust
 // agent, text, vector, entities, decay per second, importance, time, what the fact is about
@@ -106,7 +106,7 @@ The whole program is in [`examples/agent_memory.rs`](examples/agent_memory.rs).
 
 * **One search, four signals.** Meaning (vectors, compressed 16 times and still finding 97.0% of the true top 10), words (exact BM25), connections (a graph of the people and things mentioned, walked with PageRank) and age are ranked together. The weights are yours to change.
 * **Several projects, one memory.** Name the project a memory belongs to with `put_memory_scoped`, or `scope=` in Python. A search still covers everything, but if it has a vector, it prefers the projects the question is about and ranks near copies lower. With 24 products in one store, 5.8 points more of the answer's items were in the first 8,000 characters ([how it was measured](docs/cognitive-validation.md#6-several-projects-in-one-agent)).
-* **Facts can change.** A new version of a fact replaces the old one in the ranking without erasing it. Every memory records when it was true and when it was learned, so you can ask what held in March, or what the agent believed back then. Newer facts don't crowd out the old ones when you do.
+* **Facts can change.** Give both versions of a fact the same key, and the new one replaces the old one in the ranking without erasing it. Every memory records when it was true and when it was learned, so you can ask what held in March, or what the agent believed back then. Newer facts don't crowd out the old ones when you do.
 * **Forgetting is real.** `delete_memory` takes a memory out of search and out of every list, and if it was the latest version of a fact, the one before it counts again. `purge_deleted` then removes the text from the store's files. The tests delete memories and search every byte of every file for them.
 * **It can say it doesn't know.** Set a threshold, and a search with too little evidence returns nothing instead of the least bad guess.
 * **Replies wait for the disk, but you won't notice.** A write returns at once, and `output_gate` holds the reply until the memories behind it are durable. With a small local model, they already were in 20 of 20 turns: thinking takes longer than a sync.
@@ -176,6 +176,7 @@ The Python method [`put_memories_cognitive_batch`](bindings/python/kiban_omega/_
 ### Not there yet
 
 * You bring the embedding model, and you or your model decide what is worth remembering.
+* A correction only replaces the old fact when both have the same key. Without one, search can return both as current.
 * The search indexes live in memory and are rebuilt when the store is opened.
 * Purging deleted text rewrites the checkpoint, so its cost grows with the store. Delete in batches.
 * Memories do not go through the hot tier, so the speeds in the chart above are not theirs.
