@@ -2,10 +2,10 @@
   <img src="assets/logo.svg" width="112" alt="">
 </p>
 
-<h1 align="center">kiban-omega</h1>
+<h1 align="center">Kiban</h1>
 
 <p align="center">
-  <b>Long-term memory for AI agents, built as a database.</b>
+  <b>Storage for agents.</b>
   <br>
   It runs inside your own process, with no server and no cloud. Written in Rust.
   <br><br>
