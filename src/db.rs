@@ -143,6 +143,7 @@ pub(crate) use disk::{block_checksum_backend, block_checksum_matches_scalar};
 use hot::{Found, Hot};
 pub use tiered::{PocketL0Config, PocketL0Stats, ValueBatch};
 
+use crate::wal::engine::NextRecord;
 use crate::wal::{
     CausalTokenVec, CheckpointMeta, ColdCompactStats, DurabilityToken, DurableFrontier,
     FileBackend, GateWaitStats, MAX_RECORD_BYTES, SectionBlob, SectionKind, StorageBackend,
@@ -2372,6 +2373,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         let recovered =
             WalEngine::recover_into(manifold, backend.as_ref(), opts.num_lanes, opts.enable_parity)?;
         let frames_healed_on_open = recovered.frames_healed_by_parity;
+        let half_saved = recovered.half_saved.clone();
 
         let decay_ns = DecayNamespace::from_half_life(opts.decay_half_life_secs, 0.0);
         let num_lanes = opts.num_lanes;
@@ -2521,7 +2523,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         };
 
         // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
-        Self::rebuild_cognitive_indexes(&db, &owners)?;
+        Self::rebuild_cognitive_indexes(&db, &owners, &half_saved)?;
 
         Ok(db)
     }
@@ -2554,6 +2556,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     fn rebuild_cognitive_indexes(
         db: &Self,
         owners: &HashMap<u128, Option<u32>>,
+        half_saved: &[Vec<u8>],
     ) -> io::Result<()> {
         // Only the places of the records, as all embeddings at once would take a lot of RAM.
         let mut latest: HashMap<u128, SidecarPlace> = HashMap::new();
@@ -2621,6 +2624,17 @@ impl<B: StorageBackend> KibanOmega<B> {
         // 3. These deletes are durable before the markers are erased, `btx:ok` last. So another
         //    crash at any point leaves the next open with the same to do, or nothing.
         let mut recovery_deletes: Vec<(u32, MemoryId)> = Vec::new();
+        // A memory without its search record: the crash hit the one who wrote or deleted it, and who
+        // was never told that this is done. `recent` would show it, and no search would find it.
+        let half_saved = half_saved.iter().filter_map(|key| {
+            let agent_id = parse_agent_id(key)?;
+            Some((agent_id, db.memory_with_seq(agent_id, parse_agent_seq(key)?)?))
+        });
+        let half_deleted = db.wal.deleted_keys(COGNITIVE_WAL_PREFIX).into_iter().filter_map(|key| {
+            Some((CognitiveRecord::agent_of_wal_key(&key)?, MemoryId(CognitiveRecord::parse_wal_key(&key)?.0)))
+        });
+        // Those whose text is gone as well are skipped below.
+        recovery_deletes.extend(half_saved.chain(half_deleted).filter(|(_, id)| !latest.contains_key(&id.0)));
         for (tx_id, agent_id, global_seq) in btx_items {
             let lane = agent_id as usize % db.opts.num_lanes;
             {
@@ -2889,6 +2903,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             bg_flush_interval: opts.bg_flush_interval,
             arena_capacity: opts.arena_capacity,
         };
+        let half_saved = tail.half_saved.clone();
         let (wal, applied_tail) = match WalEngine::try_from_checkpoint(
             Arc::clone(backend),
             wal_cfg,
@@ -3101,7 +3116,10 @@ impl<B: StorageBackend> KibanOmega<B> {
             hot: None,
             disk: None,
         };
-        if (merging || !owners.is_empty()) && Self::rebuild_cognitive_indexes(&db, &owners).is_err() {
+        let deleted = || !db.wal.deleted_keys(COGNITIVE_WAL_PREFIX).is_empty();
+        if (merging || !owners.is_empty() || !half_saved.is_empty() || deleted())
+            && Self::rebuild_cognitive_indexes(&db, &owners, &half_saved).is_err()
+        {
             return Ok(None);
         }
         Ok(Some(db))
@@ -3309,12 +3327,15 @@ impl<B: StorageBackend> KibanOmega<B> {
         ts_secs: f64,
         value: &[u8],
     ) -> io::Result<(MemoryId, DurabilityToken)> {
-        self.put_new_after(agent_id, importance_s0, ts_secs, value, |_| Ok(()))
+        self.put_new_after(agent_id, importance_s0, ts_secs, value, |_| Ok(()), None)
     }
 
     /// [`Self::put_new`] with something to log just before the memory, given the number in its key.
     /// If that fails, so does this. `before` runs with the agent's hot shard locked, and may take
     /// the same locks as the write itself: `lane_compaction_locks`, the WAL's shard and its front.
+    ///
+    /// `next` makes the memory's search record, which follows it in the log. After a crash either
+    /// both are there or none. It runs with all those locks held.
     #[inline]
     fn put_new_after(
         &self,
@@ -3323,6 +3344,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         ts_secs: f64,
         value: &[u8],
         before: impl FnOnce(u64) -> io::Result<()>,
+        next: Option<&mut NextRecord<'_>>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         let shard_idx = agent_id as usize % self.opts.num_lanes;
         let lane_id = shard_idx as u16;
@@ -3373,6 +3395,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             logical_crc,
             rank_key.0,
             (boosted_s0.to_bits(), ts_secs.to_bits()),
+            next,
         )?;
 
         let top = shard.top_memories.entry(agent_id).or_default();
@@ -4936,52 +4959,55 @@ impl<B: StorageBackend> KibanOmega<B> {
         fact_key: Option<&str>,
         bt: Bitemporal,
         mut extras: Extras,
-        provenance_draft: Option<ProvenanceDraft>,
+        mut provenance_draft: Option<ProvenanceDraft>,
         index: impl FnOnce(&mut AgentCognitiveIndex, MemoryId, &str, Option<Provenance>),
         later: Option<&dyn Fn(MemoryId, String, Option<Provenance>) -> LateInsert>,
     ) -> io::Result<(MemoryId, DurabilityToken, Option<Provenance>)> {
-        let (mem_id, _tok1) = match merge {
-            None => self.put_new(agent_id, s0, t0, text.as_bytes())?,
+        let mut made = None;
+        // Makes the search record, once the id is known.
+        let mut make = |mem_id, write: &mut dyn FnMut(&[u8], &[u8])| {
+            let sealed = provenance_draft
+                .take()
+                .map(|draft| Provenance::seal(draft, agent_id, mem_id, text.as_bytes(), self.opts.signing_key.as_ref()));
+            if let Some(prov) = &sealed {
+                extras.provenance = Some(prov.clone());
+            }
+            let rec = CognitiveRecord {
+                agent_id,
+                memory_id: mem_id,
+                lambda,
+                s0,
+                t0,
+                fact_key: fact_key.map(|s| s.to_string()),
+                entities: entities.iter().map(|s| s.to_string()).collect(),
+                embedding: embedding.to_vec(),
+                bitemporal: bt,
+            };
+            let payload = rec.encode_with(&extras);
+            write(&CognitiveRecord::wal_key(agent_id, mem_id), &payload);
+            made = Some((rec, sealed, payload));
+        };
+        let (mem_id, tok2) = match merge {
+            None => self.put_new_after(agent_id, s0, t0, text.as_bytes(), |_| Ok(()), Some(&mut make))?,
+            // A crash in here is undone by the merge's markers.
             Some(merge) => {
                 let mark = |seq| {
                     self.mark(merge, &btx_item_key(merge.tx_id, agent_id, seq))?;
                     self.fail_point("memory")
                 };
-                let written = self.put_new_after(agent_id, s0, t0, text.as_bytes(), mark)?;
-                merge.new_ids.borrow_mut().push(written.0);
+                let (id, _) = self.put_new_after(agent_id, s0, t0, text.as_bytes(), mark, None)?;
+                merge.new_ids.borrow_mut().push(id);
                 self.crash_point();
                 self.fail_point("search record")?;
-                written
+                let mut token = None;
+                make(id, &mut |key, value| {
+                    token = Some(self.put_sidecar((agent_id as usize % self.opts.num_lanes) as u16, key, value));
+                });
+                (id, token.expect("a search record was made")?)
             }
         };
-        let sealed_prov = provenance_draft.map(|draft| {
-            Provenance::seal(
-                draft,
-                agent_id,
-                mem_id,
-                text.as_bytes(),
-                self.opts.signing_key.as_ref(),
-            )
-        });
-        if let Some(prov) = &sealed_prov {
-            extras.provenance = Some(prov.clone());
-        }
-
-        let lane = (agent_id as usize) % self.opts.num_lanes;
-        let rec = CognitiveRecord {
-            agent_id,
-            memory_id: mem_id,
-            lambda,
-            s0,
-            t0,
-            fact_key: fact_key.map(|s| s.to_string()),
-            entities: entities.iter().map(|s| s.to_string()).collect(),
-            embedding: embedding.to_vec(),
-            bitemporal: bt,
-        };
+        let (rec, sealed_prov, payload) = made.expect("the search record was just written");
         let wal_key = CognitiveRecord::wal_key(agent_id, mem_id);
-        let payload = rec.encode_with(&extras);
-        let tok2 = self.put_sidecar(lane as u16, &wal_key, &payload)?;
         let logical_bytes = text.len() + payload.len();
         self.cognitive_logical_writes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11059,7 +11085,7 @@ mod tests {
         //    record, leave alone what somebody else wrote right after it, and NEVER expose \x00btx:* markers in the ordered KV map after reopen.
         let tx_crash = 0x1122_3344u64;
         let mark = |seq| db.put_sidecar(0, &btx_item_key(tx_crash, agent, seq), &[]).map(drop);
-        let (ghost_id, _) = db.put_new_after(agent, 1.0, 3.0, b"speculative ghost", mark).unwrap();
+        let (ghost_id, _) = db.put_new_after(agent, 1.0, 3.0, b"speculative ghost", mark, None).unwrap();
         let (plain_id, tok) = db.put_new(agent, 1.0, 3.0, b"speculative ghost").unwrap();
         db.wal.wait_durable(tok);
 
@@ -11072,6 +11098,47 @@ mod tests {
         assert_eq!(db2.get_id(ghost_id).unwrap(), None);
         assert!(db2.get_id(plain_id).unwrap().is_some());
         assert!(db2.scan(b"\x00btx:", None, 16).is_empty());
+    }
+
+    /// A delete erases the search record, then the text. The next open finishes one that a crash cut
+    /// in between.
+    #[test]
+    fn a_crash_leaves_no_half_deleted_memory() {
+        let dir = std::env::temp_dir().join(format!("kiban_half_deleted_{}", std::process::id()));
+        for checkpoint in [false, true] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let (store, crashed) = (dir.join("store"), dir.join("crashed"));
+            let opts = KibanOmegaOptions { num_lanes: 2, ..Default::default() };
+            let db = KibanOmega::open(&store, opts.clone()).unwrap();
+            let save = |i| db.put_memory_cognitive(1, &format!("note {i}"), &[1.0, 2.0], &[], 0.0, 1.0, i as f64, None);
+            let ids = [0, 1, 2].map(|i| save(i).unwrap().0);
+            // The first search record of this one is deleted as well, but it has a newer one.
+            db.set_embeddings(1, &[(ids[0], &[2.0, 1.0])]).unwrap();
+            db.sync_all().unwrap();
+            if checkpoint {
+                db.flush_checkpoint().unwrap();
+            }
+            let key = crate::cognitive::CognitiveRecord::wal_key(1, ids[1]);
+            db.erase_sidecar(&db.aux.lock().unwrap(), &key).unwrap();
+            db.sync_all().unwrap();
+            std::fs::create_dir_all(&crashed).unwrap();
+            for file in std::fs::read_dir(&store).unwrap().map(|f| f.unwrap()) {
+                if file.file_type().unwrap().is_file() {
+                    std::fs::copy(file.path(), crashed.join(file.file_name())).unwrap();
+                }
+            }
+
+            for reopened in [false, true] {
+                let db = KibanOmega::open(&crashed, opts.clone()).unwrap();
+                assert_eq!(db.loaded_from_checkpoint(), checkpoint || reopened);
+                assert_eq!(db.get_id(ids[1]).unwrap(), None);
+                assert_eq!((db.recent_for_agent(1, 10).len(), db.top_important(1, 10).len()), (2, 2));
+                let mut found: Vec<_> = db.embedding_dims().into_iter().map(|(_, id, _)| id).collect();
+                found.sort();
+                assert_eq!(found, [ids[0], ids[2]]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

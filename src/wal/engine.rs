@@ -25,6 +25,7 @@ use crate::wal::frame::{
     FRAME_MAX_PAYLOAD, FRAME_SIZE, LARGE_CHUNK_HEADER_LEN, LARGE_CHUNK_MAX_DATA, MAX_RECORD_BYTES,
     PARITY_STRIPE_K, WalOp, WalRecord, chain_hash, compute_frame_crc,
     DecodedFramePayload, decode_frame, encode_frame_with_flags,
+    missing_next,
 };
 
 /// Wire magic matching `src/wal/frame.rs` (`"KWAL"`).
@@ -245,6 +246,9 @@ struct ReadyBatch {
     flags: u16,
 }
 
+/// Makes a record that belongs to the memory with this id, and hands its key and value over.
+pub type NextRecord<'a> = dyn FnMut(MemoryId, &mut dyn FnMut(&[u8], &[u8])) + 'a;
+
 /// Foreground double-buffered append state for a single lane.
 ///
 /// Foreground `put()` ONLY touches this tiny lock (pure RAM append, zero syscalls!).
@@ -276,6 +280,18 @@ impl LaneFront {
             pending_max_stamp: HlcStamp::ZERO,
             buffered_lsn: 0,
             ready_batches: Vec::new(),
+        }
+    }
+
+    /// Marks the record appended last, of `enc_len` bytes, as one that needs the next one.
+    fn last_needs_next(&mut self, enc_len: usize) {
+        if enc_len <= FRAME_MAX_PAYLOAD {
+            let at = self.pending_payload.len() - enc_len;
+            crate::wal::frame::set_needs_next(&mut self.pending_payload[at..]);
+        } else {
+            let first = self.ready_batches.iter_mut().rfind(|b| b.flags == FLAG_LARGE_START);
+            let first = first.expect("a large record was just appended");
+            crate::wal::frame::set_needs_next(&mut first.payload[LARGE_CHUNK_HEADER_LEN..]);
         }
     }
 
@@ -596,6 +612,8 @@ pub struct RecoveredState {
     /// Erasing deletes of keys that another lane has a newer delete of. Their own lane may still
     /// hold the payload.
     pub shadowed_erases: Vec<WalRecord>,
+    /// Keys of memories whose search record a crash kept from the log.
+    pub half_saved: Vec<Vec<u8>>,
     pub frames_healed_by_parity: usize,
     /// Chain frames that exist only because parity rebuilt them: `(lane, position, frame)`.
     /// `from_recovered` writes them back durably before appending, so the recovered chain never
@@ -1053,6 +1071,16 @@ impl<B: StorageBackend> WalEngine<B> {
         })
     }
 
+    /// The deleted keys with this prefix that the log still has the deletes of.
+    pub(crate) fn deleted_keys(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        let lane = |f: &Mutex<LaneFront>| -> Vec<Vec<u8>> {
+            let front = f.lock().unwrap();
+            let from = front.tombstones.range(prefix.to_vec()..);
+            from.map(|(key, _)| key).take_while(|key| key.starts_with(prefix)).cloned().collect()
+        };
+        self.fronts.iter().flat_map(lane).collect()
+    }
+
     pub fn with_id_shard<R>(&self, id: MemoryId, f: impl FnOnce(&WiredState) -> R) -> R {
         let shard = (id.arena_id() as usize) % self.config.num_lanes;
         let guard = self.shards[shard].read().unwrap();
@@ -1297,69 +1325,10 @@ impl<B: StorageBackend> WalEngine<B> {
         let (memory_id, token) = {
             let mut st = self.lock_shard_foreground(lane_id as usize);
             let stamp = self.next_stamp(lane_id)?;
-            let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
-            let loc = ValueLocator::new(id.arena_id(), id.offset());
-            let WiredState {
-                ref mut live_keys,
-                ref mut superseded,
-                ..
-            } = *st;
-            let existed = live_keys
-                .upsert_hashed(
-                    key,
-                    key_hash,
-                    |slot| {
-                        let was_live = !slot.is_delete;
-                        superseded.push(slot.stamp, lane_id as usize);
-                        slot.stamp = stamp;
-                        slot.locator = loc;
-                        slot.is_delete = false;
-                        slot.rank_metric = rank_metric;
-                        match (&mut slot.field, field) {
-                            (Some(dst), Some(src)) => {
-                                dst.clear();
-                                dst.extend_from_slice(src);
-                            }
-                            (dst, src) => *dst = src.map(|f| f.to_vec()),
-                        }
-                        slot.decay_meta = decay_meta;
-                        was_live
-                    },
-                    || BaseEntry {
-                        key: key.to_vec(),
-                        stamp,
-                        locator: loc,
-                        is_delete: false,
-                        rank_metric,
-                        field: field.map(|f| f.to_vec()),
-                        decay_meta,
-                    },
-                )
-                .unwrap_or(false);
-            if !existed {
-                st.live_count += 1;
-            }
-
-            let cw = CrystalWrite {
-                key,
-                prefix,
-                value,
-                stamp,
-                locator: loc,
-                is_delete: false,
-                rank_metric,
-                field,
-            };
-            let WiredState {
-                ref mut crystals,
-                ref live_keys,
-                ref minted_log,
-                ..
-            } = *st;
-            crystals.apply_counted(&cw, existed, || {
-                live_entries(live_keys, minted_log, prefix)
-            });
-
+            let id = Self::apply_put(
+                &mut st, lane_id, stamp, prefix, key, key_hash, value, compressed, logical_crc, rank_metric,
+                decay_meta, field,
+            );
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
             let tok = Self::append_slices_front_with_len(
                 &mut front,
@@ -1380,11 +1349,98 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok((memory_id, token))
     }
 
+    /// The part of [`Self::put_flagged_hashed`] in memory. The caller holds the shard's lock and
+    /// logs the record before it lets go of it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn apply_put(
+        st: &mut WiredState,
+        lane_id: u16,
+        stamp: HlcStamp,
+        prefix: &[u8],
+        key: &[u8],
+        key_hash: u64,
+        value: &[u8],
+        compressed: bool,
+        logical_crc: Option<u32>,
+        rank_metric: Option<u64>,
+        decay_meta: Option<(u64, u64)>,
+        field: Option<&[u8]>,
+    ) -> MemoryId {
+        let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
+        let loc = ValueLocator::new(id.arena_id(), id.offset());
+        let WiredState {
+            ref mut live_keys,
+            ref mut superseded,
+            ..
+        } = *st;
+        let existed = live_keys
+            .upsert_hashed(
+                key,
+                key_hash,
+                |slot| {
+                    let was_live = !slot.is_delete;
+                    superseded.push(slot.stamp, lane_id as usize);
+                    slot.stamp = stamp;
+                    slot.locator = loc;
+                    slot.is_delete = false;
+                    slot.rank_metric = rank_metric;
+                    match (&mut slot.field, field) {
+                        (Some(dst), Some(src)) => {
+                            dst.clear();
+                            dst.extend_from_slice(src);
+                        }
+                        (dst, src) => *dst = src.map(|f| f.to_vec()),
+                    }
+                    slot.decay_meta = decay_meta;
+                    was_live
+                },
+                || BaseEntry {
+                    key: key.to_vec(),
+                    stamp,
+                    locator: loc,
+                    is_delete: false,
+                    rank_metric,
+                    field: field.map(|f| f.to_vec()),
+                    decay_meta,
+                },
+            )
+            .unwrap_or(false);
+        if !existed {
+            st.live_count += 1;
+        }
+
+        let cw = CrystalWrite {
+            key,
+            prefix,
+            value,
+            stamp,
+            locator: loc,
+            is_delete: false,
+            rank_metric,
+            field,
+        };
+        let WiredState {
+            ref mut crystals,
+            ref live_keys,
+            ref minted_log,
+            ..
+        } = *st;
+        crystals.apply_counted(&cw, existed, || {
+            live_entries(live_keys, minted_log, prefix)
+        });
+        id
+    }
+
     /// Zero-allocation hot path for `KibanOmega::put_new`:
     /// - Bypasses `BTreeMap<Vec<u8>, BaseEntry>` (records compact `Copy` `MintedMeta` in flat `Vec`)
     /// - Updates `ValueManifold` + `CrystalRegistry` (zero-alloc `InlineKey`)
     /// - Serializes `WalRecord` directly from borrowed slices into `LaneFront::pending_payload`
     ///   with **zero heap allocations**.
+    ///
+    /// `next` makes a record that belongs to this one, from its id: a key and a value, under the
+    /// prefix `kv:`. The two follow each other in the log and become visible together. If a crash
+    /// leaves only the first, recovery reports its key in `half_saved`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn put_minted_zero_alloc(
@@ -1399,6 +1455,7 @@ impl<B: StorageBackend> WalEngine<B> {
         logical_crc: Option<u32>,
         rank_metric: u64,
         decay_meta: (u64, u64),
+        next: Option<&mut NextRecord<'_>>,
     ) -> io::Result<(MemoryId, DurabilityToken)> {
         // Validate record size BEFORE acquiring locks or mutating any shard/index state.
         let enc_len = WalRecord::validate_slices(Some(decay_meta), prefix, key, Some(b"mem"), value)?;
@@ -1407,6 +1464,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut st = self.lock_shard_foreground(lane_id as usize);
             let mut front = self.fronts[lane_id as usize].lock().unwrap();
             let stamp = self.next_stamp(lane_id)?;
+            let next = next.map(|make| io::Result::Ok((make, self.next_stamp(lane_id)?))).transpose()?;
 
             let id = st.manifold.put_new_flagged(value, compressed, logical_crc);
             let loc = ValueLocator::new(id.arena_id(), id.offset());
@@ -1439,7 +1497,7 @@ impl<B: StorageBackend> WalEngine<B> {
             } = *st;
             crystals.apply_counted(&cw, false, || live_entries(live_keys, minted_log, prefix));
 
-            let tok = Self::append_slices_front_with_len(
+            let mut tok = Self::append_slices_front_with_len(
                 &mut front,
                 enc_len,
                 WalOp::Put,
@@ -1453,6 +1511,29 @@ impl<B: StorageBackend> WalEngine<B> {
                 value,
                 compressed,
             );
+            if let Some((make, stamp)) = next {
+                front.last_needs_next(enc_len);
+                make(id, &mut |key, value| {
+                    let hash = crate::filter::monkey::hash_key_64(key).max(1);
+                    let next_id = Self::apply_put(
+                        &mut st, lane_id, stamp, b"kv:", key, hash, value, false, None, None, None, None,
+                    );
+                    tok = Self::append_slices_front_with_len(
+                        &mut front,
+                        WalRecord::encoded_len_slices(None, b"kv:", key, None, value),
+                        WalOp::Put,
+                        stamp,
+                        next_id,
+                        None,
+                        None,
+                        b"kv:",
+                        key,
+                        None,
+                        value,
+                        false,
+                    );
+                });
+            }
             (id, tok)
         };
         Ok((memory_id, token))
@@ -4303,6 +4384,7 @@ impl<B: StorageBackend> WalEngine<B> {
             durable_lsn: 0,
             chain_hash: initial_lane_hash(lane_id),
             frame_count: 0,
+            missing_next: None,
             partial_stripe: Vec::new(),
             max_lsn: 0,
             frames_replayed: 0,
@@ -4478,6 +4560,7 @@ impl<B: StorageBackend> WalEngine<B> {
         }
         out.chain_hash = expected_hash;
         out.frame_count = next_pos as u64;
+        out.missing_next = missing_next(&raw_frames[..next_pos]);
         let partial_rem = next_pos % PARITY_STRIPE_K;
         if partial_rem > 0 {
             out.partial_stripe = raw_frames[next_pos - partial_rem..next_pos].to_vec();
@@ -4521,6 +4604,7 @@ impl<B: StorageBackend> WalEngine<B> {
             tombstones: HashMap<Vec<u8>, WalRecord>,
             hot_superseded_puts: Vec<(MemoryId, Vec<u8>, bool)>,
             delete_mem_ids: Vec<(HlcStamp, MemoryId)>,
+            half_saved: Option<Vec<u8>>,
         }
 
         let recover_lane = |lane_id: usize| -> io::Result<LaneRecoveryOut> {
@@ -4548,6 +4632,8 @@ impl<B: StorageBackend> WalEngine<B> {
             records_replayed += sealed_out.records_replayed;
             frames_healed += sealed_out.frames_healed;
             let sealed_durable_lsn = sealed_out.durable_lsn;
+            // The log goes on in the active segment, if that has anything.
+            let mut half_saved = sealed_out.missing_next;
             let repaired_sealed = sealed_out.repaired_frames;
 
             // 1. Recover active hot WAL (`is_cold = false`) so cold records
@@ -4566,6 +4652,9 @@ impl<B: StorageBackend> WalEngine<B> {
             records_replayed += hot_out.records_replayed;
             frames_healed += hot_out.frames_healed;
             let hot_durable_lsn = hot_out.durable_lsn;
+            if hot_out.frame_count > 0 {
+                half_saved = hot_out.missing_next;
+            }
             let hot_chain_hash = hot_out.chain_hash;
             let hot_frame_count = hot_out.frame_count;
             let hot_partial_stripe = hot_out.partial_stripe;
@@ -4815,6 +4904,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 tombstones,
                 hot_superseded_puts,
                 delete_mem_ids,
+                half_saved,
             })
         };
 
@@ -4850,6 +4940,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut global_latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
         let mut tombstones = BTreeMap::new();
         let mut shadowed_erases = Vec::new();
+        let mut half_saved = Vec::new();
         let mut all_hot_superseded_puts: Vec<(MemoryId, Vec<u8>, bool)> = Vec::new();
         let mut all_delete_mem_ids: Vec<(HlcStamp, MemoryId)> = Vec::new();
 
@@ -4870,6 +4961,7 @@ impl<B: StorageBackend> WalEngine<B> {
             repaired_sealed_frames.extend(out.repaired_sealed);
             all_hot_superseded_puts.extend(out.hot_superseded_puts);
             all_delete_mem_ids.extend(out.delete_mem_ids);
+            half_saved.extend(out.half_saved);
 
             global_latest.reserve(out.latest.len());
             for (k, (rec, from_cold)) in out.latest {
@@ -4994,6 +5086,7 @@ impl<B: StorageBackend> WalEngine<B> {
             records_replayed,
             tombstones,
             shadowed_erases,
+            half_saved,
             frames_healed_by_parity,
             repaired_frames,
             repaired_cold_frames,
@@ -5355,6 +5448,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let count = backend.lane_frame_count(lane_id as u16)?;
             if count <= meta.frame_count {
                 return Ok(LaneTailResult {
+                    half_saved: None, // A checkpoint has both records or none.
                     records: Vec::new(),
                     durable_lsn: meta.durable_lsn,
                     chain_hash: meta.chain_hash,
@@ -5620,6 +5714,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 Vec::new()
             };
             Ok(LaneTailResult {
+                half_saved: missing_next(&raw_frames[partial_len..next_pos.max(partial_len)]),
                 records,
                 durable_lsn: lane_durable,
                 chain_hash: expected_hash,
@@ -5644,6 +5739,7 @@ impl<B: StorageBackend> WalEngine<B> {
         };
 
         let mut records = Vec::new();
+        let mut half_saved = Vec::new();
         let mut frames_healed_by_parity = 0usize;
         let mut repaired_frames = Vec::new();
         for (i, res) in lane_results.into_iter().enumerate() {
@@ -5657,9 +5753,11 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_healed_by_parity += r.frames_healed;
             repaired_frames.extend(r.repaired_frames);
             records.extend(r.records);
+            half_saved.extend(r.half_saved);
         }
         records.sort_by_key(|r| r.stamp);
         Ok(TailRecovery {
+            half_saved,
             records,
             durable_lsns,
             lane_chain_hashes,
@@ -5975,6 +6073,7 @@ impl<B: StorageBackend> WalEngine<B> {
 }
 
 struct LaneTailResult {
+    half_saved: Option<Vec<u8>>,
     records: Vec<WalRecord>,
     durable_lsn: u64,
     chain_hash: u64,
@@ -6144,6 +6243,8 @@ struct HotSegmentScanOut {
     durable_lsn: u64,
     chain_hash: u64,
     frame_count: u64,
+    /// The key of the last record, if the one that belongs after it is not there.
+    missing_next: Option<Vec<u8>>,
     partial_stripe: Vec<[u8; FRAME_SIZE]>,
     max_lsn: u64,
     frames_replayed: usize,
@@ -6154,6 +6255,8 @@ struct HotSegmentScanOut {
 
 /// Result of replaying only WAL frames newer than a verified checkpoint.
 pub(crate) struct TailRecovery {
+    /// See [`RecoveredState::half_saved`].
+    pub half_saved: Vec<Vec<u8>>,
     pub records: Vec<WalRecord>,
     pub durable_lsns: Vec<u64>,
     pub lane_chain_hashes: Vec<u64>,
@@ -7013,7 +7116,7 @@ mod tests {
             mkey[10..].copy_from_slice(b"m0000000001");
             let v_mint = compressible_payload("minted-l2", 101);
             let (_, tok_m) = wal_ind
-                .put_minted_zero_alloc(2, 2, 1, &prefix, &mkey, &v_mint, false, None, 1, (1, 1))
+                .put_minted_zero_alloc(2, 2, 1, &prefix, &mkey, &v_mint, false, None, 1, (1, 1), None)
                 .unwrap();
             wal_ind.flush_and_sync_lane(1).unwrap();
             wal_ind.flush_and_sync_lane(2).unwrap();
