@@ -1,6 +1,6 @@
 export const VERSION = "0.3.0";
 
-const repo = "https://github.com/aetosdios27/kiban-omega";
+const repo = "https://github.com/kibansystems/kiban";
 const file = (path: string) => `${repo}/blob/master/${path}`;
 const dir = (path: string) => `${repo}/tree/master/${path}`;
 

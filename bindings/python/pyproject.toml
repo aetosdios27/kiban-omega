@@ -21,8 +21,8 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/aetosdios27/kiban-omega"
-Issues = "https://github.com/aetosdios27/kiban-omega/issues"
+Repository = "https://github.com/kibansystems/kiban"
+Issues = "https://github.com/kibansystems/kiban/issues"
 
 [project.scripts]
 # `kiban` is the one command: bare on a TTY it prints help, with piped stdin it
