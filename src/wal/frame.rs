@@ -30,6 +30,53 @@ pub const FLAG_LARGE_START: u16 = 1;
 /// Continuation (or final) frame of a multi-frame large `WalRecord`.
 pub const FLAG_LARGE_CONT: u16 = 2;
 
+/// Bit of a record's flags, at byte 1: the record after it in the lane's log belongs to it, and
+/// without that one it does not count. Set for the text of a memory, whose search record follows.
+/// Versions that do not know the bit ignore it.
+const RECORD_FLAG_NEEDS_NEXT: u8 = 1 << 4;
+
+/// Sets [`RECORD_FLAG_NEEDS_NEXT`] in an encoded record.
+pub(crate) fn set_needs_next(record: &mut [u8]) {
+    record[1] |= RECORD_FLAG_NEEDS_NEXT;
+}
+
+/// The key of the last record in `frames`, a lane's log up to the last record that is all there,
+/// if the record that belongs after it is missing.
+///
+/// Both are written under one lock with nothing in between, and a crash cuts a log at one point.
+/// So only the last record can be without its next.
+pub(crate) fn missing_next(frames: &[[u8; FRAME_SIZE]]) -> Option<Vec<u8>> {
+    let used = |f: &[u8; FRAME_SIZE]| u32::from_le_bytes(f[36..40].try_into().unwrap()) as usize;
+    let flags = |f: &[u8; FRAME_SIZE]| u16::from_le_bytes([f[6], f[7]]);
+    let last = frames.last()?;
+    let mut rest;
+    if flags(last) == FLAG_DATA {
+        rest = last.get(FRAME_HEADER_LEN..FRAME_HEADER_LEN + used(last))?;
+        for _ in 1..u32::from_le_bytes(last[32..36].try_into().unwrap()) {
+            rest = rest.get(record_len(rest)?..)?;
+        }
+    } else {
+        // The key is in the first chunk: those of memories are short.
+        let start = frames.iter().rfind(|f| flags(f) == FLAG_LARGE_START)?;
+        rest = start.get(FRAME_HEADER_LEN + LARGE_CHUNK_HEADER_LEN..FRAME_HEADER_LEN + used(start))?;
+    }
+    let field = |at: usize| Some(u16::from_le_bytes(rest.get(at..at + 2)?.try_into().unwrap()) as usize);
+    if rest.get(1)? & RECORD_FLAG_NEEDS_NEXT == 0 {
+        return None;
+    }
+    let key = 44 + if rest[1] & (1 << 3) != 0 { 16 } else { 0 } + field(34)?;
+    Some(rest.get(key..key + field(36)?)?.to_vec())
+}
+
+/// The length of the encoded record that `buf` starts with.
+fn record_len(buf: &[u8]) -> Option<usize> {
+    let header = buf.get(..44)?;
+    let short = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]) as usize;
+    let meta = if header[1] & (1 << 3) != 0 { 16 } else { 0 };
+    let value = u32::from_le_bytes(header[40..44].try_into().unwrap()) as usize;
+    Some(44 + meta + short(34) + short(36) + short(38) + value)
+}
+
 /// Operation kind stored inside a WAL record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
