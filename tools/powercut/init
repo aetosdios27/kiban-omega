@@ -4,8 +4,16 @@ mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 mkdir -p /m /tmp
 for a in $(cat /proc/cmdline); do case $a in pc.*) eval "${a#pc.}";; esac; done
 export RUST_BACKTRACE=0
+cut=/power_cut
+if [ $load = mcp ]; then
+    export PATH=/bin:/usr/bin HOME=/tmp KIBAN_OMEGA_LIB=/python/libkiban_omega_ffi.so PYTHONPATH=/python
+    ip link set lo up
+    cut="python3 /python/mcp_cut.py"
+    # The server's host has to be gone before the disk can be unmounted.
+    [ $mode = verify ] && export KIBAN_OMEGA_MCP_IDLE_SECS=0.05
+fi
 if [ "$mode" = write ]; then
-    mount -t $fs /dev/vda /m && $([ "$old" = 1 ] && echo /power_cut_old || echo /power_cut) write /m/db /dev/vdb $load $cold
+    mount -t $fs /dev/vda /m && $([ "$old" = 1 ] && echo /power_cut_old || echo $cut) write /m/db /dev/vdb $load $cold
     echo "WRITER-DIED $?"
 else
     i=0
@@ -14,8 +22,9 @@ else
         with=$cold; [ $cold = ram ] && [ $((i % 4)) = 3 ] && with=none
         if mount -t $fs /dev/vd$d /m; then
             files=$(cd /m && find db -type f 2>/dev/null | tr '\n' ',')
-            timeout 60 /power_cut verify /m/db /dev/vda $i $with >/tmp/out 2>&1
+            timeout 60 $cut verify /m/db /dev/vda $i $with $load >/tmp/out 2>&1
             echo "RESULT $i $? $(tr '\n' ' ' </tmp/out) FILES $files"
+            [ $load = mcp ] && killall -9 python3 2>/dev/null && sleep 0.2
             umount /m
         else
             echo "RESULT $i MOUNT"

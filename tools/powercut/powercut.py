@@ -26,6 +26,9 @@ SEEN = {"a hot checkpoint": "checkpoint-", "a half-made segment": "segment.tmp",
         "a half-made file": "tmp", "cold runs": "/cold/"}
 
 
+LOADS = {"keys": ("explicit", "budget"), "memories": ("memory", "memory-small"), "mcp": ("mcp", "mcp")}
+
+
 class Drive:
     def __init__(self, image, rng):
         self.image, self.rng, self.log, self.t0 = image, rng, [], None
@@ -111,7 +114,7 @@ async def run_and_cut(image, a, rng, load, early, cold, old):
         servers.append(await asyncio.start_unix_server(lambda r, w, k=acks: drive.serve(r, w, k), path, limit=64 * MB))
     drives = [f"file=nbd+unix:///?socket=/w/{n}.sock,cache={c}" for n, c in (("disk", "none"), ("acks", "none"))]
     vm = await asyncio.create_subprocess_exec(
-        *qemu(["mode=write", f"fs={a.fs}", f"load={load}", f"cold={cold}", f"old={old:d}"], drives, a.cpus, 640), stdout=open("/w/serial", "wb")
+        *qemu(["mode=write", f"fs={a.fs}", f"load={load}", f"cold={cold}", f"old={old:d}"], drives, a.cpus, a.memory), stdout=open("/w/serial", "wb")
     )
     start, serial = time.time(), lambda: open("/w/serial", errors="replace").read()
     wait_for = "opening" if early else None
@@ -202,7 +205,7 @@ def save(path, disk):
                 f.write(part)
 
 
-def check(batch, a, cold):
+def check(batch, a, load, cold):
     """Boot a machine that mounts and verifies these disks. Returns a result for each."""
     acks = bytearray(MB)
     for i, (acked, _) in enumerate(batch):
@@ -210,7 +213,7 @@ def check(batch, a, cold):
     save("/w/acked", acks)
     drives = ["file=/w/acked,cache=unsafe"] + [f"file=/w/c{i},cache=unsafe" for i in range(len(batch))]
     p = subprocess.run(
-        qemu(["mode=verify", f"fs={a.fs}", f"n={len(batch)}", f"cold={cold}"], drives, a.cpus, 640),
+        qemu(["mode=verify", f"fs={a.fs}", f"load={load}", f"n={len(batch)}", f"cold={cold}"], drives, a.cpus, a.memory),
         capture_output=True, text=True, errors="replace", timeout=600,
     )
     found = {int(m[1]): m[2].strip() for m in re.finditer(r"RESULT (\d+) (.*)", p.stdout)}
@@ -221,10 +224,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--fs", choices=["ext4", "btrfs"], default="ext4")
     p.add_argument("--cold", choices=["ram", "disk", "move"], default="ram", help="where the cold tier is")
+    p.add_argument("--load", choices=LOADS, default="keys", help="what to write")
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--cuts", type=int, default=39, help="simulated power cuts per round, besides the real kill")
     p.add_argument("--seconds", type=float, default=2.0, help="longest time to write before the kill")
     p.add_argument("--cpus", type=int, default=3)
+    p.add_argument("--memory", type=int, default=640, help="of a machine, in MB")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--old", type=int, default=0, help="rounds that the version in $OLD writes, before this one takes over")
     p.add_argument("--lie", action="store_true", help="a drive that ignores flushes: this must fail")
@@ -237,7 +242,7 @@ def main():
     image, acked = bytearray(open("/w/fresh", "rb").read()), [0] * 4
     tally, failures, kinds, seen, t0 = collections.Counter(), [], collections.Counter(), collections.Counter(), time.time()
     for round in range(a.rounds):
-        base, load, early = bytes(image), ("explicit", "budget")[round % 2], round % 4 == 3
+        base, load, early = bytes(image), LOADS[a.load][round % 2], round % 4 == 3
         # `move` starts in RAM, and cuts the power for the first time while it moves to disk.
         cold = a.cold if a.cold != "move" else "ram" if round < 3 else "disk"
         old = round < a.old
@@ -247,6 +252,7 @@ def main():
         for e in log:
             if e[0] == "ack":
                 now[e[1]] = max(now[e[1]], e[2])
+        checked = half = 0
         todo = crash_images(base, log, cuts(log, a.cuts, rng), acked, rng, a.lie)
         acked, batch, more, steps = now, [(now, "machine killed, drive kept its power")], True, []
         save("/w/c0", image)
@@ -255,7 +261,7 @@ def main():
                 save(f"/w/c{len(batch)}", c[1])
                 batch.append((c[0], c[2]))
                 del c
-            for (_, how), result in zip(batch, check(batch, a, cold) if batch else []):
+            for (_, how), result in zip(batch, check(batch, a, load, cold) if batch else []):
                 ok = result.startswith("0 ")
                 result, _, files = result.partition(" FILES ")
                 for what, name in SEEN.items():
@@ -263,15 +269,21 @@ def main():
                 tally["ok" if ok else "failed"] += 1
                 if ok and (m := re.search(r"steps (\d+)", result)):
                     steps.append(int(m[1]))
+                if ok and (m := re.search(r"confirmed (\d+)", result)):
+                    checked += int(m[1])
+                if ok and (m := re.search(r"half (\d+)", result)):
+                    half += int(m[1])
                 if not ok:
                     failures.append(f"round {round} ({load}, {cold}{', early' if early else ''}), {how}: {result}")
             batch = []
         print(f"{a.fs} round {round}: {load}, cold tier in {cold}{', killed while opening' if early else ''}{', old version' if old else ''}, {len(log)} events, "
-              f"recovered up to step {max(steps, default=0)}, {tally['ok']} ok, {tally['failed']} failed, "
+              f"recovered up to step {max(steps, default=0)}, {f'{checked} confirmed memories checked, {half} unconfirmed ones half there, ' if a.load != 'keys' else ''}{tally['ok']} ok, {tally['failed']} failed, "
               f"{time.time() - t0:.0f} s", flush=True)
     print(f"{a.fs}: {sum(tally.values())} power cuts, {tally['failed']} failed; "
           f"{kinds['write']} writes, {kinds['flushed']} flushes, {kinds['ack']} acks")
     print("on the disks: " + ", ".join(f"{seen[w]} with {w}" for w in SEEN))
+    if min(acked) == 0:
+        failures.append("a thread never had a write confirmed, so this has tested nothing")
     for f in failures[:12]:
         print("FAIL", f[:700])
     sys.exit(bool(failures))
