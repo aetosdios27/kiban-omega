@@ -247,7 +247,7 @@ struct ReadyBatch {
 }
 
 /// Makes a record that belongs to the memory with this id, and hands its key and value over.
-pub type NextRecord<'a> = dyn FnMut(MemoryId, &mut dyn FnMut(&[u8], &[u8])) + 'a;
+pub(crate) type NextRecord<'a> = dyn FnMut(MemoryId, &mut dyn FnMut(&[u8], &[u8])) + 'a;
 
 /// Foreground double-buffered append state for a single lane.
 ///
@@ -1441,9 +1441,10 @@ impl<B: StorageBackend> WalEngine<B> {
     /// `next` makes a record that belongs to this one, from its id: a key and a value, under the
     /// prefix `kv:`. The two follow each other in the log and become visible together. If a crash
     /// leaves only the first, recovery reports its key in `half_saved`.
+    /// Nobody checks the size of that second record here. The caller has to.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn put_minted_zero_alloc(
+    pub(crate) fn put_minted_zero_alloc(
         &self,
         lane_id: u16,
         agent_id: u32,

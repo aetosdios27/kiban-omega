@@ -2664,14 +2664,16 @@ impl<B: StorageBackend> KibanOmega<B> {
                 recovery_deletes.push((agent_id, MemoryId(mem_id)));
             }
         }
-        let mut last_recovery_tok: Option<DurabilityToken> = None;
+        let mut lanes = BTreeSet::new();
         for (agent_id, mem_id) in recovery_deletes {
-            if let Some(tok) = db.delete_memory_inner(agent_id, mem_id)? {
-                last_recovery_tok = Some(tok);
+            if let Some(token) = db.delete_memory_inner(agent_id, mem_id)? {
+                lanes.insert(token.lane_id);
             }
         }
-        if let Some(tok) = last_recovery_tok {
-            db.wal.wait_durable(tok);
+        // Not `wait_durable`: after an error it waits for the background flusher, which does not
+        // run yet.
+        for lane in lanes {
+            db.wal.flush_and_sync_lane(lane)?;
         }
         {
             let aux = db.aux.lock().unwrap();
@@ -11098,6 +11100,27 @@ mod tests {
         assert_eq!(db2.get_id(ghost_id).unwrap(), None);
         assert!(db2.get_id(plain_id).unwrap().is_some());
         assert!(db2.scan(b"\x00btx:", None, 16).is_empty());
+    }
+
+    /// Nothing retries a failed write while a store is being opened, so the error has to come out.
+    #[test]
+    fn a_disk_error_while_a_delete_is_finished_fails_the_open() {
+        let opts = KibanOmegaOptions { num_lanes: 1, ..Default::default() };
+        let sim = Arc::new(SimBackend::new(1));
+        let db = KibanOmega::open_with_backend(sim.clone(), opts.clone()).unwrap();
+        let (id, _) = db.put_memory_cognitive(1, "note", &[1.0, 2.0], &[], 0.0, 1.0, 1.0, None).unwrap();
+        db.sync_all().unwrap();
+        let key = crate::cognitive::CognitiveRecord::wal_key(1, id);
+        db.erase_sidecar(&db.aux.lock().unwrap(), &key).unwrap();
+        db.sync_all().unwrap();
+
+        let disk = Arc::new(DbFaultBackend::new(Arc::new(sim.crash_and_reboot(0xDE1F))));
+        disk.fail_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = KibanOmega::open_with_backend(disk.clone(), opts.clone()).err().expect("the disk fails");
+        assert!(error.to_string().contains("injected db fdatasync error"), "{error}");
+        disk.fail_sync.store(false, std::sync::atomic::Ordering::SeqCst);
+        let db = KibanOmega::open_with_backend(disk, opts).unwrap();
+        assert_eq!(db.get_id(id).unwrap(), None);
     }
 
     /// A delete erases the search record, then the text. The next open finishes one that a crash cut
