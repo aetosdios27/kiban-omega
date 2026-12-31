@@ -941,6 +941,41 @@ impl HippoRagGraph {
         self.walk(seed_entities, seed_memories, k, iterations, alpha, Some(is_visible))
     }
 
+    /// [`Self::personalized_pagerank`] that sees or does not see the memories in `changes`,
+    /// whatever a normal walk does. For a few of them this is faster than to ask about all.
+    pub(crate) fn personalized_pagerank_except(
+        &self,
+        seed_entities: &[String],
+        seed_memories: &[(u64, f32)],
+        k: usize,
+        iterations: usize,
+        alpha: f32,
+        changes: &[(u64, bool)],
+    ) -> Vec<PprHit> {
+        if k == 0 || (self.edge_count == 0 && seed_memories.is_empty()) {
+            return Vec::new();
+        }
+        let mut w = WALK.take();
+        let (mut seen, mut degree) = (std::mem::take(&mut w.seen), std::mem::take(&mut w.degree));
+        seen.clone_from(&self.mem_seen);
+        degree.clone_from(&self.entity_degree);
+        for &(id, visible) in changes {
+            let Some(slot) = self.lookup_mem_slot(id).map(|s| s as usize) else { continue };
+            if self.mem_live[slot] && std::mem::replace(&mut seen[slot], visible) != visible {
+                let Span { start, shared, .. } = self.mem_span[slot];
+                for &e in &self.mem_links[start as usize..][..shared as usize] {
+                    let degree = &mut degree[e as usize];
+                    *degree = if visible { *degree + 1 } else { *degree - 1 };
+                }
+            }
+        }
+        let view = View::Own { seen: &seen, degree: &mut degree };
+        let hits = self.walk_among(view, seed_entities, seed_memories, k, iterations, alpha, &mut w);
+        (w.seen, w.degree) = (seen, degree);
+        WALK.set(w);
+        hits
+    }
+
     fn walk<S: AsRef<str>, F: FnMut(u64) -> bool>(
         &self,
         seed_entities: &[S],
@@ -1701,6 +1736,13 @@ mod tests {
                     graph.personalized_pagerank_with_visibility(
                         &names, &seeds, memories, iterations, alpha,
                         |i| own[(0..memories).find(|&m| id(m) == i).unwrap()],
+                    ),
+                ),
+                (
+                    &own,
+                    graph.personalized_pagerank_except(
+                        &names, &seeds, memories, iterations, alpha,
+                        &(0..memories).filter(|&m| below(2) == 0 || own[m] != seen[m]).map(|m| (id(m), own[m])).collect::<Vec<_>>(),
                     ),
                 ),
             ] {

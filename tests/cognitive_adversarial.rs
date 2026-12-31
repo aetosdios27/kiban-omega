@@ -384,10 +384,9 @@ fn supersession_rejects_nan_and_inverted_intervals() {
 }
 
 #[test]
-fn gap_empty_and_expired_interval_supersedes_open_ended_in_default_view() {
-    // GAP: `put_memory_bitemporal` accepts empty half-open intervals `[t, t)` (`valid_from == valid_to`),
-    // and `version_key` ignores `valid_to`. An empty or already-expired version therefore supersedes
-    // an open-ended live fact in `TimeTravel::default()` even though it is not valid at `now_t`.
+fn empty_and_expired_intervals_are_out_of_the_default_view() {
+    // `put_memory_bitemporal` accepts empty half-open intervals `[t, t)`. Neither they nor intervals
+    // that have ended may replace a fact that is still true.
     let backend = Arc::new(SimBackend::new(2));
     let db = open_sim(backend);
     let agent = 3;
@@ -444,13 +443,12 @@ fn gap_empty_and_expired_interval_supersedes_open_ended_in_default_view() {
     assert_eq!(hit_flag(&at_500, empty_iv), None);
     assert_eq!(hit_flag(&at_500, live), Some(false));
 
-    // Observed gap: in the default view, the empty interval wins and supersedes `live`.
     let default_hits =
         db.search_cognitive(agent, "CEO", &emb, 1000.0, 10, HybridWeights::default());
-    assert_eq!(hit_flag(&default_hits, empty_iv), Some(false));
-    assert_eq!(hit_flag(&default_hits, live), Some(true));
+    assert_eq!(hit_flag(&default_hits, empty_iv), None);
+    assert_eq!(hit_flag(&default_hits, live), Some(false));
 
-    // Same issue for an already-expired interval [600, 601) queried at now_t = 1000.0.
+    // The same for an already-expired interval [600, 601) queried at now_t = 1000.0.
     let (expired, _) = db
         .put_memory_bitemporal(
             agent,
@@ -470,8 +468,8 @@ fn gap_empty_and_expired_interval_supersedes_open_ended_in_default_view() {
         .unwrap();
     let default_after =
         db.search_cognitive(agent, "CEO", &emb, 1000.0, 10, HybridWeights::default());
-    assert_eq!(hit_flag(&default_after, expired), Some(false));
-    assert_eq!(hit_flag(&default_after, live), Some(true));
+    assert_eq!(hit_flag(&default_after, expired), None);
+    assert_eq!(hit_flag(&default_after, live), Some(false));
 }
 
 #[test]
