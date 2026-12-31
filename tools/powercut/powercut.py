@@ -8,10 +8,12 @@ builds many such disks. A second machine mounts each and checks the database on 
 """
 import argparse
 import asyncio
+import bisect
 import collections
 import os
 import random
 import re
+import statistics
 import struct
 import subprocess
 import sys
@@ -26,12 +28,28 @@ SEEN = {"a hot checkpoint": "checkpoint-", "a half-made segment": "segment.tmp",
         "a half-made file": "tmp", "cold runs": "/cold/"}
 
 
-LOADS = {"keys": ("explicit", "budget"), "memories": ("memory", "memory-small"), "mcp": ("mcp", "mcp")}
+LOADS = {"keys": ("explicit", "budget"), "memories": ("memory", "memory-small"), "mcp": ("mcp", "mcp"),
+         # Four clients that save about once a second each: the server of this repository, and the
+         # reference memory server of the MCP project.
+         "paced": ("paced", "paced"), "reference": ("reference", "reference")}
+PACED = "paced", "reference"
+
+
+class Log(list):
+    """The events of a drive, and when each happened."""
+
+    def __init__(self):
+        super().__init__()
+        self.at = []
+
+    def append(self, event):
+        super().append(event)
+        self.at.append(time.time())
 
 
 class Drive:
     def __init__(self, image, rng):
-        self.image, self.rng, self.log, self.t0 = image, rng, [], None
+        self.image, self.rng, self.log, self.t0 = image, rng, Log(), None
 
     async def serve(self, r, w, acks):
         try:
@@ -122,7 +140,7 @@ async def run_and_cut(image, a, rng, load, early, cold, old):
         await asyncio.sleep(0.005)
         if vm.returncode is not None or "WRITER-DIED" in serial() or time.time() - start > 60:
             sys.exit("the writer died by itself:\n" + serial()[-3000:])
-    await asyncio.sleep(rng.uniform(0, 0.15) if early else rng.uniform(0.3, a.seconds))
+    await asyncio.sleep(rng.uniform(0, 0.15) if early else rng.uniform(65, 85) if load in PACED else rng.uniform(0.3, a.seconds))
     if "WRITER-DIED" in serial():
         sys.exit("the writer died by itself:\n" + serial()[-3000:])
     vm.kill()
@@ -133,8 +151,11 @@ async def run_and_cut(image, a, rng, load, early, cold, old):
     return drive.log
 
 
-def cuts(log, n, rng):
+def cuts(log, n, rng, load):
     """Moments to cut the power: half of them at the most delicate ones."""
+    if load in PACED:  # Any moment after the first confirmed save is as likely as any other.
+        first = next(i for i, e in enumerate(log) if e[0] == "ack")
+        return sorted(bisect.bisect(log.at, rng.uniform(log.at[first], log.at[-1])) for _ in range(n))
     acks = [i + 1 for i, e in enumerate(log) if e[0] == "ack"]
     flushes = [i for i, e in enumerate(log) if e[0] == "flushed"]
     out = []
@@ -190,7 +211,7 @@ def crash_images(base, log, points, acked, rng, lie):
             else:
                 lost += 1
             nth += 1
-        yield list(acked), disk, f"after event {k}/{len(log)}, {loose} writes unflushed, kept {how}, lost {lost}"
+        yield list(acked), disk, k, f"after event {k}/{len(log)}, {loose} writes unflushed, kept {how}, lost {lost}"
 
 
 def save(path, disk):
@@ -208,7 +229,7 @@ def save(path, disk):
 def check(batch, a, load, cold):
     """Boot a machine that mounts and verifies these disks. Returns a result for each."""
     acks = bytearray(MB)
-    for i, (acked, _) in enumerate(batch):
+    for i, (acked, *_) in enumerate(batch):
         struct.pack_into(f"<{len(acked)}Q", acks, i * 512, *acked)
     save("/w/acked", acks)
     drives = ["file=/w/acked,cache=unsafe"] + [f"file=/w/c{i},cache=unsafe" for i in range(len(batch))]
@@ -218,6 +239,17 @@ def check(batch, a, load, cold):
     )
     found = {int(m[1]): m[2].strip() for m in re.finditer(r"RESULT (\d+) (.*)", p.stdout)}
     return [found.get(i, "NO RESULT " + p.stdout[-500:]) for i in range(len(batch))]
+
+
+def losses(log, k, result):
+    """The ages in seconds of the confirmed saves that a power cut after `k` events has lost."""
+    if not (m := re.search(r"NEWEST (\d+) (\d+) (\d+) (\d+)", result)):
+        sys.exit(f"no newest saves after a cut: {result[:700]}")
+    newest, confirmed = list(map(int, m.groups())), {}
+    for e, at in zip(log[:k], log.at):
+        if e[0] == "ack":
+            confirmed.setdefault((e[1], e[2] // 2), at)
+    return [log.at[k - 1] - at for (t, step), at in confirmed.items() if step > newest[t]]
 
 
 def main():
@@ -232,6 +264,7 @@ def main():
     p.add_argument("--memory", type=int, default=640, help="of a machine, in MB")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--old", type=int, default=0, help="rounds that the version in $OLD writes, before this one takes over")
+    p.add_argument("--failures", type=int, default=12, help="how many to show")
     p.add_argument("--lie", action="store_true", help="a drive that ignores flushes: this must fail")
     a = p.parse_args()
     rng = random.Random(a.seed)
@@ -241,8 +274,10 @@ def main():
     subprocess.run([f"mkfs.{a.fs}", "-q", "/w/fresh"], check=True)
     image, acked = bytearray(open("/w/fresh", "rb").read()), [0] * 4
     tally, failures, kinds, seen, t0 = collections.Counter(), [], collections.Counter(), collections.Counter(), time.time()
+    damaged = 0  # cuts after which the reference server had to skip lines of its file
+    lost = []  # with a paced load, for each cut the ages of the confirmed saves that are gone
     for round in range(a.rounds):
-        base, load, early = bytes(image), LOADS[a.load][round % 2], round % 4 == 3
+        base, load, early = bytes(image), LOADS[a.load][round % 2], round % 4 == 3 and a.load not in PACED
         # `move` starts in RAM, and cuts the power for the first time while it moves to disk.
         cold = a.cold if a.cold != "move" else "ram" if round < 3 else "disk"
         old = round < a.old
@@ -253,16 +288,19 @@ def main():
             if e[0] == "ack":
                 now[e[1]] = max(now[e[1]], e[2])
         checked = half = 0
-        todo = crash_images(base, log, cuts(log, a.cuts, rng), acked, rng, a.lie)
-        acked, batch, more, steps = now, [(now, "machine killed, drive kept its power")], True, []
+        todo = crash_images(base, log, cuts(log, a.cuts, rng, load), acked, rng, a.lie)
+        acked, batch, more, steps = now, [(now, len(log), "machine killed, drive kept its power")], True, []
         save("/w/c0", image)
         while more:
             while len(batch) < SLOTS and (more := (c := next(todo, None)) is not None):
                 save(f"/w/c{len(batch)}", c[1])
-                batch.append((c[0], c[2]))
+                batch.append((c[0], *c[2:]))
                 del c
-            for (_, how), result in zip(batch, check(batch, a, load, cold) if batch else []):
+            for (_, k, how), result in zip(batch, check(batch, a, load, cold) if batch else []):
                 ok = result.startswith("0 ")
+                if load in PACED:
+                    lost.append(losses(log, k, result))
+                    damaged += "malformed line" in result
                 result, _, files = result.partition(" FILES ")
                 for what, name in SEEN.items():
                     seen[what] += name in files
@@ -281,10 +319,16 @@ def main():
               f"{time.time() - t0:.0f} s", flush=True)
     print(f"{a.fs}: {sum(tally.values())} power cuts, {tally['failed']} failed; "
           f"{kinds['write']} writes, {kinds['flushed']} flushes, {kinds['ack']} acks")
+    if lost:
+        saves = sorted(map(len, lost))
+        print(f"{a.fs}: {sum(map(bool, lost))} of {len(lost)} cuts lost confirmed saves; per cut {saves[0]} to {saves[-1]}, "
+              f"median {statistics.median(saves)}; the oldest was confirmed {max(map(max, filter(None, lost)), default=0):.1f} s before the cut")
+        if damaged:
+            print(f"{a.fs}: after {damaged} of the cuts, the server skipped damaged lines in its file")
     print("on the disks: " + ", ".join(f"{seen[w]} with {w}" for w in SEEN))
     if min(acked) == 0:
         failures.append("a thread never had a write confirmed, so this has tested nothing")
-    for f in failures[:12]:
+    for f in failures[: a.failures]:
         print("FAIL", f[:700])
     sys.exit(bool(failures))
 

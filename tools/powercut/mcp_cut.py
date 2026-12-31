@@ -245,7 +245,10 @@ def write(kind, db, acks):
             client.sync()
             ack(2 * last)
         live = dict.fromkeys(replay(t, last)[0])
+        pace = random.Random(t)
         for i in range(max(last, 1), 1 << 60):
+            if "PACED" in os.environ:
+                time.sleep(pace.uniform(0.5, 1.5))
             if i > last:
                 client.save(t, names(t, i))
                 live.update(dict.fromkeys(names(t, i)))
@@ -275,6 +278,7 @@ def verify(kind, db, acks, slot):
         f.seek(slot * 512)
         acked = struct.unpack(f"<{CLIENTS}Q", f.read(8 * CLIENTS))
     client = kind(db)
+    print("NEWEST", *(client.newest(t) for t in range(CLIENTS)), flush=True)
     want, steps, confirmed, half = {}, 0, 0, 0
     for t, ack in enumerate(acked):
         step, forgot = ack // 2, ack % 2

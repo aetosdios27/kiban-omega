@@ -72,6 +72,40 @@ One release suite run alongside debug tests missed the scheduler's 6 ms
 limit at 18.54 ms. The full rerun and 20 isolated repetitions passed with
 the original threshold. The cause remains unresolved.
 
+## Power cuts on two MCP memory servers
+
+`tools/powercut` cuts the power of a virtual machine while an MCP memory server saves. The
+drive is simulated. It may lose, keep or tear each write that it had not flushed. A save
+counts as confirmed when the client has the reply to its tool call. After each cut, the
+server starts again and has to return every confirmed save.
+
+Four clients share one store. Each saves about once a second, for 65 to 85 seconds. A run is
+one such session, cut at 27 moments: when the machine was killed, and at 26 others picked at
+random after the first confirmed save. Each row is four runs, with seeds 11 to 14.
+
+| Server | File system | Cuts that lost confirmed saves | Confirmed saves lost per cut | Oldest save lost |
+| --- | --- | ---: | ---: | ---: |
+| `@modelcontextprotocol/server-memory` 2.2.4 | ext4 | 108 of 108 | 1 to 89 | 22.5 s |
+| `@modelcontextprotocol/server-memory` 2.2.4 | btrfs | 108 of 108 | 2 to 113 | 30.2 s |
+| Kiban at `6fd16db` | ext4 | 0 of 108 | 0 | none |
+| Kiban at `6fd16db` | btrfs | 0 of 108 | 0 | none |
+
+The first server is the reference memory server of the MCP project. It writes its file and
+renames it, and does not sync either. After one cut on ext4 it returned an empty graph.
+
+With a sync of the file before the rename, and of the directory after it, the same server
+lost no confirmed save in 108 cuts, with seeds 21 and 22 on both file systems.
+
+Measured on 2026-12-31 with Linux 7.3.11 and Node.js 26.13.1. To repeat a run:
+
+```sh
+tools/powercut/run.sh --load reference --fs ext4 --rounds 1 --cuts 26 --seed 11
+tools/powercut/run.sh --load paced --fs ext4 --rounds 1 --cuts 26 --seed 11
+```
+
+The first command is expected to report failures. The moments differ between runs, because the
+seed does not control the timing of the machine.
+
 ## Independent power-loss witness
 
 Use a dedicated expendable test machine and an independently powered observer.
