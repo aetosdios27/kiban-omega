@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "kiban-crash-rig"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+kiban-omega = { path = "../.." }
+libc = "0.2"
+
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 16
