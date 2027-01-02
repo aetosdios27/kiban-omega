@@ -2289,6 +2289,8 @@ pub struct KibanOmega<B: StorageBackend> {
     hot: Option<Arc<Hot>>,
     /// The cold tier for keys that come from the hot one, if it is not in memory.
     disk: Option<Arc<Disk>>,
+    /// Set when the whole open path finished. A partial open must not record a clean close.
+    opened: bool,
 }
 
 /// The pocket log state that a clean close recorded, checked before any file is changed.
@@ -2358,13 +2360,14 @@ impl KibanOmega<FileBackend> {
 impl<B: StorageBackend> Drop for KibanOmega<B> {
     fn drop(&mut self) {
         let dir = self.wal.backend().checkpoint_dir().map(Path::to_path_buf);
+        let opened = self.opened;
         // Simulated crash backends have no directory and keep their unsynced state exactly as
         // the test left it. A real store that closes in order records that fact below.
-        let synced = dir.is_some() && self.sync_all().is_ok();
+        let synced = opened && dir.is_some() && self.sync_all().is_ok();
         self.close_hot();
         // Stop cold-tier mergers before recording what its files are.
         drop(self.disk.take());
-        if self.opts.checkpoint_on_close && !self.opts.low_memory && dir.is_some() {
+        if opened && self.opts.checkpoint_on_close && !self.opts.low_memory && dir.is_some() {
             // Best effort: a missing or stale checkpoint only means the next open replays the WAL.
             let _ = self.flush_checkpoint();
         }
@@ -2401,6 +2404,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             db.secrets = SecretRegistry::new(known);
         }
         db.open_hot()?;
+        db.opened = true;
         Ok(db)
     }
 
@@ -2579,6 +2583,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             cognitive_logical_bytes: std::sync::atomic::AtomicU64::new(0),
             hot: None,
             disk: None,
+            opened: false,
         };
 
         // Rebuild Phase V3 cognitive indexes from persisted `\x00cog:` sidecar records.
@@ -3181,6 +3186,7 @@ impl<B: StorageBackend> KibanOmega<B> {
             cognitive_logical_bytes: std::sync::atomic::AtomicU64::new(0),
             hot: None,
             disk: None,
+            opened: false,
         };
         let deleted = || !db.wal.deleted_keys(COGNITIVE_WAL_PREFIX).is_empty();
         if (merging || !owners.is_empty() || !half_saved.is_empty() || deleted())

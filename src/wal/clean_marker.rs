@@ -78,24 +78,38 @@ impl CleanMarker {
         };
         (at == body.len()).then_some(Self { lanes, pocket, cold })
     }
+    /// Hash of the committed cold tier: its manifest and the runs the manifest names. A failed
+    /// install can leave a staging manifest or an unreferenced run, which the next open removes.
     pub(crate) fn cold_dir_hash(dir: &Path) -> io::Result<Option<[u8; 32]>> {
-        let entries = match fs::read_dir(dir.join("cold")) {
-            Ok(entries) => entries,
+        let cold = dir.join("cold");
+        let manifest = match fs::read(cold.join("MANIFEST")) {
+            Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                files.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
-            }
+        let Some(body_len) = manifest.len().checked_sub(32) else { return Ok(None) };
+        let (body, footer) = manifest.split_at(body_len);
+        if body.len() < 8
+            || !(body.len() - 8).is_multiple_of(40)
+            || blake3::hash(body).as_bytes() != footer
+        {
+            return Ok(None);
         }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut names: Vec<String> =
+            body[8..].as_chunks::<40>().0.iter().map(|c| format!("{:016x}.run", u64_at(c, 0))).collect();
+        names.sort();
+        names.dedup();
         let mut h = blake3::Hasher::new();
         h.update(b"cold-dir-v1");
-        for (name, path) in files {
-            let mut file = File::open(path)?;
+        h.update(b"MANIFEST");
+        h.update(&(manifest.len() as u64).to_le_bytes());
+        h.update(&manifest);
+        for name in names {
+            let mut file = match File::open(cold.join(&name)) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
             let len = file.metadata()?.len();
             h.update(name.as_bytes());
             h.update(&len.to_le_bytes());
