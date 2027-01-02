@@ -342,6 +342,11 @@ impl LangCodec {
         if orig_len == 0 {
             return Some(Vec::new());
         }
+        // The most frequent symbol can take at least 0.093 bits, so one encoded byte
+        // yields at most ~86 output bytes. Reject claims above 128x before allocating.
+        if orig_len > encoded.len().saturating_mul(128) {
+            return None;
+        }
 
         let lut: &[[u32; PROB_SCALE as usize]; 256] = self.decode_lut.as_ref().try_into().unwrap();
         if state < RANS_L {
@@ -501,27 +506,40 @@ pub fn lz_decode(encoded: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let orig_len = u32::from_le_bytes(encoded[0..4].try_into().ok()?) as usize;
+    // A copy record spends 4 bytes and emits at most 255 bytes, so 64x is a hard upper bound.
+    if orig_len > encoded.len().saturating_mul(64) {
+        return None;
+    }
     let mut out = Vec::with_capacity(orig_len);
     let mut c = 4usize;
     while c < encoded.len() {
         match encoded[c] {
             0x00 => {
-                let len = u16::from_le_bytes([encoded[c + 1], encoded[c + 2]]) as usize;
+                let header = encoded.get(c..c.checked_add(3)?)?;
+                let len = u16::from_le_bytes([header[1], header[2]]) as usize;
                 c += 3;
-                out.extend_from_slice(&encoded[c..c + len]);
+                let literal = encoded.get(c..c.checked_add(len)?)?;
+                out.extend_from_slice(literal);
                 c += len;
             }
             0x01 => {
-                let dist = u16::from_le_bytes([encoded[c + 1], encoded[c + 2]]) as usize;
-                let len = encoded[c + 3] as usize;
+                let header = encoded.get(c..c.checked_add(4)?)?;
+                let dist = u16::from_le_bytes([header[1], header[2]]) as usize;
+                let len = header[3] as usize;
                 c += 4;
                 let start = out.len().checked_sub(dist)?;
+                if dist == 0 {
+                    return None;
+                }
                 for i in 0..len {
-                    let b = out[start + i];
+                    let b = *out.get(start.checked_add(i)?)?;
                     out.push(b);
                 }
             }
             _ => return None,
+        }
+        if out.len() > orig_len {
+            return None;
         }
     }
     if out.len() == orig_len {
@@ -967,6 +985,34 @@ mod tests {
                 assert_eq!(&enc[1..], ref_c.encode(case).as_slice());
             }
         }
+    }
+
+    #[test]
+    fn malformed_streams_return_none_without_panicking_or_huge_allocation() {
+        let codec = LangCodec::train([b"the agent deployed the service to production".as_slice()]);
+        // Fuzzer reproducer for the lz_decode bounds panic (selector byte stripped).
+        let lz_payload = vec![0u8; 200];
+        assert_eq!(lz_decode(&lz_payload), None);
+        // Untrusted orig_len must not preallocate a huge vector.
+        assert_eq!(lz_decode(&[0xff; 4]), None);
+
+        // Fuzzer reproducer for LangCodec::decode low-state allocation.
+        let mut rans_low = vec![0u8; 109];
+        rans_low[1] = 0x01;
+        rans_low[2] = 0xfe;
+        rans_low[3..10].fill(0xff);
+        rans_low[90] = 0x04;
+        rans_low[100] = 0xf8;
+        rans_low[101..108].fill(0xff);
+        assert_eq!(codec.decode(&rans_low), None);
+
+        // Fuzzer reproducer for LangCodec::decode main-path allocation.
+        let mut rans_high = vec![0u8; 189];
+        rans_high[..61].fill(0xff);
+        rans_high[65] = 0x2e;
+        rans_high[123] = 0x10;
+        rans_high[154] = 0x01;
+        assert_eq!(codec.decode(&rans_high), None);
     }
 
     proptest::proptest! {

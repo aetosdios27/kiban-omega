@@ -377,7 +377,8 @@ impl CognitiveRecord {
 
         let num_ents = u16::from_le_bytes(data[off..off + 2].try_into().ok()?) as usize;
         off += 2;
-        let mut entities = Vec::with_capacity(num_ents);
+        let remaining = data.len().saturating_sub(off);
+        let mut entities = Vec::with_capacity(num_ents.min(remaining / 2));
         for _ in 0..num_ents {
             if off + 2 > data.len() {
                 return None;
@@ -3214,6 +3215,14 @@ mod bitemporal_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decode_bounds_entity_capacity_by_remaining_bytes() {
+        let mut bytes = vec![0u8; 53];
+        bytes[0..4].copy_from_slice(COG_MAGIC);
+        bytes[51..53].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(CognitiveRecord::decode(&bytes).is_none());
     }
 
     #[test]
