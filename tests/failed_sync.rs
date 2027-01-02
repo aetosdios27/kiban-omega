@@ -73,6 +73,8 @@ struct Disk {
     refuse_cold: AtomicBool,
     fault: AtomicU8,
     refused: AtomicUsize,
+    parity_writes: AtomicUsize,
+    parity_syncs: AtomicUsize,
 }
 
 impl Disk {
@@ -111,7 +113,29 @@ impl Disk {
             refuse_cold: AtomicBool::new(false),
             fault: AtomicU8::new(0),
             refused: AtomicUsize::new(self.refused.load(SeqCst)),
+            parity_writes: AtomicUsize::new(0),
+            parity_syncs: AtomicUsize::new(0),
         })
+    }
+
+    /// Flips a byte of a durable data frame, as a bad block would.
+    fn spoil_frame(&self, lane: u16, at: u64) -> bool {
+        let mut data = self.data.lock().unwrap();
+        let Some(file) = data.get_mut(&lane) else { return false };
+        let Some(frame) = file.platter.get_mut(&at) else { return false };
+        frame[100] ^= 0x01;
+        file.cached.insert(at, *frame);
+        true
+    }
+
+    /// Flips a byte of a durable parity frame, leaving it stale.
+    fn spoil_parity(&self, lane: u16, stripe: u64) -> bool {
+        let mut parity = self.parity.lock().unwrap();
+        let Some(file) = parity.get_mut(&lane) else { return false };
+        let Some(frame) = file.platter.get_mut(&stripe) else { return false };
+        frame[0] ^= 0x01;
+        file.cached.insert(stripe, *frame);
+        true
     }
 
     fn write_cold_frames(&self, lane: u16, commit: &ColdCommit<'_>) -> io::Result<ColdManifest> {
@@ -299,6 +323,7 @@ impl StorageBackend for Disk {
         Ok(self.data.lock().unwrap().entry(lane).or_default().len())
     }
     fn write_parity_frame(&self, lane: u16, stripe: u64, frame: &Frame) -> io::Result<()> {
+        self.parity_writes.fetch_add(1, SeqCst);
         if self.refuses(REFUSE_WRITES) {
             return Err(io::Error::from_raw_os_error(28));
         }
@@ -309,6 +334,7 @@ impl StorageBackend for Disk {
         Ok(())
     }
     fn fdatasync_parity(&self, lane: u16) -> io::Result<()> {
+        self.parity_syncs.fetch_add(1, SeqCst);
         let refuse = self.refuses(REFUSE_SYNCS) || self.refuses(REFUSE_PARITY_SYNCS);
         self.parity.lock().unwrap().entry(lane).or_default().sync(refuse)
     }
@@ -542,4 +568,93 @@ fn a_restart_after_a_failed_sync_loses_no_later_save() {
             }
         }
     }
+}
+
+/// Data frames were synced, parity was not. Reopening rebuilds and syncs the parity of every
+/// full stripe, so a later bad block in one of them still heals with nothing lost.
+fn stale_or_missing_parity_is_rebuilt_before_healing(stale: bool) {
+    let disk = Arc::new(Disk::default());
+    let config = WalConfig {
+        num_lanes: 1,
+        enable_parity: true,
+        arena_capacity: 64 * 1024,
+        ..Default::default()
+    };
+    let engine = WalEngine::new(disk.clone(), config);
+    let mut saved = Vec::new();
+    for i in 0..8u8 {
+        let key = format!("key {i}").into_bytes();
+        let val = vec![i + 1; 2_500];
+        engine.put(0, b"p", &key, &val, None, None).unwrap();
+        saved.push((key, val));
+    }
+    if stale {
+        engine.sync_all().unwrap();
+    } else {
+        engine.flush_lane_for_commit(0).unwrap();
+    }
+    drop(engine);
+
+    let crashed = disk.next(true);
+    if stale {
+        assert!(crashed.spoil_parity(0, 0), "durable parity was not there to spoil");
+    }
+    let recovered = WalEngine::recover(crashed.as_ref(), 1, 64 * 1024, true).unwrap();
+    assert!(crashed.parity_writes.load(SeqCst) > 0, "parity was not rewritten");
+    assert!(crashed.parity_syncs.load(SeqCst) > 0, "parity was not synced");
+    let check = |rec: &kiban_omega::wal::RecoveredState| {
+        for (key, val) in &saved {
+            let entry = rec.state.live_keys.get(key.as_slice()).expect("saved key survived");
+            let (_, bytes, _) = rec
+                .state
+                .manifold
+                .get_at_locator(entry.locator.arena_id(), entry.locator.offset())
+                .expect("saved value survived");
+            assert_eq!(bytes, val.as_slice());
+        }
+    };
+    check(&recovered);
+    drop(recovered);
+
+    // The rebuilt parity itself survives a power cut and heals a later bad block.
+    let after_cut = crashed.next(true);
+    assert!(after_cut.spoil_frame(0, 0));
+    let healed = WalEngine::recover(after_cut.as_ref(), 1, 64 * 1024, true).unwrap();
+    assert_eq!(healed.frames_healed_by_parity, 1);
+    check(&healed);
+}
+
+#[test]
+fn recovery_rebuilds_missing_parity_for_full_stripes() {
+    stale_or_missing_parity_is_rebuilt_before_healing(false);
+}
+
+#[test]
+fn recovery_rebuilds_stale_parity_for_full_stripes() {
+    stale_or_missing_parity_is_rebuilt_before_healing(true);
+}
+
+/// A clean reopen finds every full stripe's parity in place and writes nothing.
+#[test]
+fn clean_reopen_does_not_rewrite_matching_parity() {
+    let disk = Arc::new(Disk::default());
+    let config = WalConfig {
+        num_lanes: 1,
+        enable_parity: true,
+        arena_capacity: 64 * 1024,
+        ..Default::default()
+    };
+    let engine = WalEngine::new(disk.clone(), config);
+    for i in 0..8u8 {
+        let key = format!("key {i}").into_bytes();
+        engine.put(0, b"p", &key, &vec![i + 1; 2_500], None, None).unwrap();
+    }
+    engine.sync_all().unwrap();
+    drop(engine);
+
+    let clean = disk.next(true);
+    let recovered = WalEngine::recover(clean.as_ref(), 1, 64 * 1024, true).unwrap();
+    let _reopened = WalEngine::from_recovered(clean.clone(), config, recovered);
+    assert_eq!(clean.parity_writes.load(SeqCst), 0, "clean reopen rewrote parity");
+    assert_eq!(clean.parity_syncs.load(SeqCst), 0, "clean reopen synced parity");
 }

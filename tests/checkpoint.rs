@@ -19,7 +19,7 @@ use kiban_omega::cognitive::{Bitemporal, HybridWeights};
 use kiban_omega::compress::LangCodec;
 use kiban_omega::db::{CompressionPolicy, KibanOmega, KibanOmegaOptions};
 use kiban_omega::manifold::MemoryId;
-use kiban_omega::wal::{CHECKPOINT_FILENAME, FileBackend};
+use kiban_omega::wal::{CHECKPOINT_FILENAME, FRAME_SIZE, PARITY_STRIPE_K, FileBackend};
 
 struct TempDir(PathBuf);
 
@@ -687,5 +687,97 @@ fn compaction_after_checkpoint_reopen_survives_full_replay() {
     assert!(!db.loaded_from_checkpoint());
     for (k, v) in &expected {
         assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()), "full replay");
+    }
+}
+
+/// A commit syncs data, and parity only later. After a power cut loses the tail's parity, the
+/// checkpoint-anchored reopen rebuilds and syncs every full stripe before opening, so a later
+/// bad block in that stripe still heals with nothing lost.
+#[test]
+fn checkpoint_tail_rebuilds_missing_parity_before_healing() {
+    let dir = TempDir::new("tail-parity-rebuild");
+    let opts = KibanOmegaOptions {
+        num_lanes: 1,
+        enable_parity: true,
+        bg_flush_interval: Duration::from_secs(3600),
+        arena_capacity: 256 * 1024,
+        checkpoint_every_compactions: 1,
+        checkpoint_on_close: false,
+        ..KibanOmegaOptions::default()
+    };
+    let mut expected = Vec::new();
+    let (base_frame, ckpt_frame);
+    {
+        let backend = Arc::new(FileBackend::open(dir.path(), 1).unwrap());
+        let db = KibanOmega::open_with_backend(backend, opts.clone()).unwrap();
+        for i in 0..6usize {
+            let k = format!("pre:{i:04}").into_bytes();
+            let v = format!("pre-value:{i:04}:{}", "x".repeat(1800)).into_bytes();
+            let token = db.put_key(0, &k, &v).unwrap();
+            db.wait_durable(token).unwrap();
+            expected.push((k, v));
+        }
+        db.flush_checkpoint().unwrap().expect("checkpoint written");
+        let loaded = kiban_omega::wal::checkpoint::load_checkpoint_verified(
+            dir.path(),
+            1,
+            4,
+            opts.decay_half_life_secs.to_bits(),
+            |_| true,
+        )
+        .expect("checkpoint loads");
+        ckpt_frame = loaded.lanes[0].frame_count;
+        base_frame = ckpt_frame - loaded.lanes[0].partial_stripe.len() as u64;
+        let log_path = dir.path().join("wal_lane_00.log");
+        let mut i = 0usize;
+        while (std::fs::metadata(&log_path).unwrap().len() / FRAME_SIZE as u64)
+            < base_frame + PARITY_STRIPE_K as u64
+        {
+            let k = format!("post:{i:04}").into_bytes();
+            let v = format!("post-value:{i:04}:{}", "y".repeat(1800)).into_bytes();
+            let token = db.put_key(0, &k, &v).unwrap();
+            db.wait_durable(token).unwrap();
+            expected.push((k, v));
+            i += 1;
+            assert!(i < 100, "tail never completed a full stripe");
+        }
+    }
+    // The tail's parity was never synced: a power cut leaves it empty.
+    std::fs::write(dir.path().join("wal_lane_00.par"), []).unwrap();
+
+    let log_path = dir.path().join("wal_lane_00.log");
+    {
+        let backend = Arc::new(FileBackend::open(dir.path(), 1).unwrap());
+        let db = KibanOmega::open_with_backend(backend, opts.clone()).unwrap();
+        assert!(db.loaded_from_checkpoint(), "must recover through the checkpoint tail");
+        for (k, v) in &expected {
+            assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()));
+        }
+    }
+    let parity = std::fs::read(dir.path().join("wal_lane_00.par")).unwrap();
+    let stripe_offset = (base_frame / PARITY_STRIPE_K as u64) as usize * FRAME_SIZE;
+    assert!(parity.len() >= stripe_offset + FRAME_SIZE);
+    assert!(
+        parity[stripe_offset..stripe_offset + FRAME_SIZE].iter().any(|&b| b != 0),
+        "tail recovery did not write the stripe parity"
+    );
+
+    // One bad block in the rebuilt stripe still heals with no lost saves.
+    let mut f = OpenOptions::new().read(true).write(true).open(&log_path).unwrap();
+    f.seek(SeekFrom::Start(ckpt_frame * FRAME_SIZE as u64 + 100)).unwrap();
+    let mut byte = [0u8; 1];
+    f.read_exact(&mut byte).unwrap();
+    byte[0] ^= 0x01;
+    f.seek(SeekFrom::Start(ckpt_frame * FRAME_SIZE as u64 + 100)).unwrap();
+    f.write_all(&byte).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let backend = Arc::new(FileBackend::open(dir.path(), 1).unwrap());
+    let db = KibanOmega::open_with_backend(backend, opts).unwrap();
+    assert!(db.loaded_from_checkpoint());
+    assert_eq!(db.frames_healed_on_open(), 1);
+    for (k, v) in &expected {
+        assert_eq!(db.get_key(k).as_deref(), Some(v.as_slice()), "lost {:?}", k);
     }
 }

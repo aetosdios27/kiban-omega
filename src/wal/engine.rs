@@ -3625,7 +3625,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut latest: HashMap<Vec<u8>, (WalRecord, bool)> = HashMap::new();
         let mut tombstones: HashMap<Vec<u8>, WalRecord> = HashMap::new();
         let mut delete_mem_ids: Vec<(HlcStamp, MemoryId)> = Vec::new();
-        let seal_out = Self::scan_hot_segment(
+        let (seal_out, _) = Self::scan_hot_segment(
             self.backend.as_ref(),
             lane_id,
             true,
@@ -4462,6 +4462,35 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok(healed_pos)
     }
 
+    /// Rewrites the parity frame of every complete stripe in `frames` whose stored parity is
+    /// missing or differs from the parity of the recovered data. Returns whether any was written.
+    fn rebuild_full_stripe_parity(
+        frames: &[[u8; FRAME_SIZE]],
+        first_frame: u64,
+        mut read_parity: impl FnMut(u64, &mut [u8; FRAME_SIZE]) -> io::Result<bool>,
+        mut write_parity: impl FnMut(u64, &[u8; FRAME_SIZE]) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let k = PARITY_STRIPE_K as u64;
+        let end = first_frame + frames.len() as u64;
+        let first_stripe = first_frame.div_ceil(k);
+        let end_stripe = end / k;
+        let mut rebuilt = false;
+        for stripe_id in first_stripe..end_stripe {
+            let local = (stripe_id * k - first_frame) as usize;
+            let stripe = &frames[local..local + PARITY_STRIPE_K];
+            let refs: [&[u8]; PARITY_STRIPE_K] = std::array::from_fn(|i| stripe[i].as_slice());
+            let mut expected = [0u8; FRAME_SIZE];
+            ldc_encode_parity(&refs, &mut expected);
+            let mut stored = [0u8; FRAME_SIZE];
+            if read_parity(stripe_id, &mut stored)? && stored == expected {
+                continue;
+            }
+            write_parity(stripe_id, &expected)?;
+            rebuilt = true;
+        }
+        Ok(rebuilt)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scan_hot_segment(
         backend: &B,
@@ -4472,10 +4501,10 @@ impl<B: StorageBackend> WalEngine<B> {
         tombstones: &mut HashMap<Vec<u8>, WalRecord>,
         hot_superseded_puts: Option<&mut Vec<(MemoryId, Vec<u8>, bool)>>,
         delete_mem_ids: &mut Vec<(HlcStamp, MemoryId)>,
-    ) -> io::Result<HotSegmentScanOut> {
+    ) -> io::Result<(HotSegmentScanOut, Vec<[u8; FRAME_SIZE]>)> {
         let mut sink =
             LatestRecords { from_cold: false, latest, tombstones, hot_superseded_puts, delete_mem_ids };
-        Ok(Self::walk_hot_segment(backend, lane_id, is_sealed, enable_parity_healing, &mut sink)?.0)
+        Self::walk_hot_segment(backend, lane_id, is_sealed, enable_parity_healing, &mut sink)
     }
 
     /// Follows the chain of a hot segment and hands every record in it to `sink`. Also returns
@@ -4726,7 +4755,7 @@ impl<B: StorageBackend> WalEngine<B> {
             let mut delete_mem_ids: Vec<(HlcStamp, MemoryId)> = Vec::new();
 
             // 0. Recover any immutable sealed hot segment left by an interrupted compaction.
-            let sealed_out = Self::scan_hot_segment(
+            let (sealed_out, sealed_frames) = Self::scan_hot_segment(
                 backend,
                 lane_id as u16,
                 true,
@@ -4739,6 +4768,18 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_replayed += sealed_out.frames_replayed;
             records_replayed += sealed_out.records_replayed;
             frames_healed += sealed_out.frames_healed;
+            if enable_parity_healing {
+                let recovered = &sealed_frames[..sealed_out.frame_count as usize];
+                let rebuilt = Self::rebuild_full_stripe_parity(
+                    recovered,
+                    0,
+                    |stripe, out| backend.read_sealed_parity_frame(lane_id as u16, stripe, out),
+                    |stripe, frame| backend.write_sealed_parity_frame(lane_id as u16, stripe, frame),
+                )?;
+                if rebuilt {
+                    backend.fdatasync_sealed_parity(lane_id as u16)?;
+                }
+            }
             let sealed_durable_lsn = sealed_out.durable_lsn;
             // The log goes on in the active segment, if that has anything.
             let mut half_saved = sealed_out.missing_next;
@@ -4746,7 +4787,7 @@ impl<B: StorageBackend> WalEngine<B> {
 
             // 1. Recover active hot WAL (`is_cold = false`) so cold records
             //    win equal-stamp ties while strictly newer hot writes always win.
-            let hot_out = Self::scan_hot_segment(
+            let (hot_out, hot_frames) = Self::scan_hot_segment(
                 backend,
                 lane_id as u16,
                 false,
@@ -4759,6 +4800,18 @@ impl<B: StorageBackend> WalEngine<B> {
             frames_replayed += hot_out.frames_replayed;
             records_replayed += hot_out.records_replayed;
             frames_healed += hot_out.frames_healed;
+            if enable_parity_healing {
+                let recovered = &hot_frames[..hot_out.frame_count as usize];
+                let rebuilt = Self::rebuild_full_stripe_parity(
+                    recovered,
+                    0,
+                    |stripe, out| backend.read_parity_frame(lane_id as u16, stripe, out),
+                    |stripe, frame| backend.write_parity_frame(lane_id as u16, stripe, frame),
+                )?;
+                if rebuilt {
+                    backend.fdatasync_parity(lane_id as u16)?;
+                }
+            }
             let hot_durable_lsn = hot_out.durable_lsn;
             if hot_out.frame_count > 0 {
                 half_saved = hot_out.missing_next;
@@ -5816,6 +5869,17 @@ impl<B: StorageBackend> WalEngine<B> {
             let global_frame_count = base_pos + next_pos as u64;
             let left = decoded.iter().flatten().map(|(h, _)| h);
             check_not_damaged(lane_id as u16, false, global_frame_count, lane_durable, left)?;
+            if enable_parity_healing {
+                let rebuilt = Self::rebuild_full_stripe_parity(
+                    &raw_frames[..next_pos],
+                    base_pos,
+                    |stripe, out| backend.read_parity_frame(lane_id as u16, stripe, out),
+                    |stripe, frame| backend.write_parity_frame(lane_id as u16, stripe, frame),
+                )?;
+                if rebuilt {
+                    backend.fdatasync_parity(lane_id as u16)?;
+                }
+            }
             let partial_rem = (global_frame_count % PARITY_STRIPE_K as u64) as usize;
             // Without parity a checkpoint has no frames of the stripe it ends in, and none are needed.
             let partial_stripe = if partial_rem > 0 && partial_rem <= next_pos {
