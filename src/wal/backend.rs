@@ -828,6 +828,25 @@ pub struct FileBackend {
     checkpoints: Arc<CheckpointGate>,
 }
 
+/// Retries a rename while the file system refuses it for a moment. An error can last longer
+/// than one call, and leaving half of a rotation in place would make the open state disagree
+/// with the names on disk.
+fn retry_rename(
+    rename: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+    from: &Path,
+    to: &Path,
+) -> io::Result<()> {
+    const ATTEMPTS: usize = 8;
+    let mut last = None;
+    for _ in 0..ATTEMPTS {
+        match rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
 /// Runs `syncs` at the same time. The drive takes about as long for all of them as for one.
 fn sync_together(syncs: Vec<Box<dyn FnOnce() -> io::Result<()> + Send + '_>>) -> io::Result<()> {
     const MAX_THREADS: usize = 16;
@@ -1404,6 +1423,113 @@ impl FileBackend {
     }
 }
 
+impl FileBackend {
+    fn rotate_hot_lane_with(
+        &self,
+        lane_id: u16,
+        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let idx = lane_id as usize;
+        let wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.log"));
+        let par_path = self.dir.join(format!("wal_lane_{lane_id:02}.par"));
+        let seal_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.log"));
+        let seal_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.par"));
+        let tmp_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.log.new"));
+        let tmp_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.par.new"));
+
+        let mut lane_guard = self.lanes[idx].lock().unwrap();
+        let mut par_guard = self.parities[idx].lock().unwrap();
+        let mut seal_guard = self.sealed[idx].lock().unwrap();
+        if seal_guard.is_some() || seal_wal_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("sealed hot segment already exists for lane {lane_id}"),
+            ));
+        }
+
+        // Ensure the segment being sealed is durable before renaming it out. It usually is: the
+        // engine has just flushed the lane.
+        if self.unsynced[idx].load(Ordering::Acquire) {
+            lane_guard.sync_data()?;
+            self.unsynced[idx].store(false, Ordering::Release);
+        }
+
+        // Pre-create fresh empty active files before touching the live paths.
+        let new_wal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_wal_path)?;
+        let new_par = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_par_path)?;
+
+        let (mut par_moved, mut log_moved, mut new_log_in) = (false, false, false);
+        let rotated = (|| -> io::Result<()> {
+            // Rename parity first so a crash between the two renames leaves `.log`
+            // intact and `open()` restores `.seal.par -> .par`.
+            rename(&par_path, &seal_par_path)?;
+            par_moved = true;
+            rename(&wal_path, &seal_wal_path)?;
+            log_moved = true;
+
+            // Strict POSIX filesystems may persist the rename that installs a fresh active file
+            // while dropping the earlier rename that moved the old file to its seal name. That
+            // would lose confirmed records. Make the sealed names durable before installing the
+            // new ones.
+            sync_dir(&self.dir)?;
+
+            // Install the fresh empty active files.
+            rename(&tmp_wal_path, &wal_path)?;
+            new_log_in = true;
+            rename(&tmp_par_path, &par_path)?;
+            Ok(())
+        })();
+        let Err(original) = rotated else {
+            self.dir_dirty[idx].store(true, Ordering::Release);
+            let sealed_data = std::mem::replace(&mut *lane_guard, Arc::new(new_wal));
+            let sealed_par = std::mem::replace(&mut *par_guard, Arc::new(new_par));
+            *seal_guard = Some(SealedLaneSlot {
+                data_file: sealed_data,
+                parity_file: Some(sealed_par),
+            });
+            return Ok(());
+        };
+
+        if new_log_in {
+            // The old segment is already sealed and the fresh active log is in place. Finish
+            // installing its parity file instead of putting the old names back, which could
+            // leave the open handles pointing at files with other names.
+            if retry_rename(&mut rename, &tmp_par_path, &par_path).is_err() {
+                return Err(original);
+            }
+            self.dir_dirty[idx].store(true, Ordering::Release);
+            let sealed_data = std::mem::replace(&mut *lane_guard, Arc::new(new_wal));
+            let sealed_par = std::mem::replace(&mut *par_guard, Arc::new(new_par));
+            *seal_guard = Some(SealedLaneSlot {
+                data_file: sealed_data,
+                parity_file: Some(sealed_par),
+            });
+            return Err(original);
+        }
+
+        // The swap never installed a new active log. Put the old names back.
+        if log_moved && retry_rename(&mut rename, &seal_wal_path, &wal_path).is_err() {
+            return Err(original);
+        }
+        if par_moved && retry_rename(&mut rename, &seal_par_path, &par_path).is_err() {
+            return Err(original);
+        }
+        let _ = std::fs::remove_file(&tmp_wal_path);
+        let _ = std::fs::remove_file(&tmp_par_path);
+        Err(original)
+    }
+}
+
 impl StorageBackend for FileBackend {
     fn write_frame(
         &self,
@@ -1754,86 +1880,7 @@ impl StorageBackend for FileBackend {
     }
 
     fn rotate_hot_lane_sync_later(&self, lane_id: u16) -> io::Result<()> {
-        let idx = lane_id as usize;
-        let wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.log"));
-        let par_path = self.dir.join(format!("wal_lane_{lane_id:02}.par"));
-        let seal_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.log"));
-        let seal_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.par"));
-        let tmp_wal_path = self.dir.join(format!("wal_lane_{lane_id:02}.log.new"));
-        let tmp_par_path = self.dir.join(format!("wal_lane_{lane_id:02}.par.new"));
-
-        let mut lane_guard = self.lanes[idx].lock().unwrap();
-        let mut par_guard = self.parities[idx].lock().unwrap();
-        let mut seal_guard = self.sealed[idx].lock().unwrap();
-        if seal_guard.is_some() || seal_wal_path.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("sealed hot segment already exists for lane {lane_id}"),
-            ));
-        }
-
-        // Ensure the segment being sealed is durable before renaming it out. It usually is: the
-        // engine has just flushed the lane.
-        if self.unsynced[idx].load(Ordering::Acquire) {
-            lane_guard.sync_data()?;
-            self.unsynced[idx].store(false, Ordering::Release);
-        }
-
-        // Pre-create fresh empty active files before touching the live paths.
-        let new_wal = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_wal_path)?;
-        let new_par = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_par_path)?;
-
-        // Rename parity first so a crash between the two renames leaves `.log`
-        // intact and `open()` restores `.seal.par -> .par`.
-        std::fs::rename(&par_path, &seal_par_path)?;
-        if let Err(err) = std::fs::rename(&wal_path, &seal_wal_path) {
-            let _ = std::fs::rename(&seal_par_path, &par_path);
-            let _ = std::fs::remove_file(&tmp_wal_path);
-            let _ = std::fs::remove_file(&tmp_par_path);
-            return Err(err);
-        }
-
-        // Strict POSIX filesystems may persist the rename that installs a fresh active file while
-        // dropping the earlier rename that moved the old file to its seal name. That would lose
-        // confirmed records. Make the sealed names durable before installing the new ones.
-        if let Err(err) = sync_dir(&self.dir) {
-            let _ = std::fs::rename(&seal_wal_path, &wal_path);
-            let _ = std::fs::rename(&seal_par_path, &par_path);
-            let _ = std::fs::remove_file(&tmp_wal_path);
-            let _ = std::fs::remove_file(&tmp_par_path);
-            return Err(err);
-        }
-
-        // Install the fresh empty active files. On failure put the old names back, since the
-        // open handles still point at the old files.
-        if let Err(err) = std::fs::rename(&tmp_wal_path, &wal_path)
-            .and_then(|()| std::fs::rename(&tmp_par_path, &par_path))
-        {
-            let _ = std::fs::rename(&seal_wal_path, &wal_path);
-            let _ = std::fs::rename(&seal_par_path, &par_path);
-            let _ = std::fs::remove_file(&tmp_wal_path);
-            let _ = std::fs::remove_file(&tmp_par_path);
-            return Err(err);
-        }
-        self.dir_dirty[idx].store(true, Ordering::Release);
-
-        let sealed_data = std::mem::replace(&mut *lane_guard, Arc::new(new_wal));
-        let sealed_par = std::mem::replace(&mut *par_guard, Arc::new(new_par));
-        *seal_guard = Some(SealedLaneSlot {
-            data_file: sealed_data,
-            parity_file: Some(sealed_par),
-        });
-        Ok(())
+        self.rotate_hot_lane_with(lane_id, |from, to| std::fs::rename(from, to))
     }
 
     fn sealed_frame_count(&self, lane_id: u16) -> io::Result<u64> {
@@ -2173,6 +2220,66 @@ impl StorageBackend for FileBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_rotation_keeps_handles_and_names_together() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "ko-rotate-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let db = FileBackend::open(&dir, 1)?;
+        let old_frames = [[0x11; FRAME_SIZE], [0x22; FRAME_SIZE]];
+        let old_parity = [0xA5; FRAME_SIZE];
+        for (i, frame) in old_frames.iter().enumerate() {
+            db.write_frame(0, i as u64, frame)?;
+        }
+        db.write_parity_frame(0, 0, &old_parity)?;
+        db.fdatasync_lane(0)?;
+        db.fdatasync_parity(0)?;
+
+        let mut calls = 0;
+        let err = db
+            .rotate_hot_lane_with(0, |from, to| {
+                calls += 1;
+                if calls == 4 || calls == 5 {
+                    return Err(io::Error::other("injected rename failure"));
+                }
+                std::fs::rename(from, to)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(db.has_sealed_hot_segment(0)?);
+        assert_eq!(db.sealed_frame_count(0)?, 2);
+        assert_eq!(db.lane_frame_count(0)?, 0);
+        let mut got = [0u8; FRAME_SIZE];
+        assert!(db.read_sealed_parity_frame(0, 0, &mut got)?);
+        assert_eq!(got, old_parity);
+
+        let new_frame = [0x33; FRAME_SIZE];
+        let new_parity = [0x5A; FRAME_SIZE];
+        db.write_frame(0, 0, &new_frame)?;
+        db.write_parity_frame(0, 0, &new_parity)?;
+        db.fdatasync_lane(0)?;
+        db.fdatasync_parity(0)?;
+        drop(db);
+
+        let reopened = FileBackend::open(&dir, 1)?;
+        assert_eq!(reopened.sealed_frame_count(0)?, 2);
+        assert_eq!(reopened.lane_frame_count(0)?, 1);
+        assert_eq!(reopened.read_sealed_frames_batch(0, 0, 2)?, old_frames);
+        assert_eq!(reopened.read_frames_batch(0, 0, 1)?[0], new_frame);
+        assert!(reopened.read_sealed_parity_frame(0, 0, &mut got)?);
+        assert_eq!(got, old_parity);
+        assert!(reopened.read_parity_frame(0, 0, &mut got)?);
+        assert_eq!(got, new_parity);
+        drop(reopened);
+        std::fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn bulk_replacement_preserves_frame_order_and_positional_writes() -> io::Result<()> {

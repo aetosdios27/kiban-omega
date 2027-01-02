@@ -144,3 +144,58 @@ fn damaged_cold_manifest_or_pocket_checkpoint_does_not_touch_wal() {
         }
     }
 }
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn failed_open_writes_no_clean_marker_or_checkpoint() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("failed-open");
+    let mut opts = pocket_opts(true);
+    opts.checkpoint_on_close = true;
+    let cold = dir.0.join("cold");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::set_permissions(&cold, PermissionsExt::from_mode(0o500)).unwrap();
+    if std::fs::File::create(cold.join("probe")).is_ok() {
+        std::fs::set_permissions(&cold, PermissionsExt::from_mode(0o700)).unwrap();
+        return; // Root can write anywhere.
+    }
+    assert!(KibanOmega::open(&dir.0, opts.clone()).is_err());
+    std::fs::set_permissions(&cold, PermissionsExt::from_mode(0o700)).unwrap();
+    assert!(!dir.0.join("kiban_omega.closed").exists(), "failed open wrote a clean marker");
+    assert!(!dir.0.join("kiban_omega.ckpt").exists(), "failed open wrote a checkpoint");
+    {
+        let db = KibanOmega::open(&dir.0, opts).unwrap();
+        let token = db.put(b"key", b"value").unwrap();
+        db.wait_durable(token).unwrap();
+    }
+    assert!(files(&dir.0).contains_key("kiban_omega.closed"));
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn cold_clean_marker_covers_only_committed_files() {
+    let dir = Dir::new("cold-committed");
+    let opts = pocket_opts(true);
+    {
+        let db = KibanOmega::open(&dir.0, opts.clone()).unwrap();
+        for i in 0..20u8 {
+            let token = db.put(format!("key{i:02}").as_bytes(), &[i; 1024]).unwrap();
+            db.wait_durable(token).unwrap();
+        }
+        let _ = db.put_new(0, 1.0, 10.0, &[7; 2000]).unwrap();
+        db.drain_to_cold().unwrap();
+        db.sync_all().unwrap();
+    }
+    let good = files(&dir.0);
+    let run = good.keys().find(|k| k.starts_with("cold/") && k.ends_with(".run")).cloned().unwrap();
+    let mut bad = good.clone();
+    bad.get_mut(&run).unwrap()[0] ^= 1;
+    restore(&dir.0, &bad);
+    refuse(&dir.0, opts.clone(), &bad);
+
+    restore(&dir.0, &good);
+    std::fs::write(dir.0.join("cold/MANIFEST.new"), b"stale staging manifest").unwrap();
+    std::fs::write(dir.0.join("cold/deadbeefdeadbeef.run"), b"orphan run").unwrap();
+    let db = KibanOmega::open(&dir.0, opts).expect("transient cold files are not damage");
+    drop(db);
+    assert!(!dir.0.join("cold/MANIFEST.new").exists());
+    assert!(!dir.0.join("cold/deadbeefdeadbeef.run").exists());
+}
