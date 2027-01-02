@@ -514,6 +514,22 @@ pub trait StorageBackend: Send + Sync + 'static {
         Ok(false)
     }
 
+    /// Writes a 4 KiB `GF(2^8)` parity frame for `(lane_id, stripe_id)` into `lane_id`'s
+    /// sealed hot segment.
+    fn write_sealed_parity_frame(
+        &self,
+        _lane_id: u16,
+        _stripe_id: u64,
+        _frame: &[u8; FRAME_SIZE],
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Flushes sealed hot parity frames for `lane_id` to durable storage.
+    fn fdatasync_sealed_parity(&self, _lane_id: u16) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Persists a parity-repaired 4 KiB frame back into `lane_id`'s sealed hot segment.
     fn write_sealed_frame(
         &self,
@@ -932,7 +948,7 @@ impl FileBackend {
                     .open(&seal_wal_path)?;
                 read_from_disk(&data_file);
                 let parity_file = if seal_par_path.exists() {
-                    let parity = OpenOptions::new().read(true).open(&seal_par_path)?;
+                    let parity = OpenOptions::new().read(true).write(true).open(&seal_par_path)?;
                     read_from_disk(&parity);
                     Some(parity)
                 } else {
@@ -1868,6 +1884,49 @@ impl StorageBackend for FileBackend {
         }
         pf.read_exact_at(out, off)?;
         Ok(true)
+    }
+
+    fn write_sealed_parity_frame(
+        &self,
+        lane_id: u16,
+        stripe_id: u64,
+        frame: &[u8; FRAME_SIZE],
+    ) -> io::Result<()> {
+        let mut g = self.sealed[lane_id as usize].lock().unwrap();
+        let Some(slot) = g.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "sealed hot segment not open",
+            ));
+        };
+        if slot.parity_file.is_none() {
+            let path = self.dir.join(format!("wal_lane_{lane_id:02}.seal.par"));
+            let pf = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            slot.parity_file = Some(Arc::new(pf));
+            self.names_unsynced.store(true, Ordering::Release);
+        }
+        slot.parity_file
+            .as_ref()
+            .unwrap()
+            .write_all_at(frame, stripe_id * FRAME_SIZE as u64)
+    }
+
+    fn fdatasync_sealed_parity(&self, lane_id: u16) -> io::Result<()> {
+        let parity = self.sealed[lane_id as usize]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.parity_file.as_ref())
+            .cloned();
+        if let Some(pf) = parity {
+            pf.sync_data()?;
+        }
+        self.sync_names()
     }
 
     fn write_sealed_frame(
