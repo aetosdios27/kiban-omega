@@ -2303,6 +2303,20 @@ impl<B: StorageBackend> WalEngine<B> {
         Ok(self.durable_frontier())
     }
 
+    /// `(frame_count, chain_hash)` that recovery of each active lane log must produce.
+    /// Used when a clean close records the state of the store.
+    pub(crate) fn clean_lane_state(&self) -> Vec<(u64, u64)> {
+        (0..self.config.num_lanes)
+            .map(|lane| {
+                let st = self.io_states[lane].lock().unwrap();
+                match &st.open {
+                    Some(o) => (o.latest + 1, o.hash_after),
+                    None => (st.next_frame_idx, st.chain_hash),
+                }
+            })
+            .collect()
+    }
+
     #[inline]
     pub fn durable_frontier(&self) -> DurableFrontier {
         let lane_lsns = self

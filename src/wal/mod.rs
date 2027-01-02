@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod checkpoint;
+pub(crate) mod clean_marker;
 pub mod cold_segments;
 pub mod engine;
 pub mod frame;

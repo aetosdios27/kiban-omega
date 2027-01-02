@@ -1779,6 +1779,18 @@ unsafe impl Plain for Rank {}
 /// Newest first.
 type Runs = Vec<Arc<Run>>;
 
+fn encode_manifest(next: u64, runs: &[Arc<Run>]) -> Vec<u8> {
+    let mut m = Vec::new();
+    m.extend_from_slice(&next.to_le_bytes());
+    for r in runs {
+        m.extend_from_slice(&r.id.to_le_bytes());
+        m.extend_from_slice(&r.digest);
+    }
+    let h = blake3::hash(&m);
+    m.extend_from_slice(h.as_bytes());
+    m
+}
+
 /// State of the cold tier on disk.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiskStats {
@@ -1835,14 +1847,7 @@ impl Shared {
     }
     /// Make `new` the list, durably. The caller holds `next`.
     fn install(&self, next: u64, new: Runs) -> io::Result<()> {
-        let mut m = Vec::new();
-        m.extend_from_slice(&next.to_le_bytes());
-        for r in &new {
-            m.extend_from_slice(&r.id.to_le_bytes());
-            m.extend_from_slice(&r.digest);
-        }
-        let h = blake3::hash(&m);
-        m.extend_from_slice(h.as_bytes());
+        let m = encode_manifest(next, &new);
         let tmp = self.dir.join("MANIFEST.new");
         let mut f = File::create(&tmp)?;
         f.write_all(&m)?;
@@ -1961,8 +1966,25 @@ impl Disk {
             sync_dir(parent)?;
         }
         let (mut next, mut runs) = (1, Runs::new());
-        match fs::read(dir.join(MANIFEST)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        let manifest_path = dir.join(MANIFEST);
+        match fs::read(&manifest_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Runs without a manifest are either damage or an old crash before the first
+                // install. New stores write an empty manifest on open, so refuse here to avoid
+                // treating committed runs as leftovers and deleting them.
+                let has_runs = fs::read_dir(dir)?
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".run"));
+                if has_runs { return Err(bad("the manifest is missing")); }
+                let m = encode_manifest(1, &[]);
+                let tmp = dir.join("MANIFEST.new");
+                let mut f = File::create(&tmp)?;
+                f.write_all(&m)?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp, &manifest_path)?;
+                sync_dir(dir)?;
+            }
             Err(e) => return Err(e),
             Ok(m) => {
                 let n = m.len().checked_sub(40).filter(|n| n.is_multiple_of(40)).ok_or_else(|| bad("the manifest is too short"))?;
@@ -2280,6 +2302,21 @@ mod tests {
         }
         fs::write(&run, &good).unwrap();
         assert_eq!(Disk::open(&d.0).unwrap().get(&7u64.to_be_bytes()), Some(vec![1; 40]));
+    }
+
+    #[test]
+    fn missing_manifest_with_runs_is_damage() {
+        let d = dir("missing-manifest");
+        let disk = Disk::open(&d.0).unwrap();
+        assert!(d.0.join(MANIFEST).exists(), "an opened cold tier has a manifest");
+        let mut pairs = Entries::default();
+        pairs.push(b"key", Some(b"value"));
+        disk.add(&pairs, false, || ()).unwrap();
+        drop(disk);
+        fs::remove_file(d.0.join(MANIFEST)).unwrap();
+        let err = match Disk::open(&d.0) { Ok(_) => panic!("opened runs without a manifest"), Err(e) => e };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("manifest is missing"), "{err}");
     }
 
     /// Write a legacy v1 (unpadded) or v2 (4K-padded) run file using the exact v0.1.0 block layout.
