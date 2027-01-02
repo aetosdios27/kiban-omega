@@ -151,6 +151,31 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     d.sync_all()
 }
 
+/// Makes the next reads of `file` return what is on the disk.
+///
+/// When Linux cannot write a page, it reports that once, takes the page for clean and goes on
+/// returning it to readers. No later sync writes it. An open that builds on such a page confirms
+/// records that the next power cut takes away. So this has to come before the first read, and not
+/// after the failed sync, where the process may end first. Pages that are still to be written stay.
+fn read_from_disk(file: &File) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: no pointers involved.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// Opens `path`, drops what the page cache holds, and reads the rest from the disk.
+fn read_file_from_disk(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    read_from_disk(&file);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Name of the exclusive per-store lock file. It is never unlinked; closing the
 /// handle or the process releases the OS lock.
 const STORE_LOCK_FILE: &str = "kiban.lock";
@@ -820,8 +845,10 @@ impl FileBackend {
         let meta_path = dir.join("kiban_omega.meta");
         let mut third_slot = false;
         if meta_path.exists() {
+            let mut meta = File::open(&meta_path)?;
+            read_from_disk(&meta);
             let mut buf = [0u8; 16];
-            File::open(&meta_path)?.read_exact(&mut buf)?;
+            meta.read_exact(&mut buf)?;
             third_slot = &buf[0..8] == META_MAGIC_2;
             if !third_slot && &buf[0..8] != META_MAGIC {
                 return Err(io::Error::new(
@@ -886,6 +913,7 @@ impl FileBackend {
                 .create(true)
                 .truncate(false)
                 .open(wal_path)?;
+            read_from_disk(&f);
             lanes.push(Mutex::new(Arc::new(f)));
 
             let pf = OpenOptions::new()
@@ -894,6 +922,7 @@ impl FileBackend {
                 .create(true)
                 .truncate(false)
                 .open(par_path)?;
+            read_from_disk(&pf);
             parities.push(Mutex::new(Arc::new(pf)));
 
             let seal_slot = if seal_wal_path.exists() {
@@ -901,8 +930,11 @@ impl FileBackend {
                     .read(true)
                     .write(true)
                     .open(&seal_wal_path)?;
+                read_from_disk(&data_file);
                 let parity_file = if seal_par_path.exists() {
-                    Some(OpenOptions::new().read(true).open(&seal_par_path)?)
+                    let parity = OpenOptions::new().read(true).open(&seal_par_path)?;
+                    read_from_disk(&parity);
+                    Some(parity)
                 } else {
                     None
                 };
@@ -916,7 +948,7 @@ impl FileBackend {
             sealed.push(Mutex::new(seal_slot));
 
             let manifest_path = dir.join(format!("wal_lane_{id:02}.cold.manifest"));
-            let manifest = match std::fs::read(&manifest_path) {
+            let manifest = match read_file_from_disk(&manifest_path) {
                 Ok(raw) => Some(ColdManifest::decode(&raw)?),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
@@ -931,7 +963,10 @@ impl FileBackend {
                 Self::retire_legacy_cold_files(dir, id as u16)?;
             }
             let file = match OpenOptions::new().read(true).write(true).open(cold_path) {
-                Ok(file) => Some(Arc::new(file)),
+                Ok(file) => {
+                    read_from_disk(&file);
+                    Some(Arc::new(file))
+                }
                 // Without a manifest it is what a commit that did not happen left behind, if that.
                 Err(e) if !migrated && e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
@@ -946,8 +981,7 @@ impl FileBackend {
 
             let ext_path = dir.join(format!("wal_lane_{id:02}.ext"));
             let slot = if !migrated && ext_path.exists() {
-                let mut raw = Vec::new();
-                File::open(&ext_path)?.read_to_end(&mut raw)?;
+                let raw = read_file_from_disk(&ext_path)?;
                 let meta = ColdExtentMeta::decode(&raw)?;
                 let active = (meta.generation & 1) as u8;
                 let data_path = dir.join(format!("wal_lane_{id:02}.seg{active}.log"));
@@ -958,12 +992,14 @@ impl FileBackend {
                     .create(true)
                     .truncate(false)
                     .open(data_path)?;
+                read_from_disk(&data_file);
                 let parity_file = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(false)
                     .open(par_path)?;
+                read_from_disk(&parity_file);
                 ColdLaneSlot {
                     meta: Some(meta),
                     data_file: Some(data_file),
@@ -1014,7 +1050,7 @@ impl FileBackend {
         committed: Option<&ColdManifest>,
     ) -> io::Result<Option<ColdManifest>> {
         let next_path = dir.join(Self::next_manifest_name(lane_id));
-        let raw = match std::fs::read(&next_path) {
+        let raw = match read_file_from_disk(&next_path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -1029,7 +1065,10 @@ impl FileBackend {
                 .open(dir.join(format!("wal_lane_{lane_id:02}.cold")));
             let first_new = committed.map_or(0, |m| m.next_id);
             let cold = match cold {
-                Ok(file) => Some(file),
+                Ok(file) => {
+                    read_from_disk(&file);
+                    Some(file)
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             };
@@ -1038,9 +1077,20 @@ impl FileBackend {
                 whole = whole && segment.is_whole(lane_id, cold.as_ref().expect("checked first"))?;
             }
             if let Some(cold) = cold.filter(|_| whole) {
-                // If only the process ended, what was just read may not be on the disk yet.
+                // Write back what was read from the disk. A failed sync in an earlier process can
+                // leave clean pages that no later sync writes, so a plain sync of them promises
+                // nothing.
+                for segment in next.segments.iter().filter(|s| s.id >= first_new) {
+                    let mut frames = vec![[0u8; FRAME_SIZE]; segment.frames() as usize];
+                    let at = segment.offset * FRAME_SIZE as u64;
+                    cold.read_exact_at(frames.as_flattened_mut(), at)?;
+                    cold.write_all_at(frames.as_flattened(), at)?;
+                }
                 cold.sync_data()?;
-                File::open(&next_path)?.sync_data()?;
+                let next_file = OpenOptions::new().write(true).open(&next_path)?;
+                next_file.set_len(raw.len() as u64)?;
+                next_file.write_all_at(&raw, 0)?;
+                next_file.sync_data()?;
                 std::fs::rename(&next_path, dir.join(Self::manifest_name(lane_id)))?;
                 sync_dir(dir)?;
                 return Ok(Some(next));

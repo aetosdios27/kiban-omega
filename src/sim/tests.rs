@@ -177,9 +177,16 @@ fn gf256_parity_heals_durable_torn_sectors_1k_seeds() {
         let full_4k = rng.next_u64().is_multiple_of(2);
         assert!(disk.inject_durable_sector_tear(0, tear_frame, sector, full_4k));
 
-        // Without parity healing, recovery MUST lose the torn frame (sanity check!).
-        let rec_no_heal = WalEngine::recover(&disk, num_lanes, 64 * 1024, false).unwrap();
-        assert!(rec_no_heal.durable_lsns[0] >> 16 <= tear_frame); // token = frame_lsn << 16 | records
+        // Without parity healing, recovery must refuse rather than cut off saved frames after the
+        // torn one (or lose only the torn tail if it is the last frame).
+        let rec_no_heal = WalEngine::recover(&disk, num_lanes, 64 * 1024, false);
+        match rec_no_heal {
+            Ok(rec) => assert!(rec.durable_lsns[0] >> 16 <= tear_frame), // token = frame_lsn << 16 | records
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "seed {seed}: {e}");
+                assert!(e.to_string().contains("is damaged at byte"), "seed {seed}: {e}");
+            }
+        }
 
         // With A1c GF(2^8) parity healing, recovery MUST heal the torn frame with 0 lost writes!
         let rec_healed = WalEngine::recover(&disk, num_lanes, 64 * 1024, true).unwrap();
@@ -376,25 +383,12 @@ fn torn_parity_frame_never_silently_corrupts_recovery() {
     assert!(disk.inject_durable_sector_tear(0, 1, 2, false));
     assert!(disk.inject_durable_parity_tear(0, 0, 3));
 
-    let rec = WalEngine::recover(&disk, num_lanes, 64 * 1024, true).unwrap();
-    assert_eq!(
-        rec.frames_healed_by_parity, 0,
-        "torn parity must never produce a falsely healed frame"
-    );
-    assert_eq!(
-        rec.durable_lsns[0] >> 16, 1,
-        "recovery must safely halt at LSN 1 when frame 1 and parity stripe 0 are both torn"
-    );
-
-    // Frame 0 must be completely intact.
-    let (ref k0, id0, ref v0) = committed[0];
-    assert!(rec.state.live_keys.contains_key(k0));
-    assert_eq!(rec.state.manifold.get(id0).unwrap().unwrap(), v0.as_slice());
-
-    // Frames 1..4 must not be silently corrupted or partially applied.
-    for (k, _, _) in &committed[1..] {
-        assert!(!rec.state.live_keys.contains_key(k));
-    }
+    let Err(err) = WalEngine::recover(&disk, num_lanes, 64 * 1024, true) else {
+        panic!("torn frame with saved frames after it must refuse to open");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("wal_lane_00.log is damaged at byte 4096"), "{err}");
+    assert_eq!(committed.len(), 4);
 }
 
 /// Writes records through `KibanOmega` over `SimBackend` with `LangCodec`, runs

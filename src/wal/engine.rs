@@ -23,7 +23,7 @@ use crate::wal::live_keys::LiveKeyMap;
 use crate::wal::frame::{
     FLAG_DATA, FLAG_LARGE_CONT, FLAG_LARGE_START, FRAME_HEADER_LEN,
     FRAME_MAX_PAYLOAD, FRAME_SIZE, LARGE_CHUNK_HEADER_LEN, LARGE_CHUNK_MAX_DATA, MAX_RECORD_BYTES,
-    PARITY_STRIPE_K, WalOp, WalRecord, chain_hash, compute_frame_crc,
+    PARITY_STRIPE_K, WalOp, WalRecord, chain_hash, compute_frame_crc, durable_mark,
     DecodedFramePayload, decode_frame, encode_frame_with_flags,
     missing_next,
 };
@@ -388,6 +388,33 @@ fn next_frame(pos: usize, frames: usize, fits: impl Fn(usize) -> Option<u32>) ->
         .map(|(_, at)| at.0)
 }
 
+/// Recovery has followed the log up to `end`, the last record it has is at `durable`, and `left` are
+/// the valid frames that it has no use for. A power cut leaves some: the frames that were written
+/// together can get to the disk in any order. But if one of them says that more than that was
+/// durable before it was written, then the log does not end there. It is damaged, and cutting it
+/// off would destroy every save that comes after.
+fn check_not_damaged<'a>(
+    lane_id: u16,
+    is_sealed: bool,
+    end: u64,
+    durable: u64,
+    left: impl Iterator<Item = &'a crate::wal::frame::FrameHeader>,
+) -> io::Result<()> {
+    let known = left.filter(|h| h.lane_id == lane_id).map(|h| h.durable_before()).max().unwrap_or(0);
+    if known <= durable {
+        return Ok(());
+    }
+    let seal = if is_sealed { ".seal" } else { "" };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "wal_lane_{lane_id:02}{seal}.log is damaged at byte {} and cannot be repaired. There are \
+             saved records after that, so the store was not opened and nothing in it was changed",
+            end * FRAME_SIZE as u64
+        ),
+    ))
+}
+
 /// Contents of the last two parity stripes, keyed by stripe id (frame position / K).
 #[derive(Default)]
 struct StripeCache {
@@ -507,12 +534,19 @@ struct LaneIoState {
     /// Parity frames written since the last parity `fdatasync` (parity is synced off the
     /// commit path: it guards against media errors, not against losing acknowledged commits).
     parity_dirty: bool,
+    /// Parity frames written since the last successful parity sync, to write again if a sync fails.
+    parity_pending: BTreeSet<u64>,
+    /// A parity `fdatasync` has failed, so the kernel may have dropped what is in `parity_pending`.
+    parity_rewrite: bool,
     /// Immutable cold-extent state (used when `backend.supports_cold_extents()`).
     cold: ColdExtentState,
     /// Position of the last durable record in the sealed hot segment, or 0 if unknown
     /// (no sealed segment, or one left by an earlier process). Compaction must read at
     /// least this far before it may retire the segment.
     sealed_end: u64,
+    /// Position of the last record that is known to be durable in the active segment. Every frame
+    /// carries it, so that recovery can tell damage from a torn end.
+    synced: Option<u64>,
 }
 
 impl LaneIoState {
@@ -528,9 +562,23 @@ impl LaneIoState {
             unsynced: Vec::new(),
             rewrite: false,
             parity_dirty: false,
+            parity_pending: BTreeSet::new(),
+            parity_rewrite: false,
             cold: ColdExtentState::new(lane_id),
             sealed_end: 0,
+            synced: None,
         }
+    }
+
+    fn mark_parity(&mut self, id: u64) {
+        self.parity_dirty = true;
+        self.parity_pending.insert(id);
+    }
+
+    fn clear_parity(&mut self) {
+        self.parity_dirty = false;
+        self.parity_pending.clear();
+        self.parity_rewrite = false;
     }
 }
 
@@ -862,6 +910,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 0
             };
             backend.truncate_lane(i as u16, fc, parity_frames)?;
+            // That has synced what was recovered.
+            io_st.synced = (fc > 0).then(|| recovered.durable_lsns.get(i).copied()).flatten();
             if let Some(cold) = recovered.lane_cold_extents.get(i)
                 && cold.data_frames > 0
             {
@@ -1944,14 +1994,46 @@ impl<B: StorageBackend> WalEngine<B> {
             io_st = self.io_states[lane].lock().unwrap();
             self.synced(lane_id, &mut io_st, going, written, result)?;
         }
-        if sync_parity && std::mem::take(&mut io_st.parity_dirty) {
+        if sync_parity && io_st.parity_dirty {
+            io_st.parity_dirty = false;
+            let rewrite = io_st.parity_rewrite;
+            let pending: Vec<u64> =
+                if rewrite { io_st.parity_pending.iter().copied().collect() } else { Vec::new() };
             drop(io_st);
-            if let Err(e) = self.backend.fdatasync_parity(lane_id) {
-                self.io_states[lane].lock().unwrap().parity_dirty = true;
+            let result = (|| {
+                if !pending.is_empty() {
+                    self.rewrite_parity(lane_id, &pending)?;
+                }
+                self.backend.fdatasync_parity(lane_id)
+            })();
+            io_st = self.io_states[lane].lock().unwrap();
+            if let Err(e) = result {
+                io_st.parity_dirty = true;
+                io_st.parity_rewrite = true;
                 return Err(e);
             }
+            io_st.parity_pending.clear();
+            io_st.parity_rewrite = false;
         }
         Ok(written)
+    }
+
+    /// Writes the parity frames of `pending` stripes again, taken from the durable data file.
+    /// A failed `fdatasync` leaves the kernel with pages it takes for clean, so a later sync
+    /// of them writes nothing.
+    fn rewrite_parity(&self, lane_id: u16, pending: &[u64]) -> io::Result<()> {
+        let empty = [0u8; FRAME_SIZE];
+        for &id in pending {
+            let start = id * PARITY_STRIPE_K as u64;
+            let frames = self.backend.read_frames_batch(lane_id, start, PARITY_STRIPE_K)?;
+            let refs: [&[u8]; PARITY_STRIPE_K] = std::array::from_fn(|i| {
+                frames.get(i).map_or(empty.as_slice(), |frame| frame.as_slice())
+            });
+            let mut parity = [0u8; FRAME_SIZE];
+            ldc_encode_parity(&refs, &mut parity);
+            self.backend.write_parity_frame(lane_id, id, &parity)?;
+        }
+        Ok(())
     }
 
     /// Makes what is written to `lane_id` durable without letting go of its state, for callers
@@ -1996,6 +2078,7 @@ impl<B: StorageBackend> WalEngine<B> {
         {
             o.durable = syncing;
         }
+        io_st.synced = Some(written);
         let dur = &self.durability[lane_id as usize];
         let done_ns = self.epoch_start.elapsed().as_nanos() as u64;
         dur.last_fsync_done_ns.store(done_ns, Ordering::Release);
@@ -2055,6 +2138,7 @@ impl<B: StorageBackend> WalEngine<B> {
         let mut unsynced: Vec<(u64, Box<[u8; FRAME_SIZE]>)> = Vec::with_capacity(batches.len());
         let mut touched = [0u64; 2];
         let mut touched_len = 0usize;
+        let mut written_parity: Vec<u64> = Vec::new();
         let result: io::Result<()> = (|| {
             for batch in &batches {
                 if let Some(o) = open
@@ -2084,7 +2168,7 @@ impl<B: StorageBackend> WalEngine<B> {
                     batch.max_stamp,
                     chain,
                     batch.record_count,
-                    (pos / PARITY_STRIPE_K as u64) as u32,
+                    durable_mark(batch.lsn, io_st.synced, (pos / PARITY_STRIPE_K as u64) as u32),
                     &batch.payload,
                 );
                 let frame_crc = u32::from_le_bytes(frame[44..48].try_into().unwrap());
@@ -2103,6 +2187,7 @@ impl<B: StorageBackend> WalEngine<B> {
                         if old_id + 1 < new_id {
                             if let Some(parity) = io_st.stripes.parity(old_id) {
                                 self.backend.write_parity_frame(lane_id, old_id, &parity)?;
+                                written_parity.push(old_id);
                             }
                         } else {
                             touched[keep] = old_id;
@@ -2142,6 +2227,7 @@ impl<B: StorageBackend> WalEngine<B> {
             for &id in &touched[..touched_len] {
                 if let Some(parity) = io_st.stripes.parity(id) {
                     self.backend.write_parity_frame(lane_id, id, &parity)?;
+                    written_parity.push(id);
                 }
             }
             Ok(())
@@ -2176,7 +2262,9 @@ impl<B: StorageBackend> WalEngine<B> {
         io_st.anchor_lsn = anchor_lsn;
         io_st.anchor_crc = anchor_crc;
         io_st.open = open;
-        io_st.parity_dirty |= touched_len > 0;
+        for id in written_parity {
+            io_st.mark_parity(id);
+        }
         // Only the last version of a slot matters, and that is what a rewrite in place replaces.
         if let (Some(last), Some(new)) = (io_st.unsynced.last(), unsynced.first())
             && last.0 == new.0
@@ -2208,6 +2296,9 @@ impl<B: StorageBackend> WalEngine<B> {
     pub fn sync_all(&self) -> io::Result<DurableFrontier> {
         for lane_id in 0..self.config.num_lanes {
             self.flush_and_sync_lane(lane_id as u16)?;
+            if self.backend.has_sealed_hot_segment(lane_id as u16)? {
+                self.backend.fdatasync_sealed_hot(lane_id as u16)?;
+            }
         }
         Ok(self.durable_frontier())
     }
@@ -3297,6 +3388,7 @@ impl<B: StorageBackend> WalEngine<B> {
             (in_lt, out_lt)
         };
 
+        io_st.synced = None;
         if let Some(new_cold) = committed_cold_state {
             // Cold-extent commit truncated the active hot WAL to zero frames, so there is no
             // sealed hot frame to anchor a checkpoint to: a checkpoint taken before this point
@@ -3307,7 +3399,7 @@ impl<B: StorageBackend> WalEngine<B> {
             io_st.anchor_lsn = 0;
             io_st.anchor_crc = 0;
             io_st.open = None;
-            io_st.parity_dirty = false;
+            io_st.clear_parity();
             io_st.stripes.seed(0, &[]);
             io_st.cold = new_cold;
         } else {
@@ -3326,7 +3418,7 @@ impl<B: StorageBackend> WalEngine<B> {
                 io_st.anchor_crc = 0;
             }
             io_st.open = None;
-            io_st.parity_dirty = false;
+            io_st.clear_parity();
             io_st.stripes.seed(
                 new_next_stripe_id * PARITY_STRIPE_K as u64,
                 &compacted_data[partial_start..],
@@ -3404,8 +3496,21 @@ impl<B: StorageBackend> WalEngine<B> {
             return Ok(false);
         }
         if io_st.parity_dirty && !sync_later {
-            self.backend.fdatasync_parity(lane_id)?;
-            io_st.parity_dirty = false;
+            let rewrite = io_st.parity_rewrite;
+            let pending: Vec<u64> =
+                if rewrite { io_st.parity_pending.iter().copied().collect() } else { Vec::new() };
+            let result = (|| {
+                if !pending.is_empty() {
+                    self.rewrite_parity(lane_id, &pending)?;
+                }
+                self.backend.fdatasync_parity(lane_id)
+            })();
+            if let Err(e) = result {
+                io_st.parity_dirty = true;
+                io_st.parity_rewrite = true;
+                return Err(e);
+            }
+            io_st.clear_parity();
         }
 
         // Change no engine state until the backend has swapped files: if it fails before
@@ -3420,11 +3525,12 @@ impl<B: StorageBackend> WalEngine<B> {
             return rotated.map(|()| false);
         }
         // The new parity file is empty.
-        io_st.parity_dirty = false;
+        io_st.clear_parity();
 
         // Its position is one in the old segment. Used in the new one it would leave a hole there.
         debug_assert!(io_st.open.is_none(), "every frame was ended above");
         io_st.sealed_end = token_pos(io_st.anchor_lsn, 0);
+        io_st.synced = None;
 
         // Reset active-segment I/O state for the fresh empty hot WAL.
         // `io_st.cold` stays untouched until the cold-extent commit succeeds.
@@ -4559,6 +4665,7 @@ impl<B: StorageBackend> WalEngine<B> {
             out.frames_replayed = committed_frames_replayed;
             out.repaired_frames.truncate(committed_repaired_len);
         }
+        check_not_damaged(lane_id, is_sealed, next_pos as u64, out.durable_lsn, headers.iter().flatten())?;
         out.chain_hash = expected_hash;
         out.frame_count = next_pos as u64;
         out.missing_next = missing_next(&raw_frames[..next_pos]);
@@ -5707,6 +5814,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 repaired_frames.truncate(committed_repaired_len);
             }
             let global_frame_count = base_pos + next_pos as u64;
+            let left = decoded.iter().flatten().map(|(h, _)| h);
+            check_not_damaged(lane_id as u16, false, global_frame_count, lane_durable, left)?;
             let partial_rem = (global_frame_count % PARITY_STRIPE_K as u64) as usize;
             // Without parity a checkpoint has no frames of the stripe it ends in, and none are needed.
             let partial_stripe = if partial_rem > 0 && partial_rem <= next_pos {
@@ -5885,6 +5994,8 @@ impl<B: StorageBackend> WalEngine<B> {
                 0
             };
             backend.truncate_lane(i as u16, fc, parity_frames)?;
+            // That has synced what was recovered.
+            io_st.synced = (fc > 0).then_some(tail.durable_lsns[i]);
             io_states.push(Mutex::new(io_st));
         }
 
