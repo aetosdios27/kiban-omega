@@ -1100,10 +1100,13 @@ impl<B: StorageBackend> StorageBackend for FaultBackend<B> {
 fn copy_dir_files(src: &Path, dst: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_file() {
-            std::fs::copy(entry.path(), dst.join(entry.file_name()))?;
+        let Ok(entry) = entry else { continue };
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_file()
+            && let Err(e) = std::fs::copy(entry.path(), dst.join(entry.file_name()))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
         }
     }
     Ok(())

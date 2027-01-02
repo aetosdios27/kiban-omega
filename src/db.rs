@@ -143,6 +143,7 @@ pub(crate) use disk::{block_checksum_backend, block_checksum_matches_scalar};
 use hot::{Found, Hot};
 pub use tiered::{PocketL0Config, PocketL0Stats, ValueBatch};
 
+use crate::wal::clean_marker::{CleanMarker, PocketTail};
 use crate::wal::engine::NextRecord;
 use crate::wal::{
     CausalTokenVec, CheckpointMeta, ColdCompactStats, DurabilityToken, DurableFrontier,
@@ -2290,14 +2291,52 @@ pub struct KibanOmega<B: StorageBackend> {
     disk: Option<Arc<Disk>>,
 }
 
+/// The pocket log state that a clean close recorded, checked before any file is changed.
+fn check_pocket_clean_marker(dir: &Path, marker: &CleanMarker) -> io::Result<()> {
+    let Some(expected) = &marker.pocket else { return Ok(()) };
+    if !dir.join("pocket-l0").exists() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "pocket-l0 is missing, so the store was not opened and nothing in it was changed"));
+    }
+    let got = capture_pocket_tail(dir)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("pocket-l0 log is damaged: {e}")))?;
+    if got.as_ref() != Some(expected) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "pocket-l0 log is damaged or incomplete, so the store was not opened and nothing in it was changed"));
+    }
+    Ok(())
+}
+
+fn preflight_clean_marker(dir: &Path, marker: &CleanMarker) -> io::Result<()> {
+    marker.check_cold(dir)?;
+    check_pocket_clean_marker(dir, marker)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn capture_pocket_tail(dir: &Path) -> io::Result<Option<PocketTail>> {
+    let path = dir.join("pocket-l0");
+    if !path.exists() { return Ok(None); }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    let t = kiban_pocket::log::recover(&path, cores)?.tail;
+    Ok(Some(PocketTail { seq: t.seq, valid_bytes: t.valid_bytes, epoch: t.epoch, digest: t.digest }))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn capture_pocket_tail(_dir: &Path) -> io::Result<Option<PocketTail>> { Ok(None) }
+
 impl KibanOmega<FileBackend> {
     /// Opens (or creates and recovers) a `KibanOmega` database backed by real files in `dir`.
     pub fn open(dir: &Path, opts: KibanOmegaOptions) -> io::Result<Self> {
         if !opts.create_if_missing {
             Self::ensure_existing_store(dir)?;
         }
+        let marker = CleanMarker::load(dir);
+        if let Some(marker) = &marker {
+            preflight_clean_marker(dir, marker)?;
+            marker.check_lane_files(dir)?;
+        }
         let backend = Arc::new(FileBackend::open(dir, opts.num_lanes)?);
-        let db = Self::open_with_backend(backend, opts)?;
+        let db = Self::open_with_loaded_marker(backend, opts, marker)?;
         db.wal.start_background_flusher();
         Ok(db)
     }
@@ -2318,20 +2357,25 @@ impl KibanOmega<FileBackend> {
 
 impl<B: StorageBackend> Drop for KibanOmega<B> {
     fn drop(&mut self) {
+        let dir = self.wal.backend().checkpoint_dir().map(Path::to_path_buf);
+        // Simulated crash backends have no directory and keep their unsynced state exactly as
+        // the test left it. A real store that closes in order records that fact below.
+        let synced = dir.is_some() && self.sync_all().is_ok();
         self.close_hot();
-        // Only backends that store checkpoints are synced here; simulated crash backends keep
-        // their unsynced state exactly as the test left it.
-        if self.opts.checkpoint_on_close
-            && !self.opts.low_memory
-            && self.wal.backend().checkpoint_dir().is_some()
-            && self.wal.sync_all().is_ok()
-        {
+        // Stop cold-tier mergers before recording what its files are.
+        drop(self.disk.take());
+        if self.opts.checkpoint_on_close && !self.opts.low_memory && dir.is_some() {
             // Best effort: a missing or stale checkpoint only means the next open replays the WAL.
             let _ = self.flush_checkpoint();
         }
         // Break the Arc<WalEngine> cycle held by the background flusher thread so WalEngine
         // and all lane file descriptors are released deterministically on close.
         self.wal.stop_background_flusher();
+        if let (Some(dir), true) = (dir.as_deref(), synced)
+            && let (Ok(pocket), Ok(cold)) = (capture_pocket_tail(dir), CleanMarker::cold_dir_hash(dir))
+        {
+            let _ = CleanMarker { lanes: self.wal.clean_lane_state(), pocket, cold }.save(dir);
+        }
     }
 }
 
@@ -2339,7 +2383,17 @@ impl<B: StorageBackend> KibanOmega<B> {
     /// Opens (and recovers if existing WAL frames are present) a `KibanOmega` engine
     /// over any `StorageBackend` (`FileBackend` or `SimBackend`).
     pub fn open_with_backend(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
-        let mut db = Self::open_cold(backend, opts)?;
+        let dir = backend.checkpoint_dir().map(Path::to_path_buf);
+        let marker = dir.as_deref().and_then(CleanMarker::load);
+        if let (Some(dir), Some(marker)) = (dir.as_deref(), &marker) {
+            preflight_clean_marker(dir, marker)?;
+            marker.check_lane_files(dir)?;
+        }
+        Self::open_with_loaded_marker(backend, opts, marker)
+    }
+
+    fn open_with_loaded_marker(backend: Arc<B>, opts: KibanOmegaOptions, marker: Option<CleanMarker>) -> io::Result<Self> {
+        let mut db = Self::open_cold(backend, opts, marker)?;
         db.marker_key = MarkerKey::new(db.wal.backend().checkpoint_dir().map(Path::to_path_buf));
         // The registry has the only copy from here on. Nothing looks for them without a guard.
         let known = std::mem::take(&mut db.opts.known_secrets);
@@ -2351,7 +2405,7 @@ impl<B: StorageBackend> KibanOmega<B> {
     }
 
     /// Opens everything but the pocket L0 tier.
-    fn open_cold(backend: Arc<B>, opts: KibanOmegaOptions) -> io::Result<Self> {
+    fn open_cold(backend: Arc<B>, opts: KibanOmegaOptions, marker: Option<CleanMarker>) -> io::Result<Self> {
         let scratch = match backend.checkpoint_dir() {
             Some(dir) if opts.low_memory => Some(Scratch::create(dir)?),
             _ => None,
@@ -2359,7 +2413,8 @@ impl<B: StorageBackend> KibanOmega<B> {
         // A checkpoint is loaded into RAM as a whole.
         if scratch.is_none()
             && let Some(dir) = backend.checkpoint_dir()
-            && let Some(db) = Self::try_open_from_checkpoint(&backend, &opts, dir)?
+            && let Some(db) =
+                Self::try_open_from_checkpoint(&backend, &opts, dir, marker.as_ref())?
         {
             return Ok(db);
         }
@@ -2372,6 +2427,10 @@ impl<B: StorageBackend> KibanOmega<B> {
         let manifold = ValueManifold::with_scratch(0, 1, opts.arena_capacity, scratch.clone());
         let recovered =
             WalEngine::recover_into(manifold, backend.as_ref(), opts.num_lanes, opts.enable_parity)?;
+        if let Some(marker) = &marker {
+            marker.check_lanes(&recovered.lane_frame_counts, &recovered.lane_chain_hashes)?;
+            if let Some(dir) = backend.checkpoint_dir() { CleanMarker::consume(dir)?; }
+        }
         let frames_healed_on_open = recovered.frames_healed_by_parity;
         let half_saved = recovered.half_saved.clone();
 
@@ -2742,6 +2801,7 @@ impl<B: StorageBackend> KibanOmega<B> {
         backend: &Arc<B>,
         opts: &KibanOmegaOptions,
         dir: &Path,
+        marker: Option<&CleanMarker>,
     ) -> io::Result<Option<Self>> {
         let num_lanes = opts.num_lanes;
         let shard_count = (num_lanes * 4).min(64);
@@ -2898,6 +2958,10 @@ impl<B: StorageBackend> KibanOmega<B> {
             Err(_) => return Ok(None),
         };
         let frames_healed_on_open = tail.frames_healed_by_parity;
+        if let Some(marker) = marker {
+            marker.check_lanes(&tail.lane_frame_counts, &tail.lane_chain_hashes)?;
+            CleanMarker::consume(dir)?;
+        }
 
         let wal_cfg = WalConfig {
             num_lanes: opts.num_lanes,
