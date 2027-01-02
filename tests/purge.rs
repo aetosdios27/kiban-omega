@@ -784,6 +784,59 @@ fn removed_files_are_not_gone_until_that_is_synced() {
     want.check_erased(&dir.0, "synced");
 }
 
+/// The old active files must have durable seal names before fresh active files take their names.
+/// Otherwise a strict POSIX filesystem can persist the replacement rename and drop the seal
+/// rename, losing confirmed records.
+#[cfg(unix)]
+#[test]
+fn a_rotation_syncs_the_sealed_names_before_replacing_the_active_log() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("rotation_sync");
+    let backend = FileBackend::open(&dir.0, 1)?;
+    let mut data = [[0u8; FRAME_SIZE]; 2];
+    data[0].fill(0x11);
+    data[1].fill(0x22);
+    backend.write_frame(0, 0, &data[0])?;
+    backend.write_frame(0, 1, &data[1])?;
+    backend.fdatasync_lane(0)?;
+    let before = std::fs::read(dir.0.join(lane_file(0, "log")))?;
+
+    // Files can still be renamed and removed, but the directory cannot be opened to sync it.
+    std::fs::set_permissions(&dir.0, PermissionsExt::from_mode(0o300))?;
+    let refused = std::fs::File::open(&dir.0).is_err();
+    let result = if refused { backend.rotate_hot_lane_sync_later(0) } else { Ok(()) };
+    std::fs::set_permissions(&dir.0, PermissionsExt::from_mode(0o700))?;
+    if !refused {
+        return Ok(()); // Root may do anything.
+    }
+    assert!(
+        result.is_err(),
+        "rotation must not replace the active log before its old name is synced"
+    );
+    // The rollback leaves the old active files in place.
+    assert_eq!(std::fs::read(dir.0.join(lane_file(0, "log")))?, before);
+    assert!(!dir.0.join(lane_file(0, "seal.log")).exists());
+    assert!(!dir.0.join(lane_file(0, "log.new")).exists());
+    assert!(!dir.0.join(lane_file(0, "par.new")).exists());
+
+    // The live file and a reopened store still hold both frames.
+    let mut frame = [0u8; FRAME_SIZE];
+    for (idx, expected) in data.iter().enumerate() {
+        assert!(backend.read_frame(0, idx as u64, &mut frame)?);
+        assert_eq!(&frame, expected);
+    }
+    backend.rotate_hot_lane(0)?;
+    drop(backend);
+    let reopened = FileBackend::open(&dir.0, 1)?;
+    assert_eq!(reopened.sealed_frame_count(0)?, 2);
+    for (idx, expected) in data.iter().enumerate() {
+        let frames = reopened.read_sealed_frames_batch(0, idx as u64, 1)?;
+        assert_eq!(&frames[0], expected);
+    }
+    Ok(())
+}
+
 /// An ordinary compaction moves the survivors first and clears their old places last. If a crash
 /// comes in between, nothing is left to delete, but the old places still have the deleted text.
 #[test]

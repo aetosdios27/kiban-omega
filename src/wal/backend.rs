@@ -457,6 +457,7 @@ pub trait StorageBackend: Send + Sync + 'static {
 
     /// [`Self::rotate_hot_lane`] without waiting for the new file names to be durable. They become
     /// so with the next [`Self::fdatasync_lane`] or [`Self::commit_staged`], whichever is first.
+    /// The names of the old files moved out of the way are durable before the new ones go in.
     fn rotate_hot_lane_sync_later(&self, lane_id: u16) -> io::Result<()> {
         self.rotate_hot_lane(lane_id)
     }
@@ -1730,6 +1731,17 @@ impl StorageBackend for FileBackend {
         // intact and `open()` restores `.seal.par -> .par`.
         std::fs::rename(&par_path, &seal_par_path)?;
         if let Err(err) = std::fs::rename(&wal_path, &seal_wal_path) {
+            let _ = std::fs::rename(&seal_par_path, &par_path);
+            let _ = std::fs::remove_file(&tmp_wal_path);
+            let _ = std::fs::remove_file(&tmp_par_path);
+            return Err(err);
+        }
+
+        // Strict POSIX filesystems may persist the rename that installs a fresh active file while
+        // dropping the earlier rename that moved the old file to its seal name. That would lose
+        // confirmed records. Make the sealed names durable before installing the new ones.
+        if let Err(err) = sync_dir(&self.dir) {
+            let _ = std::fs::rename(&seal_wal_path, &wal_path);
             let _ = std::fs::rename(&seal_par_path, &par_path);
             let _ = std::fs::remove_file(&tmp_wal_path);
             let _ = std::fs::remove_file(&tmp_par_path);
