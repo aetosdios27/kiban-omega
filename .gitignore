@@ -9,6 +9,7 @@ tools/showdown/Cargo.lock
 tools/longmemeval/target/
 tools/longmemeval/Cargo.lock
 tools/block_showdown/target/
+tools/save_model/target/
 tools/block_showdown/Cargo.lock
 tools/block_showdown/.venv/
 tools/longmemeval/*.bin
@@ -18,3 +19,4 @@ tools/longmemeval/*.json
 /bindings/python/kiban_omega/*.so
 /bindings/python/kiban_omega/*.dylib
 /dist/
+tools/crash_rig/target/
