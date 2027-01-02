@@ -206,7 +206,8 @@ impl LaneCheckpointMeta {
         }
 
         let tomb_len = read_u32(&mut c)? as usize;
-        let mut tombstones = Vec::with_capacity(tomb_len);
+        let remaining = buf.len().saturating_sub(c);
+        let mut tombstones = Vec::with_capacity(tomb_len.min(remaining / 8));
         for _ in 0..tomb_len {
             let klen = read_u32(&mut c)? as usize;
             let key = buf.get(c..c.checked_add(klen)?)?.to_vec();
@@ -868,5 +869,16 @@ mod tests {
         drop(gate);
         assert!(save([0, 0]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lane_checkpoint_meta_rejects_untrusted_tombstone_count() {
+        // Fuzzer reproducer for the unbounded tombstones allocation (selector stripped).
+        let mut body = vec![0u8; 173];
+        body[11..18].fill(0xff);
+        body[18] = 0x6b;
+        body[53] = 0xd2;
+        body[151] = 0x02;
+        assert_eq!(LaneCheckpointMeta::decode_exact(&body), None);
     }
 }

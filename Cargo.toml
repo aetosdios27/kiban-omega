@@ -142,4 +142,5 @@ harness = false
 [workspace]
 members = ["crates/kiban-omega-ffi", "crates/kiban-pocket"]
 default-members = ["."]
+exclude = ["fuzz"]
 resolver = "3"
