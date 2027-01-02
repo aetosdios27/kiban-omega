@@ -505,7 +505,11 @@ impl Forks {
     fn iter(&self) -> impl Iterator<Item = (u32, &Slot)> {
         let pages = self.full.iter().map(|(&no, page)| (no, page));
         pages.chain([(self.last / PAGE, &self.tail)]).flat_map(|(no, page)| {
-            (no * PAGE..).zip(&page.slots).filter_map(|(seq, slot)| Some((seq, slot.as_ref()?)))
+            let base = no * PAGE;
+            page.slots
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, slot)| Some((base + i as u32, slot.as_ref()?)))
         })
     }
 }
@@ -1511,9 +1515,12 @@ mod tests {
         assert_eq!((last, last as u32), (first + 2, u32::MAX));
         assert!(agent.fork(7, BranchName::new("one more"), None).is_none());
         assert!(agent.fork_many(7, "more".into(), 1).is_none());
-        assert_eq!(agent.list(7).len(), 3);
+        let ids: Vec<_> = agent.list(7).into_iter().map(|info| info.branch_id).collect();
+        assert_eq!(ids, [first, first + 1, last]);
         drop(agent.discard(last).unwrap());
         assert!(agent.fork(7, BranchName::new("one more"), None).is_none());
+        let ids: Vec<_> = agent.list(7).into_iter().map(|info| info.branch_id).collect();
+        assert_eq!(ids, [first, first + 1]);
     }
 
     #[test]
