@@ -409,6 +409,35 @@ pub struct FrameHeader {
     pub frame_crc: u32,
 }
 
+/// Set in the `stripe_id` of a frame that says what was durable when it was written. Stripe
+/// numbers never get that high: the log would have 32 TiB.
+const KNOWS_DURABLE: u32 = 1 << 31;
+
+/// What the log writes as `stripe_id`: `durable`, the position of the last record that an
+/// `fdatasync` of this file had covered before frame `lsn` was written, as frame number << 16 |
+/// records. 15 bits are for how many frames back that is, 16 for the records.
+///
+/// Without it a damaged frame looks like the torn end of the log. Nothing but recovery reads it,
+/// and builds from before ignore it. `stripe` is for when there is nothing to say.
+pub(crate) fn durable_mark(lsn: u64, durable: Option<u64>, stripe: u32) -> u32 {
+    let Some(durable) = durable else { return stripe };
+    match lsn.checked_sub(durable >> 16) {
+        Some(back) if back < 1 << 15 => KNOWS_DURABLE | (back as u32) << 16 | (durable & 0xffff) as u32,
+        _ => stripe,
+    }
+}
+
+impl FrameHeader {
+    /// See [`durable_mark`]. 0 if the frame does not say.
+    pub(crate) fn durable_before(&self) -> u64 {
+        if self.stripe_id & KNOWS_DURABLE == 0 {
+            return 0;
+        }
+        let back = (self.stripe_id & !KNOWS_DURABLE) >> 16;
+        self.lsn.saturating_sub(back as u64) << 16 | (self.stripe_id & 0xffff) as u64
+    }
+}
+
 /// CRC32C over the frame with the stored checksum field treated as zero.
 #[inline]
 pub fn compute_frame_crc(frame: &[u8; FRAME_SIZE]) -> u32 {

@@ -39,6 +39,14 @@ pub fn ckpt_path(dir: &Path, seq: u64) -> PathBuf {
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
+/// Makes the next reads of a file return what is on the disk. After a failed sync, Linux takes
+/// the pages for clean, returns them to readers and never writes them. Going on after records that
+/// are only there would leave a hole in the log when the power goes.
+fn read_from_disk(path: &Path) -> io::Result<()> {
+    // SAFETY: no pointers involved.
+    unsafe { libc::posix_fadvise(File::open(path)?.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    Ok(())
+}
 
 /// Create a file for block-aligned writes. O_DIRECT and no-copy-on-write are speedups
 /// some file systems lack, so failing to get either is not an error.
@@ -274,6 +282,7 @@ pub fn recover(dir: &Path, threads: usize) -> io::Result<Recovered> {
     }
     let mut out = Vec::new();
     for (i, &seq) in segs.iter().enumerate() {
+        read_from_disk(&seg_path(dir, seq))?;
         let map = Map::open(&seg_path(dir, seq))?;
         let b = map.bytes();
         let head_ok = b.len() >= BLOCK
